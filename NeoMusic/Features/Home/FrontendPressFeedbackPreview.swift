@@ -9,8 +9,8 @@ struct FrontendPressFeedbackPreview: View {
     @State private var nativeSongSelected = false
 
     private static let homeItem = HomeQuickActionItem(
-        action: .heartMode, artwork: .image(Image("AlbumSample17")),
-        subtitle: "从喜欢的歌曲，听见更多心动。"
+        action: .privateRadar, artwork: .image(Image("AlbumSample17")),
+        subtitle: "发现与你合拍的歌单"
     )
     private static let song = LibrarySongItem(
         id: "press-preview:song", title: "NEW ROMANCER", artist: "RIM",
@@ -59,7 +59,7 @@ struct FrontendPressFeedbackPreview: View {
 
     private var homeComparison: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("主页直接播放卡")
+            Text("主页推荐卡")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, HomeMetrics.margin)
@@ -68,7 +68,6 @@ struct FrontendPressFeedbackPreview: View {
                     VStack(alignment: .leading, spacing: 12) {
                         comparisonTitle("原方案", detail: "按住保持原色")
                         Button {
-                            LibraryHaptics.impact()
                             originalPlayCount += 1
                         } label: {
                             HomeQuickActionCardLabel(item: Self.homeItem, state: .idle,
@@ -150,7 +149,7 @@ struct FrontendPressFeedbackPreview: View {
     }
 
     private func selectionCount(_ count: Int) -> some View {
-        Text(count == 0 ? "尚未选择" : "已选择心动模式 · \(count) 次")
+        Text(count == 0 ? "尚未选择" : "已选择私人雷达 · \(count) 次")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

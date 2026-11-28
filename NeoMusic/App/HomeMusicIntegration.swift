@@ -30,6 +30,12 @@ import Observation
 }
 
 @MainActor @Observable final class HomeMusicIntegration {
+    static let featuredCards: [(action: HomeQuickAction, subtitle: String)] = [
+        (.dailySongs, "每天为你挑选的音乐"),
+        (.privateRadar, "发现与你合拍的歌单"),
+        (.hotSongs, "网易云音乐热歌榜")
+    ]
+
     let model = HomeContentModel()
     let detailLibrary = PlaylistLibrary(playlists: [], folders: [])
     var showsLogin = false
@@ -230,7 +236,6 @@ import Observation
             Task { @MainActor in self?.observeCurrentSong() }
         }
         if retainReferencedSongs() { publish() }
-        else { publishQuickActions() }
     }
 
     @discardableResult
@@ -540,9 +545,7 @@ import Observation
         }
         for item in model.quickActions {
             let action = NeteaseHomeQuickAction(rawValue: item.action.rawValue)!
-            if item.action == .similarSongs, Self.currentOnlineSongID(player.current, owner: owner) != nil {
-                item.$artwork.update(player.current.artwork)
-            } else if let url = home.quickActionArtwork(action), urls.contains(url) {
+            if let url = home.quickActionArtwork(action), urls.contains(url) {
                 item.$artwork.update(artwork(url))
             }
         }
@@ -746,32 +749,15 @@ import Observation
         return id
     }
 
-    private func publishQuickActions(artworkOnly: Bool = false) {
+    private func publishQuickActions() {
         let home = account.home
         let matches = home?.userID == account.profile?.userID
-        let items = HomeQuickAction.allCases.map { action -> HomeQuickActionItem in
-            let businessAction = NeteaseHomeQuickAction(rawValue: action.rawValue)!
-            var cover = matches ? home?.quickActionArtwork(businessAction).map { artwork($0) } : nil
-            let subtitle: String
-            switch action {
-            case .dailySongs: subtitle = "每天为你挑选的音乐"
-            case .hotSongs: subtitle = "网易云音乐热歌榜"
-            case .heartMode: subtitle = "从你喜欢的音乐开始"
-            case .privateRadar: subtitle = "发现与你合拍的歌单"
-            case .privateRoaming: subtitle = "听听接下来会遇见什么"
-            case .similarSongs:
-                if Self.currentOnlineSongID(player.current, owner: owner) != nil {
-                    subtitle = "根据《\(player.current.title)》推荐"
-                    cover = player.current.artwork
-                } else { subtitle = "从当前播放的网易云歌曲出发" }
-            }
-            return .init(action: action, artwork: cover, subtitle: subtitle)
+        let items = Self.featuredCards.map { card -> HomeQuickActionItem in
+            let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
+            let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
+            return .init(action: card.action, artwork: cover, subtitle: card.subtitle)
         }
-        if artworkOnly {
-            for item in model.quickActions {
-                if let replacement = items.first(where: { $0.id == item.id }) { item.$artwork.update(replacement.artwork) }
-            }
-        } else if model.quickActions != items { model.quickActions = items }
+        if model.quickActions != items { model.quickActions = items }
         let states: [HomeQuickAction: HomeQuickActionState] = Dictionary(uniqueKeysWithValues:
             (matches ? home?.quickActionStates ?? [:] : [:]).compactMap { key, value in
                 guard let action = HomeQuickAction(rawValue: key.rawValue) else { return nil }

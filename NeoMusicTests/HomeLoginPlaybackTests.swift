@@ -10,6 +10,15 @@ import XCTest
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {})
         return HomeMusicIntegration(account: account)
     }
+    func testHomePublishesOnlyTheThreeFeaturedCardsInDisplayOrder() async throws {
+        try await withQuickActionIntegration { account, _, integration, _ in
+            let expected: [HomeQuickAction] = [.dailySongs, .privateRadar, .hotSongs]
+            XCTAssertEqual(integration.model.quickActions.map(\.action), expected)
+            try await account.completeLogin(credential: .init(musicU: "test"))
+            XCTAssertEqual(integration.model.quickActions.map(\.action), expected)
+        }
+    }
+
     func testSuccessfulLoginDismissalPreservesPlaybackRequest() async throws {
         try await exerciseLogin(cancel: false)
     }

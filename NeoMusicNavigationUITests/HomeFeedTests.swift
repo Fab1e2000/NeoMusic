@@ -61,7 +61,10 @@ final class HomeFeedTests: XCTestCase {
         XCTAssertTrue(quickActions.exists)
         attachScreenshot("Home production content", app: app)
         quickActions.swipeLeft(velocity: .slow)
+        let radar = element("home.quick-action.privateRadar", in: app)
+        XCTAssertTrue(radar.isHittable)
         let hot = element("home.quick-action.hotSongs", in: app)
+        if !hot.isHittable { quickActions.swipeLeft(velocity: .slow) }
         XCTAssertTrue(hot.isHittable)
         let original = hot.frame
         hot.tap()

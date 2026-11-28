@@ -19,7 +19,7 @@ struct HomeFeedPreview: View {
         feedbackOverride = feedbackMode
         let requestedAction = Self.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:))
         let waiting = (feedbackMode ?? Self.argument("-homeFeedbackPreview")) == "waiting"
-        _heroScrollID = State(initialValue: requestedAction ?? (waiting ? .heartMode : nil))
+        _heroScrollID = State(initialValue: requestedAction ?? (waiting ? .privateRadar : nil))
     }
     private static func argument(_ key: String) -> String? {
         let arguments = ProcessInfo.processInfo.arguments
@@ -94,14 +94,10 @@ struct HomeFeedPreview: View {
         .scrollPosition(id: $heroScrollID, anchor: .leading)
     }
     private var quickActions: [HomeQuickActionItem] {
-        [
-            .init(action: .dailySongs, artwork: quickArtwork("daily"), subtitle: "每天为你挑选的音乐。"),
-            .init(action: .hotSongs, artwork: quickArtwork("hot"), subtitle: "网易云音乐热歌榜"),
-            .init(action: .heartMode, artwork: quickArtwork("heart"), subtitle: "从喜欢的歌曲，听见更多心动。"),
-            .init(action: .privateRadar, artwork: quickArtwork("radar"), subtitle: "你的专属雷达歌单"),
-            .init(action: .privateRoaming, artwork: quickArtwork("roaming"), subtitle: "让下一首，带来新的发现。"),
-            .init(action: .similarSongs, artwork: quickArtwork("similar"), subtitle: "以当前播放歌曲为起点")
-        ]
+        let covers: [HomeQuickAction: String] = [.dailySongs: "daily", .privateRadar: "radar", .hotSongs: "hot"]
+        return HomeMusicIntegration.featuredCards.map { card in
+            .init(action: card.action, artwork: covers[card.action].flatMap(quickArtwork), subtitle: card.subtitle)
+        }
     }
     private func quickArtwork(_ name: String) -> Artwork? {
         if Self.argument("-homeQuickActionPreviewState") == "missing" { return nil }
@@ -109,7 +105,7 @@ struct HomeFeedPreview: View {
         return .file(URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("\(name).jpg"))
     }
     private func previewState(for action: HomeQuickAction) -> HomeQuickActionState {
-        if feedbackMode == "waiting", [.dailySongs, .heartMode].contains(action) { return .loading }
+        if feedbackMode == "waiting", [.dailySongs, .privateRadar].contains(action) { return .loading }
         let target = Self.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:)) ?? .dailySongs
         guard action == target else { return .idle }
         if feedbackMode == "waiting" { return .loading }
