@@ -1,5 +1,13 @@
 import AVFoundation
 
+struct PlaybackDeckState: Sendable {
+    let deckID: ObjectIdentifier
+    let itemID: UUID?
+    let currentPlaybackTime: Double?
+    let rate: Float
+    let isReady: Bool
+}
+
 struct PlaybackBackendSnapshot: Sendable {
     let generation: Int
     let sequence: UInt64
@@ -8,6 +16,8 @@ struct PlaybackBackendSnapshot: Sendable {
     let elapsed: Double?
     let duration: Double?
     let isAdvancing: Bool
+    let canPreloadNetwork: Bool
+    let failedNextURL: URL?
     let error: String?
     let hostTimestamp: TimeInterval
 }
@@ -17,7 +27,8 @@ final class PlaybackAudioBackend {
     nonisolated let graph = SharedAudioGraph()
     private(set) var player: StreamingPlaybackDeck!
     private var incoming: StreamingPlaybackDeck!
-    private var preparedURL: URL?
+    private var preparedResource: PlaybackResource?
+    private var lastCanPreloadNetwork = false
     private var crossfadeEnabled = false
     private var fadeStart: Double?
     private(set) var isCrossfading = false
@@ -66,18 +77,18 @@ final class PlaybackAudioBackend {
         player.onEnded = { [weak self, weak observed] in
             guard let self, self.player === observed else { return }
             let previousGen = self.generation
-            if self.isCrossfading, !self.incoming.isLoading {
+            if self.isCrossfading, self.incoming.error == nil {
                 self.generation += 1
                 self.promoteIncomingInternal()
                 let snapshot = self.makeSnapshot()
                 self.onAdvanced?(previousGen, self.generation, snapshot)
-            } else if self.isGaplessArmed, !self.incoming.isLoading {
+            } else if self.isGaplessArmed, self.incoming.error == nil {
                 self.generation += 1
                 self.incoming.play(atHostTime: nil)
                 self.promoteIncomingInternal()
                 let snapshot = self.makeSnapshot()
                 self.onAdvanced?(previousGen, self.generation, snapshot)
-            } else if self.preparedURL != nil {
+            } else if self.preparedResource?.isValid == true, self.incoming.error == nil {
                 let continuing = self.isPlaying
                 self.generation += 1
                 self.promoteIncomingInternal()
@@ -107,24 +118,33 @@ final class PlaybackAudioBackend {
         self.latestSequence = sequence
         stopInternal(resetGeneration: false)
         player.load(url: url, position: max(0, position))
-        prepareNextInternal(url: nextURL)
+        prepareNextInternal(nextURL.map { PlaybackResource(url: $0) })
         emitSnapshot(force: true)
     }
 
-    func prepareNext(url: URL?, generation: Int, sequence: UInt64) {
+    func prepareNext(resource: PlaybackResource?, generation: Int, sequence: UInt64) {
         guard generation == self.generation else { return }
         latestSequence = max(latestSequence, sequence)
-        prepareNextInternal(url: url)
+        prepareNextInternal(resource)
         updateMonitorSchedule()
-        emitSnapshot(force: false)
+        emitSnapshot(force: true)
     }
 
-    private func prepareNextInternal(url: URL?) {
+    private func prepareNextInternal(_ resource: PlaybackResource?) {
         cancelFade()
         cancelGapless()
-        preparedURL = url
+        preparedResource = resource
         incoming.clear()
-        if let url, !url.isFileURL || FileManager.default.fileExists(atPath: url.path) {
+        if let url = resource?.url, !url.isFileURL || FileManager.default.fileExists(atPath: url.path) {
+            incoming.onChange = { [weak self] in
+                guard let self, self.incoming.error != nil else { return }
+                self.player.volume = 1
+                self.incoming.volume = 0
+                self.isCrossfading = false
+                self.fadeStart = nil
+                self.isGaplessArmed = false
+                self.emitSnapshot(force: true)
+            }
             incoming.load(url: url)
         }
     }
@@ -190,7 +210,7 @@ final class PlaybackAudioBackend {
         player.clear()
         incoming.clear()
         graph.stop()
-        preparedURL = nil
+        preparedResource = nil
         fadeStart = nil
         isCrossfading = false
         isGaplessArmed = false
@@ -205,7 +225,7 @@ final class PlaybackAudioBackend {
 
     func advancePrepared(expectedGeneration: Int, nextGeneration: Int, shouldContinuePlaying: Bool, sequence: UInt64) -> Bool {
         guard expectedGeneration == self.generation,
-              let url = preparedURL,
+              let url = preparedResource?.url,
               !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
             return false
         }
@@ -287,7 +307,7 @@ final class PlaybackAudioBackend {
         player = incoming
         incoming = StreamingPlaybackDeck(graph: graph)
         player.volume = 1
-        preparedURL = nil
+        preparedResource = nil
         fadeStart = nil
         isCrossfading = false
         isGaplessArmed = false
@@ -349,7 +369,7 @@ final class PlaybackAudioBackend {
         let elapsed = player.currentPlaybackTime
         let duration = player.playbackDuration
 
-        var needsPublish = wasCrossfading != isCrossfading
+        var needsPublish = wasCrossfading != isCrossfading || canPreloadNetwork != lastCanPreloadNetwork
         if !needsPublish, let elapsed, isPlaying, !player.isLoading {
             let predicted = lastAnchorRate > 0
                 ? lastAnchorElapsed + max(0, now - lastAnchorTimestamp) * lastAnchorRate
@@ -367,7 +387,7 @@ final class PlaybackAudioBackend {
         if isCrossfading {
             return .milliseconds(33)
         }
-        if preparedURL != nil, let elapsed, let duration, duration > 0 {
+        if preparedResource != nil, let elapsed, let duration, duration > 0 {
             let remaining = duration - elapsed
             if remaining <= 4.5 {
                 return .milliseconds(40)
@@ -381,8 +401,7 @@ final class PlaybackAudioBackend {
               let elapsed = player.currentPlaybackTime,
               let duration = player.playbackDuration,
               duration > 0, duration - elapsed <= 1.5,
-              let url = preparedURL, !url.isFileURL || FileManager.default.fileExists(atPath: url.path),
-              !incoming.isLoading, incoming.itemID != nil,
+              preparedResource?.isValid == true, incoming.isReadyForHandoff(),
               let endHostTime = player.exactEndHostTime() else { return }
         isGaplessArmed = true
         incoming.volume = 1
@@ -394,11 +413,12 @@ final class PlaybackAudioBackend {
               let elapsed = player.currentPlaybackTime,
               let duration = player.playbackDuration,
               duration > 3,
-              preparedURL != nil, !incoming.isLoading,
+              (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
               let nextDuration = incoming.playbackDuration else { return }
         let overlap = min(3, nextDuration / 2)
         guard overlap > 0 else { return }
-        if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed {
+        if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed,
+           incoming.isReadyForHandoff(bufferedFor: duration - elapsed) {
             fadeStart = elapsed
             isCrossfading = true
             incoming.volume = 0
@@ -410,6 +430,8 @@ final class PlaybackAudioBackend {
         incoming.volume = fraction
     }
 
+    private var canPreloadNetwork: Bool { isPlaying && player.hasPreloadHeadroom }
+
     private func makeSnapshot() -> PlaybackBackendSnapshot {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = player.currentPlaybackTime
@@ -420,6 +442,7 @@ final class PlaybackAudioBackend {
             lastAnchorTimestamp = now
             lastAnchorRate = advancing ? 1.0 : 0.0
         }
+        lastCanPreloadNetwork = canPreloadNetwork
         return PlaybackBackendSnapshot(
             generation: generation,
             sequence: latestSequence,
@@ -428,6 +451,8 @@ final class PlaybackAudioBackend {
             elapsed: elapsed,
             duration: duration,
             isAdvancing: advancing,
+            canPreloadNetwork: lastCanPreloadNetwork,
+            failedNextURL: incoming.error == nil ? nil : preparedResource?.url,
             error: player.error?.localizedDescription,
             hostTimestamp: now
         )
@@ -438,8 +463,9 @@ final class PlaybackAudioBackend {
         onSnapshot?(makeSnapshot())
     }
 
-    func debugState(prepared: Bool = false) -> (deckID: ObjectIdentifier, itemID: UUID?, currentPlaybackTime: Double?, rate: Float) {
+    func debugState(prepared: Bool = false) -> PlaybackDeckState {
         let deck = prepared ? incoming! : player!
-        return (ObjectIdentifier(deck), deck.itemID, deck.currentPlaybackTime, deck.rate)
+        return PlaybackDeckState(deckID: ObjectIdentifier(deck), itemID: deck.itemID, currentPlaybackTime: deck.currentPlaybackTime,
+                                 rate: deck.rate, isReady: deck.isReadyForHandoff())
     }
 }

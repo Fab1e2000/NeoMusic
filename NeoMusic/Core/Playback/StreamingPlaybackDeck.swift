@@ -8,6 +8,7 @@
     private(set) var isLoading = false
     private(set) var error: Error?
     private nonisolated let graph: SharedAudioGraph
+    private static let startupBuffer: TimeInterval = 0.15
     private var preparation: Task<Void, Never>?
     private var operationStarted = ProcessInfo.processInfo.systemUptime
     private var operation = "load"
@@ -47,6 +48,24 @@
         return duration
     }
     nonisolated func spectrumLevels() -> [Float] { graph.spectrumLevels() }
+
+    var hasPreloadHeadroom: Bool {
+        guard rate > 0, error == nil else { return false }
+        if localNode != nil { return true }
+        guard let audio else { return false }
+        // Keep a reserve for the audible stream, or its entire remaining tail.
+        let remaining = playbackDuration.map { max(0, $0 - audio.progress) } ?? .infinity
+        return audio.bufferedDuration >= min(3, max(Self.startupBuffer, remaining - 0.05))
+    }
+
+    func isReadyForHandoff(bufferedFor seconds: TimeInterval = startupBuffer) -> Bool {
+        guard itemID != nil, error == nil else { return false }
+        if localNode != nil { return !isLoading }
+        // A standby stream has no render clock yet. Inspect decoded samples
+        // without briefly playing (and losing) the beginning of the song.
+        guard let audio, initialPosition == nil, !audio.isSeeking else { return false }
+        return audio.bufferedDuration >= min(seconds, playbackDuration ?? .infinity)
+    }
 
     func exactEndHostTime() -> UInt64? {
         if let localNode { return localNode.exactEndHostTime() }
@@ -95,7 +114,7 @@
             let player = AudioStreaming.AudioPlayer(
                 configuration: AudioPlayerConfiguration(
                     bufferSizeInSeconds: 8,
-                    secondsRequiredToStartPlaying: 0.15,
+                    secondsRequiredToStartPlaying: Self.startupBuffer,
                     gracePeriodAfterSeekInSeconds: 0.02
                 ),
                 externalRenderOutput: true

@@ -478,7 +478,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(model.pendingPlay)
     }
 
-    private func queuePlayerState(in model: NowPlayingModel, prepared: Bool = false) async throws -> (deckID: ObjectIdentifier, itemID: UUID?, currentPlaybackTime: Double?, rate: Float) {
+    private func queuePlayerState(in model: NowPlayingModel, prepared: Bool = false) async throws -> PlaybackDeckState {
         let engine = try XCTUnwrap(Mirror(reflecting: model).children.first { $0.label == "_audio" }?.value as? LocalPlaybackEngine)
         return await engine.debugBackendState(prepared: prepared)
     }

@@ -5,6 +5,8 @@ struct PlaybackResource: Sendable {
     let url: URL
     var expiresAt: Date? = nil
     var quality: String? = nil
+
+    var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }
 
 @MainActor @Observable final class LocalPlaybackEngine {
@@ -40,11 +42,13 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var playRequested = false
     // Only accepted backend snapshots can confirm playback, after loading and activation.
     @ObservationIgnored private(set) var isPlaybackConfirmed = false
+    @ObservationIgnored private(set) var canPreloadNetwork = false
     @ObservationIgnored private var reportsActivationFailure = true
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var commandSequence: UInt64 = 0
     @ObservationIgnored private var hasLoadedItem = false
-    @ObservationIgnored private var preparedURL: URL?
+    @ObservationIgnored private var preparedResource: PlaybackResource?
+    @ObservationIgnored private var preparationSequence: UInt64 = 0
     @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored var onAdvanced: (() -> Void)?
@@ -139,6 +143,10 @@ struct PlaybackResource: Sendable {
         let previousError = error
 
         isLoading = snapshot.isLoading
+        canPreloadNetwork = snapshot.canPreloadNetwork
+        if let failed = snapshot.failedNextURL, preparedResource?.url == failed {
+            preparedResource = nil
+        }
         isCrossfading = snapshot.isCrossfading
         if let newDuration = snapshot.duration, newDuration.isFinite {
             duration = max(0, newDuration)
@@ -176,7 +184,15 @@ struct PlaybackResource: Sendable {
     private func handleBackendAdvanced(previousGeneration: Int, nextGeneration: Int, snapshot: PlaybackBackendSnapshot) {
         guard previousGeneration == generation else { return }
         generation = nextGeneration
-        preparedURL = nil
+        // A queue edit can reach the main actor just as the render backend hands off.
+        // Discard that superseded handoff and resolve the updated queue normally.
+        if snapshot.sequence < preparationSequence {
+            stop()
+            onFinished?()
+            return
+        }
+        preparedResource = nil
+        canPreloadNetwork = snapshot.canPreloadNetwork
         isCrossfading = false
         isLoading = snapshot.isLoading
         duration = snapshot.duration ?? 0
@@ -194,6 +210,8 @@ struct PlaybackResource: Sendable {
 
     private func handleBackendFinished(backendGeneration: Int, snapshot: PlaybackBackendSnapshot) {
         guard backendGeneration == generation else { return }
+        preparedResource = nil
+        canPreloadNetwork = false
         resumeAfterInterruption = false
         playRequested = false
         cancelActivation()
@@ -227,7 +245,7 @@ struct PlaybackResource: Sendable {
         hasLoadedItem = true
         let startPosition = max(0, position)
         isLoading = true
-        preparedURL = nextURL
+        preparedResource = nextURL.map { PlaybackResource(url: $0) }
         updateAnchor(baseElapsed: startPosition, rate: 0, duration: 0)
         let gen = generation
         let seq = nextSequence()
@@ -237,18 +255,21 @@ struct PlaybackResource: Sendable {
         if autoplay { play() }
     }
 
-    func prepareNext(url: URL?) {
+    func prepareNext(url: URL?, expiresAt: Date? = nil) {
         isCrossfading = false
-        preparedURL = url
+        let resource = url.map { PlaybackResource(url: $0, expiresAt: expiresAt) }
+        preparedResource = resource
         let gen = generation
-        let seq = commandSequence
+        let seq = nextSequence()
+        preparationSequence = seq
         enqueueBackend { backend in
-            backend.prepareNext(url: url, generation: gen, sequence: seq)
+            backend.prepareNext(resource: resource, generation: gen, sequence: seq)
         }
     }
 
     @discardableResult func advancePrepared() -> Bool {
-        guard let url = preparedURL, !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
+        guard let resource = preparedResource, resource.isValid,
+              !resource.url.isFileURL || FileManager.default.fileExists(atPath: resource.url.path) else {
             return false
         }
         let continuing = playRequested
@@ -257,7 +278,8 @@ struct PlaybackResource: Sendable {
         isPlaybackConfirmed = false
         let nextGen = generation
         cancelActivation()
-        preparedURL = nil
+        preparedResource = nil
+        canPreloadNetwork = false
         isCrossfading = false
         isLoading = true
         duration = 0
@@ -265,12 +287,10 @@ struct PlaybackResource: Sendable {
         updateAnchor(baseElapsed: 0, rate: 0, duration: 0)
         let seq = nextSequence()
         enqueueBackend { backend in
-            _ = backend.advancePrepared(
-                expectedGeneration: expectedGen,
-                nextGeneration: nextGen,
-                shouldContinuePlaying: false,
-                sequence: seq
-            )
+            if !backend.advancePrepared(expectedGeneration: expectedGen, nextGeneration: nextGen,
+                                        shouldContinuePlaying: false, sequence: seq) {
+                backend.load(url: resource.url, nextURL: nil, position: 0, generation: nextGen, sequence: seq)
+            }
         }
         if continuing {
             isPlaying = false
@@ -467,7 +487,8 @@ struct PlaybackResource: Sendable {
         playRequested = false
         cancelActivation()
         hasLoadedItem = false
-        preparedURL = nil
+        preparedResource = nil
+        canPreloadNetwork = false
         isPlaying = false
         isPlaybackConfirmed = false
         isCrossfading = false
@@ -492,7 +513,7 @@ struct PlaybackResource: Sendable {
         }
     }
 
-    func debugBackendState(prepared: Bool = false) async -> (deckID: ObjectIdentifier, itemID: UUID?, currentPlaybackTime: Double?, rate: Float) {
+    func debugBackendState(prepared: Bool = false) async -> PlaybackDeckState {
         await backendReadyTask?.value
         let backend = self.backend
         return await Task { @PlaybackAudioActor in

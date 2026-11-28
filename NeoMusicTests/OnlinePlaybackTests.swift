@@ -200,6 +200,84 @@ final class OnlinePlaybackTests: XCTestCase {
         .init(id: id, title: "Private title", artist: "Artist", album: "Album", albumArtist: "Artist", trackNumber: 1, artwork: .missing)
     }
 
+    func testQueueChangeAndSignOutDiscardLatePreloadWhileLocalAudioContinues() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("current.wav"), seconds: 12)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        let a = song("local"), b = song("netease:12:2"), c = song("netease:12:3")
+        let requestedB = expectation(description: "original next")
+        let requestedC = expectation(description: "replacement next")
+        var pending: [String: CheckedContinuation<PlaybackResource, Never>] = [:]
+        var requests: [String] = []
+        model.configurePlayback(resolveResource: { id in
+            requests.append(id)
+            if id == a.id { return PlaybackResource(url: file) }
+            return await withCheckedContinuation { reply in
+                pending[id] = reply
+                (id == b.id ? requestedB : requestedC).fulfill()
+            }
+        }, persistenceURL: root.appendingPathComponent("queue.json"))
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.repeatMode = .off
+        model.play([a, b], from: "test", shuffled: false)
+        await fulfillment(of: [requestedB], timeout: 4)
+        model.appendLater([a])
+        model.insertNext([c])
+        await fulfillment(of: [requestedC], timeout: 4)
+        pending.removeValue(forKey: b.id)?.resume(returning: PlaybackResource(url: file))
+        model.restoreOnlineIdentity(ownerID: nil)
+        pending.removeValue(forKey: c.id)?.resume(returning: PlaybackResource(url: file))
+        let before = model.elapsed
+        try await Task.sleep(for: .milliseconds(300))
+        let standby = await engine.debugBackendState(prepared: true)
+        XCTAssertNil(standby.itemID)
+        XCTAssertEqual(requests, [a.id, b.id, c.id])
+        XCTAssertEqual(model.current.id, a.id)
+        XCTAssertGreaterThan(model.elapsed, before)
+        XCTAssertTrue(model.isPlaying)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testFailedOrExpiredPreloadRetriesOnlyWhenSelected() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("current.wav"), seconds: 10)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for expires in [false, true] {
+            let engine = LocalPlaybackEngine()
+            let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+            defer { model.shutdownPlayback() }
+            let a = song("local"), b = song("netease:12:2")
+            let requested = expectation(description: "next resource requested")
+            var nextRequests = 0
+            model.configurePlayback(resolveResource: { id in
+                if id == b.id {
+                    nextRequests += 1
+                    if nextRequests == 1 {
+                        requested.fulfill()
+                        if expires { return PlaybackResource(url: file, expiresAt: .distantPast) }
+                        throw URLError(.notConnectedToInternet)
+                    }
+                }
+                return PlaybackResource(url: file, quality: id)
+            }, persistenceURL: root.appendingPathComponent("queue.json"))
+            model.restoreOnlineIdentity(ownerID: "12")
+            model.repeatMode = .off
+            model.play([a, b], from: "test", shuffled: false)
+            await fulfillment(of: [requested], timeout: 4)
+            model.prepareNext()
+            XCTAssertTrue(model.isPlaying)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertEqual(nextRequests, 1)
+            model.skipForward()
+            await model.waitForResourceResolution()
+            XCTAssertEqual(nextRequests, 2)
+            XCTAssertEqual(model.actualQuality, b.id)
+        }
+    }
+
     func testLogoutRetainsQueueReferencesAndClearsOnlineMetadata() {
         let model = NowPlayingModel(queue: [song("local.flac"), song("netease:12:34")], currentIndex: 0, isPlaying: false)
         let entries = model.entryIDs

@@ -126,6 +126,12 @@ open class AudioPlayer {
     /// An `AVAudioFormat` object for the canonical audio stream
     private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
     public var renderAudioFormat: AVAudioFormat { outputAudioFormat }
+
+    /// Decoded audio available to the output, without consuming any frames.
+    public var bufferedDuration: TimeInterval {
+        let frames = rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount }
+        return Double(frames) / outputAudioFormat.sampleRate
+    }
     private let usesExternalRenderOutput: Bool
 
     /// Keeps track of the player's state before being paused.

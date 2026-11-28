@@ -401,6 +401,13 @@ final class NowPlayingModel {
     @ObservationIgnored private var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
     private var offlineSongIDs: Set<String> = []
     @ObservationIgnored private var resourceTask: Task<Void, Never>?
+    private struct PreloadTarget: Equatable {
+        let entry: UUID
+        let songID: String
+        let needsNetwork: Bool
+    }
+
+    @ObservationIgnored private var requestedNext: PreloadTarget?
     @ObservationIgnored private var nextResourceTask: Task<Void, Never>?
     @ObservationIgnored private var resourceRevision = UUID()
     private var resolvingResource = false
@@ -501,13 +508,19 @@ final class NowPlayingModel {
             if offlineSong?(replacement.id) != nil { offlineSongIDs.insert(replacement.id) }
         }
         queue = updated
+        prepareNext()
         updateNowPlaying()
         saveQueue()
     }
 
     func reloadCurrentResource() {
-        guard hasCurrent, current.id.hasPrefix("netease:"), loadedEntry == entryIDs[currentIndex] else { return }
-        resolveCurrent(at: elapsed, replacing: true)
+        guard hasCurrent, loadedEntry == currentEntryID else { return }
+        if current.isOnline {
+            resolveCurrent(at: elapsed, replacing: true)
+        } else if requestedNext?.needsNetwork == true {
+            clearNextPreparation()
+            prepareNext()
+        }
     }
 
     func restoreOnlineIdentity(ownerID: String?) {
@@ -559,7 +572,7 @@ final class NowPlayingModel {
             resourceRevision = UUID()
             resourceTask?.cancel(); resourceTask = nil; resolvingResource = false
         }
-        nextResourceTask?.cancel()
+        clearNextPreparation()
         for index in queue.indices where queue[index].id.hasPrefix("netease:") {
             let id = queue[index].id
             if let offline = offlineSong?(id) {
@@ -595,10 +608,11 @@ final class NowPlayingModel {
     private func resolveCurrent(at position: Double, replacing: Bool = false) {
         guard hasCurrent, let resolveResource else { return }
         AppLogger.playback.notice("player.resource.request online=\(self.current.onlineOwnerID != nil) replacing=\(replacing) resume=\(position > 0) target=\(position)")
+        clearNextPreparation()
         if offlineSong?(current.id) == nil, let owner = current.onlineOwnerID,
            (hasResolvedOnlineIdentity ? owner != resolvedOnlineOwnerID : unavailableIDs.contains(current.id)) {
             resourceRevision = UUID()
-            resourceTask?.cancel(); nextResourceTask?.cancel(); resourceTask = nil; resolvingResource = false
+            resourceTask?.cancel(); resourceTask = nil; resolvingResource = false
             configuringAudio = true
             audio?.stop(); loadedEntry = nil; preparedEntry = nil
             configuringAudio = false
@@ -607,7 +621,7 @@ final class NowPlayingModel {
             updateNowPlaying(); saveQueue()
             return
         }
-        resourceTask?.cancel(); nextResourceTask?.cancel()
+        resourceTask?.cancel()
         let revision = UUID(), entry = entryIDs[currentIndex], songID = current.id
         resourceRevision = revision
         let intent = isPlaying
@@ -627,7 +641,7 @@ final class NowPlayingModel {
                 try Task.checkCancellation()
                 guard let self, self.resourceRevision == revision, self.hasCurrent,
                       self.entryIDs[self.currentIndex] == entry else { return }
-                if let expiry = resource.expiresAt, expiry <= Date() { throw URLError(.resourceUnavailable) }
+                if !resource.isValid { throw URLError(.resourceUnavailable) }
                 let autoplay = self.isPlaying
                 let resume = self.elapsed
                 if replacing {
@@ -643,7 +657,7 @@ final class NowPlayingModel {
                 self.resolvingResource = false
                 self.actualQuality = resource.quality
                 self.resourceTask = nil
-                self.syncTransport(); self.prepareNext(); self.saveQueue()
+                self.syncTransport(); self.saveQueue()
             } catch is CancellationError {
                 guard let self, self.resourceRevision == revision else { return }
                 self.resolvingResource = false; self.resourceTask = nil
@@ -669,6 +683,8 @@ final class NowPlayingModel {
         engine.onAdvanced = { [weak self] in
             guard let self, let entry = self.preparedEntry, let index = self.entryIDs.firstIndex(of: entry) else { return }
             let quality = self.preparedQuality
+            self.preparedEntry = nil
+            self.requestedNext = nil
             self.currentIndex = index
             self.recommendedEntries.remove(entry)
             self.userQueuedIDs.remove(entry)
@@ -678,7 +694,7 @@ final class NowPlayingModel {
             self.actualQuality = quality
             self.errorMessage = nil
             self.syncTransport()
-            self.prepareNext()
+            if self.resolveResource == nil { self.prepareNext() }
             self.saveQueue()
             if let continuation = self.continuation { self.replenish(continuation, false, false) }
         }
@@ -709,27 +725,56 @@ final class NowPlayingModel {
         if queueContinues { return nil }
         return repeatMode == .all ? 0 : nil
     }
-    func prepareNext() {
-        guard !applyingState, !configuringAudio, audio != nil else { return }
-        let next = nextPlaybackIndex
+    private func clearNextPreparation() {
         nextResourceTask?.cancel()
-        if let resolveResource {
+        nextResourceTask = nil
+        requestedNext = nil
+        if preparedEntry != nil {
             preparedEntry = nil
             audio?.prepareNext(url: nil)
-            guard let next, !queue[next].id.hasPrefix("netease:") || offlineSong?(queue[next].id) != nil else { return }
-            let revision = resourceRevision, entry = entryIDs[next], id = queue[next].id
-            nextResourceTask = Task { [weak self] in
-                guard let resource = try? await resolveResource(id), !Task.isCancelled,
-                      let self, self.resourceRevision == revision else { return }
-                self.preparedEntry = entry
-                self.preparedQuality = resource.quality
-                self.audio?.prepareNext(url: resource.url)
-            }
+        }
+    }
+
+    func prepareNext() {
+        guard !applyingState, !configuringAudio, let audio else { return }
+        let next = nextPlaybackIndex
+        guard let resolveResource else {
+            preparedEntry = next.map { entryIDs[$0] }
+            audio.prepareNext(url: next.flatMap { resolveURL?(queue[$0].id) })
             return
         }
-        preparedEntry = next.map { entryIDs[$0] }
-        audio?.prepareNext(url: next.flatMap { resolveURL?(queue[$0].id) })
+        guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
+              !unavailableIDs.contains(queue[next].id), !Self.blocksPlayback(queue[next]) else {
+            clearNextPreparation()
+            return
+        }
+        let song = queue[next]
+        let needsNetwork = song.isOnline && offlineSong?(song.id) == nil
+        if needsNetwork {
+            guard hasResolvedOnlineIdentity, let owner = song.onlineOwnerID, owner == resolvedOnlineOwnerID,
+                  !LibraryNetworkAccess.isOffline,
+                  audio.error == nil, !(audio.isPlaying && audio.isLoading && !audio.isCrossfading) else {
+                clearNextPreparation()
+                return
+            }
+        }
+        let target = PreloadTarget(entry: entryIDs[next], songID: song.id, needsNetwork: needsNetwork)
+        guard requestedNext != target else { return }
+        clearNextPreparation()
+        guard !needsNetwork || (audio.isPlaybackConfirmed && audio.canPreloadNetwork) else { return }
+        requestedNext = target
+        nextResourceTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let resource = try? await resolveResource(target.songID)
+            guard !Task.isCancelled, let self, self.requestedNext == target else { return }
+            self.nextResourceTask = nil
+            guard let resource, resource.isValid else { return }
+            self.preparedEntry = target.entry
+            self.preparedQuality = resource.quality
+            audio.prepareNext(url: resource.url, expiresAt: resource.expiresAt)
+        }
     }
+
     private func syncTransport(publishNowPlaying: Bool = true) {
         guard !configuringAudio, let audio else { return }
         if resolvingResource, !hasCurrent || loadedEntry != entryIDs[currentIndex] { return }
@@ -748,6 +793,7 @@ final class NowPlayingModel {
             pendingCollection = nil
             onCollectionPlaybackStarted?(collection)
         }
+        if resolveResource != nil { prepareNext() }
         if let error = audio.error { errorMessage = error }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
         if publishNowPlaying { updateNowPlaying() }
@@ -847,7 +893,7 @@ final class NowPlayingModel {
     @discardableResult
     func restoreQueue(songs: [LibrarySongItem], restoredState: Result<SavedQueue?, Error>? = nil) -> Bool {
         guard let persistenceURL else { return true }
-        resourceRevision = UUID(); resourceTask?.cancel(); nextResourceTask?.cancel(); resourceTask = nil; resolvingResource = false
+        resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation(); resourceTask = nil; resolvingResource = false
         do {
             let saved: SavedQueue?
             if let restoredState { saved = try restoredState.get() }
@@ -1021,7 +1067,7 @@ final class NowPlayingModel {
         if unavailable != unavailableIDs { unavailableIDs = unavailable }
         if hasCurrent && unavailableIDs.contains(current.id) {
             let interruptedPlayback = isPlaying || resolvingResource
-            resourceRevision = UUID(); resourceTask?.cancel(); nextResourceTask?.cancel()
+            resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation()
             resourceTask = nil; resolvingResource = false
             audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil
             if interruptedPlayback {
@@ -1029,6 +1075,7 @@ final class NowPlayingModel {
             }
         }
         if changed { updateNowPlaying() }
+        if resolveResource != nil { prepareNext() }
     }
 
     func shutdownPlayback() {
@@ -1036,7 +1083,7 @@ final class NowPlayingModel {
         pendingCollection = nil
         pendingPlay = nil
         queuePersistenceDebounceTask?.cancel(); queuePersistenceDebounceTask = nil
-        resourceRevision = UUID(); resourceTask?.cancel(); nextResourceTask?.cancel(); resourceTask = nil; resolvingResource = false
+        resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation(); resourceTask = nil; resolvingResource = false
         audio?.onStateChange = nil; audio?.onTimeChange = nil; audio?.onAdvanced = nil; audio?.onFinished = nil
         audio?.shutdown(); audio = nil; mediaSession?.shutdown(); mediaSession = nil
         loadedEntry = nil; preparedEntry = nil; isPlaying = false

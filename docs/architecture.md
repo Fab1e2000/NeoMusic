@@ -191,6 +191,7 @@ flowchart TD
 - `LocalPlaybackEngine` 协调音频播放，`PlaybackAudioActor` 与 `SharedAudioGraph` 管理音频图：
   - 本地文件由 `LocalFilePlaybackNode` 解码输出。
   - 在线音频流由 `StreamingPlaybackDeck`（基于 `AudioStreaming`）解码输出。
+  - 当前歌曲稳定播放后，备用播放节点可以预加载队列下一首在线歌曲。自然接播和手动切歌共用该节点，交叉淡化由现有开关控制。
   - 实时频谱由 Objective-C 模块 `AudioSpectrumAnalyzer` 计算。
 - `PlaybackMediaSession` 对接系统媒体会话与锁屏/控制中心命令。
 - `Core/Lyrics`（`LyricsReader`、`LyricsDocument`、`LyricsPresentationModel`）负责本地与在线歌词的读取、解析与呈现模型。

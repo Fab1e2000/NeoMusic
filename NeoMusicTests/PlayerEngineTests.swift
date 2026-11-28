@@ -539,15 +539,12 @@ import XCTest
         XCTAssertNil(engine.error)
     }
 
-    func testDelayedRemoteAudioStartsAndRestoresItsPosition() async throws {
-        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
-        defer { try? FileManager.default.removeItem(at: file) }
+    private func serveAudio(_ file: URL) async throws -> (NWListener, URL) {
         let audio = try Data(contentsOf: file)
         let queue = DispatchQueue(label: "test.delayed-audio")
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let server = try NWListener(using: parameters)
-        defer { server.cancel() }
         let ready = expectation(description: "Loopback audio server is listening")
         server.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
         server.newConnectionHandler = { connection in
@@ -560,6 +557,16 @@ import XCTest
                 let range = probe ? "Content-Range: bytes 0-1/\(audio.count)\r\n" : ""
                 let header = "HTTP/1.1 \(status)\r\n\(range)Content-Type: audio/wav\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                 queue.asyncAfter(deadline: .now() + (probe ? 0 : 0.25)) {
+                    // Hold most of the first song back to simulate a slow connection.
+                    if !probe, headers.hasPrefix("get /slow.wav ") {
+                        let prefix = body.count / 8
+                        connection.send(content: Data(header.utf8) + body.prefix(prefix), completion: .contentProcessed { _ in
+                            queue.asyncAfter(deadline: .now() + 2) {
+                                connection.send(content: Data(body.dropFirst(prefix)), completion: .contentProcessed { _ in connection.cancel() })
+                            }
+                        })
+                        return
+                    }
                     connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in
                         connection.cancel()
                     })
@@ -569,7 +576,15 @@ import XCTest
         server.start(queue: queue)
         await fulfillment(of: [ready], timeout: 3)
         let port = try XCTUnwrap(server.port)
-        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/song.wav"))
+        return (server, try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)")))
+    }
+
+    func testDelayedRemoteAudioStartsAndRestoresItsPosition() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, baseURL) = try await serveAudio(file)
+        defer { server.cancel() }
+        let url = baseURL.appendingPathComponent("song.wav")
         let engine = LocalPlaybackEngine()
         defer { engine.shutdown() }
         for position in [0.0, 3.0] {
@@ -580,6 +595,55 @@ import XCTest
             }
             XCTAssertNil(engine.error)
             engine.stop()
+        }
+    }
+
+    func testOnlinePreloadUsesBufferedDeckForNaturalAndManualAdvance() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, baseURL) = try await serveAudio(file)
+        defer { server.cancel() }
+        let songs = ["netease:12:1", "netease:12:2", "netease:12:3"].map {
+            LibrarySongItem(id: $0, title: $0, artist: "", album: "", albumArtist: "", trackNumber: 1, artwork: .missing)
+        }
+        for (manual, fade) in [(true, false), (false, false), (false, true)] {
+            let queueFile = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let engine = LocalPlaybackEngine()
+            let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+            defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: queueFile) }
+            var requests: [String] = []
+            model.configurePlayback(resolveResource: { id in
+                requests.append(id)
+                let path = manual && id == songs[0].id ? "slow.wav" : "song.wav"
+                return PlaybackResource(url: baseURL.appendingPathComponent(path), quality: id)
+            }, persistenceURL: queueFile)
+            model.restoreOnlineIdentity(ownerID: "12")
+            model.repeatMode = .off
+            if fade { model.toggleCrossfade() }
+            model.play(Array(songs.prefix(2)), from: "test", shuffled: false)
+            if manual {
+                try await waitUntil { engine.isPlaybackConfirmed }
+                XCTAssertEqual(requests, [songs[0].id], "The current song has less than one second buffered")
+            }
+            try await waitUntil { await engine.debugBackendState(prepared: true).isReady }
+            let standby = await engine.debugBackendState(prepared: true)
+            XCTAssertEqual(standby.rate, 0)
+            XCTAssertEqual(standby.currentPlaybackTime ?? 0, 0, accuracy: 0.01)
+            if manual {
+                model.appendLater([songs[2]])
+                model.prepareNext()
+                model.skipForward()
+            } else if fade {
+                try await waitUntil { engine.isCrossfading }
+            }
+            try await waitUntil({ model.currentIndex == 1 && engine.isPlaybackConfirmed }, seconds: 10)
+            let active = await engine.debugBackendState()
+            XCTAssertEqual(standby.itemID, active.itemID)
+            XCTAssertEqual(standby.deckID, active.deckID)
+            XCTAssertEqual(requests.filter { $0 == songs[1].id }.count, 1)
+            XCTAssertEqual(model.actualQuality, songs[1].id)
+            if fade { XCTAssertGreaterThan(engine.elapsed, 1.5) }
+            else { XCTAssertLessThan(engine.elapsed, 0.5) }
         }
     }
 
