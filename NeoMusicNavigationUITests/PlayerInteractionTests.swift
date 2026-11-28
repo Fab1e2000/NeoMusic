@@ -14,14 +14,22 @@ final class PlayerInteractionTests: XCTestCase {
         next.tap()
         let title = app.staticTexts["2 · 沿着海岸"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 5))
-        XCTAssertLessThan(title.frame.maxX, next.frame.minX)
+        XCTAssertGreaterThan(title.frame.minX, app.frame.midX)
+        XCTAssertLessThan(title.frame.maxY, next.frame.minY)
+        let transportFrame = next.frame
+        let cover = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        cover.name = "Landscape artwork"
+        cover.lifetime = .keepAlways
+        add(cover)
 
         let queue = app.buttons["继续播放"].firstMatch
         queue.tap()
         let queuedTrack = app.staticTexts["5 · 沿着海岸"].firstMatch
         XCTAssertTrue(queuedTrack.waitForExistence(timeout: 5))
         XCTAssertTrue(queuedTrack.isHittable)
-        XCTAssertGreaterThan(queuedTrack.frame.midY, app.frame.height / 2)
+        XCTAssertLessThan(queuedTrack.frame.maxX, title.frame.minX)
+        XCTAssertEqual(next.frame.midY, transportFrame.midY, accuracy: 1)
+        XCTAssertTrue(title.isHittable)
         let capture = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         capture.name = "Landscape queue"
         capture.lifetime = .keepAlways
@@ -32,10 +40,83 @@ final class PlayerInteractionTests: XCTestCase {
         let lyrics = app.buttons["歌词"].firstMatch
         lyrics.tap()
         XCTAssertTrue(lyrics.isSelected)
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == false"), object: next)
+        hidden.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 5), .completed)
+        XCTAssertEqual(next.frame.midY, transportFrame.midY, accuracy: 1)
+        let lyricPage = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        lyricPage.name = "Landscape lyrics"
+        lyricPage.lifetime = .keepAlways
+        add(lyricPage)
         XCUIDevice.shared.orientation = .portrait
         XCTAssertLessThan(app.frame.width, app.frame.height)
         XCTAssertTrue(lyrics.isSelected)
         XCTAssertTrue(app.buttons["player.dismiss"].isHittable)
+    }
+
+    @MainActor func testQueueRowMarginsFollowRotation() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        app.launchArguments = ["-frontendReviewPreview", "player-performance"]
+        let heading = app.staticTexts["继续播放"].firstMatch
+        let lastMode = app.buttons["三秒交叉淡化"].firstMatch
+        let firstTitle = app.staticTexts["2 · 沿着海岸"].firstMatch
+        let firstHandle = app.buttons["对2 · 沿着海岸、NeoMusic 示例重新排序"].firstMatch
+
+        func waitForQueueLayout() {
+            var previous: CGRect?
+            let stable = NSPredicate { _, _ in
+                let bounds = heading.frame.union(lastMode.frame)
+                defer { previous = bounds }
+                return !bounds.isEmpty && bounds == previous
+            }
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: stable, object: nil)],
+                                          timeout: 6), .completed)
+        }
+
+        func freshInsets(in orientation: UIDeviceOrientation) -> (title: CGFloat, handle: CGFloat) {
+            XCUIDevice.shared.orientation = orientation
+            app.launch()
+            let queue = app.buttons["继续播放"].firstMatch
+            XCTAssertTrue(queue.waitForExistence(timeout: 12))
+            queue.tap()
+            waitForQueueLayout()
+            XCTAssertTrue(firstTitle.isHittable && firstHandle.isHittable)
+            return (firstTitle.frame.minX - heading.frame.minX, lastMode.frame.maxX - firstHandle.frame.maxX)
+        }
+
+        let portrait = freshInsets(in: .portrait)
+        app.terminate()
+        let landscape = freshInsets(in: .landscapeLeft)
+        for orientation in [UIDeviceOrientation.portrait, .landscapeRight, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            waitForQueueLayout()
+            let expected = orientation == .portrait ? portrait : landscape
+            for (number, song) in [(2, "沿着海岸"), (3, "晚风经过"), (4, "窗边的光")] {
+                let title = app.staticTexts["\(number) · \(song)"].firstMatch
+                let handle = app.buttons["对\(number) · \(song)、NeoMusic 示例重新排序"].firstMatch
+                XCTAssertTrue(title.isHittable && handle.isHittable)
+                XCTAssertEqual(title.frame.minX - heading.frame.minX, expected.title, accuracy: 1)
+                XCTAssertEqual(lastMode.frame.maxX - handle.frame.maxX, expected.handle, accuracy: 1)
+            }
+        }
+
+        let capture = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        capture.name = "Portrait queue after rotations"
+        capture.lifetime = .keepAlways
+        add(capture)
+
+        let expectedTitleX = firstTitle.frame.minX
+        let expectedHandleX = firstHandle.frame.maxX
+        let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.54))
+        let upper = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+        lower.press(forDuration: 0.05, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0)
+        let laterTitle = app.staticTexts["6 · 晚风经过"].firstMatch
+        let laterHandle = app.buttons["对6 · 晚风经过、NeoMusic 示例重新排序"].firstMatch
+        XCTAssertTrue(laterTitle.isHittable && laterHandle.isHittable)
+        XCTAssertEqual(laterTitle.frame.minX, expectedTitleX, accuracy: 1)
+        XCTAssertEqual(laterHandle.frame.maxX, expectedHandleX, accuracy: 1)
     }
 
     @MainActor func testPausedLyricsArtworkRoundTrip() throws {

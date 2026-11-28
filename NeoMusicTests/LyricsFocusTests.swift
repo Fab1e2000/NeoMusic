@@ -462,6 +462,25 @@ final class LyricsFocusTests: XCTestCase {
         return masks
     }
 
+    func testLandscapeFocusAlignsSingleAndMultilineLyricsAboveCenter() async throws {
+        let state = LyricsFocusTestState()
+        let layout = ReferenceNowPlayingLayout(columnWidth: 338, height: 360)
+        let window = try await mount(state, size: .large, layout: layout)
+        defer { window.isHidden = true }
+
+        let visibleHeight = state.viewportHeight - LyricsFocusTestContent.bottomOverlayHeight
+        // The fixture contains a single-line lyric at 40 and an explicit line break at 41.
+        for id in [40, 41] {
+            state.activeID = id
+            let aligned = try await waitUntil {
+                guard let top = state.geometry.top(for: id), let height = state.geometry.height(for: id)
+                else { return false }
+                return abs(top + height / 2 - visibleHeight * 0.4) <= 2
+            }
+            XCTAssertTrue(aligned, "Lyric \(id) must settle above center")
+        }
+    }
+
     func testNativeFocusAlignsDistantAndMultilineTargetsAtDefaultAndAccessibilitySizes() async throws {
         for size in [DynamicTypeSize.large, .accessibility5] {
             let state = LyricsFocusTestState()
@@ -1242,8 +1261,10 @@ final class LyricsFocusTests: XCTestCase {
         XCTAssertTrue(shrank)
     }
 
-    private func mount(_ state: LyricsFocusTestState, size: DynamicTypeSize) async throws -> UIWindow {
+    private func mount(_ state: LyricsFocusTestState, size: DynamicTypeSize,
+                       layout: ReferenceNowPlayingLayout = .init()) async throws -> UIWindow {
         let content = LyricsFocusTestContent(state: state)
+            .environment(\.nowPlayingLayout, layout)
             .dynamicTypeSize(size)
         let host = UIHostingController(rootView: content)
         host.traitOverrides.preferredContentSizeCategory = size == .large
@@ -1368,7 +1389,7 @@ private final class LyricsFocusTestState {
 
     func expectedTop(forRowHeight height: CGFloat) -> CGFloat {
         let effectiveHeight = max(viewportHeight - topOverlayHeight, 1)
-        let visibleHeight = (viewportHeight - 120) - topOverlayHeight
+        let visibleHeight = viewportHeight - LyricsFocusTestContent.bottomOverlayHeight - topOverlayHeight
         let leadingLineHeight = focusLineHeight > 0
             ? focusLineHeight : (geometry.height(for: 40) ?? height)
         let preferredOffset = effectiveHeight * (AppleMusicLyricsMotionProfile.iOS26_6.selectedLineTopRelativePercent / 100)
@@ -1379,12 +1400,13 @@ private final class LyricsFocusTestState {
 }
 
 private struct LyricsFocusTestContent: View {
+    static let bottomOverlayHeight: CGFloat = 120
     @Bindable var state: LyricsFocusTestState
 
     var body: some View {
         AppleMusicLocalLyricsView(
             lyrics: state.lyrics,
-            activeID: state.activeID, bottomOverlayHeight: 120, isActive: state.isActive,
+            activeID: state.activeID, bottomOverlayHeight: Self.bottomOverlayHeight, isActive: state.isActive,
             isInterfaceHidden: $state.isInterfaceHidden,
             onSeek: {
                 state.seekCount += 1
