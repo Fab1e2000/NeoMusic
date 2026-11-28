@@ -1,6 +1,43 @@
 import XCTest
 
 final class PlayerInteractionTests: XCTestCase {
+    @MainActor func testLandscapeLaunchKeepsQueueAndControlsUsableAfterRotation() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        app.launchArguments = ["-frontendReviewPreview", "player-performance"]
+        app.launch()
+        let next = app.buttons["下一首"].firstMatch
+        XCTAssertTrue(next.waitForExistence(timeout: 12))
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        next.tap()
+        let title = app.staticTexts["2 · 沿着海岸"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertLessThan(title.frame.maxX, next.frame.minX)
+
+        let queue = app.buttons["继续播放"].firstMatch
+        queue.tap()
+        let queuedTrack = app.staticTexts["5 · 沿着海岸"].firstMatch
+        XCTAssertTrue(queuedTrack.waitForExistence(timeout: 5))
+        XCTAssertTrue(queuedTrack.isHittable)
+        XCTAssertGreaterThan(queuedTrack.frame.midY, app.frame.height / 2)
+        let capture = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        capture.name = "Landscape queue"
+        capture.lifetime = .keepAlways
+        add(capture)
+        queuedTrack.tap()
+        XCTAssertTrue(app.buttons["对3 · 晚风经过、NeoMusic 示例重新排序"].waitForNonExistence(timeout: 5))
+
+        let lyrics = app.buttons["歌词"].firstMatch
+        lyrics.tap()
+        XCTAssertTrue(lyrics.isSelected)
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertLessThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(lyrics.isSelected)
+        XCTAssertTrue(app.buttons["player.dismiss"].isHittable)
+    }
+
     @MainActor func testPausedLyricsArtworkRoundTrip() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-frontendReviewPreview", "player-performance"]

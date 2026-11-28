@@ -1552,6 +1552,26 @@ final class LibraryDetailNavigationTests: XCTestCase {
         XCTAssertNil(nav.topViewController?.view.libraryArtworkAlignmentRect())
     }
 
+    func testPinnedShelfRecalculatesVisibleCellsWhenWidthChanges() async throws {
+        let window = UIWindow(windowScene: try await applicationWindowScene())
+        defer { window.isHidden = true }
+        let host = UIHostingController(rootView: TestPinnedShelf(isEditing: false, width: 720))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        try await settle()
+        let collection = try XCTUnwrap(descendants(of: UICollectionView.self, in: host.view).first)
+        for width: CGFloat in [720, 330, 720] {
+            host.rootView = TestPinnedShelf(isEditing: false, width: width)
+            try await settle()
+            XCTAssertEqual(collection.bounds.width, width, accuracy: 1)
+            for index in 0..<3 {
+                let cell = try XCTUnwrap(collection.cellForItem(at: IndexPath(item: index, section: 0)))
+                XCTAssertEqual(cell.bounds.width, (width - 24) / 3, accuracy: 1)
+                XCTAssertTrue(collection.bounds.insetBy(dx: -1, dy: -1).contains(cell.frame))
+            }
+        }
+    }
+
     func testPinnedCellsKeepOneArtworkOnlyZoomSurfaceWhenEditing() async throws {
         let scene = try await applicationWindowScene()
         let window = UIWindow(windowScene: scene)
@@ -2241,6 +2261,7 @@ private struct AlbumAppearanceProbe: UIViewControllerRepresentable {
 
 private struct TestPinnedShelf: View {
     let isEditing: Bool
+    var width: CGFloat = 330
     private let items: [LibraryShelfItem] = [
         .init(id: "favorites", title: "喜爱歌曲", artwork: .favorites, route: .playlist("favorites")),
         .init(id: "album", title: "标题不应成为缩放封面的一部分", artwork: .missing, route: .album("album")),
@@ -2251,7 +2272,7 @@ private struct TestPinnedShelf: View {
         VStack {
             PinnedCollectionView(items: items, isEditing: isEditing, tapActions: .constant([:]),
                                  reorder: { _ in true }, remove: { _ in })
-                .frame(width: 330)
+                .frame(width: width)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer()
         }
