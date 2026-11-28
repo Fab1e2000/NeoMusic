@@ -6,19 +6,13 @@
     {
       "layers": [
         {
-          "image-name": "Bar-4.svg",
-          "name": "声部 4",
+          "image-name": "Rim.svg",
+          "name": "Rim",
           "glass": true,
-          "opacity": 1.0,
+          "opacity": 0.75,
           "fill-specializations": [
             {
               "value": "automatic"
-            },
-            {
-              "appearance": "dark",
-              "value": {
-                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
-              }
             },
             {
               "appearance": "tinted",
@@ -31,7 +25,7 @@
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.42
+        "opacity": 0.5
       },
       "translucency": {
         "enabled": false,
@@ -41,19 +35,13 @@
     {
       "layers": [
         {
-          "image-name": "Bar-3.svg",
-          "name": "声部 3",
+          "image-name": "Half.svg",
+          "name": "Half",
           "glass": true,
-          "opacity": 0.78,
+          "opacity": 0.55,
           "fill-specializations": [
             {
               "value": "automatic"
-            },
-            {
-              "appearance": "dark",
-              "value": {
-                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
-              }
             },
             {
               "appearance": "tinted",
@@ -66,7 +54,7 @@
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.42
+        "opacity": 0.5
       },
       "translucency": {
         "enabled": false,
@@ -76,19 +64,13 @@
     {
       "layers": [
         {
-          "image-name": "Bar-2.svg",
-          "name": "声部 2",
+          "image-name": "Grooves.svg",
+          "name": "Grooves",
           "glass": true,
-          "opacity": 0.56,
+          "opacity": 0.55,
           "fill-specializations": [
             {
               "value": "automatic"
-            },
-            {
-              "appearance": "dark",
-              "value": {
-                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
-              }
             },
             {
               "appearance": "tinted",
@@ -101,7 +83,7 @@
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.42
+        "opacity": 0.5
       },
       "translucency": {
         "enabled": false,
@@ -111,8 +93,8 @@
     {
       "layers": [
         {
-          "image-name": "Bar-1.svg",
-          "name": "声部 1",
+          "image-name": "Disc.svg",
+          "name": "Disc",
           "glass": true,
           "opacity": 0.35,
           "fill-specializations": [
@@ -120,12 +102,6 @@
               "value": "automatic"
             },
             {
-              "appearance": "dark",
-              "value": {
-                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
-              }
-            },
-            {
               "appearance": "tinted",
               "value": {
                 "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
@@ -136,7 +112,7 @@
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.42
+        "opacity": 0.5
       },
       "translucency": {
         "enabled": false,
