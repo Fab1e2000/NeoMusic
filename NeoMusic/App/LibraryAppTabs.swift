@@ -86,7 +86,7 @@ struct LibraryAppTabs<Library: View>: View {
                        image: id == .home ? image : UIImage(systemName: id.systemImage), makeController: makeController,
                        updateNavigationAppearance: { style in
             navigation.navigationController?.navigationBar.overrideUserInterfaceStyle =
-                navigation.colorScheme.map { UIUserInterfaceStyle($0) } ?? style
+                navigation.navigationBarColorScheme.map { UIUserInterfaceStyle($0) } ?? style
         })
     }
 }
