@@ -31,14 +31,14 @@
 
 | 依赖 | 来源 / 版本 | 路径 |
 | --- | --- | --- |
-| `FrontAM` | 远程 SPM 包（`0.2.0+`，Swift tools 6.2、Swift 6 语言模式、iOS 27.0+，内含 vendored `LNPopupUI` / `LNPopupController`） | `https://github.com/Fab1e2000/FrontAM.git` |
+| `FrontAM` | 远程 SPM 包（`0.2.1+`，Swift tools 6.2、Swift 6 语言模式、iOS 27.0+，内含 vendored `LNPopupUI` / `LNPopupController`） | `https://github.com/Fab1e2000/FrontAM.git` |
 | `AudioStreaming` | 本地包 | `Packages/AudioStreaming` |
 | `AudioTags`（TagLib 封装） | 本地包 | `Packages/AudioTags` |
 | `Nuke` | SPM `13.2.0` | 远程包 |
 | `LNSwiftUIUtils` | SPM `1.1.5`（由 `FrontAM` 传递引入） | 远程包 |
 | `LNSystemMarqueeLabel` | SPM `0.1.2`（由 `FrontAM` 传递引入） | 远程包 |
 
-工程的 `Package.resolved` 锁定 FrontAM `0.2.0`。直接构建 `NeoMusic.xcodeproj` 即可复现发布版的播放器与菜单外观。
+工程的 `Package.resolved` 锁定 FrontAM `0.2.1`。直接构建 `NeoMusic.xcodeproj` 即可复现发布版的播放器与菜单外观。
 
 ---
 
