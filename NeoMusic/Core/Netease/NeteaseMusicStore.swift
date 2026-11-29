@@ -39,6 +39,7 @@ final class NeteaseMusicStore {
     @ObservationIgnored private let client: NeteaseMusicClient
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let directory: URL
+    @ObservationIgnored private let autoMixFiles: NeteaseAutoMixFiles
     @ObservationIgnored private let pages: NeteasePageCache
     @ObservationIgnored private let artworkLoader: ScopedArtworkLoader
     @ObservationIgnored private let cacheWriter: KeyedPageCacheWriter
@@ -62,6 +63,7 @@ final class NeteaseMusicStore {
         let directory = directory ?? AppStoragePaths.neteaseMusicCache
         self.directory = directory
         pages = NeteasePageCache(directory: directory)
+        autoMixFiles = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("AutoMix", isDirectory: true))
         let artwork = artworkCache ?? artworkSession.map { NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: $0) } ?? .shared
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pages, session: sessionScope)
@@ -90,6 +92,7 @@ final class NeteaseMusicStore {
             let revision = await resetSession()
             guard sessionScope.isCurrent(revision) else { return }
             userID = session.profile.userID; credential = session.credential
+            autoMixFiles.open(owner: session.profile.userID)
             let scope = String(session.profile.userID)
             let summary = try? await pages.load(Summary.self, scope: scope, key: "library")
             guard revision == generation, !Task.isCancelled else { return }
@@ -123,6 +126,8 @@ final class NeteaseMusicStore {
 
     private func resetSession() async -> UUID {
         let hadSession = restored || userID != nil
+        let priorOwner = userID
+        autoMixFiles.revoke()
         let revision = sessionScope.advance()
         credential = nil; userID = nil; restored = false
         var pending = SessionTaskBag()
@@ -130,7 +135,9 @@ final class NeteaseMusicStore {
         artworkLoader.takePending(into: &pending)
         cacheWriter.takePending(into: &pending)
         if hadSession { onSessionInvalidated?() }
-        await sessionScope.cancelAndDrain(pending).value
+        let drain = sessionScope.cancelAndDrain(pending)
+        await drain.value
+        if let priorOwner { autoMixFiles.remove(owner: priorOwner) }
         guard generation == revision else { return revision }
         playlists = []; songs = [:]; playlistTracks = [:]; likedIDs = []; likedAt = [:]; lyricCache = [:]
         details = [:]; restoredPlaylists = []; detailDates = [:]; failedLoads = [:]; refreshedAt = nil; morePlaylistIDs = []
@@ -532,6 +539,38 @@ final class NeteaseMusicStore {
         let quality = playbackQuality
         return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }
     }
+    func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource {
+        let revision = generation
+        let access = autoMixFiles.sessionAccess
+        return AutoMixRemoteSource(version: stream.contentVersion) { [weak self] hasHeadroom in
+            guard let self else { throw CancellationError() }
+            return try await self.acquireAutoMixFile(owner: owner, songID: songID, stream: stream,
+                                                    revision: revision, access: access, hasHeadroom: hasHeadroom)
+        }
+    }
+
+    private func acquireAutoMixFile(owner: Int64, songID: Int64, stream: NeteaseMusicStream, revision: UUID,
+                                    access: AutoMixFileAccess, hasHeadroom: @escaping @Sendable () async -> Bool) async throws -> AutoMixFileLease {
+        guard userID == owner, sessionScope.isCurrent(revision) else { throw CancellationError() }
+        return try await run { [self] credential in
+            do {
+                return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: stream,
+                                                      access: access, hasHeadroom: hasHeadroom)
+            } catch let error where Self.isExpiredAutoMixURL(error) {
+                guard let version = stream.contentVersion, sessionScope.isCurrent(revision), await hasHeadroom() else { throw error }
+                let renewed = try await client.stream(id: songID, quality: stream.quality, credential: credential)
+                guard renewed.contentVersion == version, sessionScope.isCurrent(revision) else { throw error }
+                return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: renewed,
+                                                      access: access, hasHeadroom: hasHeadroom)
+            }
+        }
+    }
+
+    private static func isExpiredAutoMixURL(_ error: any Error) -> Bool {
+        guard let failure = error as? NeteaseAutoMixFileError else { return false }
+        return failure == .expired
+    }
+
     func lyrics(songID: Int64) async throws -> NeteaseMusicLyrics {
         try Task.checkCancellation()
         guard let userID else { throw NeteaseAccountError.authenticationRequired }

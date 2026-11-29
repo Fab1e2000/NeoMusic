@@ -115,7 +115,16 @@ final class NeteaseMusicClient: Sendable {
     }
     @concurrent func stream(id: Int64, quality: NeteaseMusicQuality, credential: NeteaseCredential) async throws -> NeteaseMusicStream {
         struct Trial: Decodable {}
-        struct Item: Decodable { let id: Int64; let url: String?; let expi: Double?; let freeTrialInfo: Trial?; let level: String? }
+        struct Item: Decodable {
+            let id: Int64
+            let url: String?
+            let expi: Double?
+            let freeTrialInfo: Trial?
+            let level: String?
+            let type: String?
+            let size: Int64?
+            let md5: String?
+        }
         struct Response: Decodable { let data: [Item] }
         for candidate in quality.fallbacks {
             let response: Response = try await transport.decoded(path: "/api/song/enhance/player/url/v1",
@@ -123,7 +132,15 @@ final class NeteaseMusicClient: Sendable {
                 credential: credential, profile: .playback)
             guard let item = response.data.first(where: { $0.id == id }), item.freeTrialInfo == nil,
                   let value = item.url, let url = Self.url(value) else { continue }
-            return .init(url: url, expiresAt: Date().addingTimeInterval(max(0, (item.expi ?? 300) - 30)), quality: NeteaseMusicQuality(rawValue: item.level ?? "") ?? candidate)
+            let checksum = item.md5?.lowercased()
+            let validChecksum = checksum.flatMap { value in
+                value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                    ? value : nil
+            }
+            return .init(url: url, expiresAt: Date().addingTimeInterval(max(0, (item.expi ?? 300) - 30)),
+                         quality: NeteaseMusicQuality(rawValue: item.level ?? "") ?? candidate,
+                         fileExtension: item.type, byteCount: item.size.flatMap { $0 > 0 ? $0 : nil },
+                         checksum: validChecksum)
         }
         throw NeteaseMusicError.unavailable
     }

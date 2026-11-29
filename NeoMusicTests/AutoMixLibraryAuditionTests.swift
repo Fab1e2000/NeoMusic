@@ -1,4 +1,6 @@
 @preconcurrency import AVFoundation
+import Network
+import UIKit
 import XCTest
 @testable import NeoMusic
 
@@ -125,6 +127,118 @@ final class AutoMixLibraryAuditionTests: XCTestCase {
                 }
                 print("BeatNet handoff \(index + 1) \(threshold) elapsed=\(elapsed) expected=\(expected)")
             }
+        }
+    }
+
+    @PlaybackAudioActor func testUndownloadedCatalogHandoffsOnDevice() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let candidates = environment["NEOMUSIC_ONLINE_AUTOMIX_IDS"],
+              let localPath = environment["NEOMUSIC_ONLINE_AUTOMIX_LOCAL"] else {
+            throw XCTSkip("Requires an authenticated device and opted-in catalog tracks")
+        }
+        guard let saved = try await NeteaseCredentialStore().read() else { throw XCTSkip("No saved account on the test device") }
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = await NeteaseMusicStore(directory: directory)
+        await store.activate(saved, refresh: false)
+        let monitor = NWPathMonitor()
+        monitor.start(queue: DispatchQueue(label: "AutoMix.DeviceNetwork"))
+        defer { monitor.cancel() }
+        try await Task.sleep(for: .milliseconds(500))
+        let path = monitor.currentPath
+        print("AutoMix device route: cell=\(path.usesInterfaceType(.cellular)) wifi=\(path.usesInterfaceType(.wifi)) constrained=\(path.isConstrained)")
+        await store.updateNetworkType(isCellular: path.usesInterfaceType(.cellular))
+        let idleTimerWasDisabled = await MainActor.run {
+            let value = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+            return value
+        }
+        defer { Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = idleTimerWasDisabled } }
+        let owner = saved.profile.userID
+        let local = AppStoragePaths.music.appendingPathComponent(localPath)
+        let localData = try await AutoMixAnalysisCache.shared.song(id: localPath, url: local)
+        let downloaded = FileManager.default.enumerator(atPath: AppStoragePaths.music.appendingPathComponent("网易云").path)?
+            .compactMap { $0 as? String } ?? []
+        var online: [(PlaybackResource, AnalyzedSong)] = []
+        for id in candidates.split(separator: ",").compactMap({ Int64($0) }) {
+            guard !downloaded.contains(where: { $0.contains("[\(id)].") }) else { continue }
+            do {
+                let stream = try await store.stream(songID: id)
+                let source = await store.autoMixSource(owner: owner, songID: id, stream: stream)
+                let file = try await source.acquire { true }
+                let songID = OnlineSongIdentity.format(owner: owner, song: id)
+                let analysis = try await AutoMixAnalysisCache.shared.song(id: songID, url: file.url, lease: file)
+                let resource = PlaybackResource(url: stream.url, expiresAt: stream.expiresAt,
+                                                songID: songID, autoMixSource: source)
+                online.append((resource, analysis))
+                if online.count == 2 { break }
+            } catch {
+                print("Catalog candidate failed type=\(String(reflecting: type(of: error))) code=\((error as NSError).code)")
+            }
+        }
+        guard online.count == 2 else { throw XCTSkip("Fewer than two complete undownloaded catalog sources available") }
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback)
+        let activated = try await session.activate()
+        XCTAssertTrue(activated)
+        let localSource = (PlaybackResource(url: local, songID: localPath), localData)
+        let pairs = [(online[0], online[1]), (localSource, online[0]), (online[1], localSource)]
+        let selectedPair = environment["NEOMUSIC_ONLINE_AUTOMIX_PAIR"].flatMap(Int.init)
+        for (index, pair) in pairs.enumerated() where selectedPair == nil || index + 1 == selectedPair {
+            let ((current, a), (next, b)) = pair
+            let plan = try AutoMixTransitionPlanner.plan(from: a, to: b, threshold: .relaxed)
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+            backend.graph.engine.mainMixerNode.outputVolume = 0
+            backend.setAutoMixEnabled(true, sequence: 1)
+            backend.setAutoMixThreshold(.relaxed)
+            backend.load(resource: current, next: next, position: max(0, plan.outgoingStartTime - 8), generation: 1, sequence: 2)
+            let standby = backend.debugState(prepared: true).deckID
+            backend.play(generation: 1, sequence: 3)
+            try await backend.player.waitUntilReady()
+            let readyBy = ContinuousClock.now + .seconds(4)
+            while (backend.autoMixOutput(prepared: false) == nil || backend.autoMixOutput(prepared: true) == nil),
+                  ContinuousClock.now < readyBy {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            var tracks: [(node: AVAudioMixerNode, url: URL, label: String)] = []
+            defer {
+                for track in tracks { track.node.removeTap(onBus: 0) }
+            }
+            for (prepared, label) in [(false, "out"), (true, "in")] {
+                let node = try XCTUnwrap(backend.autoMixOutput(prepared: prepared))
+                let url = directory.appendingPathComponent("pair-\(index + 1)-\(label).caf")
+                try Self.record(node, format: node.outputFormat(forBus: 0), to: url)
+                tracks.append((node, url, label))
+            }
+            var overlapped = false
+            let deadline = ContinuousClock.now + .seconds(plan.duration + 18)
+            while backend.debugState().deckID != standby, ContinuousClock.now < deadline {
+                overlapped = overlapped || backend.isCrossfading
+                if !backend.graph.engine.isRunning {
+                    XCTFail("The device stopped rendering the test audio graph")
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let landed = try XCTUnwrap(backend.debugState().currentPlaybackTime)
+            let expected = plan.incomingStartTime + plan.duration * (1 + plan.incomingStartPlaybackRate) / 2
+            print("Catalog AutoMix pair \(index + 1): out \(plan.outgoingStartTime), in \(plan.incomingStartTime), overlap \(plan.duration), landing \(landed) / \(expected)")
+            XCTAssertTrue(overlapped)
+            XCTAssertEqual(backend.debugState().deckID, standby)
+            XCTAssertEqual(landed, expected, accuracy: 1)
+            try await Task.sleep(for: .seconds(1))
+            for track in tracks {
+                track.node.removeTap(onBus: 0)
+                let clip = track.url.deletingPathExtension().appendingPathExtension("m4a")
+                try Self.encodeExcerpt(from: track.url, to: clip)
+                let attachment = XCTAttachment(contentsOfFile: clip)
+                attachment.name = "Catalog-AutoMix-\(index + 1)-\(track.label).m4a"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            tracks.removeAll()
         }
     }
 

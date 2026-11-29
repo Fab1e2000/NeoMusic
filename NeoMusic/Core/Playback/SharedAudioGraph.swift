@@ -11,11 +11,11 @@
     private struct Slot {
         let inlet: AVAudioMixerNode
         let effects: AutoMixEffects
-        weak var player: AVAudioPlayerNode?
+        weak var player: AVAudioNode?
     }
     private var slots: [Slot] = []
 
-    func connectAutoMix(_ player: AVAudioPlayerNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects {
+    func connectAutoMix(_ player: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects {
         // Keep both effects chains attached for the graph's lifetime. During a
         // handoff only the finished player disconnects from its inlet mixer.
         if slots.isEmpty {
@@ -42,7 +42,20 @@
         return slots[index].effects
     }
 
-    func releaseAutoMix(_ player: AVAudioPlayerNode) {
+    func connectAutoMixAlternative(_ player: AVAudioPlayerNode, format: AVAudioFormat,
+                                   effects: AutoMixEffects) throws {
+        guard let slot = slots.first(where: { $0.player != nil && $0.effects === effects }) else {
+            throw AutoMixAnalysisError.graphUnavailable
+        }
+        engine.attach(player)
+        do { try engine.connectNode(player, to: slot.inlet, format: format) }
+        catch {
+            engine.detach(player)
+            throw error
+        }
+    }
+
+    func releaseAutoMix(_ player: AVAudioNode) {
         guard let index = slots.firstIndex(where: { $0.player === player }) else { return }
         slots[index].effects.silence()
         slots[index].player = nil
@@ -117,12 +130,15 @@
         (0..<5).map { analyzer.level(at: $0) }
     }
 
+    var lastRenderHostTime: UInt64? {
+        guard engine.isRunning, let renderTime = engine.mainMixerNode.lastRenderTime,
+              renderTime.isHostTimeValid else { return nil }
+        return renderTime.hostTime
+    }
+
     var currentHostTime: UInt64? {
         guard engine.isRunning else { return nil }
-        if let renderTime = engine.mainMixerNode.lastRenderTime, renderTime.isHostTimeValid {
-            return renderTime.hostTime
-        }
-        return mach_absolute_time()
+        return lastRenderHostTime ?? mach_absolute_time()
     }
 
     private func installTapIfNeeded() {

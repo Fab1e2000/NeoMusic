@@ -57,6 +57,14 @@ struct NeteaseMusicStream: Sendable {
     let url: URL
     let expiresAt: Date
     let quality: NeteaseMusicQuality
+    var fileExtension: String? = nil
+    var byteCount: Int64? = nil
+    var checksum: String? = nil
+
+    var contentVersion: String? {
+        guard let checksum else { return nil }
+        return quality.rawValue + ":" + checksum
+    }
 }
 struct NeteaseMusicLyrics: Codable, Sendable {
     let original: String

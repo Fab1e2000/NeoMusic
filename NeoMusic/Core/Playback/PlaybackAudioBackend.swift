@@ -39,13 +39,22 @@ final class PlaybackAudioBackend {
     private var lastCanPreloadNetwork = false
     private var crossfadeEnabled = false
     private var threshold: AutoMixThreshold = .standard
-    private var currentSongID: String?
+    private var currentResource: PlaybackResource?
+    private var planID: UUID?
+    private var planAccess: [AutoMixFileAccess] = []
+    private var mixRecovery: (hostTime: UInt64, progress: Double)?
     private var planning: Task<Void, Never>?
     private var transition: AutoMixTransitionPlan?
     private var mixPresentation: AutoMixPresentation?
     private var mixStartHostTime: UInt64?
     private var autoMixStatus: String?
-    private let makePlan: @Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan
+    private struct AnalysisInput: Sendable {
+        let id: String
+        let url: URL
+        var lease: AutoMixFileLease? = nil
+    }
+
+    private let makePlan: @Sendable (AnalysisInput, AnalysisInput, AutoMixThreshold) async throws -> AutoMixTransitionPlan
     private var fadeStart: Double?
     private(set) var isCrossfading = false
     private var gaplessStart: UInt64?
@@ -62,12 +71,15 @@ final class PlaybackAudioBackend {
     var onAdvanced: (@Sendable (Int, Int, PlaybackBackendSnapshot) -> Void)?
     var onFinished: (@Sendable (Int, PlaybackBackendSnapshot) -> Void)?
 
-    nonisolated init(makePlan: @escaping @Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan = { a, from, b, to, threshold in
-        let outgoing = try await AutoMixAnalysisCache.shared.song(id: a, url: from)
-        let incoming = try await AutoMixAnalysisCache.shared.song(id: b, url: to)
-        try Task.checkCancellation()
-        return try AutoMixTransitionPlanner.plan(from: outgoing, to: incoming, threshold: threshold)
-    }) { self.makePlan = makePlan }
+    nonisolated init(makePlan override: (@Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan)? = nil) {
+        self.makePlan = { outgoing, incoming, threshold in
+            if let override { return try await override(outgoing.id, outgoing.url, incoming.id, incoming.url, threshold) }
+            let a = try await AutoMixAnalysisCache.shared.song(id: outgoing.id, url: outgoing.url, lease: outgoing.lease)
+            let b = try await AutoMixAnalysisCache.shared.song(id: incoming.id, url: incoming.url, lease: incoming.lease)
+            try Task.checkCancellation()
+            return try AutoMixTransitionPlanner.plan(from: a, to: b, threshold: threshold)
+        }
+    }
 
     func bootstrap(
         onSnapshot: @escaping @Sendable (PlaybackBackendSnapshot) -> Void,
@@ -86,7 +98,7 @@ final class PlaybackAudioBackend {
         let observed = player
         player.onChange = { [weak self, weak observed] in
             guard let self, self.player === observed else { return }
-            if self.player.error != nil {
+            if self.player.error != nil, !(self.isCrossfading && self.mixStartHostTime != nil) {
                 self.isPlaying = false
                 self.player.pause()
                 self.incoming.pause()
@@ -99,6 +111,10 @@ final class PlaybackAudioBackend {
         player.onEnded = { [weak self, weak observed] in
             guard let self, self.player === observed else { return }
             let previousGen = self.generation
+            if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
+                // The monitor shortens the envelope when the audible stream ends early.
+                return
+            }
             if self.isCrossfading, self.incoming.error == nil {
                 self.generation += 1
                 self.promoteIncomingInternal()
@@ -135,13 +151,19 @@ final class PlaybackAudioBackend {
     }
 
     func load(url: URL, nextURL: URL?, songID: String? = nil, nextSongID: String? = nil, position: Double, generation: Int, sequence: UInt64) {
+        load(resource: PlaybackResource(url: url, songID: songID),
+             next: nextURL.map { PlaybackResource(url: $0, songID: nextSongID) },
+             position: position, generation: generation, sequence: sequence)
+    }
+
+    func load(resource: PlaybackResource, next: PlaybackResource?, position: Double, generation: Int, sequence: UInt64) {
         guard generation >= self.generation else { return }
         self.generation = generation
         self.latestSequence = sequence
         stopInternal(resetGeneration: false)
-        currentSongID = songID
-        player.load(url: url, position: max(0, position))
-        prepareNextInternal(nextURL.map { PlaybackResource(url: $0, songID: nextSongID) })
+        currentResource = resource
+        player.load(url: resource.url, position: max(0, position))
+        prepareNextInternal(next)
         emitSnapshot(force: true)
     }
 
@@ -235,7 +257,7 @@ final class PlaybackAudioBackend {
         isPlaying = false
         stopMonitor()
         discardAutoMix()
-        currentSongID = nil
+        currentResource = nil
         cancelGapless()
         player.pause()
         incoming.pause()
@@ -265,6 +287,7 @@ final class PlaybackAudioBackend {
         latestSequence = sequence
         cancelFade()
         cancelGapless()
+        discardAutoMix()
         promoteIncomingInternal()
         if shouldContinuePlaying {
             isPlaying = true
@@ -278,7 +301,7 @@ final class PlaybackAudioBackend {
     }
 
     func replaceResource(
-        url: URL,
+        resource: PlaybackResource,
         expectedGeneration: Int,
         nextGeneration: Int,
         sequence: UInt64,
@@ -286,13 +309,17 @@ final class PlaybackAudioBackend {
         onSwapped: @escaping @MainActor @Sendable (Double) -> Bool
     ) async throws -> PlaybackBackendSnapshot {
         try Task.checkCancellation()
+        cancelFade()
+        cancelGapless()
+        discardAutoMix()
         let candidate = StreamingPlaybackDeck(graph: graph)
-        candidate.load(url: url)
+        candidate.load(url: resource.url)
         do {
             try await candidate.waitUntilReady()
         } catch {
             AppLogger.failure(AppLogger.playback, "backend.replacement.prepare", error: error)
             candidate.clear()
+            prepareAutoMix()
             throw error
         }
         guard expectedGeneration == self.generation, !Task.isCancelled else {
@@ -313,6 +340,7 @@ final class PlaybackAudioBackend {
         latestSequence = max(latestSequence, sequence)
         discardAutoMix()
         player = candidate
+        currentResource = resource
         bindPlayer()
         prepareAutoMix()
         player.seek(to: position)
@@ -340,13 +368,14 @@ final class PlaybackAudioBackend {
 
     private func promoteIncomingInternal() {
         if mixStartHostTime != nil, let plan = transition {
-            player.localNode?.effects?.silence()
-            incoming.localNode?.effects?.apply(plan, deck: .incoming, progress: 1)
+            player.effects?.silence()
+            incoming.effects?.apply(plan, deck: .incoming, progress: 1)
+            incoming.commitStagedAutoMixFile()
         }
         // Disconnect the muted source before cancellation can restore its gain.
         player.clear()
-        discardAutoMix()
-        currentSongID = preparedResource?.songID
+        discardAutoMix(keepIncomingFile: true)
+        currentResource = preparedResource
         player = incoming
         incoming = StreamingPlaybackDeck(graph: graph)
         player.volume = 1
@@ -463,39 +492,70 @@ final class PlaybackAudioBackend {
         emitSnapshot(force: true)
     }
 
-    private func discardAutoMix() {
+    private func discardAutoMix(keepIncomingFile: Bool = false) {
         planning?.cancel()
         planning = nil
+        planID = nil
+        planAccess.removeAll()
         transition = nil
         if mixStartHostTime != nil {
-            player?.localNode?.effects?.reset()
-            incoming?.localNode?.effects?.reset()
+            player?.effects?.reset()
+            incoming?.effects?.reset()
         }
+        if !keepIncomingFile { incoming?.removeStagedAutoMixFile() }
         mixStartHostTime = nil
         mixPresentation = nil
+        mixRecovery = nil
         autoMixStatus = nil
     }
 
     private func prepareAutoMix() {
-        guard graph.autoMixEnabled, let resource = preparedResource else { return }
-        guard let from = player.source, from.isFileURL, resource.url.isFileURL,
-              let a = currentSongID, let b = resource.songID else {
-            autoMixStatus = "本次使用常规衔接，AutoMix 需要两首完整的本地或已下载歌曲。"
+        guard graph.autoMixEnabled, let outgoing = currentResource, let next = preparedResource,
+              let a = outgoing.songID, let b = next.songID else { return }
+        guard (outgoing.url.isFileURL || outgoing.autoMixSource != nil),
+              (next.url.isFileURL || next.autoMixSource != nil) else {
+            autoMixStatus = "当前音源不支持 AutoMix，使用常规衔接。"
             return
         }
-        autoMixStatus = "正在准备这两首歌的衔接…"
+        let online = !outgoing.url.isFileURL || !next.url.isFileURL
+        autoMixStatus = online ? "正在准备在线歌曲的 AutoMix…" : "正在准备这两首歌的衔接…"
+        let id = UUID()
+        planID = id
         let makePlan = self.makePlan
         let threshold = self.threshold
+        let existing = player?.autoMixFile
+        let headroom: @Sendable () async -> Bool = { [weak self] in
+            await self?.canFetchAutoMixAudio(for: id) ?? false
+        }
         planning = Task { [weak self] in
             do {
-                let plan = try await makePlan(a, from, b, resource.url, threshold)
-                guard !Task.isCancelled, let self, !self.isCrossfading, !self.isGaplessArmed else { return }
+                let nextFile = try await next.autoMixSource?.acquire(headroom)
+                try Task.checkCancellation()
+                let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire(headroom) }
+                try Task.checkCancellation()
+                let plan = try await makePlan(
+                    AnalysisInput(id: a, url: currentFile?.url ?? outgoing.url, lease: currentFile),
+                    AnalysisInput(id: b, url: nextFile?.url ?? next.url, lease: nextFile), threshold)
+                guard !Task.isCancelled, let self, self.planID == id, !self.isCrossfading, !self.isGaplessArmed else { return }
+                if let elapsed = self.player.currentPlaybackTime, elapsed >= plan.outgoingStartTime {
+                    self.autoMixStatus = "准备完成时已过切入点，使用常规衔接。"
+                    self.emitSnapshot(force: true)
+                    return
+                }
+                let access = [currentFile?.access, nextFile?.access].compactMap { $0 }
+                guard access.allSatisfy(\.isValid),
+                      outgoing.autoMixSource?.version.map({ $0 == currentFile?.version }) ?? true,
+                      next.autoMixSource?.version.map({ $0 == nextFile?.version }) ?? true else { throw CancellationError() }
+                if let nextFile {
+                    try self.incoming.stageAutoMixFile(nextFile, at: plan.incomingStartTime)
+                }
+                self.planAccess = access
                 self.transition = plan
                 let seconds = plan.duration.formatted(.number.precision(.fractionLength(0...1)))
                 self.autoMixStatus = plan.kind == .smart ? "已准备好对拍，重叠 " + seconds + " 秒。" : "未找到合适的对拍点，将交叉淡化 " + seconds + " 秒。"
                 self.emitSnapshot(force: true)
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.planID == id else { return }
                 AppLogger.failure(AppLogger.playback, "automix.plan", error: error)
                 self.autoMixStatus = "本次规划不可用，使用常规衔接。"
                 self.emitSnapshot(force: true)
@@ -503,14 +563,24 @@ final class PlaybackAudioBackend {
         }
     }
 
+    private func canFetchAutoMixAudio(for id: UUID) -> Bool {
+        planID == id && canPreloadNetwork && !isCrossfading && !isGaplessArmed
+    }
+
     /// Schedule both the entrance and envelope progress against the same host clock.
     private func updateAutoMix() -> Bool {
         guard isPlaying, let plan = transition, let elapsed = player.currentPlaybackTime else { return false }
+        guard planAccess.allSatisfy(\.isValid) else {
+            cancelFade()
+            discardAutoMix()
+            return false
+        }
         if mixStartHostTime == nil {
             let remaining = plan.outgoingStartTime - elapsed
             if remaining > 0.7 { return true }
-            guard remaining > 0, let a = player.localNode, let b = incoming.localNode,
-                  let end = a.exactEndHostTime(), let duration = a.duration else {
+            guard remaining > 0,
+                  let end = player.exactEndHostTime(), let duration = player.playbackDuration,
+                  let length = incoming.autoMixDuration, length > 0 else {
                 discardAutoMix()
                 autoMixStatus = "已错过切入点，使用常规衔接。"
                 emitSnapshot(force: true)
@@ -521,7 +591,7 @@ final class PlaybackAudioBackend {
                 discardAutoMix()
                 return false
             }
-            guard a.effects != nil, b.effects != nil else {
+            guard player.effects != nil, let incomingEffects = incoming.effects else {
                 discardAutoMix()
                 autoMixStatus = "本次使用常规衔接。开启 AutoMix 后重新播放歌曲即可体验。"
                 emitSnapshot(force: true)
@@ -529,7 +599,7 @@ final class PlaybackAudioBackend {
             }
             let start = end - offset
             guard start > mach_absolute_time() else { discardAutoMix(); return false }
-            if let id = preparedResource?.songID, let length = b.duration, length > 0 {
+            if let id = preparedResource?.songID {
                 let now = mach_absolute_time()
                 guard start > now else { discardAutoMix(); return false }
                 let begin = ProcessInfo.processInfo.systemUptime + AVAudioTime.seconds(forHostTime: start - now)
@@ -539,26 +609,47 @@ final class PlaybackAudioBackend {
                                                       destinationFraction: min(1, max(0, landing / length)))
             }
             mixStartHostTime = start
-            incoming.seek(to: plan.incomingStartTime)
-            b.effects?.apply(plan, deck: .incoming, progress: 0)
+            incomingEffects.apply(plan, deck: .incoming, progress: 0)
             incoming.volume = 1
-            incoming.play(atHostTime: start)
-            guard b.isPlaying else { cancelFade(); discardAutoMix(); return false }
+            let started: Bool
+            if incoming.autoMixFile != nil {
+                started = incoming.scheduleStagedAutoMixFile(at: start)
+            } else {
+                incoming.seek(to: plan.incomingStartTime)
+                incoming.play(atHostTime: start)
+                started = incoming.localNode?.isPlaying == true
+            }
+            guard started else { cancelFade(); discardAutoMix(); return false }
         }
         guard let start = mixStartHostTime else { return false }
-        let now = mach_absolute_time()
+        // The wall clock can advance while iOS has stopped rendering this graph.
+        // In that case the mix cannot advance or retire its audible deck.
+        guard let now = graph.lastRenderHostTime else { return true }
+        let outgoingStalled = player.localNode == nil && (player.isLoading || player.rate == 0)
+        if !isCrossfading, outgoingStalled {
+            cancelFade()
+            discardAutoMix()
+            autoMixStatus = "当前在线音轨正在缓冲，使用常规衔接。"
+            emitSnapshot(force: true)
+            return false
+        }
         if now < start { return true }
         isCrossfading = true
         let seconds = AVAudioTime.seconds(forHostTime: now - start)
-        if seconds >= plan.duration {
+        var progress = min(1, seconds / plan.duration)
+        if outgoingStalled, mixRecovery == nil { mixRecovery = (now, progress) }
+        if let recovery = mixRecovery {
+            let recoveryFraction = min(1, AVAudioTime.seconds(forHostTime: now - recovery.hostTime) / 0.15)
+            progress = max(progress, recovery.progress + (1 - recovery.progress) * recoveryFraction)
+        }
+        if progress >= 1 {
             let previous = generation
             generation += 1
             promoteIncomingInternal()
             onAdvanced?(previous, generation, makeSnapshot())
         } else {
-            let progress = seconds / plan.duration
-            player.localNode?.effects?.apply(plan, deck: .outgoing, progress: progress)
-            incoming.localNode?.effects?.apply(plan, deck: .incoming, progress: progress)
+            player.effects?.apply(plan, deck: .outgoing, progress: progress)
+            incoming.effects?.apply(plan, deck: .incoming, progress: progress)
         }
         return true
     }
@@ -630,7 +721,7 @@ final class PlaybackAudioBackend {
             isAdvancing: advancing,
             canPreloadNetwork: lastCanPreloadNetwork,
             failedNextURL: incoming.error == nil ? nil : preparedResource?.url,
-            error: player.error?.localizedDescription,
+            error: isCrossfading && mixStartHostTime != nil ? nil : player.error?.localizedDescription,
             hostTimestamp: now,
             autoMixPresentation: isCrossfading && isPlaying ? mixPresentation : nil,
             autoMixStatus: autoMixStatus
@@ -643,7 +734,7 @@ final class PlaybackAudioBackend {
     }
 
     func autoMixOutput(prepared: Bool) -> AVAudioMixerNode? {
-        (prepared ? incoming : player)?.localNode?.effects?.output
+        (prepared ? incoming : player)?.effects?.output
     }
 
     func debugState(prepared: Bool = false) -> PlaybackDeckState {

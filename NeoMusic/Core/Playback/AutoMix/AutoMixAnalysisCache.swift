@@ -9,12 +9,15 @@ actor AutoMixAnalysisCache {
         let inode: UInt64
     }
     private struct Entry: Codable {
-        let signature: Signature
+        let signature: Signature?
+        var version: String? = nil
         let song: AnalyzedSong
     }
     private struct Key: Hashable {
         let id: String
-        let signature: Signature
+        let signature: Signature?
+        let version: String?
+        let directory: URL
     }
     private struct Job {
         let token: UUID
@@ -41,13 +44,19 @@ actor AutoMixAnalysisCache {
         return Signature(size: size, modified: date, inode: inode.uint64Value)
     }
 
-    func song(id: String, url: URL) async throws -> AnalyzedSong {
+    func song(id: String, url: URL, lease: AutoMixFileLease? = nil) async throws -> AnalyzedSong {
         try Task.checkCancellation()
-        let key = try Key(id: id, signature: signature(url))
-        let digest = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
-        let file = directory.appendingPathComponent(digest + ".plist")
+        if let lease, (!lease.access.isValid || lease.url != url) { throw CancellationError() }
+        let key = Key(id: id, signature: lease == nil ? try signature(url) : nil,
+                      version: lease?.version, directory: lease?.analysisDirectory ?? directory)
+        let cacheIdentity = key.version.map { id + "\u{1F}" + $0 } ?? id
+        let digest = SHA256.hash(data: Data(cacheIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let file = key.directory.appendingPathComponent(digest + ".plist")
         if let data = try? Data(contentsOf: file), let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
-           entry.signature == key.signature { return entry.song }
+           entry.signature == key.signature, entry.version == key.version {
+            if let lease, !lease.access.isValid { throw CancellationError() }
+            return entry.song
+        }
 
         let waiter = UUID()
         let job: Job
@@ -59,12 +68,18 @@ actor AutoMixAnalysisCache {
             let task = Task {
                 let song = try await analyze(url)
                 try Task.checkCancellation()
-                guard pending[key]?.token == token, try signature(url) == key.signature else { throw CancellationError() }
+                guard pending[key]?.token == token else { throw CancellationError() }
+                if let expected = key.signature, try signature(url) != expected { throw CancellationError() }
                 // A full disk may prevent caching but the current pair can still use its measured analysis.
                 do {
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                    try PropertyListEncoder().encode(Entry(signature: key.signature, song: song)).write(to: file, options: .atomic)
-                } catch { AppLogger.failure(AppLogger.playback, "automix.cache.write", error: error) }
+                    let data = try PropertyListEncoder().encode(Entry(signature: key.signature, version: key.version, song: song))
+                    let write = {
+                        try FileManager.default.createDirectory(at: key.directory, withIntermediateDirectories: true)
+                        try data.write(to: file, options: .atomic)
+                    }
+                    if let lease { try lease.access.whileValid(write) } else { try write() }
+                } catch is CancellationError { throw CancellationError() }
+                catch { AppLogger.failure(AppLogger.playback, "automix.cache.write", error: error) }
                 return song
             }
             job = Job(token: token, task: task, waiters: [waiter])
@@ -74,6 +89,7 @@ actor AutoMixAnalysisCache {
         return try await withTaskCancellationHandler {
             let value = try await job.task.value
             try Task.checkCancellation()
+            if let lease, !lease.access.isValid { throw CancellationError() }
             return value
         } onCancel: {
             Task { await self.leave(key, token: job.token, waiter: waiter) }

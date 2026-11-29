@@ -536,6 +536,7 @@ final class NowPlayingModel {
     func reloadCurrentResource() {
         guard hasCurrent, loadedEntry == currentEntryID else { return }
         if current.isOnline {
+            if isAutoMixEnabled { clearNextPreparation() }
             resolveCurrent(at: elapsed, replacing: true)
         } else if requestedNext?.needsNetwork == true {
             clearNextPreparation()
@@ -657,7 +658,8 @@ final class NowPlayingModel {
         resolvingResource = true; errorMessage = nil
         resourceTask = Task { [weak self] in
             do {
-                let resource = try await resolveResource(songID)
+                var resource = try await resolveResource(songID)
+                resource.songID = songID
                 try Task.checkCancellation()
                 guard let self, self.resourceRevision == revision, self.hasCurrent,
                       self.entryIDs[self.currentIndex] == entry else { return }
@@ -665,12 +667,12 @@ final class NowPlayingModel {
                 let autoplay = self.isPlaying
                 let resume = self.elapsed
                 if replacing {
-                    try await self.ensureAudioEngine().replaceResource(url: resource.url, shouldResume: { self.isPlaying })
+                    try await self.ensureAudioEngine().replaceResource(resource, shouldResume: { self.isPlaying })
                     guard self.resourceRevision == revision, !Task.isCancelled else { return }
                 } else {
                     self.configuringAudio = true
                     self.loadedEntry = entry
-                    self.ensureAudioEngine().load(url: resource.url, songID: songID, position: resume, autoplay: autoplay)
+                    self.ensureAudioEngine().load(resource: resource, position: resume, autoplay: autoplay)
                     self.configuringAudio = false
                 }
                 AppLogger.playback.notice("player.resource.ready replacing=\(replacing) resume=\(resume > 0)")
@@ -790,10 +792,11 @@ final class NowPlayingModel {
             let resource = try? await resolveResource(target.songID)
             guard !Task.isCancelled, let self, self.requestedNext == target else { return }
             self.nextResourceTask = nil
-            guard let resource, resource.isValid else { return }
+            guard var resource, resource.isValid else { return }
+            resource.songID = target.songID
             self.preparedEntry = target.entry
             self.preparedQuality = resource.quality
-            audio.prepareNext(url: resource.url, expiresAt: resource.expiresAt, songID: target.songID)
+            audio.prepareNext(resource: resource)
         }
     }
 

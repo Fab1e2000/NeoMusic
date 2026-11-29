@@ -6,6 +6,7 @@
     private let file: AVAudioFile
     private let graph: SharedAudioGraph
     private let playerNode = AVAudioPlayerNode()
+    private let ownsEffects: Bool
     private(set) var effects: AutoMixEffects?
     private let sampleRate: Double
     private let totalFrames: AVAudioFramePosition
@@ -51,14 +52,19 @@
         return Double(anchoredFrame) / sampleRate
     }
 
-    init(file: AVAudioFile, graph: SharedAudioGraph, volume: Float, initialPosition: Double) throws {
+    init(file: AVAudioFile, graph: SharedAudioGraph, volume: Float, initialPosition: Double,
+         sharedEffects: AutoMixEffects? = nil) throws {
         self.file = file
         self.graph = graph
         self.volume = volume
+        self.ownsEffects = sharedEffects == nil
         self.sampleRate = max(1, file.processingFormat.sampleRate)
         self.totalFrames = file.length
 
-        if graph.autoMixEnabled {
+        if let sharedEffects {
+            try graph.connectAutoMixAlternative(playerNode, format: file.processingFormat, effects: sharedEffects)
+            effects = sharedEffects
+        } else if graph.autoMixEnabled {
             graph.engine.attach(playerNode)
             do {
                 effects = try graph.connectAutoMix(playerNode, format: file.processingFormat, volume: volume)
@@ -121,10 +127,10 @@
         scheduleGeneration &+= 1
         wantsPlayback = false
         isPlayingState = false
-        effects?.silence()
+        if ownsEffects { effects?.silence() }
         playerNode.stop()
         graph.detach(playerNode)
-        graph.releaseAutoMix(playerNode)
+        if ownsEffects { graph.releaseAutoMix(playerNode) }
         effects = nil
     }
 

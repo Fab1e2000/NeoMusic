@@ -15,6 +15,12 @@
     private var audio: AudioStreaming.AudioPlayer?
     private var sourceNode: AVAudioSourceNode?
     private var renderGate: StreamRenderGate?
+    private var streamEffects: AutoMixEffects?
+    private var stagedNode: LocalFilePlaybackNode?
+    private(set) var autoMixFile: AutoMixFileLease?
+    private var usesAutoMixFile = false
+
+    var effects: AutoMixEffects? { localNode?.effects ?? streamEffects }
     private(set) var localNode: LocalFilePlaybackNode?
     private(set) var source: URL?
     private var initialPosition: Double?
@@ -25,7 +31,8 @@
     var volume: Float = 1 {
         didSet {
             localNode?.volume = volume
-            sourceNode?.volume = volume
+            if let streamEffects { streamEffects.deckVolume = volume }
+            else { sourceNode?.volume = volume }
         }
     }
 
@@ -128,7 +135,18 @@
             let node = Self.makeSourceNode(gate: gate, format: nodeFormat)
             node.volume = self.volume
             do {
-                try self.graph.attach(node, format: nodeFormat)
+                if self.graph.autoMixEnabled {
+                    self.graph.engine.attach(node)
+                    do {
+                        self.streamEffects = try self.graph.connectAutoMix(node, format: nodeFormat, volume: self.volume)
+                        node.volume = 1
+                    } catch {
+                        AppLogger.failure(AppLogger.playback, "automix.stream.graph", error: error)
+                        try self.graph.attach(node, format: nodeFormat)
+                    }
+                } else {
+                    try self.graph.attach(node, format: nodeFormat)
+                }
             } catch {
                 self.failPreparation(error)
                 return
@@ -167,11 +185,12 @@
             onChange?()
             return
         }
+        guard let audio else { return }
         renderGate?.activate(startHostTime: hostTime ?? 0)
         startGraph()
-        audio?.resumeAfterSeek = true
-        if audio?.state == .stopped { seek(to: 0) }
-        audio?.resume()
+        audio.resumeAfterSeek = true
+        if audio.state == .stopped { seek(to: 0) }
+        audio.resume()
     }
     private func startGraph() {
         do { try graph.startIfNeeded() }
@@ -205,14 +224,80 @@
         else if audio.state == .stopped, let source { initialPosition = seconds; audio.play(url: source) }
         else { audio.seek(to: seconds, resumeAfterSeek: wantsPlayback); audio.resume() }
     }
+    /// Both sources feed the same silent standby rack. The stream remains buffered
+    /// and is available until the cached node has actually been scheduled.
+    func stageAutoMixFile(_ file: AutoMixFileLease, at position: Double) throws {
+        guard let streamEffects, !wantsPlayback, localNode == nil, file.access.isValid else {
+            throw AutoMixAnalysisError.graphUnavailable
+        }
+        removeStagedAutoMixFile()
+        let audioFile = try AVAudioFile(forReading: file.url)
+        guard audioFile.processingFormat.sampleRate > 0, audioFile.length > 0,
+              position >= 0, position < Double(audioFile.length) / audioFile.processingFormat.sampleRate else {
+            throw AutoMixAnalysisError.invalidAudioBuffer
+        }
+        stagedNode = try LocalFilePlaybackNode(file: audioFile, graph: graph, volume: volume,
+                                               initialPosition: position, sharedEffects: streamEffects)
+        autoMixFile = file
+    }
+
+    func scheduleStagedAutoMixFile(at hostTime: UInt64) -> Bool {
+        guard let stagedNode, autoMixFile?.access.isValid == true else { return false }
+        stagedNode.play(atHostTime: hostTime)
+        guard stagedNode.isPlaying else { return false }
+        stagedNode.onEnded = { [weak self, weak stagedNode] in
+            guard let self, let stagedNode, self.localNode === stagedNode else { return }
+            self.wantsPlayback = false
+            self.onChange?()
+            self.onEnded?()
+        }
+        renderGate?.deactivate()
+        self.stagedNode = nil
+        localNode = stagedNode
+        usesAutoMixFile = true
+        wantsPlayback = true
+        isLoading = false
+        error = nil
+        return true
+    }
+
+    func removeStagedAutoMixFile() {
+        stagedNode?.stopAndClean()
+        stagedNode = nil
+        if usesAutoMixFile {
+            localNode?.stopAndClean()
+            localNode = nil
+            usesAutoMixFile = false
+            wantsPlayback = false
+            isLoading = !isReadyForHandoff()
+        }
+        autoMixFile = nil
+    }
+
+    func commitStagedAutoMixFile() {
+        guard usesAutoMixFile else { return }
+        // Keep the DSP connection stable through the handoff. The obsolete source
+        // is silent and can be disconnected along with this deck at its next stop.
+        renderGate?.detach()
+        audio?.delegate = nil
+        audio?.stop()
+        audio = nil
+    }
+
+    var autoMixDuration: Double? { stagedNode?.duration ?? localNode?.duration }
+
     func clear() {
         preparation?.cancel(); preparation = nil
         finishReadiness(.failure(CancellationError()))
+        effects?.silence()
+        removeStagedAutoMixFile()
         localNode?.stopAndClean(); localNode = nil
         renderGate?.detach(); renderGate = nil
         if let sourceNode {
             graph.detach(sourceNode)
+            graph.releaseAutoMix(sourceNode)
             self.sourceNode = nil
+            streamEffects = nil
         }
         audio?.delegate = nil; audio?.stop(); audio = nil
         itemID = nil; source = nil; initialPosition = nil; finishedPosition = nil
@@ -246,7 +331,7 @@
         }
     }
     private func handleDidStartPlaying(player: AudioStreaming.AudioPlayer, entryId: AudioEntryId) {
-        guard player === audio else { return }
+        guard player === audio, !usesAutoMixFile else { return }
         entryID = entryId
         guard let position = initialPosition else { return }
         initialPosition = nil
@@ -262,7 +347,7 @@
         }
     }
     private func handleStateChanged(player: AudioStreaming.AudioPlayer, newState: AudioPlayerState) {
-        guard player === audio else { return }
+        guard player === audio, !usesAutoMixFile else { return }
         switch newState {
         case .playing:
             guard initialPosition == nil, !player.isSeeking, player.state == .playing else { return }
@@ -278,13 +363,13 @@
                 renderGate?.activate(startHostTime: 0)
             }
             player.volume = 1
-            sourceNode?.volume = volume
+            if streamEffects == nil { sourceNode?.volume = volume }
             finishReadiness(.success(()))
         case .paused:
             if initialPosition == nil, !player.isSeeking, player.state == .paused {
                 isLoading = false
                 player.volume = 1
-                sourceNode?.volume = volume
+                if streamEffects == nil { sourceNode?.volume = volume }
                 finishReadiness(.success(()))
                 if wantsPlayback { player.resume() }
             }
@@ -304,7 +389,7 @@
         }
     }
     private func handleDidFinishPlaying(player: AudioStreaming.AudioPlayer, entryId: AudioEntryId, stopReason: AudioPlayerStopReason, progress: Double) {
-        guard player === audio, self.entryID == entryId, stopReason == .eof else { return }
+        guard player === audio, !usesAutoMixFile, self.entryID == entryId, stopReason == .eof else { return }
         finishedPosition = progress; isLoading = false; wantsPlayback = false
         finishReadiness(.success(()))
         onChange?(); onEnded?()
@@ -317,7 +402,7 @@
         }
     }
     private func handleUnexpectedError(player: AudioStreaming.AudioPlayer, error: AudioPlayerError) {
-        guard player === audio else { return }
+        guard player === audio, !usesAutoMixFile else { return }
         AppLogger.failure(AppLogger.playback, "deck.stream.failed", error: error)
         self.error = error; isLoading = false; wantsPlayback = false
         finishReadiness(.failure(error))

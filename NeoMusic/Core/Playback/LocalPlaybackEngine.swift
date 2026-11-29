@@ -6,6 +6,7 @@ struct PlaybackResource: Sendable {
     var expiresAt: Date? = nil
     var quality: String? = nil
     var songID: String? = nil
+    var autoMixSource: AutoMixRemoteSource? = nil
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }
@@ -260,6 +261,12 @@ struct PlaybackResource: Sendable {
     }
 
     func load(url: URL, nextURL: URL? = nil, songID: String? = nil, nextSongID: String? = nil, position: Double = 0, autoplay: Bool = false) {
+        load(resource: PlaybackResource(url: url, songID: songID),
+             next: nextURL.map { PlaybackResource(url: $0, songID: nextSongID) }, position: position, autoplay: autoplay)
+    }
+
+    func load(resource: PlaybackResource, next: PlaybackResource? = nil, position: Double = 0, autoplay: Bool = false) {
+        let url = resource.url
         stop()
         guard !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
             AppLogger.playback.error("engine.load.missing_local_file")
@@ -269,19 +276,22 @@ struct PlaybackResource: Sendable {
         hasLoadedItem = true
         let startPosition = max(0, position)
         isLoading = true
-        preparedResource = nextURL.map { PlaybackResource(url: $0, songID: nextSongID) }
+        preparedResource = next
         updateAnchor(baseElapsed: startPosition, rate: 0, duration: 0)
         let gen = generation
         let seq = nextSequence()
         enqueueBackend { backend in
-            backend.load(url: url, nextURL: nextURL, songID: songID, nextSongID: nextSongID, position: startPosition, generation: gen, sequence: seq)
+            backend.load(resource: resource, next: next, position: startPosition, generation: gen, sequence: seq)
         }
         if autoplay { play() }
     }
 
     func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil) {
+        prepareNext(resource: url.map { PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID) })
+    }
+
+    func prepareNext(resource: PlaybackResource?) {
         isCrossfading = false
-        let resource = url.map { PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID) }
         preparedResource = resource
         let gen = generation
         let seq = nextSequence()
@@ -313,7 +323,7 @@ struct PlaybackResource: Sendable {
         enqueueBackend { backend in
             if !backend.advancePrepared(expectedGeneration: expectedGen, nextGeneration: nextGen,
                                         shouldContinuePlaying: false, sequence: seq) {
-                backend.load(url: resource.url, nextURL: nil, songID: resource.songID, position: 0, generation: nextGen, sequence: seq)
+                backend.load(resource: resource, next: nil, position: 0, generation: nextGen, sequence: seq)
             }
         }
         if continuing {
@@ -339,6 +349,10 @@ struct PlaybackResource: Sendable {
     }
 
     func replaceResource(url: URL, shouldResume: @escaping @MainActor () -> Bool) async throws {
+        try await replaceResource(PlaybackResource(url: url), shouldResume: shouldResume)
+    }
+
+    func replaceResource(_ resource: PlaybackResource, shouldResume: @escaping @MainActor () -> Bool) async throws {
         try Task.checkCancellation()
         let expectedGen = generation
         let nextGen = generation + 1
@@ -371,7 +385,7 @@ struct PlaybackResource: Sendable {
         }
 
         let finalSnapshot = try await backend.replaceResource(
-            url: url,
+            resource: resource,
             expectedGeneration: expectedGen,
             nextGeneration: nextGen,
             sequence: seq,

@@ -30,7 +30,7 @@ struct MusicQualitySettingsPage: View {
                         .accessibilityIdentifier("playback.autoMixThreshold")
                     }
                 } footer: {
-                    Text(model.autoMixStatus ?? "本地和已下载的歌曲可自动对拍。宽松档会尝试更多组合，节拍不清晰时可能出现错拍。")
+                    Text(model.autoMixStatus ?? "适用于本地、已下载和在线歌曲。在线歌曲需要提前补取音频，可能使用蜂窝流量。宽松档会尝试更多组合，节拍不清晰时可能出现错拍。")
                 }
             }
             if let downloads { DownloadQualitySection(downloads: downloads) }
