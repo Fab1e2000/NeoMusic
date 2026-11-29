@@ -192,6 +192,9 @@ flowchart TD
   - 本地文件由 `LocalFilePlaybackNode` 解码输出。
   - 在线音频流由 `StreamingPlaybackDeck`（基于 `AudioStreaming`）解码输出。
   - 当前歌曲稳定播放后，备用播放节点可以预加载队列下一首在线歌曲。自然接播和手动切歌共用该节点，交叉淡化由现有开关控制。
+  - AutoMix 在播放层以 AVAudioFile 和 AVAudioConverter 读取完整本地文件，用 BeatNet Core ML 模型分析节拍。缓存按曲目身份、文件签名和模型版本复用。对拍门槛仅影响规划。
+  - 播放层根据 MeloX 的候选切点、能量和频谱评分选择衔接。双 Deck 使用宿主时钟、公开变速节点、三段均衡和等功率增益执行过渡。低置信度时执行有界交叉淡化，未缓存的流沿用普通接播。
+  - AutoMix 的备用轨在效果链末端静音，直到开始衔接。FrontAMPlayer 读取过渡区间和接管位置，同步调整封面、背景与进度条。
   - 实时频谱由 Objective-C 模块 `AudioSpectrumAnalyzer` 计算。
 - `PlaybackMediaSession` 对接系统媒体会话与锁屏/控制中心命令。
 - `Core/Lyrics`（`LyricsReader`、`LyricsDocument`、`LyricsPresentationModel`）负责本地与在线歌词的读取、解析与呈现模型。
@@ -262,7 +265,7 @@ NeoMusic 的 `PlayerPopup` 适配层保留资料库播放指示器，并注入�
 
 ### 导航与 Tab 壳层（`FrontAMNavigation`）
 
-- `FrontAMTabs` 将宿主提供的 `FrontAMTabItem` 交给 `UITabBarController`。搜索使用固定的 `UISearchTab`。标签排序沿用原生列表编辑，应用顺序由 `FrontAMTabOrder` 计算，`FrontAMTabStorage` 接收可配置的 `UserDefaults` 键。NeoMusic 沿用 `appTabOrder.v1` 与 `appTabHidden.v1`。
+- `FrontAMTabs` 将宿主提供的 `FrontAMTabItem` 交给 `UITabBarController`。搜索使用固定的 `UISearchTab`。标签排序沿用原生列表编辑，应用顺序由 `FrontAMTabOrder` 计算，NeoMusic 使用 `@AppStorage` 观察 `appTabOrder.v1` 与 `appTabHidden.v1`，将可见标签顺序交给宿主视图。
 - `FrontAMTabNavigations` 按标签保存各自的 `FrontAMNavigationStack`。栈使用 `UINavigationController` 执行 push、pop 及交互式 Zoom。`FrontAMNavigationChrome` 管理导航标题、搜索控制器和当前页面配色，标签栏与迷你播放器读取所选栈的配色。
 - `FrontAMNavigationContainer` 可独立承载一条栈。宿主按路由提供页面、预览、标题初值、Zoom 源或对齐区域，以及通过 `FrontAMSearchPresentation` 提供的搜索状态与动作。账号匹配、封面预览和各页的业务环境由宿主提供。
 - `FrontAMShell` 提供播放器路由与关闭回调。播放器发起路由时立即更新当前导航栈，然后关闭弹层，关闭期间的相同请求合并。账户和音质设置、清除队列确认与 Toast 由 NeoMusic 的 `AppShell` 装配。
@@ -280,6 +283,8 @@ NeoMusic 的 `PlayerPopup` 适配层保留资料库播放指示器，并注入�
 ---
 
 ## 7. 构建与检查命令
+
+NeoMusic 与 FrontAM 联调时，将两个仓库放在相邻目录并打开 `NeoMusic-Development.xcworkspace`。工作区使用同级 FrontAM 源码构建 NeoMusic scheme。AutoMix 全屏衔接动效使用带有 `PlayerVisualHandoff` 的 FrontAMPlayer。
 
 生成工程与检查模块边界：
 

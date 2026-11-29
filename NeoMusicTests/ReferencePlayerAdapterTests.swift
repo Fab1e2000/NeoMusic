@@ -820,3 +820,70 @@ extension ReferencePlayerAdapterTests {
         XCTAssertEqual(facade.repeatMode, .one)
     }
 }
+
+@MainActor final class AutoMixPlayerPresentationTests: XCTestCase {
+    func testFullPlayerBlendsCoversDuringAnAudibleHandoff() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audio = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("out.wav"), seconds: 30)
+        let nextAudio = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("in.wav"), seconds: 60)
+        func song(_ name: String, _ seconds: Int, _ color: UIColor) throws -> LibrarySongItem {
+            let url = root.appendingPathComponent(name + ".png")
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            }
+            try XCTUnwrap(image.pngData()).write(to: url)
+            var item = LibrarySongItem(id: name, title: name, artist: "Artist", album: name, albumArtist: "Artist",
+                                       trackNumber: 1, artwork: .file(url), duration: seconds)
+            item.artworkURL = url
+            return item
+        }
+        let a = try song("First", 30, .red), b = try song("Second", 60, .blue)
+        _ = try await AutoMixAnalysisCache.shared.song(id: a.id, url: audio)
+        _ = try await AutoMixAnalysisCache.shared.song(id: b.id, url: nextAudio)
+        let model = NowPlayingModel(queue: [a, b], currentIndex: 0, isPlaying: true)
+        let previous = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
+        defer {
+            model.shutdownPlayback()
+            UserDefaults.standard.set(previous, forKey: AppDefaultsKey.autoMixEnabled)
+        }
+        model.isAutoMixEnabled = true
+        model.configurePlayback(resolveURL: { $0 == a.id ? audio : nextAudio }, persistenceURL: root.appendingPathComponent("queue.json"))
+        let player = PlayerState(model: model)
+        let services = NeoMusicPlayerServices.make(actions: PlayerTestFixtures.actions(), library: PlayerTestFixtures.library())
+        let host = UIHostingController(rootView: FullScreenPlayerView(player: player, services: services).environment(\.scenePhase, .active))
+        let window = UIWindow(windowScene: try await applicationWindowScene())
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        func capture(_ name: String) {
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        model.startCurrent(at: 12)
+        try await Task.sleep(for: .milliseconds(500))
+        capture("Outgoing")
+        let deadline = ContinuousClock.now + .seconds(7)
+        while model.presentedAutoMix == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let (_, mix) = try XCTUnwrap(model.presentedAutoMix)
+        XCTAssertEqual(mix.destinationFraction, 8.0 / 60, accuracy: 0.001)
+        for fraction in [0.25, 0.5, 0.75] {
+            let time = mix.interval.lowerBound + (mix.interval.upperBound - mix.interval.lowerBound) * fraction
+            try await Task.sleep(for: .seconds(max(0, time - ProcessInfo.processInfo.systemUptime)))
+            XCTAssertEqual(model.current.id, a.id)
+            capture("Overlap-\(Int(fraction * 100))")
+        }
+        try await Task.sleep(for: .seconds(2.5))
+        XCTAssertEqual(model.current.id, b.id)
+        XCTAssertNil(model.presentedAutoMix)
+        capture("Incoming")
+    }
+}

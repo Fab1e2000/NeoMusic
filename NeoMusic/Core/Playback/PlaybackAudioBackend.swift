@@ -8,6 +8,12 @@ struct PlaybackDeckState: Sendable {
     let isReady: Bool
 }
 
+struct AutoMixPresentation: Equatable, Sendable {
+    let songID: String
+    let interval: Range<TimeInterval>
+    let destinationFraction: Double
+}
+
 struct PlaybackBackendSnapshot: Sendable {
     let generation: Int
     let sequence: UInt64
@@ -20,6 +26,8 @@ struct PlaybackBackendSnapshot: Sendable {
     let failedNextURL: URL?
     let error: String?
     let hostTimestamp: TimeInterval
+    var autoMixPresentation: AutoMixPresentation? = nil
+    var autoMixStatus: String? = nil
 }
 
 @PlaybackAudioActor
@@ -30,9 +38,18 @@ final class PlaybackAudioBackend {
     private var preparedResource: PlaybackResource?
     private var lastCanPreloadNetwork = false
     private var crossfadeEnabled = false
+    private var threshold: AutoMixThreshold = .standard
+    private var currentSongID: String?
+    private var planning: Task<Void, Never>?
+    private var transition: AutoMixTransitionPlan?
+    private var mixPresentation: AutoMixPresentation?
+    private var mixStartHostTime: UInt64?
+    private var autoMixStatus: String?
+    private let makePlan: @Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan
     private var fadeStart: Double?
     private(set) var isCrossfading = false
-    private var isGaplessArmed = false
+    private var gaplessStart: UInt64?
+    private var isGaplessArmed: Bool { gaplessStart != nil }
     private var isPlaying = false
     private var generation = 0
     private var latestSequence: UInt64 = 0
@@ -45,7 +62,12 @@ final class PlaybackAudioBackend {
     var onAdvanced: (@Sendable (Int, Int, PlaybackBackendSnapshot) -> Void)?
     var onFinished: (@Sendable (Int, PlaybackBackendSnapshot) -> Void)?
 
-    nonisolated init() {}
+    nonisolated init(makePlan: @escaping @Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan = { a, from, b, to, threshold in
+        let outgoing = try await AutoMixAnalysisCache.shared.song(id: a, url: from)
+        let incoming = try await AutoMixAnalysisCache.shared.song(id: b, url: to)
+        try Task.checkCancellation()
+        return try AutoMixTransitionPlanner.plan(from: outgoing, to: incoming, threshold: threshold)
+    }) { self.makePlan = makePlan }
 
     func bootstrap(
         onSnapshot: @escaping @Sendable (PlaybackBackendSnapshot) -> Void,
@@ -112,13 +134,14 @@ final class PlaybackAudioBackend {
         }
     }
 
-    func load(url: URL, nextURL: URL?, position: Double, generation: Int, sequence: UInt64) {
+    func load(url: URL, nextURL: URL?, songID: String? = nil, nextSongID: String? = nil, position: Double, generation: Int, sequence: UInt64) {
         guard generation >= self.generation else { return }
         self.generation = generation
         self.latestSequence = sequence
         stopInternal(resetGeneration: false)
+        currentSongID = songID
         player.load(url: url, position: max(0, position))
-        prepareNextInternal(nextURL.map { PlaybackResource(url: $0) })
+        prepareNextInternal(nextURL.map { PlaybackResource(url: $0, songID: nextSongID) })
         emitSnapshot(force: true)
     }
 
@@ -133,6 +156,7 @@ final class PlaybackAudioBackend {
     private func prepareNextInternal(_ resource: PlaybackResource?) {
         cancelFade()
         cancelGapless()
+        discardAutoMix()
         preparedResource = resource
         incoming.clear()
         if let url = resource?.url, !url.isFileURL || FileManager.default.fileExists(atPath: url.path) {
@@ -142,16 +166,19 @@ final class PlaybackAudioBackend {
                 self.incoming.volume = 0
                 self.isCrossfading = false
                 self.fadeStart = nil
-                self.isGaplessArmed = false
+                self.gaplessStart = nil
+                self.discardAutoMix()
                 self.emitSnapshot(force: true)
             }
             incoming.load(url: url)
         }
+        prepareAutoMix()
     }
 
     func setCrossfadeEnabled(_ enabled: Bool, sequence: UInt64) {
         latestSequence = max(latestSequence, sequence)
         crossfadeEnabled = enabled
+        if mixStartHostTime != nil { return }
         if !enabled {
             cancelFade()
         } else {
@@ -175,6 +202,7 @@ final class PlaybackAudioBackend {
         guard generation == self.generation else { return }
         latestSequence = max(latestSequence, sequence)
         isPlaying = false
+        if mixStartHostTime != nil { cancelFade(); discardAutoMix(); prepareAutoMix() }
         cancelGapless()
         player.pause()
         incoming.pause()
@@ -188,7 +216,9 @@ final class PlaybackAudioBackend {
         latestSequence = max(latestSequence, sequence)
         cancelFade()
         cancelGapless()
+        discardAutoMix()
         player.seek(to: max(0, seconds))
+        prepareAutoMix()
         updateMonitorSchedule()
         emitSnapshot(force: true)
     }
@@ -204,6 +234,8 @@ final class PlaybackAudioBackend {
         if resetGeneration { generation += 1 }
         isPlaying = false
         stopMonitor()
+        discardAutoMix()
+        currentSongID = nil
         cancelGapless()
         player.pause()
         incoming.pause()
@@ -213,7 +245,7 @@ final class PlaybackAudioBackend {
         preparedResource = nil
         fadeStart = nil
         isCrossfading = false
-        isGaplessArmed = false
+        gaplessStart = nil
     }
 
     func shutdown() {
@@ -231,6 +263,8 @@ final class PlaybackAudioBackend {
         }
         self.generation = nextGeneration
         latestSequence = sequence
+        cancelFade()
+        cancelGapless()
         promoteIncomingInternal()
         if shouldContinuePlaying {
             isPlaying = true
@@ -277,8 +311,10 @@ final class PlaybackAudioBackend {
         player.clear()
         self.generation = nextGeneration
         latestSequence = max(latestSequence, sequence)
+        discardAutoMix()
         player = candidate
         bindPlayer()
+        prepareAutoMix()
         player.seek(to: position)
 
         let resume = await onSwapped(position)
@@ -303,14 +339,21 @@ final class PlaybackAudioBackend {
     }
 
     private func promoteIncomingInternal() {
+        if mixStartHostTime != nil, let plan = transition {
+            player.localNode?.effects?.silence()
+            incoming.localNode?.effects?.apply(plan, deck: .incoming, progress: 1)
+        }
+        // Disconnect the muted source before cancellation can restore its gain.
         player.clear()
+        discardAutoMix()
+        currentSongID = preparedResource?.songID
         player = incoming
         incoming = StreamingPlaybackDeck(graph: graph)
         player.volume = 1
         preparedResource = nil
         fadeStart = nil
         isCrossfading = false
-        isGaplessArmed = false
+        gaplessStart = nil
         bindPlayer()
         if player.error != nil {
             isPlaying = false
@@ -322,7 +365,7 @@ final class PlaybackAudioBackend {
 
     private func cancelFade() {
         incoming.pause()
-        if isCrossfading { incoming.seek(to: 0) }
+        if isCrossfading || mixStartHostTime != nil { incoming.seek(to: 0) }
         player.volume = 1
         incoming.volume = 0
         fadeStart = nil
@@ -333,7 +376,7 @@ final class PlaybackAudioBackend {
         guard isGaplessArmed else { return }
         incoming.pause()
         incoming.seek(to: 0)
-        isGaplessArmed = false
+        gaplessStart = nil
     }
 
     private func updateMonitorSchedule() {
@@ -363,8 +406,10 @@ final class PlaybackAudioBackend {
 
     private func backgroundMonitorStep() -> Duration {
         let wasCrossfading = isCrossfading
-        updateFade()
-        updateGapless()
+        if !updateAutoMix() {
+            updateFade()
+            updateGapless()
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = player.currentPlaybackTime
         let duration = player.playbackDuration
@@ -384,6 +429,7 @@ final class PlaybackAudioBackend {
             emitSnapshot(force: true)
         }
 
+        if mixStartHostTime != nil { return .milliseconds(20) }
         if isCrossfading {
             return .milliseconds(33)
         }
@@ -396,14 +442,145 @@ final class PlaybackAudioBackend {
         return .milliseconds(250)
     }
 
+    func setAutoMixEnabled(_ enabled: Bool, sequence: UInt64) {
+        latestSequence = max(latestSequence, sequence)
+        guard graph.autoMixEnabled != enabled else { return }
+        graph.autoMixEnabled = enabled
+        cancelFade()
+        cancelGapless()
+        discardAutoMix()
+        prepareAutoMix()
+        emitSnapshot(force: true)
+    }
+
+    func setAutoMixThreshold(_ value: AutoMixThreshold) {
+        guard threshold != value else { return }
+        threshold = value
+        // Finish an audible overlap with its original envelopes.
+        guard mixStartHostTime == nil, !isCrossfading, !isGaplessArmed else { return }
+        discardAutoMix()
+        prepareAutoMix()
+        emitSnapshot(force: true)
+    }
+
+    private func discardAutoMix() {
+        planning?.cancel()
+        planning = nil
+        transition = nil
+        if mixStartHostTime != nil {
+            player?.localNode?.effects?.reset()
+            incoming?.localNode?.effects?.reset()
+        }
+        mixStartHostTime = nil
+        mixPresentation = nil
+        autoMixStatus = nil
+    }
+
+    private func prepareAutoMix() {
+        guard graph.autoMixEnabled, let resource = preparedResource else { return }
+        guard let from = player.source, from.isFileURL, resource.url.isFileURL,
+              let a = currentSongID, let b = resource.songID else {
+            autoMixStatus = "本次使用常规衔接，AutoMix 需要两首完整的本地或已下载歌曲。"
+            return
+        }
+        autoMixStatus = "正在准备这两首歌的衔接…"
+        let makePlan = self.makePlan
+        let threshold = self.threshold
+        planning = Task { [weak self] in
+            do {
+                let plan = try await makePlan(a, from, b, resource.url, threshold)
+                guard !Task.isCancelled, let self, !self.isCrossfading, !self.isGaplessArmed else { return }
+                self.transition = plan
+                let seconds = plan.duration.formatted(.number.precision(.fractionLength(0...1)))
+                self.autoMixStatus = plan.kind == .smart ? "已准备好对拍，重叠 " + seconds + " 秒。" : "未找到合适的对拍点，将交叉淡化 " + seconds + " 秒。"
+                self.emitSnapshot(force: true)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                AppLogger.failure(AppLogger.playback, "automix.plan", error: error)
+                self.autoMixStatus = "本次规划不可用，使用常规衔接。"
+                self.emitSnapshot(force: true)
+            }
+        }
+    }
+
+    /// Schedule both the entrance and envelope progress against the same host clock.
+    private func updateAutoMix() -> Bool {
+        guard isPlaying, let plan = transition, let elapsed = player.currentPlaybackTime else { return false }
+        if mixStartHostTime == nil {
+            let remaining = plan.outgoingStartTime - elapsed
+            if remaining > 0.7 { return true }
+            guard remaining > 0, let a = player.localNode, let b = incoming.localNode,
+                  let end = a.exactEndHostTime(), let duration = a.duration else {
+                discardAutoMix()
+                autoMixStatus = "已错过切入点，使用常规衔接。"
+                emitSnapshot(force: true)
+                return false
+            }
+            let offset = AVAudioTime.hostTime(forSeconds: max(0, duration - plan.outgoingStartTime))
+            guard end > offset, end - offset > mach_absolute_time() else {
+                discardAutoMix()
+                return false
+            }
+            guard a.effects != nil, b.effects != nil else {
+                discardAutoMix()
+                autoMixStatus = "本次使用常规衔接。开启 AutoMix 后重新播放歌曲即可体验。"
+                emitSnapshot(force: true)
+                return false
+            }
+            let start = end - offset
+            guard start > mach_absolute_time() else { discardAutoMix(); return false }
+            if let id = preparedResource?.songID, let length = b.duration, length > 0 {
+                let now = mach_absolute_time()
+                guard start > now else { discardAutoMix(); return false }
+                let begin = ProcessInfo.processInfo.systemUptime + AVAudioTime.seconds(forHostTime: start - now)
+                let landing = plan.incomingStartTime + AutoMixTempoEnvelope.contentDuration(
+                    wallClockDuration: plan.duration, startRate: plan.incomingStartPlaybackRate, endRate: 1)
+                mixPresentation = AutoMixPresentation(songID: id, interval: begin..<(begin + plan.duration),
+                                                      destinationFraction: min(1, max(0, landing / length)))
+            }
+            mixStartHostTime = start
+            incoming.seek(to: plan.incomingStartTime)
+            b.effects?.apply(plan, deck: .incoming, progress: 0)
+            incoming.volume = 1
+            incoming.play(atHostTime: start)
+            guard b.isPlaying else { cancelFade(); discardAutoMix(); return false }
+        }
+        guard let start = mixStartHostTime else { return false }
+        let now = mach_absolute_time()
+        if now < start { return true }
+        isCrossfading = true
+        let seconds = AVAudioTime.seconds(forHostTime: now - start)
+        if seconds >= plan.duration {
+            let previous = generation
+            generation += 1
+            promoteIncomingInternal()
+            onAdvanced?(previous, generation, makeSnapshot())
+        } else {
+            let progress = seconds / plan.duration
+            player.localNode?.effects?.apply(plan, deck: .outgoing, progress: progress)
+            incoming.localNode?.effects?.apply(plan, deck: .incoming, progress: progress)
+        }
+        return true
+    }
+
     private func updateGapless() {
+        // Effect tails can delay dataPlayedBack beyond the scheduled start.
+        // Promote the already-rendering deck on the same clock that started it.
+        if let gaplessStart, player.localNode?.effects != nil,
+           mach_absolute_time() >= gaplessStart, incoming.localNode?.isPlaying == true {
+            let previous = generation
+            generation += 1
+            promoteIncomingInternal()
+            onAdvanced?(previous, generation, makeSnapshot())
+            return
+        }
         guard !crossfadeEnabled, !isGaplessArmed, isPlaying, !player.isLoading,
               let elapsed = player.currentPlaybackTime,
               let duration = player.playbackDuration,
               duration > 0, duration - elapsed <= 1.5,
               preparedResource?.isValid == true, incoming.isReadyForHandoff(),
               let endHostTime = player.exactEndHostTime() else { return }
-        isGaplessArmed = true
+        gaplessStart = endHostTime
         incoming.volume = 1
         incoming.play(atHostTime: endHostTime)
     }
@@ -454,13 +631,19 @@ final class PlaybackAudioBackend {
             canPreloadNetwork: lastCanPreloadNetwork,
             failedNextURL: incoming.error == nil ? nil : preparedResource?.url,
             error: player.error?.localizedDescription,
-            hostTimestamp: now
+            hostTimestamp: now,
+            autoMixPresentation: isCrossfading && isPlaying ? mixPresentation : nil,
+            autoMixStatus: autoMixStatus
         )
     }
 
     private func emitSnapshot(force: Bool) {
         guard force || isCrossfading else { return }
         onSnapshot?(makeSnapshot())
+    }
+
+    func autoMixOutput(prepared: Bool) -> AVAudioMixerNode? {
+        (prepared ? incoming : player)?.localNode?.effects?.output
     }
 
     func debugState(prepared: Bool = false) -> PlaybackDeckState {

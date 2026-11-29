@@ -1,0 +1,75 @@
+// EQ frequencies and envelopes adapted from MeloX (GPL-3.0). See AutoMixNotices.txt.
+import AVFoundation
+
+@PlaybackAudioActor final class AutoMixEffects {
+    enum Deck { case outgoing, incoming }
+    private let pitch = AVAudioUnitTimePitch()
+    private let eq = AVAudioUnitEQ(numberOfBands: 3)
+    let output = AVAudioMixerNode()
+    private var overlapGain: Float = 0
+    var deckVolume: Float = 0 {
+        didSet { updateOutputVolume() }
+    }
+
+    init(engine: AVAudioEngine, source: AVAudioNode, format: AVAudioFormat, destination: AVAudioMixerNode) throws {
+        let nodes: [AVAudioNode] = [pitch, eq, output]
+        for node in nodes { engine.attach(node) }
+        do {
+            try engine.connectNode(output, to: destination, format: format)
+            try engine.connectNode(eq, to: output, format: format)
+            try engine.connectNode(pitch, to: eq, format: format)
+            try engine.connectNode(source, to: pitch, format: format)
+        } catch {
+            for node in nodes { engine.detach(node) }
+            throw error
+        }
+        for (band, frequency) in zip(eq.bands, [Float(120), 1500, 7000]) {
+            band.filterType = .parametric
+            band.frequency = frequency
+            band.bandwidth = 1.4
+            band.bypass = false
+        }
+        prepareForReuse(volume: 0)
+    }
+
+    // An idle slot can still contain DSP tail samples after its player disconnects.
+    func silence() {
+        overlapGain = 0
+        updateOutputVolume()
+    }
+
+    private func updateOutputVolume() {
+        output.outputVolume = deckVolume * overlapGain
+    }
+
+    func prepareForReuse(volume: Float) {
+        silence()
+        deckVolume = volume
+        pitch.bypass = true
+        reset()
+    }
+
+    func reset() {
+        pitch.rate = 1
+        overlapGain = 1
+        updateOutputVolume()
+        for band in eq.bands { band.gain = 0 }
+    }
+
+    func apply(_ plan: AutoMixTransitionPlan, deck: Deck, progress: Double) {
+        let outgoing = deck == .outgoing
+        let rates = outgoing ? (1.0, plan.outgoingEndPlaybackRate) : (plan.incomingStartPlaybackRate, 1.0)
+        // Once a live deck runs through the time-pitch unit, keep its latency path
+        // through the handoff. Bypass is restored only on a detached, silent slot.
+        if rates.0 != 1 || rates.1 != 1, pitch.bypass { pitch.bypass = false }
+        pitch.rate = AutoMixTempoEnvelope.playbackRate(at: progress, startRate: rates.0, endRate: rates.1)
+        let gains = AutoMixFadeEnvelope.gains(at: progress)
+        overlapGain = outgoing ? gains.outgoing : gains.incoming
+        updateOutputVolume()
+        let adjustments = AutoMixEqualizerEnvelope.adjustments(at: progress)
+        let bands = outgoing ? adjustments.outgoing : adjustments.incoming
+        eq.bands[0].gain = bands.low
+        eq.bands[1].gain = bands.mid
+        eq.bands[2].gain = bands.high
+    }
+}

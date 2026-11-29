@@ -31,6 +31,8 @@ def check_source(relative: Path, text: str) -> list[str]:
     if relative.suffix == ".swift":
         for module in SWIFT_IMPORT.findall(text):
             allowed = module in (NETEASE_IMPORTS if netease else COMMON_IMPORTS)
+            allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/AutoMixAudioAnalyzer.swift") and module == "CoreML"
+            allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/BeatNetFeatureExtractor.swift") and module == "Accelerate"
             allowed |= player and module in PLAYER_IMPORTS
             allowed |= account_ui and module == "WebKit"
             allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseMusicStore.swift") and module == "Network"

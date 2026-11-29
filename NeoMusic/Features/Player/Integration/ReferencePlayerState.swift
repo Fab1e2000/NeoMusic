@@ -32,6 +32,10 @@ import FrontAMPlayer
             duration: anchor.duration
         )
     }
+    var visualHandoff: (track: PlayerTrack, interval: Range<TimeInterval>, destinationFraction: Double)? {
+        guard let (song, mix) = model.presentedAutoMix else { return nil }
+        return (Self.convert(song), mix.interval, mix.destinationFraction)
+    }
     var isShuffled: Bool { model.isShuffled }
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
     var canPlayNext: Bool { model.canSkipForward }

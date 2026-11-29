@@ -6,6 +6,7 @@
     private let file: AVAudioFile
     private let graph: SharedAudioGraph
     private let playerNode = AVAudioPlayerNode()
+    private(set) var effects: AutoMixEffects?
     private let sampleRate: Double
     private let totalFrames: AVAudioFramePosition
 
@@ -17,7 +18,14 @@
     private var scheduleGeneration = 0
 
     var volume: Float = 1 {
-        didSet { playerNode.volume = volume }
+        didSet {
+            if let effects {
+                // Mute after DSP so a reused slot cannot leak a previous track's tail.
+                effects.deckVolume = volume
+            } else {
+                playerNode.volume = volume
+            }
+        }
     }
 
     var isPlaying: Bool { isPlayingState }
@@ -50,8 +58,18 @@
         self.sampleRate = max(1, file.processingFormat.sampleRate)
         self.totalFrames = file.length
 
-        try graph.attach(playerNode, format: file.processingFormat)
-        playerNode.volume = volume
+        if graph.autoMixEnabled {
+            graph.engine.attach(playerNode)
+            do {
+                effects = try graph.connectAutoMix(playerNode, format: file.processingFormat, volume: volume)
+            } catch {
+                AppLogger.failure(AppLogger.playback, "automix.effects", error: error)
+                try graph.attach(playerNode, format: file.processingFormat)
+            }
+        } else {
+            try graph.attach(playerNode, format: file.processingFormat)
+        }
+        if effects == nil { playerNode.volume = volume }
 
         let clamped = Self.clampedSeconds(initialPosition, duration: Double(totalFrames) / sampleRate)
         anchoredFrame = AVAudioFramePosition((clamped * sampleRate).rounded())
@@ -103,8 +121,11 @@
         scheduleGeneration &+= 1
         wantsPlayback = false
         isPlayingState = false
+        effects?.silence()
         playerNode.stop()
         graph.detach(playerNode)
+        graph.releaseAutoMix(playerNode)
+        effects = nil
     }
 
     private func scheduleFrom(frame: AVAudioFramePosition, startPlaying: Bool, atHostTime hostTime: UInt64? = nil) {

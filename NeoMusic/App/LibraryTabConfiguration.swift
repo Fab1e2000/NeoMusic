@@ -110,7 +110,6 @@ struct AppTabPlaylist: Equatable, Identifiable {
 enum AppTabOrder {
     static let storageKey = AppDefaultsKey.appTabOrder
     static let hiddenKey = AppDefaultsKey.appTabHidden
-    static var storage: FrontAMTabStorage { FrontAMTabStorage(orderKey: storageKey, hiddenKey: hiddenKey) }
     static let maxVisible = 4
     static let defaultHidden: Set<AppTab> = [.favorites, .playlists, .albums, .artists, .songs]
     static var defaultRaw: String { raw([.home, .library]) }

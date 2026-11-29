@@ -131,28 +131,17 @@ final class AppStartupPerformanceTests: XCTestCase {
         XCTAssertEqual(AppTabOrder.displayed(order: "home,favorites,library", hidden: "playlists,albums,artists,songs"),
                        [.home, .favorites, .library, .search])
         XCTAssertEqual(AppTabOrder.visible(order: "home,library,favorites,playlists,albums,artists,songs", hidden: "").count, 4)
-        let previous = UserDefaults.standard.string(forKey: AppTabOrder.storageKey)
-        let previousHidden = UserDefaults.standard.string(forKey: AppTabOrder.hiddenKey)
-        defer {
-            if let previous {
-                UserDefaults.standard.set(previous, forKey: AppTabOrder.storageKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: AppTabOrder.storageKey)
-            }
-            if let previousHidden {
-                UserDefaults.standard.set(previousHidden, forKey: AppTabOrder.hiddenKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: AppTabOrder.hiddenKey)
-            }
-        }
-        UserDefaults.standard.set("home,library", forKey: AppTabOrder.storageKey)
+        let suite = "AppTabTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("home,library", forKey: AppTabOrder.storageKey)
         let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
             validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
             cachedAvatar: { _ in nil }, loadAvatar: { _ in throw URLError(.badURL) }, clearAvatarCache: {})
         let content = LibraryAppTabs(selection: .constant(.library), navigation: LibraryDetailNavigation(),
             library: Text("Library"), destination: { _ in AnyView(Text("Detail")) },
             homeContent: AnyView(Text("Home")), searchContent: AnyView(Text("Search")))
-            .environment(account)
+            .environment(account).defaultAppStorage(defaults)
         let scene = try await applicationWindowScene()
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: content)
@@ -165,17 +154,17 @@ final class AppStartupPerformanceTests: XCTestCase {
         }
         let tabs = try XCTUnwrap(findTabs(window.rootViewController!))
         XCTAssertEqual(tabs.tabs.map(\.title), ["主页", "资料库", "搜索"])
-        UserDefaults.standard.set("library,home", forKey: AppTabOrder.storageKey)
+        defaults.set("library,home", forKey: AppTabOrder.storageKey)
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(tabs.tabs.map(\.title), ["资料库", "主页", "搜索"])
-        UserDefaults.standard.set("playlists,albums,artists,songs", forKey: AppTabOrder.hiddenKey)
+        defaults.set("playlists,albums,artists,songs", forKey: AppTabOrder.hiddenKey)
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(tabs.tabs.map(\.title), ["资料库", "主页", "喜爱歌曲", "搜索"])
         XCTAssertEqual(tabs.selectedTab?.identifier, AppTab.library.rawValue)
         window.rootViewController = UIHostingController(rootView: LibraryAppTabs(
             selection: .constant(.library), tabOrder: [.playlist("demo"), .home, .search], storesOrder: false,
             navigation: LibraryDetailNavigation(), library: Text("Library"), destination: { _ in AnyView(Text("Detail")) },
-            playlistTabs: [AppTabPlaylist(id: "demo", title: "夜游")]).environment(account))
+            playlistTabs: [AppTabPlaylist(id: "demo", title: "夜游")]).environment(account).defaultAppStorage(defaults))
         window.makeKeyAndVisible()
         try await Task.sleep(for: .milliseconds(100))
         let playlistTabs = try XCTUnwrap(findTabs(window.rootViewController!))

@@ -148,6 +148,26 @@ final class NowPlayingModel {
     var spectrumAnalyzer: ThreadSafeSpectrumAnalyzer? { audio?.spectrumAnalyzer }
 
     func spectrumLevels() -> [Float] { audio?.spectrumLevels() ?? Array(repeating: 0, count: 5) }
+    var autoMixThreshold = AutoMixThreshold(rawValue: UserDefaults.standard.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard {
+        didSet {
+            UserDefaults.standard.set(autoMixThreshold.rawValue, forKey: AppDefaultsKey.autoMixThreshold)
+            audio?.autoMixThreshold = autoMixThreshold
+        }
+    }
+    var isAutoMixEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.autoMixEnabled) {
+        didSet {
+            UserDefaults.standard.set(isAutoMixEnabled, forKey: AppDefaultsKey.autoMixEnabled)
+            audio?.autoMixEnabled = isAutoMixEnabled
+        }
+    }
+    var presentedAutoMix: (LibrarySongItem, AutoMixPresentation)? {
+        guard let audio, audio.isPlaying, isAutoMixEnabled, let mix = audio.autoMixPresentation,
+              let entry = preparedEntry, let index = entryIDs.firstIndex(of: entry),
+              queue[index].id == mix.songID else { return nil }
+        return (queue[index], mix)
+    }
+    var autoMixStatus: String? { audio?.autoMixStatus }
+
     private(set) var isCrossfadeEnabled = false
     func toggleCrossfade() { isCrossfadeEnabled.toggle(); audio?.crossfadeEnabled = isCrossfadeEnabled; saveQueue() }
 
@@ -650,7 +670,7 @@ final class NowPlayingModel {
                 } else {
                     self.configuringAudio = true
                     self.loadedEntry = entry
-                    self.ensureAudioEngine().load(url: resource.url, position: resume, autoplay: autoplay)
+                    self.ensureAudioEngine().load(url: resource.url, songID: songID, position: resume, autoplay: autoplay)
                     self.configuringAudio = false
                 }
                 AppLogger.playback.notice("player.resource.ready replacing=\(replacing) resume=\(resume > 0)")
@@ -676,6 +696,8 @@ final class NowPlayingModel {
     private func ensureAudioEngine() -> LocalPlaybackEngine {
         if let audio { return audio }
         let engine = makeAudioEngine()
+        engine.autoMixThreshold = autoMixThreshold
+        engine.autoMixEnabled = isAutoMixEnabled
         engine.crossfadeEnabled = isCrossfadeEnabled
         audio = engine
         engine.onStateChange = { [weak self] in self?.syncTransport() }
@@ -740,7 +762,7 @@ final class NowPlayingModel {
         let next = nextPlaybackIndex
         guard let resolveResource else {
             preparedEntry = next.map { entryIDs[$0] }
-            audio.prepareNext(url: next.flatMap { resolveURL?(queue[$0].id) })
+            audio.prepareNext(url: next.flatMap { resolveURL?(queue[$0].id) }, songID: next.map { queue[$0].id })
             return
         }
         guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
@@ -771,7 +793,7 @@ final class NowPlayingModel {
             guard let resource, resource.isValid else { return }
             self.preparedEntry = target.entry
             self.preparedQuality = resource.quality
-            audio.prepareNext(url: resource.url, expiresAt: resource.expiresAt)
+            audio.prepareNext(url: resource.url, expiresAt: resource.expiresAt, songID: target.songID)
         }
     }
 
@@ -820,7 +842,8 @@ final class NowPlayingModel {
         loadedEntry = entryIDs[currentIndex]
         let next = nextPlaybackIndex
         preparedEntry = next.map { entryIDs[$0] }
-        ensureAudioEngine().load(url: url, nextURL: next.flatMap { resolveURL(queue[$0].id) }, position: position, autoplay: autoplay)
+        ensureAudioEngine().load(url: url, nextURL: next.flatMap { resolveURL(queue[$0].id) }, songID: current.id,
+                                 nextSongID: next.map { queue[$0].id }, position: position, autoplay: autoplay)
     }
 
     func saveQueue(immediate: Bool = false) {

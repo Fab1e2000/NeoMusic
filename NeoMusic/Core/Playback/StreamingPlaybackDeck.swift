@@ -15,8 +15,8 @@
     private var audio: AudioStreaming.AudioPlayer?
     private var sourceNode: AVAudioSourceNode?
     private var renderGate: StreamRenderGate?
-    private var localNode: LocalFilePlaybackNode?
-    private var source: URL?
+    private(set) var localNode: LocalFilePlaybackNode?
+    private(set) var source: URL?
     private var initialPosition: Double?
     private var wantsPlayback = false
     private var finishedPosition: Double?

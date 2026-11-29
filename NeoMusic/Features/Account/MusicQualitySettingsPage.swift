@@ -17,6 +17,22 @@ struct MusicQualitySettingsPage: View {
             } footer: {
                 Text("更高音质会使用更多流量。更改设置或切换网络后，将立即切换当前歌曲的音质并保留播放进度。")
             }
+            if let model = playback as? NowPlayingModel {
+                @Bindable var model = model
+                Section {
+                    Toggle("AutoMix 智能衔接", isOn: $model.isAutoMixEnabled)
+                        .accessibilityIdentifier("playback.autoMix")
+                    if model.isAutoMixEnabled {
+                        Picker("对拍门槛", selection: $model.autoMixThreshold) {
+                            Text("标准（0.42）").tag(AutoMixThreshold.standard)
+                            Text("宽松（0.20）").tag(AutoMixThreshold.relaxed)
+                        }
+                        .accessibilityIdentifier("playback.autoMixThreshold")
+                    }
+                } footer: {
+                    Text(model.autoMixStatus ?? "本地和已下载的歌曲可自动对拍。宽松档会尝试更多组合，节拍不清晰时可能出现错拍。")
+                }
+            }
             if let downloads { DownloadQualitySection(downloads: downloads) }
             Section {
                 LabeledContent("当前音质", value: actualQuality)

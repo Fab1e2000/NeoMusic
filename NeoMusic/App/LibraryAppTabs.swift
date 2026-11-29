@@ -6,6 +6,8 @@ struct LibraryAppTabs<Library: View>: View {
     @Binding var selection: AppTab
     var tabOrder: [AppTab] = AppTab.defaultOrder
     var storesOrder = true
+    @AppStorage(AppTabOrder.storageKey) private var storedOrder = AppTabOrder.defaultRaw
+    @AppStorage(AppTabOrder.hiddenKey) private var hiddenTabs: String?
     let navigation: LibraryDetailNavigation
     let library: Library
     let destination: (LibraryRoute) -> AnyView
@@ -23,15 +25,10 @@ struct LibraryAppTabs<Library: View>: View {
     @State private var emptyHome = HomeContentModel()
 
     var body: some View {
-        FrontAMTabs(selection: $selection, colorScheme: colorScheme, orderStore: storesOrder ? AppTabOrder.storage : nil,
-                    order: desiredOrder, items: items)
-    }
-
-    private func desiredOrder() -> [AppTab] {
-        guard storesOrder else { return tabOrder }
-        let storage = AppTabOrder.storage
-        return AppTabOrder.displayed(order: storage.order ?? AppTabOrder.defaultRaw, hidden: storage.hidden,
-                                     playlists: playlistTabs.map(\.id))
+        let order = storesOrder
+            ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
+            : tabOrder
+        FrontAMTabs(selection: $selection, colorScheme: colorScheme, order: { order }, items: items)
     }
 
     private func items(_ environment: EnvironmentValues) -> [FrontAMTabItem<AppTab>] {

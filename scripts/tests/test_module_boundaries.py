@@ -12,6 +12,15 @@ spec.loader.exec_module(boundaries)
 
 
 class ModuleBoundaryTests(unittest.TestCase):
+    def test_automix_native_imports_are_scoped(self):
+        for module, filename in (("CoreML", "AutoMixAudioAnalyzer"), ("Accelerate", "BeatNetFeatureExtractor")):
+            source = f"import {module}"
+            owner = Path(f"NeoMusic/Core/Playback/AutoMix/{filename}.swift")
+            self.assertEqual(boundaries.check_source(owner, source), [])
+            for path in ("NeoMusic/Core/Playback/Engine.swift", "NeoMusic/Core/Library/Library.swift",
+                         "NeoMusic/Core/Netease/Client.swift"):
+                self.assertTrue(boundaries.check_source(Path(path), source))
+
     def test_account_dependencies_stay_in_their_owners(self):
         self.assertEqual(boundaries.check_source(Path("NeoMusic/Core/Netease/Client.swift"),
                          "import Foundation\nimport CommonCrypto\nimport Security\nlet session: URLSession"), [])

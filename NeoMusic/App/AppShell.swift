@@ -31,8 +31,6 @@ struct AppShell<Library: View>: View {
     @Environment(\.artistMusicIntegration) private var artists
     @Environment(\.searchMusicIntegration) private var search
     @Environment(NeteaseAccount.self) private var account
-    @AppStorage(AppTabOrder.storageKey) private var rawTabOrder = AppTabOrder.defaultRaw
-    @AppStorage(AppTabOrder.hiddenKey) private var rawHiddenTabs: String?
     private var detailNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .library) }
     private var homeNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .home) }
     private var searchNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .search) }
@@ -42,9 +40,6 @@ struct AppShell<Library: View>: View {
             return AppTabPlaylist(id: item.id, title: item.title)
         }
     }
-    private var visibleTabOrder: [AppTab] {
-        AppTabOrder.displayed(order: rawTabOrder, hidden: rawHiddenTabs, playlists: playlistTabItems.map(\.id))
-    }
     private var chromeColorScheme: ColorScheme? {
         tabNavigations.colorScheme(for: selection)
     }
@@ -52,7 +47,7 @@ struct AppShell<Library: View>: View {
     var body: some View {
         FrontAMShell(isPlayerPresented: $isPlayerPresented, currentRoute: { currentNavigation.topRoute },
                      openInCurrentTab: openInCurrentTab) { openFromPlayer, popupClosed in
-            LibraryAppTabs(selection: $selection, tabOrder: visibleTabOrder, navigation: detailNavigation,
+            LibraryAppTabs(selection: $selection, navigation: detailNavigation,
                 library: library.libraryToasts(toasts).playlistDeletionConfirmation(playlistLibrary),
                 destination: { AnyView((artists?.destination($0) ?? detailDestination($0)).libraryToasts(toasts)) },
                 initialPath: libraryPath, colorScheme: chromeColorScheme,

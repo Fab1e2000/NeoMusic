@@ -5,6 +5,70 @@
     nonisolated let analyzer = ThreadSafeSpectrumAnalyzer()
     private var tapInstalled = false
 
+    var autoMixEnabled = false
+    private var mixBus: AVAudioMixerNode?
+
+    private struct Slot {
+        let inlet: AVAudioMixerNode
+        let effects: AutoMixEffects
+        weak var player: AVAudioPlayerNode?
+    }
+    private var slots: [Slot] = []
+
+    func connectAutoMix(_ player: AVAudioPlayerNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects {
+        // Keep both effects chains attached for the graph's lifetime. During a
+        // handoff only the finished player disconnects from its inlet mixer.
+        if slots.isEmpty {
+            guard !engine.isRunning, let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else {
+                throw AutoMixAnalysisError.graphUnavailable
+            }
+            let destination = try autoMixDestination(format: stereo)
+            for _ in 0..<2 {
+                let inlet = AVAudioMixerNode()
+                engine.attach(inlet)
+                do {
+                    let effects = try AutoMixEffects(engine: engine, source: inlet, format: stereo, destination: destination)
+                    slots.append(Slot(inlet: inlet, effects: effects))
+                } catch {
+                    engine.detach(inlet)
+                    throw error
+                }
+            }
+        }
+        guard let index = slots.firstIndex(where: { $0.player == nil }) else { throw AutoMixAnalysisError.graphUnavailable }
+        try engine.connectNode(player, to: slots[index].inlet, format: format)
+        slots[index].player = player
+        slots[index].effects.prepareForReuse(volume: volume)
+        return slots[index].effects
+    }
+
+    func releaseAutoMix(_ player: AVAudioPlayerNode) {
+        guard let index = slots.firstIndex(where: { $0.player === player }) else { return }
+        slots[index].effects.silence()
+        slots[index].player = nil
+    }
+
+    private func autoMixDestination(format: AVAudioFormat) throws -> AVAudioMixerNode {
+        if let mixBus { return mixBus }
+        let bus = AVAudioMixerNode()
+        let description = AudioComponentDescription(componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_PeakLimiter, componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0, componentFlagsMask: 0)
+        let limiter = AVAudioUnitEffect(audioComponentDescription: description)
+        engine.attach(bus)
+        engine.attach(limiter)
+        do {
+            try engine.connectNode(limiter, to: engine.mainMixerNode, format: format)
+            try engine.connectNode(bus, to: limiter, format: format)
+        } catch {
+            engine.detach(bus)
+            engine.detach(limiter)
+            throw error
+        }
+        mixBus = bus
+        return bus
+    }
+
     nonisolated init() {}
 
     func attach(_ node: AVAudioNode, format: AVAudioFormat?) throws {

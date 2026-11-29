@@ -5,6 +5,7 @@ struct PlaybackResource: Sendable {
     let url: URL
     var expiresAt: Date? = nil
     var quality: String? = nil
+    var songID: String? = nil
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }
@@ -15,11 +16,32 @@ struct PlaybackResource: Sendable {
     private(set) var isLoading = false
     private(set) var duration: Double = 0
     private(set) var error: String?
-    private(set) var isCrossfading = false
+    private(set) var isCrossfading = false {
+        didSet { if !isCrossfading { autoMixPresentation = nil } }
+    }
     private(set) var timelineAnchor: PlaybackTimelineAnchor = .zero
 
     var elapsed: Double {
         timelineAnchor.elapsed()
+    }
+
+    private(set) var autoMixPresentation: AutoMixPresentation?
+    private(set) var autoMixStatus: String?
+    var autoMixThreshold: AutoMixThreshold = .standard {
+        didSet {
+            guard autoMixThreshold != oldValue else { return }
+            let value = autoMixThreshold
+            enqueueBackend { $0.setAutoMixThreshold(value) }
+        }
+    }
+
+    var autoMixEnabled = false {
+        didSet {
+            guard autoMixEnabled != oldValue else { return }
+            let enabled = autoMixEnabled
+            let seq = commandSequence
+            enqueueBackend { $0.setAutoMixEnabled(enabled, sequence: seq) }
+        }
     }
 
     var crossfadeEnabled = false {
@@ -148,6 +170,8 @@ struct PlaybackResource: Sendable {
             preparedResource = nil
         }
         isCrossfading = snapshot.isCrossfading
+        autoMixPresentation = snapshot.autoMixPresentation
+        autoMixStatus = snapshot.autoMixStatus
         if let newDuration = snapshot.duration, newDuration.isFinite {
             duration = max(0, newDuration)
         }
@@ -235,7 +259,7 @@ struct PlaybackResource: Sendable {
         return backend.graph.spectrumLevels()
     }
 
-    func load(url: URL, nextURL: URL? = nil, position: Double = 0, autoplay: Bool = false) {
+    func load(url: URL, nextURL: URL? = nil, songID: String? = nil, nextSongID: String? = nil, position: Double = 0, autoplay: Bool = false) {
         stop()
         guard !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
             AppLogger.playback.error("engine.load.missing_local_file")
@@ -245,19 +269,19 @@ struct PlaybackResource: Sendable {
         hasLoadedItem = true
         let startPosition = max(0, position)
         isLoading = true
-        preparedResource = nextURL.map { PlaybackResource(url: $0) }
+        preparedResource = nextURL.map { PlaybackResource(url: $0, songID: nextSongID) }
         updateAnchor(baseElapsed: startPosition, rate: 0, duration: 0)
         let gen = generation
         let seq = nextSequence()
         enqueueBackend { backend in
-            backend.load(url: url, nextURL: nextURL, position: startPosition, generation: gen, sequence: seq)
+            backend.load(url: url, nextURL: nextURL, songID: songID, nextSongID: nextSongID, position: startPosition, generation: gen, sequence: seq)
         }
         if autoplay { play() }
     }
 
-    func prepareNext(url: URL?, expiresAt: Date? = nil) {
+    func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil) {
         isCrossfading = false
-        let resource = url.map { PlaybackResource(url: $0, expiresAt: expiresAt) }
+        let resource = url.map { PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID) }
         preparedResource = resource
         let gen = generation
         let seq = nextSequence()
@@ -289,7 +313,7 @@ struct PlaybackResource: Sendable {
         enqueueBackend { backend in
             if !backend.advancePrepared(expectedGeneration: expectedGen, nextGeneration: nextGen,
                                         shouldContinuePlaying: false, sequence: seq) {
-                backend.load(url: resource.url, nextURL: nil, position: 0, generation: nextGen, sequence: seq)
+                backend.load(url: resource.url, nextURL: nil, songID: resource.songID, position: 0, generation: nextGen, sequence: seq)
             }
         }
         if continuing {
