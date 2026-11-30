@@ -201,6 +201,36 @@ final class AlbumArtworkBackdropTests: XCTestCase {
         XCTAssertNil(LocalLibrary.playlistDetail("favorites")?.albumBackdrop)
     }
 
+    func testLocalAlbumArtistUsesRegisteredAlbumCredit() throws {
+        let defaults = UserDefaults.standard
+        let key = AppDefaultsKey.libraryArtistPreferences
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let container = AppContainer()
+        let track = LibrarySongItem(id: "album-credit/track", title: "Track", artist: "Track Performer",
+                                    album: "Album", albumArtist: "Album Artist", trackNumber: 1, artwork: .missing,
+                                    albumDirectory: "album-credit")
+        container.songLibrary.replace([track])
+        container.artistPreferences.registerLocalCredits(in: [track])
+        let identity = try XCTUnwrap(container.artistPreferences.localIdentity(for: "Album Artist"))
+        XCTAssertEqual(container.albumDetail(track.albumID)?.albumArtistRoute, .libraryArtist(identity))
+        XCTAssertNil(container.albumArtistRoute(subtitle: "Unavailable Artist", tracks: [track]))
+    }
+
+    func testDownloadedAlbumArtistUsesOnlyUnambiguousMatchingCredit() {
+        let container = AppContainer()
+        var track = LibrarySongItem(id: "downloaded-credit/track", title: "Track", artist: "Performer / Guest",
+                                    album: "Album", albumArtist: "Guest", trackNumber: 1, artwork: .missing,
+                                    onlineAlbumID: 8, artistReferences: [
+                                        .init(id: "catalog:artist:21", name: "Performer"),
+                                        .init(id: "catalog:artist:34", name: "Guest"),
+                                    ])
+        XCTAssertEqual(container.albumArtistRoute(subtitle: track.albumArtist, tracks: [track]),
+                       .libraryArtist(.catalog(id: "catalog:artist:34", ownerID: nil)))
+        track.artistReferences.append(.init(id: "catalog:artist:55", name: "Guest"))
+        XCTAssertNil(container.albumArtistRoute(subtitle: track.albumArtist, tracks: [track]))
+    }
+
     func testPreparerReusesEqualArtworkAndReplacesChangedSources() async throws {
         let firstData = Data("first artwork".utf8)
         let secondData = Data("second artwork".utf8)
@@ -382,8 +412,9 @@ final class AlbumArtworkBackdropTests: XCTestCase {
         let cache = NeteasePageCache(directory: directory.appendingPathComponent("Pages"))
         try await cache.save(BackdropSubscriptions(), scope: "42", key: "subscriptions")
         let releaseTime = Date(timeIntervalSince1970: 1_638_892_800) // December 8 at midnight in Shanghai
-        let album = NeteaseArtistAlbum(id: 8, title: "Album", artist: "Artist", artworkURL: remote,
-            publishTime: releaseTime, type: "Album", trackCount: 0)
+        let album = NeteaseArtistAlbum(id: 8, title: "Album", artist: "Artist / Guest", artworkURL: remote,
+            publishTime: releaseTime, type: "Album", trackCount: 0,
+            artists: [.init(id: 21, name: "Artist"), .init(id: 34, name: "Guest")])
         try await cache.save(BackdropAlbumPage(detail: .init(album: album, songs: []), refreshedAt: Date()),
                              scope: "42", key: "album:8")
         let saved = NeteaseSavedSession(profile: .init(userID: 42, nickname: "Test", avatarURL: nil),
@@ -415,6 +446,7 @@ final class AlbumArtworkBackdropTests: XCTestCase {
         XCTAssertEqual(integration.albumDetail(8)?.artwork, .file(file))
         XCTAssertEqual(integration.albumDetail(8)?.caption, CollectionDetail.releaseYearCaption(2021))
         XCTAssertEqual(integration.albumDetail(8)?.albumReleaseDateText, ArtistMusicIntegration.albumReleaseDateText(releaseTime))
+        XCTAssertEqual(integration.albumDetail(8)?.albumArtistRoute, .artist("catalog:artist:21"))
         XCTAssertEqual(BackdropArtworkProtocol.state.withLock { $0.requests }, [remote])
         await store.invalidate()
     }

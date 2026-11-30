@@ -198,7 +198,8 @@ private struct LibraryAuditDestination: View {
                 CollectionDetailView(detail: CollectionDetail(
                     kind: .album, title: album.title, subtitle: album.subtitle, caption: "2026年",
                     artwork: album.artwork, tint: Color(.systemBackground), isFavorite: album.isFavorite,
-                    isPinned: fixture.pinnedRoutes.contains(route), songs: fixture.songs(for: route), route: route
+                    isPinned: fixture.pinnedRoutes.contains(route), songs: fixture.songs(for: route), route: route,
+                    albumArtistRoute: id == LibraryAuditFixture.primaryAlbumID ? .artist(LibraryAuditFixture.artistID) : nil
                 ))
                 .accessibilityIdentifier("library-audit.album")
             }

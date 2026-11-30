@@ -310,7 +310,8 @@ extension AppContainer {
         return .init(kind: .album, title: item.title, subtitle: item.subtitle,
                      caption: CollectionDetail.releaseYearCaption(item.year),
                      artwork: item.artwork, tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop,
-                     songs: tracks, route: .libraryArtistAlbum(id, albumID))
+                     songs: tracks, route: .libraryArtistAlbum(id, albumID),
+                     albumArtistRoute: albumArtistRoute(subtitle: item.subtitle, tracks: tracks))
     }
     func albumDetail(_ id: String) -> CollectionDetail? {
         let orderedSongs = albumSongs(id)
@@ -318,7 +319,23 @@ extension AppContainer {
         return CollectionDetail(kind: .album, title: album.title, subtitle: album.subtitle,
             caption: CollectionDetail.releaseYearCaption(album.year),
             artwork: album.artwork, tint: Color(.systemBackground), albumBackdrop: album.albumBackdrop, isFavorite: favoriteAlbums.ids.contains(id),
-            isPinned: pinnedAlbums.ids.contains(id), songs: orderedSongs, route: .album(id))
+            isPinned: pinnedAlbums.ids.contains(id), songs: orderedSongs, route: .album(id),
+            albumArtistRoute: albumArtistRoute(subtitle: album.subtitle, tracks: orderedSongs))
+    }
+
+    func albumArtistRoute(subtitle: String?, tracks: [LibrarySongItem]) -> LibraryRoute? {
+        guard let credit = subtitle?.components(separatedBy: " / ").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !credit.isEmpty else { return nil }
+        let catalogIDs = Set(tracks.flatMap(\.artistReferences).filter { $0.name == credit }.map(\.id))
+        if !catalogIDs.isEmpty {
+            guard catalogIDs.count == 1, let itemID = catalogIDs.first else { return nil }
+            let identity = LibraryArtistIdentity.catalog(id: itemID, ownerID: libraryArtistOwner)
+            return identity.onlineRoute.map { _ in .libraryArtist(identity) }
+        }
+        guard tracks.contains(where: {
+            $0.artistReferences.isEmpty && LibraryArtistPreferences.localCredits(for: $0).contains(credit)
+        }) else { return nil }
+        return artistPreferences.localIdentity(for: credit).map(LibraryRoute.libraryArtist)
     }
     func playlistDetail(_ id: String) -> CollectionDetail? {
         guard let playlist = playlistLibrary.playlist(id) else { return nil }

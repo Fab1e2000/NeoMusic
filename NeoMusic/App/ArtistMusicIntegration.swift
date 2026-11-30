@@ -407,7 +407,8 @@ import Observation
         return CollectionDetail(kind: .album, title: first.album, subtitle: first.albumArtist,
                                 caption: CollectionDetail.releaseYearCaption(tracks.compactMap(\.year).first),
                                 artwork: first.artwork, tint: Color(.systemBackground),
-                                albumBackdrop: first.artworkBackdrop, songs: tracks, route: .album(first.albumID))
+                                albumBackdrop: first.artworkBackdrop, songs: tracks, route: .album(first.albumID),
+                                albumArtistRoute: container.albumArtistRoute(subtitle: first.albumArtist, tracks: tracks))
     }
     private func makeAlbumDetail(_ id: Int64) -> CollectionDetail? {
         guard store?.userID == owner, let value = store?.albums[id] else { return nil }
@@ -416,10 +417,18 @@ import Observation
         if case .file(let url) = item.artwork, LocalArtworkImages.cached(url, pixels: 0) == nil, backdropSources[id] != url {
             cover = .missing
         } else { cover = item.artwork }
+        let artistRoute: LibraryRoute?
+        if let artist = value.album.artists?.first, artist.id > 0,
+           !artist.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            artistRoute = .artist(CatalogRouteIdentity.artistID(artist.id))
+        } else {
+            artistRoute = nil
+        }
         return .init(kind: .album, title: value.album.title, subtitle: value.album.artist,
                      caption: CollectionDetail.releaseYearCaption(item.year), artwork: cover, tint: Color(.systemBackground),
                      albumBackdrop: item.albumBackdrop, isFavorite: item.isFavorite, songs: value.songs.map(songItem),
-                     route: .album(item.id), albumReleaseDateText: Self.albumReleaseDateText(value.album.publishTime))
+                     route: .album(item.id), albumReleaseDateText: Self.albumReleaseDateText(value.album.publishTime),
+                     albumArtistRoute: artistRoute)
     }
 
     static func albumReleaseDateText(_ date: Date?, locale: Locale = .autoupdatingCurrent) -> String? {

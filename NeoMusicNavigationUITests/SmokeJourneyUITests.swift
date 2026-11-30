@@ -2,6 +2,25 @@ import XCTest
 
 @MainActor
 final class SmokeJourneyUITests: XCTestCase {
+    func testAlbumHeaderArtistOpensArtistThenReturnsToAlbum() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-smokeJourney"]
+        app.launch()
+
+        openCategory("专辑", in: app)
+        let album = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "沿着城市边缘一直走到海边")).firstMatch
+        XCTAssertTrue(album.waitForExistence(timeout: 8))
+        album.tap()
+        let artist = app.buttons["来自北方的独立音乐人与远方朋友们组成的联合室内乐团"]
+        XCTAssertTrue(artist.waitForExistence(timeout: 8))
+        artist.tap()
+        XCTAssertTrue(app.buttons["艺人简介"].waitForExistence(timeout: 8))
+        app.navigationBars.buttons["BackButton"].tap()
+        XCTAssertTrue(artist.waitForExistence(timeout: 8))
+        XCTAssertTrue(artist.isHittable)
+    }
+
     func testOfflineColdLaunchAndLibraryJourney() {
         continueAfterFailure = false
         let app = XCUIApplication()
