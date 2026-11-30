@@ -634,7 +634,7 @@ extension AppContainer {
     private var songActions: SongMenuActions {
         SongMenuActions(
             downloads: downloads,
-            play: { songs, index, source in self.player.requestPlay(songs, startingAt: index, from: source) },
+            play: { songs, index, source in self.player.requestPlay(songs, startingAt: index, from: source, givesFeedback: false) },
             playNext: { self.player.insertNext([$0]) },
             toggleFavorite: { self.songLibrary.toggleFavorite($0.id) },
             removeFromFavorites: { self.songLibrary.setFavorite($0.id, false) },
@@ -669,11 +669,9 @@ extension AppContainer {
     func songActions(for route: LibraryRoute) -> SongMenuActions {
         var actions = songActions
         actions.play = { songs, index, source in
-            self.player.requestPlay(songs, startingAt: index, from: source, collection: self.playbackCollection(route))
-        }
-        actions.playAfterPreparation = { songs, index, source in
             self.player.requestPlay(songs, startingAt: index, from: source, collection: self.playbackCollection(route), givesFeedback: false)
         }
+        actions.playAfterPreparation = actions.play
         return actions
     }
 

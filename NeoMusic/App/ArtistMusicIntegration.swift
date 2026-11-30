@@ -640,7 +640,7 @@ import Observation
         var actions = container.songActions(for: route)
         actions.play = { [weak self] songs, index, _ in
             guard songs.indices.contains(index) else { return }
-            self?.play(route, song: songs[index])
+            self?.play(route, song: songs[index], givesFeedback: false)
         }
         if owner == nil {
             let login: (LibrarySongItem) -> Void = { [weak self] _ in self?.showsLogin = true }
@@ -786,10 +786,12 @@ private struct ArtistCatalogDestination: View {
     }
 
     @ViewBuilder private func artistPage(_ detail: ArtistDetail) -> some View {
+        let playSongRow: (LibrarySongItem) -> Void = { integration.play(route, song: $0, givesFeedback: false) }
         if case .artistSection(_, let section) = route {
-            ArtistSectionView(detail: detail, section: section, playSong: { integration.play(route, song: $0) })
+            ArtistSectionView(detail: detail, section: section, playSong: playSongRow)
         } else {
-            ArtistDetailView(detail: detail, playSong: { integration.play(route, song: $0) }, toggleFavorite: { integration.toggle(route) }, collectRelease: { item in
+            ArtistDetailView(detail: detail, playSong: { integration.play(route, song: $0) },
+                             playSongRow: playSongRow, toggleFavorite: { integration.toggle(route) }, collectRelease: { item in
                 integration.collectRelease(item)
             }, retry: { _ in Task { await integration.load(route) } })
         }

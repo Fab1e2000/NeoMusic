@@ -2,6 +2,23 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class HomeSongCatalogTests: XCTestCase {
+    func testLibrarySongRowSuppressesImpactWhilePlayAllStillEmitsIt() {
+        let app = AppContainer()
+        let song = LibrarySongItem(id: "song", title: "Song", artist: "Artist", album: "Album",
+                                   albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        var impacts = 0
+        let feedback = LibraryHaptics.Output { if case .impact = $0 { impacts += 1 } }
+
+        LibraryHaptics.$output.withValue(feedback) {
+            app.songActions(for: .category(.songs)).play([song], 0, "歌曲")
+            XCTAssertEqual(app.player.queue.map(\.id), [song.id])
+            XCTAssertEqual(impacts, 0)
+
+            app.playSongs([song], shuffled: false)
+            XCTAssertEqual(impacts, 1)
+        }
+    }
+
     func testGuestArtistSongActionsRequestLogin() {
         let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
             validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
@@ -31,7 +48,10 @@ import XCTest
         app.songLibrary.downloadedFileID = { DownloadMusicIntegration.guestDownloadSongID($0) == 7 ? local.id : nil }
         LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: { XCTFail() })) {
             let actions = integration.songActions(.artist("catalog:artist:1"))
-            actions.play([guest], 0, "Artist")
+            var impacts = 0
+            let feedback = LibraryHaptics.Output { if case .impact = $0 { impacts += 1 } }
+            LibraryHaptics.$output.withValue(feedback) { actions.play([guest], 0, "Artist") }
+            XCTAssertEqual(impacts, 0)
             actions.playNext(guest)
             actions.playLater(guest)
             XCTAssertEqual(app.player.queue.map(\.id), [local.id, local.id, local.id])

@@ -293,7 +293,7 @@ final class SearchMusicIntegration {
             showsLogin = true
             return
         }
-        player.requestPlay(songs, startingAt: index, from: model.query)
+        player.requestPlay(songs, startingAt: index, from: model.query, givesFeedback: false)
     }
 
     private func requiresLogin(for song: LibrarySongItem) -> Bool {

@@ -19,6 +19,7 @@ import XCTest
         XCTAssertEqual(selected.songs.map(\.id), [4, 5, 6])
         XCTAssertEqual(selected.index, 1)
         XCTAssertEqual(selected.title, "根据《Song》推荐")
+        XCTAssertFalse(selected.givesFeedback)
         XCTAssertNil(HomeMusicIntegration.feedPlayback(feed, section: feed.blocks[0].id, item: "song/99"))
         let sections = HomeMusicIntegration.feedSections(feed, artwork: { _ in .missing })
         XCTAssertEqual(sections[0].items.map(\.groupID), ["song/1", "song/1", "song/1", "song/4", "song/4", "song/4"])
@@ -63,6 +64,8 @@ import XCTest
         XCTAssertEqual(sections[1].items.count, 1)
         XCTAssertEqual(sections[5].items.map(\.action), [.navigate(.album("catalog:album:7")), .navigate(.artist("catalog:artist:17"))])
         XCTAssertEqual(sections.last?.items.first?.action, .playSong)
+        let newSongs = try XCTUnwrap(HomeMusicIntegration.feedPlayback(feed, section: NeteaseHomeCategory.newSongs.rawValue, item: "song/9"))
+        XCTAssertTrue(newSongs.givesFeedback)
         let reordered = NeteaseHomeFeed(blocks: Array(feed.blocks.reversed()), hasMore: nil, cursor: nil)
         XCTAssertEqual(HomeMusicIntegration.feedSections(reordered, artwork: { _ in .missing }).map(\.id), sections.map(\.id))
     }

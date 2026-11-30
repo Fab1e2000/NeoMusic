@@ -54,7 +54,7 @@ import Observation
     @ObservationIgnored private var publishedLikedIDs: Set<Int64> = []
     @ObservationIgnored private var publishedLikedAt: [Int64: Date] = [:]
     private var owner: String?
-    private var pendingFeedPlayback: (songs: [NeteaseMusicSong], index: Int, title: String)?
+    private var pendingFeedPlayback: FeedPlaybackSelection?
     private(set) var pendingQuickAction: HomeQuickAction?
     @ObservationIgnored private var queueArtworkBindings: (revision: UInt64, songs: [String: [LibrarySongItem]])?
     private struct PlaybackArtworkDemand: Hashable {
@@ -91,6 +91,12 @@ import Observation
         let route: String
         let songID: Int64?
         let shuffled: Bool
+    }
+    struct FeedPlaybackSelection {
+        let songs: [NeteaseMusicSong]
+        let index: Int
+        let title: String
+        let givesFeedback: Bool
     }
     convenience init(account: NeteaseAccount, player: NowPlayingModel = AppContainer.shared.player) {
         self.init(account: account, container: .shared, player: player)
@@ -356,7 +362,8 @@ import Observation
             self.pendingFeedPlayback = nil
             completingLogin = showsLogin
             showsLogin = false
-            player.requestPlay(pendingFeedPlayback.songs.map(mapSong), startingAt: pendingFeedPlayback.index, from: pendingFeedPlayback.title)
+            player.requestPlay(pendingFeedPlayback.songs.map(mapSong), startingAt: pendingFeedPlayback.index,
+                               from: pendingFeedPlayback.title, givesFeedback: pendingFeedPlayback.givesFeedback)
         }
 
         if model.isGuest != (currentOwner == nil) { model.isGuest = currentOwner == nil }
@@ -693,7 +700,7 @@ import Observation
         }
     }
 
-    static func feedPlayback(_ feed: NeteaseHomeFeed?, section: String, item: String) -> (songs: [NeteaseMusicSong], index: Int, title: String)? {
+    static func feedPlayback(_ feed: NeteaseHomeFeed?, section: String, item: String) -> FeedPlaybackSelection? {
         guard let block = feed?.blocks.first(where: { $0.id == section }),
               let category = block.category, [.likedSongs, .songRecommendations, .newSongs].contains(category),
               let group = block.creatives?.first(where: { ($0.resources ?? []).contains { $0.id == item } }),
@@ -701,7 +708,7 @@ import Observation
         var seen = Set<Int64>()
         let songs = (group.resources ?? []).filter(\.isSupportedMusicResource).compactMap(\.song).filter { seen.insert($0.id).inserted }
         guard let index = songs.firstIndex(where: { $0.id == target.id }) else { return nil }
-        return (songs, index, block.title)
+        return FeedPlaybackSelection(songs: songs, index: index, title: block.title, givesFeedback: category == .newSongs)
     }
 
     private func playFeed(section: String, item: String) {
@@ -718,11 +725,11 @@ import Observation
                 _ = LibraryNetworkAccess.allowOnlineAction()
                 return
             }
-            player.requestPlay(localSongs.map(\.1), startingAt: index, from: selection.title)
+            player.requestPlay(localSongs.map(\.1), startingAt: index, from: selection.title, givesFeedback: selection.givesFeedback)
             return
         }
         if LibraryNetworkAccess.isOffline {
-            player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title)
+            player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, givesFeedback: selection.givesFeedback)
             return
         }
         guard let userID = account.profile?.userID, account.validationState == .valid,
@@ -731,7 +738,7 @@ import Observation
             showsLogin = true
             return
         }
-        player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title)
+        player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, givesFeedback: selection.givesFeedback)
     }
 
     private func updateLikedSongs() {
@@ -1086,14 +1093,13 @@ import Observation
         collection.playLater = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.appendLater($0); container.toasts.show(.addedToQueue) } }
         var songs = container.songActions(for: route)
         songs.defersQueueNotice = true
-        let play: ([LibrarySongItem], Int, Bool) -> Void = { [weak self] list, index, givesFeedback in
+        songs.play = { [weak self] list, index, _ in
             guard list.indices.contains(index) else { return }
             let target = list[index]
             guard let songID = target.onlineSongID ?? container.catalog.downloadedOnlineSongID?(target.id) else { return }
-            self?.requestPlayback(id, songID: songID, shuffled: false, givesFeedback: givesFeedback)
+            self?.requestPlayback(id, songID: songID, shuffled: false, givesFeedback: false)
         }
-        songs.play = { list, index, _ in play(list, index, true) }
-        songs.playAfterPreparation = { list, index, _ in play(list, index, false) }
+        songs.playAfterPreparation = songs.play
         func enqueue(_ song: LibrarySongItem, next: Bool) {
             let local = container.downloadedSong(for: song)
             guard owner != nil || local != nil else { showsLogin = true; return }
