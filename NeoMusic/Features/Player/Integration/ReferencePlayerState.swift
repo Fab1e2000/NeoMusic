@@ -24,17 +24,23 @@ import FrontAMPlayer
     var duration: Double { model.duration }
     var progress: Double { model.liveElapsed }
     var timelineAnchor: PlayerTimelineAnchor {
-        let anchor = model.timelineAnchor
-        return PlayerTimelineAnchor(
-            baseElapsed: anchor.baseElapsed,
-            hostTimestamp: anchor.hostTimestamp,
-            rate: anchor.rate,
-            duration: anchor.duration
-        )
+        Self.convert(model.timelineAnchor)
     }
-    var visualHandoff: (track: PlayerTrack, interval: Range<TimeInterval>, destinationFraction: Double)? {
-        guard let (song, mix) = model.presentedAutoMix else { return nil }
-        return (Self.convert(song), mix.interval, mix.destinationFraction)
+    var visualHandoff: PlayerVisualHandoff? {
+        guard let (outgoing, handoff) = model.presentedAutoMix else { return nil }
+        let destination = model.activeAutoMixDestination.flatMap { active in
+            item(at: active.index).map { item in
+                PlayerVisualHandoff.Destination(track: item.track, queueIndex: item.index,
+                                                playbackGeneration: model.playbackGeneration &+ 1,
+                                                timeline: Self.convert(active.timing.incomingTimeline))
+            }
+        }
+        return PlayerVisualHandoff(outgoingTrack: Self.convert(outgoing), startedAt: handoff.startedAt,
+                                   outgoingFraction: handoff.outgoingFraction, destination: destination)
+    }
+    private static func convert(_ anchor: PlaybackTimelineAnchor) -> PlayerTimelineAnchor {
+        PlayerTimelineAnchor(baseElapsed: anchor.baseElapsed, hostTimestamp: anchor.hostTimestamp,
+                             rate: anchor.rate, duration: anchor.duration)
     }
     var isShuffled: Bool { model.isShuffled }
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
@@ -95,6 +101,14 @@ import FrontAMPlayer
     }
     func togglePlayback() { guard currentTrack != nil else { return }; isPlaying.toggle() }
     func seek(to value: Double) { guard value.isFinite else { return }; model.elapsed = min(duration, max(0, value)) }
+    func seekPresentedProgress(to value: Double) {
+        guard value.isFinite else { return }
+        if let destination = model.activeAutoMixDestination {
+            model.select(destination.index, at: min(destination.timing.incomingTimeline.duration, max(0, value)))
+        } else {
+            seek(to: value)
+        }
+    }
     func next() { model.skipForward() }
     func previous() { model.skipBackward() }
     func skip(toQueueIndex index: Int) { model.select(index) }

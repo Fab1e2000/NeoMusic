@@ -8,10 +8,10 @@ struct PlaybackDeckState: Sendable {
     let isReady: Bool
 }
 
-struct AutoMixPresentation: Equatable, Sendable {
-    let songID: String
-    let interval: Range<TimeInterval>
-    let destinationFraction: Double
+struct AutoMixHandoff: Equatable, Sendable {
+    let startedAt: TimeInterval
+    let outgoingFraction: Double
+    var incomingTimeline: PlaybackTimelineAnchor
 }
 
 struct PlaybackBackendSnapshot: Sendable {
@@ -26,7 +26,7 @@ struct PlaybackBackendSnapshot: Sendable {
     let failedNextURL: URL?
     let error: String?
     let hostTimestamp: TimeInterval
-    var autoMixPresentation: AutoMixPresentation? = nil
+    var autoMixHandoff: AutoMixHandoff? = nil
     var autoMixStatus: String? = nil
 }
 
@@ -45,8 +45,8 @@ final class PlaybackAudioBackend {
     private var mixRecovery: (hostTime: UInt64, progress: Double)?
     private var planning: Task<Void, Never>?
     private var transition: AutoMixTransitionPlan?
-    private var mixPresentation: AutoMixPresentation?
     private var mixStartHostTime: UInt64?
+    private var mixHandoff: AutoMixHandoff?
     private var autoMixStatus: String?
     private struct AnalysisInput: Sendable {
         let id: String
@@ -117,8 +117,8 @@ final class PlaybackAudioBackend {
             }
             if self.isCrossfading, self.incoming.error == nil {
                 self.generation += 1
-                self.promoteIncomingInternal()
-                let snapshot = self.makeSnapshot()
+                let handoff = self.promoteIncomingInternal()
+                let snapshot = self.makeSnapshot(autoMixHandoff: handoff)
                 self.onAdvanced?(previousGen, self.generation, snapshot)
             } else if self.isGaplessArmed, self.incoming.error == nil {
                 self.generation += 1
@@ -366,10 +366,15 @@ final class PlaybackAudioBackend {
         return finalSnapshot
     }
 
-    private func promoteIncomingInternal() {
+    @discardableResult
+    private func promoteIncomingInternal() -> AutoMixHandoff? {
+        var handoff: AutoMixHandoff?
         if mixStartHostTime != nil, let plan = transition {
             player.effects?.silence()
             incoming.effects?.apply(plan, deck: .incoming, progress: 1)
+            if isCrossfading {
+                handoff = mixHandoff ?? captureAutoMixHandoff(at: ProcessInfo.processInfo.systemUptime)
+            }
             incoming.commitStagedAutoMixFile()
         }
         // Disconnect the muted source before cancellation can restore its gain.
@@ -390,6 +395,7 @@ final class PlaybackAudioBackend {
             graph.pause()
             stopMonitor()
         }
+        return handoff
     }
 
     private func cancelFade() {
@@ -504,7 +510,7 @@ final class PlaybackAudioBackend {
         }
         if !keepIncomingFile { incoming?.removeStagedAutoMixFile() }
         mixStartHostTime = nil
-        mixPresentation = nil
+        mixHandoff = nil
         mixRecovery = nil
         autoMixStatus = nil
     }
@@ -580,7 +586,7 @@ final class PlaybackAudioBackend {
             if remaining > 0.7 { return true }
             guard remaining > 0,
                   let end = player.exactEndHostTime(), let duration = player.playbackDuration,
-                  let length = incoming.autoMixDuration, length > 0 else {
+                  (incoming.autoMixDuration ?? 0) > 0 else {
                 discardAutoMix()
                 autoMixStatus = "已错过切入点，使用常规衔接。"
                 emitSnapshot(force: true)
@@ -599,15 +605,6 @@ final class PlaybackAudioBackend {
             }
             let start = end - offset
             guard start > mach_absolute_time() else { discardAutoMix(); return false }
-            if let id = preparedResource?.songID {
-                let now = mach_absolute_time()
-                guard start > now else { discardAutoMix(); return false }
-                let begin = ProcessInfo.processInfo.systemUptime + AVAudioTime.seconds(forHostTime: start - now)
-                let landing = plan.incomingStartTime + AutoMixTempoEnvelope.contentDuration(
-                    wallClockDuration: plan.duration, startRate: plan.incomingStartPlaybackRate, endRate: 1)
-                mixPresentation = AutoMixPresentation(songID: id, interval: begin..<(begin + plan.duration),
-                                                      destinationFraction: min(1, max(0, landing / length)))
-            }
             mixStartHostTime = start
             incomingEffects.apply(plan, deck: .incoming, progress: 0)
             incoming.volume = 1
@@ -645,13 +642,36 @@ final class PlaybackAudioBackend {
         if progress >= 1 {
             let previous = generation
             generation += 1
-            promoteIncomingInternal()
-            onAdvanced?(previous, generation, makeSnapshot())
+            let handoff = promoteIncomingInternal()
+            onAdvanced?(previous, generation, makeSnapshot(autoMixHandoff: handoff))
         } else {
-            player.effects?.apply(plan, deck: .outgoing, progress: progress)
-            incoming.effects?.apply(plan, deck: .incoming, progress: progress)
+            let outgoingEffects = player.effects
+            let incomingEffects = incoming.effects
+            outgoingEffects?.apply(plan, deck: .outgoing, progress: progress)
+            incomingEffects?.apply(plan, deck: .incoming, progress: progress)
+            if mixHandoff == nil, let outgoingEffects, let incomingEffects,
+               incomingEffects.output.outputVolume > outgoingEffects.output.outputVolume,
+               let handoff = captureAutoMixHandoff(at: ProcessInfo.processInfo.systemUptime) {
+                mixHandoff = handoff
+                emitSnapshot(force: true)
+            }
         }
         return true
+    }
+
+    private func captureAutoMixHandoff(at uptime: TimeInterval) -> AutoMixHandoff? {
+        guard let duration = player.playbackDuration, duration.isFinite, duration > 0,
+              let incomingTimeline = incomingAutoMixTimeline(at: uptime) else { return nil }
+        let elapsed = player.currentPlaybackTime ?? lastAnchorElapsed
+        return AutoMixHandoff(startedAt: uptime, outgoingFraction: min(1, max(0, elapsed / duration)),
+                              incomingTimeline: incomingTimeline)
+    }
+
+    private func incomingAutoMixTimeline(at uptime: TimeInterval) -> PlaybackTimelineAnchor? {
+        guard incoming.rate > 0, let elapsed = incoming.currentPlaybackTime,
+              let duration = incoming.playbackDuration, duration.isFinite, duration > 0 else { return nil }
+        return PlaybackTimelineAnchor(baseElapsed: elapsed, hostTimestamp: uptime,
+                                      rate: incoming.effects?.playbackRate ?? 1, duration: duration)
     }
 
     private func updateGapless() {
@@ -700,7 +720,7 @@ final class PlaybackAudioBackend {
 
     private var canPreloadNetwork: Bool { isPlaying && player.hasPreloadHeadroom }
 
-    private func makeSnapshot() -> PlaybackBackendSnapshot {
+    private func makeSnapshot(autoMixHandoff: AutoMixHandoff? = nil) -> PlaybackBackendSnapshot {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = player.currentPlaybackTime
         let duration = player.playbackDuration
@@ -711,6 +731,10 @@ final class PlaybackAudioBackend {
             lastAnchorRate = advancing ? 1.0 : 0.0
         }
         lastCanPreloadNetwork = canPreloadNetwork
+        var activeHandoff = mixHandoff
+        if activeHandoff != nil, let timeline = incomingAutoMixTimeline(at: now) {
+            activeHandoff?.incomingTimeline = timeline
+        }
         return PlaybackBackendSnapshot(
             generation: generation,
             sequence: latestSequence,
@@ -723,7 +747,7 @@ final class PlaybackAudioBackend {
             failedNextURL: incoming.error == nil ? nil : preparedResource?.url,
             error: isCrossfading && mixStartHostTime != nil ? nil : player.error?.localizedDescription,
             hostTimestamp: now,
-            autoMixPresentation: isCrossfading && isPlaying ? mixPresentation : nil,
+            autoMixHandoff: autoMixHandoff ?? activeHandoff,
             autoMixStatus: autoMixStatus
         )
     }

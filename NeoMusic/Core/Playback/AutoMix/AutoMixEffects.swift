@@ -6,6 +6,7 @@ import AVFoundation
     private let pitch = AVAudioUnitTimePitch()
     private let eq = AVAudioUnitEQ(numberOfBands: 3)
     let output = AVAudioMixerNode()
+    var playbackRate: Double { Double(pitch.rate) }
     private var overlapGain: Float = 0
     var deckVolume: Float = 0 {
         didSet { updateOutputVolume() }

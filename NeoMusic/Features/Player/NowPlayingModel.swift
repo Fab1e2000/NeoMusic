@@ -48,6 +48,7 @@ final class NowPlayingModel {
         set {
             storedElapsed = newValue
             if !updatingTime && !applyingState {
+                lastAutoMixHandoff = nil
                 audio?.seek(to: newValue)
                 saveQueue()
                 updateNowPlaying()
@@ -160,11 +161,17 @@ final class NowPlayingModel {
             audio?.autoMixEnabled = isAutoMixEnabled
         }
     }
-    var presentedAutoMix: (LibrarySongItem, AutoMixPresentation)? {
-        guard let audio, audio.isPlaying, isAutoMixEnabled, let mix = audio.autoMixPresentation,
-              let entry = preparedEntry, let index = entryIDs.firstIndex(of: entry),
-              queue[index].id == mix.songID else { return nil }
-        return (queue[index], mix)
+    private var lastAutoMixHandoff: (outgoing: LibrarySongItem, timing: AutoMixHandoff, generation: UInt64)?
+    var activeAutoMixDestination: (index: Int, timing: AutoMixHandoff)? {
+        guard isPlaying, isAutoMixEnabled, let handoff = audio?.autoMixHandoff,
+              let index = nextPlaybackIndex, index != currentIndex, preparedEntry == entryIDs[index] else { return nil }
+        return (index, handoff)
+    }
+    var presentedAutoMix: (LibrarySongItem, AutoMixHandoff)? {
+        if let destination = activeAutoMixDestination { return (current, destination.timing) }
+        guard isPlaying, isAutoMixEnabled, let handoff = lastAutoMixHandoff,
+              handoff.generation == playbackGeneration else { return nil }
+        return (handoff.outgoing, handoff.timing)
     }
     var autoMixStatus: String? { audio?.autoMixStatus }
 
@@ -184,6 +191,7 @@ final class NowPlayingModel {
             if loadedEntry == entryIDs[currentIndex], audio?.error == nil { audio?.play() }
             else { startCurrent(at: elapsed) }
         } else {
+            lastAutoMixHandoff = nil
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false
             audio?.pause()
@@ -216,9 +224,9 @@ final class NowPlayingModel {
         }
     }
 
-    func select(_ index: Int) {
+    func select(_ index: Int, at position: Double = 0) {
         guard queue.indices.contains(index) else { return }
-        if index != currentIndex, hasCurrent,
+        if position == 0, index != currentIndex, hasCurrent,
            loadedEntry == entryIDs[currentIndex], preparedEntry == entryIDs[index],
            audio?.advancePrepared() == true {
             return
@@ -229,8 +237,9 @@ final class NowPlayingModel {
         userQueuedIDs.remove(selectedEntry)
         playbackGeneration &+= 1
         history.carryRecording(for: selectedEntry, to: playbackGeneration)
-        updatingTime = true; elapsed = 0; updatingTime = false
-        startCurrent()
+        lastAutoMixHandoff = nil
+        updatingTime = true; elapsed = position; updatingTime = false
+        startCurrent(at: position)
         if let continuation { replenish(continuation, false, false) }
     }
 
@@ -704,8 +713,9 @@ final class NowPlayingModel {
         audio = engine
         engine.onStateChange = { [weak self] in self?.syncTransport() }
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
-        engine.onAdvanced = { [weak self] in
+        engine.onAdvanced = { [weak self] handoff in
             guard let self, let entry = self.preparedEntry, let index = self.entryIDs.firstIndex(of: entry) else { return }
+            let outgoing = self.current
             let quality = self.preparedQuality
             self.preparedEntry = nil
             self.requestedNext = nil
@@ -713,6 +723,7 @@ final class NowPlayingModel {
             self.recommendedEntries.remove(entry)
             self.userQueuedIDs.remove(entry)
             self.playbackGeneration &+= 1
+            self.lastAutoMixHandoff = handoff.map { (outgoing, $0, self.playbackGeneration) }
             self.history.carryRecording(for: entry, to: self.playbackGeneration)
             self.loadedEntry = entry
             self.actualQuality = quality
@@ -826,6 +837,7 @@ final class NowPlayingModel {
 
     private func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {
         guard position.isFinite else { return }
+        lastAutoMixHandoff = nil
         let target = max(0, position)
         storedElapsed = target
         audio?.seek(to: target, source: source)

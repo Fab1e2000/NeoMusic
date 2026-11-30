@@ -822,7 +822,7 @@ extension ReferencePlayerAdapterTests {
 }
 
 @MainActor final class AutoMixPlayerPresentationTests: XCTestCase {
-    func testFullPlayerBlendsCoversDuringAnAudibleHandoff() async throws {
+    func testFullPlayerStartsHandoffAtGainCrossoverAndKeepsWindowThroughTakeover() async throws {
         let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("out.wav"), seconds: 30)
@@ -869,21 +869,33 @@ extension ReferencePlayerAdapterTests {
         model.startCurrent(at: 12)
         try await Task.sleep(for: .milliseconds(500))
         capture("Outgoing")
-        let deadline = ContinuousClock.now + .seconds(7)
-        while model.presentedAutoMix == nil && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        let (_, mix) = try XCTUnwrap(model.presentedAutoMix)
-        XCTAssertEqual(mix.destinationFraction, 8.0 / 60, accuracy: 0.001)
-        for fraction in [0.25, 0.5, 0.75] {
-            let time = mix.interval.lowerBound + (mix.interval.upperBound - mix.interval.lowerBound) * fraction
-            try await Task.sleep(for: .seconds(max(0, time - ProcessInfo.processInfo.systemUptime)))
-            XCTAssertEqual(model.current.id, a.id)
-            capture("Overlap-\(Int(fraction * 100))")
-        }
-        try await Task.sleep(for: .seconds(2.5))
-        XCTAssertEqual(model.current.id, b.id)
+        XCTAssertEqual(model.current.id, a.id)
         XCTAssertNil(model.presentedAutoMix)
+        let deadline = ContinuousClock.now + .seconds(24)
+        while model.presentedAutoMix == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let (outgoing, handoff) = try XCTUnwrap(model.presentedAutoMix)
+        XCTAssertEqual(outgoing.id, a.id)
+        XCTAssertEqual(model.current.id, a.id)
+        let active = try XCTUnwrap(model.activeAutoMixDestination)
+        XCTAssertEqual(model.queue[active.index].id, b.id)
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - handoff.startedAt, 0.2)
+        let landing = active.timing.incomingTimeline.elapsed()
+        XCTAssertGreaterThan(landing, 1)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(model.current.id, a.id)
+        XCTAssertGreaterThan(try XCTUnwrap(model.activeAutoMixDestination).timing.incomingTimeline.elapsed(), landing)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(model.current.id, a.id)
+        capture("IncomingBeforeTakeover")
+        while model.current.id == a.id && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(model.current.id, b.id)
+        XCTAssertNil(model.activeAutoMixDestination)
+        XCTAssertEqual(model.presentedAutoMix?.1.startedAt, handoff.startedAt)
+        XCTAssertGreaterThan(model.liveElapsed, landing)
         capture("Incoming")
     }
 }

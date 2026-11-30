@@ -1,4 +1,5 @@
 import AVFoundation
+import Synchronization
 import Foundation
 import XCTest
 @testable import NeoMusic
@@ -104,15 +105,46 @@ final class AutoMixPlaybackTests: XCTestCase {
         let url = try PlayerTestFixtures.silentAudio(seconds: 8)
         defer { try? FileManager.default.removeItem(at: url) }
         let backend = PlaybackAudioBackend { _, _, _, _, _ in Self.shortPlan() }
-        backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+        let firstHandoff = Mutex<AutoMixHandoff?>(nil)
+        let cancelledHandoff = Mutex<AutoMixHandoff?>(nil)
+        let completed = expectation(description: "actual AutoMix handoff")
+        completed.assertForOverFulfill = true
+        backend.bootstrap(onSnapshot: { snapshot in
+            if snapshot.generation == 1, let handoff = snapshot.autoMixHandoff {
+                firstHandoff.withLock { if $0 == nil { $0 = handoff } }
+            }
+            if snapshot.generation == 3 {
+                cancelledHandoff.withLock { $0 = snapshot.autoMixHandoff }
+            }
+        }, onAdvanced: { previous, _, snapshot in
+            XCTAssertEqual(previous, 1, "The cancelled mix must not emit a handoff")
+            let startedAt = firstHandoff.withLock { $0?.startedAt }
+            XCTAssertNotNil(startedAt)
+            XCTAssertEqual(snapshot.autoMixHandoff?.startedAt, startedAt)
+            XCTAssertGreaterThan(snapshot.hostTimestamp - (startedAt ?? snapshot.hostTimestamp), 0.1)
+            XCTAssertGreaterThan(snapshot.autoMixHandoff?.outgoingFraction ?? 0, 0.1)
+            XCTAssertLessThan(snapshot.autoMixHandoff?.outgoingFraction ?? 1, 0.5)
+            completed.fulfill()
+        }, onFinished: { _, _ in })
         defer { backend.shutdown() }
         backend.setAutoMixEnabled(true, sequence: 1)
         backend.load(url: url, nextURL: url, songID: "a", nextSongID: "b", position: 0, generation: 1, sequence: 2)
+        let outgoing = backend.debugState().deckID
         let incoming = backend.debugState(prepared: true).deckID
         try await backend.player.waitUntilReady()
         backend.play(generation: 1, sequence: 3)
         let deadline = ContinuousClock.now + .seconds(6)
+        while firstHandoff.withLock({ $0 == nil }) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let crossover = try XCTUnwrap(firstHandoff.withLock { $0 })
+        XCTAssertEqual(backend.debugState().deckID, outgoing)
+        let outgoingGain = try XCTUnwrap(backend.autoMixOutput(prepared: false)).outputVolume
+        XCTAssertGreaterThan(outgoingGain, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(backend.autoMixOutput(prepared: true)).outputVolume, outgoingGain)
+        XCTAssertEqual(crossover.incomingTimeline.baseElapsed, 2.375, accuracy: 0.2)
         while backend.debugState().deckID != incoming && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        await fulfillment(of: [completed], timeout: 1)
         XCTAssertEqual(backend.debugState().deckID, incoming)
         XCTAssertEqual(try XCTUnwrap(backend.debugState().currentPlaybackTime), 2.75, accuracy: 0.35)
 
@@ -121,12 +153,16 @@ final class AutoMixPlaybackTests: XCTestCase {
         try await backend.player.waitUntilReady()
         backend.play(generation: 3, sequence: 5)
         let limit = ContinuousClock.now + .seconds(4)
-        while !backend.isCrossfading && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(15)) }
+        while cancelledHandoff.withLock({ $0 == nil }) && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(cancelledHandoff.withLock { $0 })
         XCTAssertTrue(backend.isCrossfading)
         backend.seek(to: 4, generation: 3, sequence: 6)
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(backend.debugState().deckID, first)
         XCTAssertFalse(backend.isCrossfading)
+        XCTAssertNil(cancelledHandoff.withLock { $0 })
         XCTAssertEqual(try XCTUnwrap(backend.debugState(prepared: true).currentPlaybackTime), 0, accuracy: 0.05)
     }
 
@@ -142,7 +178,9 @@ final class AutoMixPlaybackTests: XCTestCase {
             }
             throw AutoMixAnalysisError.noPlan
         }
-        backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+        backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, snapshot in
+            XCTAssertNil(snapshot.autoMixHandoff)
+        }, onFinished: { _, _ in })
         defer { backend.shutdown() }
         backend.setAutoMixEnabled(true, sequence: 1)
         backend.load(url: url, nextURL: url, songID: "a", nextSongID: "old", position: 0, generation: 1, sequence: 2)

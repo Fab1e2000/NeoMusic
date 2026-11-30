@@ -195,7 +195,7 @@ flowchart TD
   - AutoMix 在播放层以 AVAudioFile 和 AVAudioConverter 读取完整本地文件，用 BeatNet Core ML 模型分析节拍。缓存按曲目身份、文件签名和模型版本复用。对拍门槛仅影响规划。
   - 播放层根据 MeloX 的候选切点、能量和频谱评分选择衔接。双 Deck 使用宿主时钟、公开变速节点、三段均衡和等功率增益执行过渡。低置信度时执行有界交叉淡化。在线曲目可使用网易云会话的临时完整文件参与规划。未能及时取齐或验证时沿用普通接播。
   - 网易云 AutoMix 临时文件按账号与音源版本缓存，独立于用户下载。补取允许蜂窝网络，遵守低数据模式和当前音轨的缓冲余量。
-  - AutoMix 的备用轨在效果链末端静音，直到开始衔接。FrontAMPlayer 读取过渡区间和接管位置，同步调整封面、背景与进度条。
+  - AutoMix 的备用轨在效果链末端静音，直到开始衔接。混音期间，下一首的输出增益首次超过上一首时，播放层发布交叉时间、旧歌进度和新歌时间轴。FrontAMPlayer 用同一个 1 秒窗口过渡封面、背景和进度条，双 Deck 按原计划完成音频接管。
   - 实时频谱由 Objective-C 模块 `AudioSpectrumAnalyzer` 计算。
 - `PlaybackMediaSession` 对接系统媒体会话与锁屏/控制中心命令。
 - `Core/Lyrics`（`LyricsReader`、`LyricsDocument`、`LyricsPresentationModel`）负责本地与在线歌词的读取、解析与呈现模型。

@@ -58,7 +58,7 @@ import XCTest
         let engine = LocalPlaybackEngine()
         defer { engine.shutdown() }
         var advances = 0
-        engine.onAdvanced = { advances += 1 }
+        engine.onAdvanced = { _ in advances += 1 }
         engine.crossfadeEnabled = true
         engine.load(url: first, nextURL: second, autoplay: true)
         try await waitUntil({ engine.isCrossfading })
@@ -77,7 +77,7 @@ import XCTest
         let engine = LocalPlaybackEngine()
         defer { engine.shutdown() }
         var advances = 0
-        engine.onAdvanced = { advances += 1 }
+        engine.onAdvanced = { _ in advances += 1 }
         engine.crossfadeEnabled = true
         engine.load(url: first, nextURL: second, autoplay: true)
         try await waitUntil({ engine.isCrossfading })
@@ -107,7 +107,7 @@ import XCTest
         let engine = LocalPlaybackEngine()
         defer { engine.shutdown() }
         var advances = 0
-        engine.onAdvanced = { advances += 1 }
+        engine.onAdvanced = { _ in advances += 1 }
         engine.load(url: first, nextURL: second, autoplay: true)
         try await waitUntil({ advances == 1 })
         XCTAssertTrue(engine.isPlaying)
@@ -122,7 +122,7 @@ import XCTest
         let engine = LocalPlaybackEngine()
         defer { engine.shutdown() }
         var advances = 0, finished = 0
-        engine.onAdvanced = { advances += 1 }
+        engine.onAdvanced = { _ in advances += 1 }
         engine.onFinished = { finished += 1 }
         engine.crossfadeEnabled = true
         engine.load(url: first, nextURL: second, autoplay: true)
@@ -362,7 +362,7 @@ import XCTest
         let engine = LocalPlaybackEngine(activateSession: { try await activation.activate() })
         defer { engine.shutdown() }
         var advances = 0
-        engine.onAdvanced = { advances += 1 }
+        engine.onAdvanced = { _ in advances += 1 }
         engine.load(url: first, nextURL: second, autoplay: true)
         try await waitUntil({ await activation.count == 1 })
         XCTAssertTrue(engine.advancePrepared())

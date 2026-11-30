@@ -17,17 +17,15 @@ struct PlaybackResource: Sendable {
     private(set) var isLoading = false
     private(set) var duration: Double = 0
     private(set) var error: String?
-    private(set) var isCrossfading = false {
-        didSet { if !isCrossfading { autoMixPresentation = nil } }
-    }
+    private(set) var isCrossfading = false
     private(set) var timelineAnchor: PlaybackTimelineAnchor = .zero
 
     var elapsed: Double {
         timelineAnchor.elapsed()
     }
 
-    private(set) var autoMixPresentation: AutoMixPresentation?
     private(set) var autoMixStatus: String?
+    private(set) var autoMixHandoff: AutoMixHandoff?
     var autoMixThreshold: AutoMixThreshold = .standard {
         didSet {
             guard autoMixThreshold != oldValue else { return }
@@ -40,7 +38,8 @@ struct PlaybackResource: Sendable {
         didSet {
             guard autoMixEnabled != oldValue else { return }
             let enabled = autoMixEnabled
-            let seq = commandSequence
+            autoMixHandoff = nil
+            let seq = nextSequence()
             enqueueBackend { $0.setAutoMixEnabled(enabled, sequence: seq) }
         }
     }
@@ -74,7 +73,7 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var preparationSequence: UInt64 = 0
     @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private var interrupted = false
-    @ObservationIgnored var onAdvanced: (() -> Void)?
+    @ObservationIgnored var onAdvanced: ((AutoMixHandoff?) -> Void)?
     @ObservationIgnored var onFinished: (() -> Void)?
     @ObservationIgnored var onStateChange: (() -> Void)?
     @ObservationIgnored var onTimeChange: (() -> Void)?
@@ -171,8 +170,8 @@ struct PlaybackResource: Sendable {
             preparedResource = nil
         }
         isCrossfading = snapshot.isCrossfading
-        autoMixPresentation = snapshot.autoMixPresentation
         autoMixStatus = snapshot.autoMixStatus
+        autoMixHandoff = isPlaying && autoMixEnabled ? snapshot.autoMixHandoff : nil
         if let newDuration = snapshot.duration, newDuration.isFinite {
             duration = max(0, newDuration)
         }
@@ -209,6 +208,7 @@ struct PlaybackResource: Sendable {
     private func handleBackendAdvanced(previousGeneration: Int, nextGeneration: Int, snapshot: PlaybackBackendSnapshot) {
         guard previousGeneration == generation else { return }
         generation = nextGeneration
+        autoMixHandoff = nil
         // A queue edit can reach the main actor just as the render backend hands off.
         // Discard that superseded handoff and resolve the updated queue normally.
         if snapshot.sequence < preparationSequence {
@@ -230,11 +230,12 @@ struct PlaybackResource: Sendable {
         let rate: Double = (isPlaying && !isLoading && error == nil && snapshot.isAdvancing) ? 1.0 : 0.0
         isPlaybackConfirmed = rate > 0
         updateAnchor(baseElapsed: resolvedElapsed, rate: rate, duration: duration, hostTimestamp: snapshot.hostTimestamp)
-        onAdvanced?()
+        onAdvanced?(rate > 0 && autoMixEnabled && snapshot.sequence >= commandSequence ? snapshot.autoMixHandoff : nil)
     }
 
     private func handleBackendFinished(backendGeneration: Int, snapshot: PlaybackBackendSnapshot) {
         guard backendGeneration == generation else { return }
+        autoMixHandoff = nil
         preparedResource = nil
         canPreloadNetwork = false
         resumeAfterInterruption = false
@@ -292,6 +293,7 @@ struct PlaybackResource: Sendable {
 
     func prepareNext(resource: PlaybackResource?) {
         isCrossfading = false
+        autoMixHandoff = nil
         preparedResource = resource
         let gen = generation
         let seq = nextSequence()
@@ -309,6 +311,7 @@ struct PlaybackResource: Sendable {
         let continuing = playRequested
         let expectedGen = generation
         generation += 1
+        autoMixHandoff = nil
         isPlaybackConfirmed = false
         let nextGen = generation
         cancelActivation()
@@ -330,7 +333,7 @@ struct PlaybackResource: Sendable {
             isPlaying = false
             continuePlayback()
         }
-        onAdvanced?()
+        onAdvanced?(nil)
         return true
     }
 
@@ -338,6 +341,7 @@ struct PlaybackResource: Sendable {
         guard seconds.isFinite, hasLoadedItem else { return }
         let target = max(0, seconds)
         isCrossfading = false
+        autoMixHandoff = nil
         isLoading = true
         updateAnchor(baseElapsed: target, rate: 0, duration: duration)
         let gen = generation
@@ -354,6 +358,7 @@ struct PlaybackResource: Sendable {
 
     func replaceResource(_ resource: PlaybackResource, shouldResume: @escaping @MainActor () -> Bool) async throws {
         try Task.checkCancellation()
+        autoMixHandoff = nil
         let expectedGen = generation
         let nextGen = generation + 1
         let fallbackElapsed = elapsed
@@ -477,6 +482,7 @@ struct PlaybackResource: Sendable {
 
     func pause() {
         resumeAfterInterruption = false
+        autoMixHandoff = nil
         playRequested = false
         cancelActivation()
         let frozenElapsed = elapsed
@@ -493,6 +499,7 @@ struct PlaybackResource: Sendable {
 
     func handleInterruption(began: Bool, shouldResume: Bool = false) {
         if began {
+            autoMixHandoff = nil
             if !interrupted { resumeAfterInterruption = playRequested }
             interrupted = true
             playRequested = false
@@ -520,6 +527,7 @@ struct PlaybackResource: Sendable {
 
     func stop() {
         generation += 1
+        autoMixHandoff = nil
         interrupted = false
         resumeAfterInterruption = false
         playRequested = false
