@@ -381,8 +381,9 @@ final class AlbumArtworkBackdropTests: XCTestCase {
             directory: directory, artworkSession: session)
         let cache = NeteasePageCache(directory: directory.appendingPathComponent("Pages"))
         try await cache.save(BackdropSubscriptions(), scope: "42", key: "subscriptions")
+        let releaseTime = Date(timeIntervalSince1970: 1_638_892_800) // December 8 at midnight in Shanghai
         let album = NeteaseArtistAlbum(id: 8, title: "Album", artist: "Artist", artworkURL: remote,
-            publishTime: nil, type: "Album", trackCount: 0)
+            publishTime: releaseTime, type: "Album", trackCount: 0)
         try await cache.save(BackdropAlbumPage(detail: .init(album: album, songs: []), refreshedAt: Date()),
                              scope: "42", key: "album:8")
         let saved = NeteaseSavedSession(profile: .init(userID: 42, nickname: "Test", avatarURL: nil),
@@ -412,8 +413,23 @@ final class AlbumArtworkBackdropTests: XCTestCase {
         await integration.load(.album("catalog:album:8"))
         XCTAssertEqual(firstPublications, [expected], "The first metadata publication must already match the visible cover")
         XCTAssertEqual(integration.albumDetail(8)?.artwork, .file(file))
+        XCTAssertEqual(integration.albumDetail(8)?.caption, CollectionDetail.releaseYearCaption(2021))
+        XCTAssertEqual(integration.albumDetail(8)?.albumReleaseDateText, ArtistMusicIntegration.albumReleaseDateText(releaseTime))
         XCTAssertEqual(BackdropArtworkProtocol.state.withLock { $0.requests }, [remote])
         await store.invalidate()
+    }
+
+    func testAlbumReleaseMetadataUsesShanghaiCalendarAndInterfaceLocale() {
+        let date = Date(timeIntervalSince1970: 1_609_430_400) // December 31 UTC, January 1 in Shanghai
+        let album = NeteaseArtistAlbum(id: 9, title: "Album", artist: "Artist", artworkURL: nil,
+            publishTime: date, type: "Album", trackCount: 0)
+        let chinese = Locale(identifier: "zh-Hans")
+        XCTAssertEqual(album.releaseYear, 2021)
+        XCTAssertEqual(CollectionDetail.releaseYearCaption(album.releaseYear, locale: chinese), "2021年")
+        XCTAssertEqual(ArtistMusicIntegration.albumReleaseDateText(date, locale: chinese), "2021年1月1日")
+        XCTAssertEqual(ArtistMusicIntegration.albumReleaseDateText(date, locale: Locale(identifier: "en-US")), "Jan 1, 2021")
+        XCTAssertNil(CollectionDetail.releaseYearCaption(nil, locale: chinese))
+        XCTAssertNil(ArtistMusicIntegration.albumReleaseDateText(nil, locale: chinese))
     }
 
     func testPreviousPaletteVersionIsRecomputedAndPersisted() async throws {

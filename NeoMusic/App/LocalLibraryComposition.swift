@@ -14,6 +14,16 @@ struct CollectionDownloadHandling {
 
 typealias AppLibrary = LocalLibrary
 
+extension CollectionDetail {
+    static func releaseYearCaption(_ year: Int?, locale: Locale = .autoupdatingCurrent) -> String? {
+        guard let year else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let format = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).year()
+        return calendar.date(from: DateComponents(year: year, month: 1, day: 1))?.formatted(format)
+    }
+}
+
 @MainActor
 extension AppContainer {
     var songs: [LibrarySongItem] { runtime.localSongs }
@@ -297,14 +307,16 @@ extension AppContainer {
             return song
         }.sorted(by: LibrarySongItem.albumOrder)
         guard !tracks.isEmpty else { return nil }
-        return .init(kind: .album, title: item.title, subtitle: item.subtitle, caption: item.year.map { "\($0)年" },
+        return .init(kind: .album, title: item.title, subtitle: item.subtitle,
+                     caption: CollectionDetail.releaseYearCaption(item.year),
                      artwork: item.artwork, tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop,
                      songs: tracks, route: .libraryArtistAlbum(id, albumID))
     }
     func albumDetail(_ id: String) -> CollectionDetail? {
         let orderedSongs = albumSongs(id)
         guard let album = albumItem(id) else { return nil }
-        return CollectionDetail(kind: .album, title: album.title, subtitle: album.subtitle, caption: nil,
+        return CollectionDetail(kind: .album, title: album.title, subtitle: album.subtitle,
+            caption: CollectionDetail.releaseYearCaption(album.year),
             artwork: album.artwork, tint: Color(.systemBackground), albumBackdrop: album.albumBackdrop, isFavorite: favoriteAlbums.ids.contains(id),
             isPinned: pinnedAlbums.ids.contains(id), songs: orderedSongs, route: .album(id))
     }

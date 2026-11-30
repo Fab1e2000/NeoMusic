@@ -15,6 +15,15 @@ struct NeteaseArtistAlbum: Codable, Sendable, Identifiable {
     let type: String
     let trackCount: Int
     var artists: [NeteaseArtistReference]? = nil
+
+    static let releaseTimeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+
+    var releaseYear: Int? {
+        guard let publishTime else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Self.releaseTimeZone
+        return calendar.component(.year, from: publishTime)
+    }
 }
 struct NeteaseArtistDetail: Codable, Sendable {
     let artist: NeteaseArtistReference

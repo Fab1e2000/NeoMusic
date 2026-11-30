@@ -36,6 +36,24 @@ private struct StartupLibraryProbeView: View {
     }
 }
 
+@MainActor @Observable
+private final class AlbumReleaseProbe {
+    var detail: CollectionDetail
+    var textSize: DynamicTypeSize = .large
+
+    init(detail: CollectionDetail) { self.detail = detail }
+}
+
+private struct AlbumReleaseProbePage: View {
+    let probe: AlbumReleaseProbe
+
+    var body: some View {
+        CollectionDetailView(detail: probe.detail)
+            .environment(\.dynamicTypeSize, probe.textSize)
+            .environment(\.locale, Locale(identifier: "zh-Hans"))
+    }
+}
+
 @MainActor
 private final class NativeDisplayFrameSampler: NSObject {
     private let sample: (CADisplayLink) -> Void
@@ -1409,6 +1427,77 @@ final class LibraryDetailNavigationTests: XCTestCase {
         XCTAssertTrue(nav.topViewController === root)
     }
 
+    func testAlbumReleaseFooterRefreshesWithTheSameTracks() async throws {
+        let route = LibraryRoute.album("release-date-fixture")
+        let red = AlbumArtworkBackdrop(red: 98.0 / 255, green: 35.0 / 255, blue: 37.0 / 255)
+        let light = AlbumArtworkBackdrop(red: 0.82, green: 0.88, blue: 0.78)
+        let tracks = [(2, "物語りのワルツ"), (11, "シリウスの心臓")].map { number, title in
+            LibrarySongItem(id: "fixture-\(number)", title: title, artist: "Isekaijoucho", album: "創生",
+                            albumArtist: "Isekaijoucho", trackNumber: number, artwork: .missing, duration: 270)
+        }
+        func detail(_ backdrop: AlbumArtworkBackdrop?, year: String?, date: String?) -> CollectionDetail {
+            let artwork = backdrop.map { value in
+                let image = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256)).image { context in
+                    value.uiColor.setFill()
+                    context.fill(CGRect(x: 0, y: 0, width: 256, height: 256))
+                    UIColor.white.withAlphaComponent(0.16).setFill()
+                    UIBezierPath(ovalIn: CGRect(x: 34, y: 34, width: 188, height: 188)).fill()
+                }
+                return Artwork.image(Image(uiImage: image))
+            } ?? .missing
+            return CollectionDetail(kind: .album, title: "創生", subtitle: "Isekaijoucho", caption: year,
+                                    artwork: artwork, tint: Color(.systemBackground), albumBackdrop: backdrop,
+                                    songs: tracks, route: route, albumReleaseDateText: date)
+        }
+        let probe = AlbumReleaseProbe(detail: detail(red, year: "2021年", date: nil))
+        let bridge = LibraryDetailNavigation()
+        let window = UIWindow(windowScene: try await applicationWindowScene())
+        window.rootViewController = UIHostingController(rootView: LibraryNavigationContainer(
+            navigation: bridge, root: TestRoot(), destination: { _ in AnyView(AlbumReleaseProbePage(probe: probe)) }
+        ).environment(\.colorScheme, .light))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        try await settle()
+        bridge.open(route)
+        try await settle()
+
+        let page = try XCTUnwrap(bridge.navigationController?.topViewController)
+        let list = try XCTUnwrap(descendants(of: UICollectionView.self, in: page.view).first)
+        XCTAssertEqual(list.numberOfItems(inSection: 0), tracks.count + 2)
+        let footer = IndexPath(item: tracks.count + 1, section: 0)
+        let initialHeight = try XCTUnwrap(list.layoutAttributesForItem(at: footer)).frame.height
+
+        func capture(_ name: String) {
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        probe.detail = detail(red, year: "2021年", date: "2021年12月8日")
+        try await settle()
+        XCTAssertGreaterThan(try XCTUnwrap(list.layoutAttributesForItem(at: footer)).frame.height, initialHeight + 10)
+        capture("Album release metadata dark")
+
+        probe.detail = detail(light, year: "2021年", date: "2021年12月8日")
+        try await settle()
+        capture("Album release metadata light")
+
+        probe.detail = detail(nil, year: nil, date: nil)
+        try await settle()
+        XCTAssertEqual(try XCTUnwrap(list.layoutAttributesForItem(at: footer)).frame.height, initialHeight, accuracy: 1)
+        capture("Album release metadata missing")
+
+        probe.detail = detail(red, year: "2021年", date: "2021年12月8日")
+        probe.textSize = .accessibility1
+        try await settle()
+        list.scrollToItem(at: footer, at: .bottom, animated: false)
+        capture("Album release metadata accessibility")
+    }
+
     func testHomeDailyDetailExposesNativePlaylistZoomTarget() async throws {
         let bridge = LibraryDetailNavigation()
         let sourceContainer = UIView()
@@ -1500,10 +1589,12 @@ final class LibraryDetailNavigationTests: XCTestCase {
         let backdrop = AlbumArtworkBackdrop(red: 0.1, green: 0.15, blue: 0.2)
         let song = LibrarySongItem(id: "initial-appearance-local", title: "Local song", artist: "Artist", album: "Local album",
             albumArtist: "Artist", trackNumber: 1, artwork: .missing, albumDirectory: UUID().uuidString,
-            artworkBackdrop: backdrop)
+            artworkBackdrop: backdrop, year: 2021)
         LocalLibrary.songLibrary.replace([song])
         let item = try XCTUnwrap(LocalLibrary.albums.first { $0.id == song.albumID })
         let detail = try XCTUnwrap(LocalLibrary.albumDetail(song.albumID))
+        XCTAssertEqual(detail.caption, CollectionDetail.releaseYearCaption(2021))
+        XCTAssertNil(detail.albumReleaseDateText)
         var preview: LibraryNavigationPreview?
         OpenLibraryRouteAction(handler: { _ in XCTFail("Expected the source preview") },
             previewSourceHandler: { _, value, _ in preview = value })(item, sourceProvider: { nil })

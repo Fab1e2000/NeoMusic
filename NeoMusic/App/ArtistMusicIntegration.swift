@@ -367,7 +367,7 @@ import Observation
         if case .file(let url) = cover, backdropSources[value.id] == url { retained = backdrops[value.id] }
         else { retained = nil }
         let albumRouteID = CatalogRouteIdentity.albumID(value.id)
-        return .init(id: albumRouteID, title: value.title, subtitle: value.artist, artwork: cover, route: .album(albumRouteID), isFavorite: subscribedAlbumIDs.contains(value.id), addedOrder: store?.albumAddedDate(value.id).map { Int($0.timeIntervalSince1970) } ?? 0, year: value.publishTime.map { Calendar.current.component(.year, from: $0) }, sourceOwnerID: owner.map(String.init), albumArtist: value.artist, albumBackdrop: prepared ?? retained,
+        return .init(id: albumRouteID, title: value.title, subtitle: value.artist, artwork: cover, route: .album(albumRouteID), isFavorite: subscribedAlbumIDs.contains(value.id), addedOrder: store?.albumAddedDate(value.id).map { Int($0.timeIntervalSince1970) } ?? 0, year: value.releaseYear, sourceOwnerID: owner.map(String.init), albumArtist: value.artist, albumBackdrop: prepared ?? retained,
                      artistReferences: (value.artists ?? []).map {
                          .init(id: CatalogRouteIdentity.artistID($0.id), name: $0.name, artwork: artwork($0.artworkURL))
                      })
@@ -405,6 +405,7 @@ import Observation
         let tracks = container.songs.filter { $0.onlineAlbumID == id }.sorted(by: LibrarySongItem.albumOrder)
         guard let first = tracks.first else { return nil }
         return CollectionDetail(kind: .album, title: first.album, subtitle: first.albumArtist,
+                                caption: CollectionDetail.releaseYearCaption(tracks.compactMap(\.year).first),
                                 artwork: first.artwork, tint: Color(.systemBackground),
                                 albumBackdrop: first.artworkBackdrop, songs: tracks, route: .album(first.albumID))
     }
@@ -415,7 +416,16 @@ import Observation
         if case .file(let url) = item.artwork, LocalArtworkImages.cached(url, pixels: 0) == nil, backdropSources[id] != url {
             cover = .missing
         } else { cover = item.artwork }
-        return .init(kind: .album, title: value.album.title, subtitle: value.album.artist, caption: item.year.map { "\($0)年" }, artwork: cover, tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop, isFavorite: item.isFavorite, songs: value.songs.map(songItem), route: .album(item.id))
+        return .init(kind: .album, title: value.album.title, subtitle: value.album.artist,
+                     caption: CollectionDetail.releaseYearCaption(item.year), artwork: cover, tint: Color(.systemBackground),
+                     albumBackdrop: item.albumBackdrop, isFavorite: item.isFavorite, songs: value.songs.map(songItem),
+                     route: .album(item.id), albumReleaseDateText: Self.albumReleaseDateText(value.album.publishTime))
+    }
+
+    static func albumReleaseDateText(_ date: Date?, locale: Locale = .autoupdatingCurrent) -> String? {
+        let format = Date.FormatStyle(locale: locale, calendar: Calendar(identifier: .gregorian),
+                                      timeZone: NeteaseArtistAlbum.releaseTimeZone).year().month().day()
+        return date?.formatted(format)
     }
     func destination(_ route: LibraryRoute) -> AnyView? {
         guard container.catalog.handles(route) else { return nil }
