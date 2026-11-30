@@ -655,10 +655,10 @@ extension AppContainer {
             LocalLibraryHome(container: self)
         }, detailDestination: { AnyView(LocalDestination(container: self, route: $0)) }, nowPlaying: player, playlistLibrary: playlistLibrary, toasts: toasts,
            referencePlayer: referencePlayer, referenceLibrary: referenceLibrary, makePlayerActions: playerActions,
-           isInitialContentReady: showRestoredTrack, libraryPath: launchPath, isPlayerPresented: ["nowplaying", "paused", "queue"].contains(launchPage))
-        .playlistEditSheet(playlistLibrary, songs: { self.allSongs })
+           isInitialContentReady: showRestoredTrack, libraryPath: launchPath,
+           isPlayerPresented: ["nowplaying", "paused", "queue"].contains(launchPage),
+           playlistEditorSongs: { self.allSongs })
         .environment(\.frontAMPlaylistEditorInitialText, playlistEditorInitialText)
-        .downloadRemovalConfirmation()
         .environment(\.libraryDownloads, downloads)
         .environment(\.collectionMenuActions, menuActions)
         .environment(\.songMenuActions, songActions)

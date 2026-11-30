@@ -7,6 +7,7 @@ struct PlayerPopup: ViewModifier {
     let onClose: () -> Void
     var barColorScheme: ColorScheme? = nil
     var toasts: LibraryToastCenter? = nil
+    var onPresentationColorSchemeChange: ((ColorScheme) -> Void)? = nil
     @Environment(\.artworkLoadAction) private var loadArtwork
 
     func body(content: Content) -> some View {
@@ -25,7 +26,8 @@ struct PlayerPopup: ViewModifier {
                 ArtworkView(artwork: .missing, cornerRadius: 3)
                     .environment(\.nativeArtworkSurfaceEnabled, false)
             } expandedContent: { active, dismiss in
-                PlayerNowPlayingHostView(onDismiss: dismiss, isActive: active)
+                PlayerNowPlayingHostView(onDismiss: dismiss, isActive: active,
+                                         onPresentationColorSchemeChange: onPresentationColorSchemeChange)
                     .modifier(OptionalPlayerToastModifier(toasts: active ? toasts : nil))
             })
     }

@@ -14,6 +14,7 @@ struct PlayerNowPlayingHostView: View {
     var initialPage: NowPlayingPage = .artwork
     var onDismiss: (() -> Void)? = nil
     var isActive = true
+    var onPresentationColorSchemeChange: ((ColorScheme) -> Void)? = nil
     @State private var prepareRelay = ArtworkPrepareRelay()
     @State private var cachedServices: PlayerServices?
 
@@ -41,6 +42,7 @@ struct PlayerNowPlayingHostView: View {
         FullScreenPlayerView(player: player,
             services: services,
             initialPage: initialPage, isActive: isActive, onDismiss: onDismiss,
+            onPresentationColorSchemeChange: onPresentationColorSchemeChange,
             artworkTransition: FrontAMPopupArtworkTransition())
             .onAppear {
                 if cachedServices !== services { cachedServices = services }

@@ -1,3 +1,4 @@
+import FrontAMCore
 import FrontAMNavigation
 import FrontAMPlayer
 import SwiftUI
@@ -23,7 +24,9 @@ struct AppShell<Library: View>: View {
     @State var selection = AppTab.library
     @State var libraryPath: [LibraryRoute] = []
     @State var isPlayerPresented = false
+    var playlistEditorSongs: @MainActor () -> [LibrarySongItem] = { [] }
     @State private var showsAudioQualitySettings = false
+    @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var loginIncludesHome = false
     @State private var tabNavigations = AppTabNavigationRegistry()
     @State private var emptyHome = HomeContentModel()
@@ -42,6 +45,10 @@ struct AppShell<Library: View>: View {
     }
     private var chromeColorScheme: ColorScheme? {
         tabNavigations.colorScheme(for: selection)
+    }
+
+    private var presentationColorScheme: ColorScheme? {
+        isPlayerPresented ? playerPresentationColorScheme : chromeColorScheme
     }
 
     var body: some View {
@@ -65,6 +72,7 @@ struct AppShell<Library: View>: View {
             }
             .sheet(isPresented: loginPresentation, onDismiss: finishLoginPresentation) {
                 AccountPage(account: account, initialRoute: .login)
+                    .preferredColorScheme(presentationColorScheme)
             }
             .sheet(isPresented: $showsAudioQualitySettings) {
                 if let music = account.music {
@@ -79,6 +87,7 @@ struct AppShell<Library: View>: View {
                             }
                     }
                     .environment(\.songRowPlayback, nowPlaying)
+                    .preferredColorScheme(presentationColorScheme)
                 }
             }
             .onChange(of: account.profile?.userID) { _, id in
@@ -88,12 +97,15 @@ struct AppShell<Library: View>: View {
                 if tab != .home { home?.cancelPendingPlayback() }
             }
             .libraryToastFeedback(toasts)
-            .addToPlaylistSheet(playlistLibrary, toasts: toasts)
-            .moveToFolderSheet(playlistLibrary)
-            .modifier(ClearQueueConfirmation(player: nowPlaying))
+            .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: chromeColorScheme)
+            .moveToFolderSheet(playlistLibrary, colorScheme: presentationColorScheme)
+            .playlistEditSheet(playlistLibrary, songs: playlistEditorSongs, colorScheme: presentationColorScheme)
+            .downloadRemovalConfirmation(colorScheme: presentationColorScheme)
+            .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
             .modifier(PlayerPopup(isPresented: $isPlayerPresented, isSuppressed: !isInitialContentReady,
                                   onClose: popupClosed, barColorScheme: chromeColorScheme,
-                                  toasts: toasts))
+                                  toasts: toasts,
+                                  onPresentationColorSchemeChange: { playerPresentationColorScheme = $0 }))
             .environment(referencePlayer)
             .environment(referenceLibrary)
             .environment(playlistLibrary)
@@ -105,11 +117,10 @@ struct AppShell<Library: View>: View {
             .onChange(of: nowPlaying?.errorMessage != nil, initial: true) { _, showsPlaybackError in
                 if showsPlaybackError { LibraryHaptics.error() }
             }
-            .alert("无法播放", isPresented: Binding(get: { nowPlaying?.errorMessage != nil }, set: {
-                if !$0 { nowPlaying?.errorMessage = nil }
-            })) {
-                Button("好", role: .cancel) { nowPlaying?.errorMessage = nil }
-            } message: { Text(nowPlaying?.errorMessage ?? "") }
+            .nativeAlert("无法播放", message: nowPlaying?.errorMessage, isPresented: Binding(
+                get: { nowPlaying?.errorMessage != nil },
+                set: { if !$0 { nowPlaying?.errorMessage = nil } }
+            ), colorScheme: presentationColorScheme, actions: [NativeAlertAction("好", style: .cancel)])
         }
     }
 
@@ -160,16 +171,19 @@ struct AppShell<Library: View>: View {
 
 private struct ClearQueueConfirmation: ViewModifier {
     let player: NowPlayingModel?
+    let colorScheme: ColorScheme?
 
     func body(content: Content) -> some View {
-        content.alert("", isPresented: Binding(
+        let pendingID = player?.pendingPlay?.id
+        return content.nativeAlert(message: "播放此项目将清除队列。", isPresented: Binding(
             get: { player?.pendingPlay != nil },
-            set: { if !$0 { player?.pendingPlay = nil } }
-        )) {
-            Button("清除队列", role: .destructive) { player?.confirmPendingPlay() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("播放此项目将清除队列。")
-        }
+            set: { if !$0, player?.pendingPlay?.id == pendingID { player?.pendingPlay = nil } }
+        ), colorScheme: colorScheme, actions: [
+            NativeAlertAction("清除队列", style: .destructive) {
+                guard player?.pendingPlay?.id == pendingID else { return }
+                player?.confirmPendingPlay()
+            },
+            NativeAlertAction("取消", style: .cancel),
+        ])
     }
 }
