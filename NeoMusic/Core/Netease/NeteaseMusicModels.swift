@@ -20,10 +20,18 @@ struct NeteaseMusicPlaylist: Codable, Sendable, Equatable, Identifiable {
     let creatorID: Int64
     let artworkURL: URL?
     let trackCount: Int
-    let isFavorites: Bool
+    var isFavorites: Bool
     var isSubscribed: Bool? = nil
     var createTime: Date? = nil
     var updateTime: Date? = nil
+    var description: String? = nil
+    var privacy: Int? = nil
+    var specialType: Int? = nil
+    var coverID: Int64? = nil
+
+    func isManageable(by owner: Int64) -> Bool {
+        creatorID == owner && !isFavorites && specialType == 0 && isSubscribed != true
+    }
 }
 struct NeteasePlaylistDetail: Codable, Sendable {
     let playlist: NeteaseMusicPlaylist

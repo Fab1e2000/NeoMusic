@@ -22,6 +22,7 @@ final class OnlineLibraryIntegration {
     private let projectionCache = OnlineSongProjectionCache()
     private var publishTask: Task<Void, Never>?
     private let artworkBatcher = ArtworkUpdateBatcher()
+    private var editingPlaylistRoutes: Set<String> = []
     private var publishGeneration = 0
     convenience init(account: NeteaseAccount) {
         self.init(account: account, container: .shared)
@@ -30,11 +31,18 @@ final class OnlineLibraryIntegration {
     init(account: NeteaseAccount, container: AppContainer) {
         self.account = account
         self.container = container
+        container.playlistLibrary.accountWriter = self
     }
 
     func connect() {
         guard let music = account.music else { return }
         let container = container
+        container.playlistLibrary.localTrackForPlaylist = { [weak container] id in container?.songLibrary.song(id: id) }
+        container.playlistLibrary.showsOfflineTracks = { [weak music] in music?.isOffline == true }
+        container.playlistLibrary.completeAccountOrder = { [weak music] route in
+            guard let music, let owner = music.userID, let id = Self.playlistID(route, music: music) else { return nil }
+            return music.fullTrackIDs(id)?.map { OnlineSongIdentity.format(owner: owner, song: $0) }
+        }
         music.onChange = { [weak self] in
             guard let self, let music = self.account.music else { return }
             if self.published == nil && music.songs.count <= 250 { self.publish() } else { self.schedulePublish() }
@@ -502,6 +510,10 @@ final class OnlineLibraryIntegration {
                 item.addedAt = value.createTime
                 item.updatedAt = value.updateTime
                 item.isSubscribed = value.isSubscribed == true
+                item.isAccountEditable = value.isManageable(by: owner)
+                item.description = value.description ?? ""
+                item.accountPrivacyIsKnown = value.privacy == 10 || value.privacy == 0
+                item.showsOnProfile = value.privacy == 0
                 return item
             }
             var contents: [String: [LibrarySongItem]] = [:]
@@ -525,9 +537,9 @@ final class OnlineLibraryIntegration {
                 continue
             }
             container.playlistLibrary.setPlaylistDetailReceived(music.hasReceivedPlaylistPage(id: id), for: item.id)
-            let localCount = item.id == "favorites" ? localFavoritesCount : 0
-            container.playlistLibrary.setOnlineHasMore(item.id, music.hasMorePlaylist(id: id), totalCount: music.playlistTotalCount(id: id) + localCount)
-            container.playlistLibrary.updateOnlineSongs(playlistID: item.id, songs: container.playlistLibrary.songs(in: item.id),
+            let localCount = item.id == "favorites" ? localFavoritesCount : (container.playlistLibrary.onlinePreferences[item.id]?.localTracks?.count ?? 0)
+            container.playlistLibrary.setOnlineHasMore(item.id, music.hasMorePlaylist(id: id) && !(item.isAccountEditable && music.isOffline), totalCount: music.playlistTotalCount(id: id) + localCount)
+            container.playlistLibrary.updateOnlineSongs(playlistID: item.id, songs: container.playlistLibrary.contents[item.id] ?? [],
                 error: music.playlistErrors[id], loading: music.loadingPlaylists.contains(id))
         }
     }
@@ -653,5 +665,141 @@ final class OnlineLibraryIntegration {
         container.player.updateArtwork(songs)
         container.songLibrary.updateOnlineArtwork(songs)
         container.playlistLibrary.updateArtwork(songs: songs, playlists: covers)
+    }
+}
+
+extension OnlineLibraryIntegration: AccountPlaylistWriting {
+    var accountDeletionMessage: String { String(localized: "删除后，这张歌单也会从网易云音乐账号中删除。") }
+
+    var isSignedInForPlaylists: Bool {
+        account.profile != nil && account.profile?.userID == account.music?.userID
+    }
+
+    func createAccountPlaylist(title: String, isPublic: Bool, folderID: String?) async throws -> String {
+        guard let music = account.music, let profile = account.profile, music.userID == profile.userID else {
+            throw NeteaseAccountError.authenticationRequired
+        }
+        let revision = music.sessionRevision
+        let number: Int64
+        do { number = try await music.createAccountPlaylist(name: title, isPublic: isPublic, creatorName: profile.nickname) }
+        catch PlaylistWriteFailure.creationUnconfirmed { throw UnconfirmedPlaylistCreation() }
+        guard revision == music.sessionRevision, account.profile?.userID == profile.userID else { throw CancellationError() }
+        publish()
+        let id = PlaylistRouteIdentity.accountID(owner: profile.userID, playlistID: number)
+        if let folderID, container.playlistLibrary.folder(folderID) != nil {
+            container.playlistLibrary.move(playlistID: id, to: folderID)
+        }
+        return id
+    }
+
+    private func editablePlaylist(_ route: String) throws -> (NeteaseMusicStore, Int64, Int64) {
+        guard case .account(let accountID, let id) = PlaylistRouteIdentity(route),
+              let owner = account.profile?.userID, String(owner) == accountID, let music = account.music,
+              music.userID == owner, music.playlists.contains(where: { $0.id == id && $0.isManageable(by: owner) }) else {
+            throw PlaylistWriteFailure.message("这张歌单不属于当前账号，或不支持编辑。")
+        }
+        return (music, id, owner)
+    }
+
+    func editingTracks(in route: String) async throws -> [LibrarySongItem] {
+        try await accountTracks(in: route, loadMetadata: true)
+    }
+
+    private func accountTracks(in route: String, loadMetadata: Bool) async throws -> [LibrarySongItem] {
+        let (music, id, owner) = try editablePlaylist(route)
+        let revision = music.sessionRevision
+        try await music.prepareEditingTracks(id)
+        if loadMetadata, !music.isOffline, music.hasMorePlaylist(id: id) { _ = await music.completePlaylist(id: id) }
+        guard music.sessionRevision == revision, account.profile?.userID == owner,
+              let ids = music.fullTrackIDs(id) else { throw CancellationError() }
+        if loadMetadata { publish() }
+        let library = container.playlistLibrary
+        let known = Dictionary((library.contents[route] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let remote = ids.map { number in
+            let key = OnlineSongIdentity.format(owner: owner, song: number)
+            if let entry = known[key] { return entry }
+            if let song = music.songs[number] { return makeSong(song, owner: owner, music: music) }
+            return LibrarySongItem(id: key, title: "暂不可用的歌曲", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 0, artwork: .missing, unavailabilityReason: "歌曲资料暂不可用")
+        }
+        return library.mergedSongs(remote, local: library.onlinePreferences[route]?.localTracks ?? [], complete: true)
+    }
+
+    func apply(_ change: AccountPlaylistEdit, to route: String) async throws -> Int {
+        let (music, id, owner) = try editablePlaylist(route)
+        let revision = music.sessionRevision
+        guard editingPlaylistRoutes.insert(route).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
+        defer { editingPlaylistRoutes.remove(route) }
+        let library = container.playlistLibrary
+        func checkSession() throws {
+            guard revision == music.sessionRevision, account.profile?.userID == owner, !Task.isCancelled else { throw CancellationError() }
+        }
+        func write(_ change: NeteasePlaylistChange) async throws {
+            try checkSession()
+            do { try await music.changeAccountPlaylist(id, change: change) }
+            catch { try checkSession(); publish(); throw error }
+            try checkSession()
+            publish()
+        }
+        switch change {
+        case .confirmCreation(let isPublic): try await write(.confirmCreation(isPublic: isPublic))
+        case .title(let value): try await write(.name(value))
+        case .description(let value): try await write(.description(value))
+        case .coverJPEG(let data): try await write(.cover(data))
+        case .publish: try await write(.publish)
+        case .delete:
+            try await write(.delete)
+            library.releaseRetainedOnlinePlaylist(route)
+        case .add, .remove, .order:
+            let current = try await accountTracks(in: route, loadMetadata: false).map(\.id)
+            try checkSession()
+            func canonicalID(_ song: LibrarySongItem) throws -> String {
+                if let identity = OnlineSongIdentity.parse(song.id) {
+                    guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
+                    return song.id
+                }
+                if let number = container.catalog.downloadedOnlineSongID?(song.id) {
+                    return OnlineSongIdentity.format(owner: owner, song: number)
+                }
+                guard container.songLibrary.song(id: song.id)?.isOnline == false || current.contains(song.id) else {
+                    throw PlaylistWriteFailure.message("所选歌曲当前不可用。")
+                }
+                return song.id
+            }
+            let desired: [String]
+            var count = 0
+            switch change {
+            case .add(let songs):
+                var known = Set(current)
+                let additions = try songs.map(canonicalID).filter { known.insert($0).inserted }
+                desired = additions + current
+                count = additions.count
+                let remote = additions.compactMap { OnlineSongIdentity.parse($0)?.song }
+                if !remote.isEmpty { try await write(.tracks(.prepend(remote))) }
+            case .remove(let song):
+                desired = current.filter { $0 != song }
+                if let number = OnlineSongIdentity.parse(song)?.song { try await write(.tracks(.remove([number]))) }
+            case let .order(original, tracks):
+                var seen = Set<String>()
+                desired = try tracks.map(canonicalID).filter { seen.insert($0).inserted }
+                guard original == current || current == desired else {
+                    throw PlaylistWriteFailure.message("歌单内容已变化，请重新打开编辑页后再排序。")
+                }
+                let old = original.compactMap { OnlineSongIdentity.parse($0)?.song }
+                let new = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
+                if old != new { try await write(.tracks(.edit(original: old, desired: new))) }
+            default: preconditionFailure()
+            }
+            try checkSession()
+            let localIDs = Set(desired.filter { OnlineSongIdentity.parse($0) == nil })
+            let anchors = PlaylistLocalTrack.capture(desired, localIDs: localIDs)
+            if anchors != library.onlinePreferences[route]?.localTracks ?? [] {
+                try await library.saveLocalTracks(anchors, in: route)
+                try checkSession()
+                publish()
+            }
+            return count
+        }
+        return 0
     }
 }

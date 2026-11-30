@@ -28,22 +28,15 @@ struct AccountPage: View {
                     NavigationLink(value: account.profile == nil ? AccountRoute.login : .settings) {
                         HStack(spacing: 8) {
                             AccountAvatar(account: account, size: 55).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(account.profile?.nickname ?? "登录网易云音乐")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Text(identitySubtitle)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text(account.profile?.nickname ?? "登录网易云音乐")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
                             Spacer(minLength: 0)
                         }
                         .frame(minHeight: 85)
                     }
                     .allowsHitTesting(authenticationEnabled || account.profile != nil)
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-                    .accessibilityLabel(account.profile?.nickname ?? "登录网易云音乐")
-                    .accessibilityValue(identitySubtitle)
                     .accessibilityIdentifier("account.identity")
                 } footer: {
                     AccountValidationStatus(account: account) {
@@ -107,11 +100,6 @@ struct AccountPage: View {
         Binding(get: { path }, set: { proposed in
             if authenticationEnabled || !proposed.contains(.login) { path = proposed }
         })
-    }
-
-    private var identitySubtitle: String {
-        if account.validationState == .requiresLogin { return "登录已失效，请重新登录" }
-        return account.profile == nil ? "使用你的网易云音乐账户" : "账户信息与登录设置"
     }
 }
 
@@ -276,7 +264,7 @@ private struct TabOrderPage: View {
 
     var body: some View {
         Form {
-            Section {
+            Section("显示的标签") {
                 ForEach(shown) { tab in
                     HStack {
                         tabLabel(tab)
@@ -294,14 +282,10 @@ private struct TabOrderPage: View {
                 tabLabel(.search)
                     .foregroundStyle(.secondary)
                     .moveDisabled(true)
-            } header: {
-                Text("显示的标签")
-            } footer: {
-                Text("拖动右侧的把手调整顺序，点红色按钮从标签栏移除。连同末尾的搜索，最多 \(AppTabOrder.maxVisible + 1) 个，不会出现「更多」。")
             }
 
             if !hiddenInOrder.isEmpty {
-                Section {
+                Section("可添加的标签") {
                     ForEach(hiddenInOrder) { tab in
                         HStack {
                             tabLabel(tab).foregroundStyle(.secondary)
@@ -314,12 +298,6 @@ private struct TabOrderPage: View {
                             .accessibilityLabel("添加\(title(for: tab))")
                         }
                         .moveDisabled(true)
-                    }
-                } header: {
-                    Text("可添加的标签")
-                } footer: {
-                    if shown.count >= AppTabOrder.maxVisible {
-                        Text("显示的标签已满，先移除一个才能添加。")
                     }
                 }
             }

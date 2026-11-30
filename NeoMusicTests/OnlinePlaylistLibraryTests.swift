@@ -2,6 +2,35 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class OnlinePlaylistLibraryTests: XCTestCase {
+    func testDeviceTracksFollowCloudOrderAndStayWithTheirAccountAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let audio = root.appendingPathComponent("B.m4a")
+        try Data([1]).write(to: audio)
+        let url = root.appendingPathComponent("playlists.json")
+        var playlist = LibraryPlaylistItem(id: "cloud:1:42", title: "Mix", artwork: .playlist, sourceOwnerID: "1")
+        playlist.isAccountEditable = true
+        let remote = ["A", "C"].map(LibrarySongItem.unavailable)
+        let local = LibrarySongItem.unavailable("B.m4a")
+        let first = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(first.configurePersistence(url: url, songs: [local]))
+        first.replaceOnlinePlaylists(items: [playlist], songs: [playlist.id: remote], ownerID: "1")
+        let records = PlaylistLocalTrack.capture(["A", local.id, "C"], localIDs: [local.id])
+        try await first.saveLocalTracks(records, in: playlist.id)
+        XCTAssertEqual(first.songs(in: playlist.id).map(\.id), ["A", local.id, "C"])
+        first.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "2")
+        XCTAssertTrue(first.songs(in: playlist.id).isEmpty)
+        let restored = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(restored.configurePersistence(url: url, songs: [local]))
+        restored.replaceOnlinePlaylists(items: [playlist], songs: [playlist.id: Array(remote.reversed())], ownerID: "1")
+        XCTAssertEqual(restored.songs(in: playlist.id).map(\.id), [local.id, "C", "A"])
+        restored.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "1")
+        XCTAssertNil(restored.playlist(playlist.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        await restored.flushPersistence()
+    }
+
     func testAwaitingInitialOnlineDetailUsesPageAvailabilityIndependentlyOfArtwork() {
         let library = PlaylistLibrary(playlists: [])
         let item = LibraryPlaylistItem(id: "home:playlist:7", title: "Playlist", artwork: .playlist, sourceOwnerID: "1")

@@ -845,6 +845,87 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
         await store.invalidate()
     }
 
+    @MainActor func testAccountPlaylistPartialSaveRetriesWithoutCreatingAnotherPlaylist() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let detail = #"{"code":200,"playlist":{"id":2,"name":"Mix","creator":{"userId":1,"nickname":"User"},"trackCount":0,"trackIds":[],"specialType":0,"privacy":10}}"#
+        let store = NeteaseMusicStore(client: makeClient([#"{"code":200,"id":2}"#, detail,
+            #"{"code":500}"#, detail, detail, #"{"code":200}"#,
+            detail.replacingOccurrences(of: "\"privacy\":10", with: "\"privacy\":0")]), directory: root)
+        await store.activate(try .init(profile: .init(userID: 1, nickname: "User", avatarURL: nil), credential: credential()), refresh: false)
+        let id = try await store.createAccountPlaylist(name: "Mix", isPublic: false, creatorName: "User")
+        XCTAssertEqual(id, 2)
+        do { try await store.changeAccountPlaylist(id, change: .publish); XCTFail("Rejected write succeeded") }
+        catch { XCTAssertEqual(store.playlists.first?.privacy, 10) }
+        try await store.changeAccountPlaylist(id, change: .publish)
+        XCTAssertEqual(store.playlists.first?.privacy, 0)
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0.filter { $0.hasSuffix("/playlist/create") }.count }, 1)
+        await store.invalidate()
+    }
+
+    @MainActor func testAccountTrackEditRejectsStaleOrForeignOrdersBeforeWriting() async throws {
+        let ids = (1...250).map(Int64.init)
+        let fixture = try playlistResponse(ids: ids, embedded: []).replacingOccurrences(of: "\"trackCount\":", with: "\"specialType\":0,\"trackCount\":")
+        for (owner, original) in [(Int64(1), Array(ids.prefix(100))), (Int64(2), ids)] {
+            let client = makeClient([fixture])
+            do {
+                _ = try await client.write(.tracks(.edit(original: original, desired: Array(original.reversed()))),
+                    id: 2, owner: owner, credential: credential())
+                XCTFail("Unexpected remote write")
+            } catch { XCTAssertTrue(error is PlaylistWriteFailure) }
+            XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, ["/eapi/v6/playlist/detail"])
+        }
+        let desired = try NeteaseTrackChange.prepend([3, 300, 301, 300]).order(from: ids)
+        XCTAssertEqual(desired, [300, 301] + ids)
+    }
+
+    @MainActor func testCoverWritesUseUploadTokenAndVerifyServerImageID() async throws {
+        let detail = #"{"code":200,"playlist":{"id":2,"name":"Mix","creator":{"userId":1,"nickname":"User"},"trackCount":0,"trackIds":[],"specialType":0,"coverImgId":72}}"#
+        for number in [#""72""#, "72"] {
+            let token = #"{"code":200,"result":{"objectKey":"fixture.jpg","token":"test-upload-token","docId":\#(number)}}"#
+            let client = makeClient([detail, token, #"{"code":200}"#, #"{"code":200}"#, detail])
+            let verified = try await client.write(.cover(Data([0xff, 0xd8])), id: 2, owner: 1, credential: credential())
+            XCTAssertEqual(verified?.playlist.coverID, 72)
+            let upload = try XCTUnwrap(MusicFixtureProtocol.requests.withLock { $0.first { $0.url?.host == "nosup-hz1.127.net" } })
+            XCTAssertNil(upload.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertEqual(upload.value(forHTTPHeaderField: "x-nos-token"), "test-upload-token")
+        }
+    }
+
+    @MainActor func testDeviceOnlyPlaylistEditsNeedNoNetworkAndRejectEndedSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try NeteaseSavedSession(profile: .init(userID: 1, nickname: "Test", avatarURL: nil), credential: credential())
+        let store = NeteaseMusicStore(client: makeClient([#"{"code":200,"playlist":{"id":42}}"#]), directory: root)
+        let account = NeteaseAccount(readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+            clearAvatarCache: {}, music: store)
+        await account.restoreCachedContent()
+        let container = AppContainer()
+        let writer = OnlineLibraryIntegration(account: account, container: container)
+        writer.connect()
+        let library = container.playlistLibrary
+        XCTAssertTrue(library.configurePersistence(url: root.appendingPathComponent("playlists.json"), songs: []))
+        let route = try await writer.createAccountPlaylist(title: "Test", isPublic: false, folderID: nil)
+        var item = LibraryPlaylistItem(id: route, title: "Test", artwork: .playlist, sourceOwnerID: "1")
+        item.isAccountEditable = true
+        library.replaceOnlinePlaylists(items: [item], songs: [route: []], ownerID: "1")
+        let files = ["one.m4a", "two.m4a"].map(LibrarySongItem.unavailable)
+        container.songLibrary.replace(files)
+        let added = try await writer.apply(.add(files), to: route)
+        XCTAssertEqual(added, 2)
+        let reversed = Array(files.reversed())
+        try await writer.apply(.order(original: files.map(\.id), tracks: reversed), to: route)
+        XCTAssertEqual(library.songs(in: route).map(\.id), reversed.map(\.id))
+        try await writer.apply(.remove(files[0].id), to: route)
+        XCTAssertEqual(library.songs(in: route).map(\.id), [files[1].id])
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, ["/weapi/playlist/create"])
+        await store.invalidate()
+        do { try await writer.apply(.add(files), to: route); XCTFail("Old session edited a playlist") }
+        catch { XCTAssertTrue(library.songs(in: route).isEmpty) }
+        await library.flushPersistence()
+    }
+
     @MainActor private func cachedArtworkFixture(directory: URL, remote: URL) async throws -> (NeteaseArtworkCache, URL, URLSession) {
         MusicFixtureProtocol.responses.withLock { $0 = ["cached artwork"] }
         let configuration = URLSessionConfiguration.ephemeral

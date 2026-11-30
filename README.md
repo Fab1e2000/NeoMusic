@@ -2,6 +2,8 @@
 
 面向 iPhone（iOS 27+）的原生 SwiftUI / UIKit 音乐客户端，支持本地音乐与网易云音乐。
 
+当前开发重点是打磨现有 FrontAM 界面的浏览与播放体验。FrontAM 与 FrontMD3 双风格切换暂缓。
+
 ## 环境要求
 
 - iOS 27.0+ iPhone
@@ -15,7 +17,7 @@ xcodegen generate
 open NeoMusic.xcodeproj
 ```
 
-`project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行；真机运行需自行配置签名。
+`project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行。真机 Debug 使用本机开发团队。在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 并运行。Git 会忽略该本机配置。
 
 ## 仓库结构
 

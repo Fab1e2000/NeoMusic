@@ -36,6 +36,10 @@ final class PlaylistLibrary {
         set { presentation.pendingAddition = newValue }
     }
 
+    @ObservationIgnored weak var accountWriter: (any AccountPlaylistWriting)?
+    @ObservationIgnored var localTrackForPlaylist: ((String) -> LibrarySongItem?)?
+    @ObservationIgnored var showsOfflineTracks: (() -> Bool)?
+    @ObservationIgnored var completeAccountOrder: ((String) -> [String]?)?
     @ObservationIgnored var loadOnlinePlaylist: (@MainActor (String) async -> Void)?
     @ObservationIgnored var loadMoreOnlinePlaylist: (@MainActor (String) async -> Void)?
     @ObservationIgnored var completeOnlinePlaylist: (@MainActor (String) async -> Bool)?
@@ -58,6 +62,7 @@ final class PlaylistLibrary {
         var firstSeen: Date?
         var lastPlayed: Date?
         var retained: RetainedOnlinePlaylist? = nil
+        var localTracks: [PlaylistLocalTrack]? = nil
     }
     struct RetainedOnlinePlaylist: Codable, Sendable, Equatable {
         var title: String
@@ -335,7 +340,53 @@ final class PlaylistLibrary {
     func playlist(_ id: String) -> LibraryPlaylistItem? {
         playlists.first { $0.id == id } ?? downloadedSnapshotItems.first { $0.id == id }
     }
-    func songs(in id: String) -> [LibrarySongItem] { contents[id] ?? [] }
+    func songs(in id: String) -> [LibrarySongItem] {
+        let remote = contents[id] ?? []
+        guard playlist(id)?.isAccountEditable == true, let local = onlinePreferences[id]?.localTracks, !local.isEmpty else { return remote }
+        guard let full = completeAccountOrder?(id) else {
+            return mergedSongs(remote, local: local, complete: true)
+        }
+        let lookup = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let offline = showsOfflineTracks?() == true
+        let localIDs = Set(local.map(\.id))
+        let order = PlaylistLocalTrack.merged(full, local: local)
+        let end: Int
+        if !offline, onlineHasMore.contains(id), let last = remote.last?.id, let index = order.firstIndex(of: last) {
+            end = index + 1
+        } else { end = order.count }
+        return order.prefix(end).compactMap { id in
+            if localIDs.contains(id) { return localTrackForPlaylist?(id) ?? .unavailable(id) }
+            if offline, let downloaded = offlineSong?(id) { return downloaded }
+            return lookup[id]
+        }
+    }
+
+    func mergedSongs(_ remote: [LibrarySongItem], local: [PlaylistLocalTrack], complete: Bool) -> [LibrarySongItem] {
+        let lookup = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return PlaylistLocalTrack.merged(remote.map(\.id), local: local, complete: complete).map {
+            lookup[$0] ?? localTrackForPlaylist?($0) ?? .unavailable($0)
+        }
+    }
+
+    func saveLocalTracks(_ tracks: [PlaylistLocalTrack], in id: String) async throws {
+        guard playlist(id)?.isAccountEditable == true, onlineOwnerID != nil else { throw CancellationError() }
+        saveOnlinePreferences()
+        guard var preference = onlinePreferences[id] else { throw CocoaError(.fileWriteUnknown) }
+        let previous = preference.localTracks
+        let owner = onlineOwnerID
+        preference.localTracks = tracks
+        onlinePreferences[id] = preference
+        saveOnlinePreferences(force: true)
+        let url = onlinePreferencesURL
+        await persistenceQueue.flush()
+        if let url, let message = persistenceFailures[url] {
+            if owner == onlineOwnerID, onlinePreferences[id]?.localTracks == tracks {
+                onlinePreferences[id]?.localTracks = previous
+                if let owner { preferencesByOwner[owner] = onlinePreferences }
+            }
+            throw NSError(domain: "Playlist", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+    }
 
     func recentlyAddedSongs() -> [String: (song: LibrarySongItem, addedAt: Date)] {
         guard !songAddedAt.isEmpty else { return [:] }

@@ -12,8 +12,10 @@ final class NeteaseMusicClient: Sendable {
         return try await NeteasePagination.collect(id: \.id) { offset in
             let page: Response = try await read("/api/user/playlist", ["uid": userID, "limit": 200, "offset": offset], credential)
             let items = page.playlist.map { item in
-                let value = item.model
-                return NeteaseMusicPlaylist(id: value.id, title: value.title, creator: value.creator, creatorID: value.creatorID, artworkURL: value.artworkURL, trackCount: value.trackCount, isFavorites: value.isFavorites && value.creatorID == userID, isSubscribed: item.subscribed == true && item.creator.userId != userID && item.specialType != 5, createTime: value.createTime, updateTime: value.updateTime)
+                var value = item.model
+                value.isSubscribed = item.subscribed == true && value.creatorID != userID && !value.isFavorites
+                value.isFavorites = value.isFavorites && value.creatorID == userID
+                return value
             }
             return .init(items: items, hasMore: page.more, advance: 200)
         }
@@ -159,7 +161,8 @@ final class NeteaseMusicClient: Sendable {
         struct Creator: Decodable { let userId: Int64; let nickname: String }
         struct Track: Decodable { let id: Int64; let at: Double? }
         let id: Int64; let name: String; let creator: Creator; let coverImgUrl: String?; let trackCount: Int; let specialType: Int?; let subscribed: Bool?; let trackIds: [Track]?; let tracks: [Song]?; let createTime: Double?; let updateTime: Double?
-        var model: NeteaseMusicPlaylist { .init(id: id, title: name, creator: creator.nickname, creatorID: creator.userId, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }) }
+        let description: String?; let privacy: Int?; let coverImgId: Int64?
+        var model: NeteaseMusicPlaylist { .init(id: id, title: name, creator: creator.nickname, creatorID: creator.userId, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }, description: description, privacy: privacy, specialType: specialType, coverID: coverImgId) }
     }
     typealias Song = NeteaseSongPayload.Music
 }

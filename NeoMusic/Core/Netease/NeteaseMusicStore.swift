@@ -53,6 +53,8 @@ final class NeteaseMusicStore {
     @ObservationIgnored private var detailDates: [Int64: Date] = [:]
     @ObservationIgnored private var failedLoads: [Int64: LoadMode] = [:]
     @ObservationIgnored private var refreshedAt: Date?
+    @ObservationIgnored private var listWriteRevision = UUID()
+    @ObservationIgnored private var writingPlaylistIDs: Set<Int64> = []
     @ObservationIgnored private var detailTasks: [Int64: Task<Bool, Never>] = [:]
     @ObservationIgnored private var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
     @ObservationIgnored private let monitor = NWPathMonitor()
@@ -73,7 +75,10 @@ final class NeteaseMusicStore {
             let offline = path.status == .unsatisfied
             let cellular = path.usesInterfaceType(.cellular)
             Task { @MainActor [weak self] in
-                self?.isOffline = offline
+                if self?.isOffline != offline {
+                    self?.isOffline = offline
+                    self?.onChange?()
+                }
                 self?.updateNetworkType(isCellular: cellular)
             }
         }
@@ -132,6 +137,7 @@ final class NeteaseMusicStore {
         credential = nil; userID = nil; restored = false
         var pending = SessionTaskBag()
         detailTasks.removeAll()
+        writingPlaylistIDs.removeAll()
         artworkLoader.takePending(into: &pending)
         cacheWriter.takePending(into: &pending)
         if hadSession { onSessionInvalidated?() }
@@ -180,8 +186,11 @@ final class NeteaseMusicStore {
     }
 
     private func refreshPlaylists(userID: Int64, revision: UUID) async -> Bool {
+        let start = listWriteRevision
         do {
             let value = try await run { [client] in try await client.playlists(userID: userID, credential: $0) }
+            guard generation == revision, !Task.isCancelled else { return false }
+            guard listWriteRevision == start else { return true }
             playlists = value; saveSummary(); onChange?()
             requestArtwork(value.prefix(6).compactMap(\.artworkURL))
             PerformanceDiagnostics.event("NetworkContentReady")
@@ -322,7 +331,7 @@ final class NeteaseMusicStore {
     private enum LoadMode { case refresh, more, complete }
 
     private func load(id: Int64, mode: LoadMode) async -> Bool {
-        guard !Task.isCancelled else { return false }
+        guard !writingPlaylistIDs.contains(id), !Task.isCancelled else { return false }
         if let existing = detailTasks[id] { return await existing.value }
         let revision = generation
         let task = sessionScope.task { [self] in
@@ -409,6 +418,12 @@ final class NeteaseMusicStore {
             (favorites || likedIDs.contains(song.id)) && songs[song.id] != song
         }
         details[id] = detail
+        if let owner = userID, detail.playlist.isManageable(by: owner),
+           let index = playlists.firstIndex(where: { $0.id == id }),
+           persist || playlists[index].privacy == nil {
+            playlists[index] = detail.playlist
+            if persist { saveSummary() }
+        }
         playlistTracks[id] = trackIDs
         for song in detail.songs {
             if song.unavailable, songs[song.id]?.unavailable == false { continue }
@@ -627,4 +642,91 @@ final class NeteaseMusicStore {
     }
 
     func waitForCacheWrites() async { await cacheWriter.flush() }
+}
+
+extension NeteaseMusicStore {
+    func prepareEditingTracks(_ id: Int64) async throws {
+        try await restorePlaylist(id: id)
+        if details[id]?.trackIDs == nil {
+            guard await load(id: id, mode: .refresh), details[id]?.trackIDs != nil else {
+                throw PlaylistWriteFailure.message("请联网载入一次歌单后再编辑。")
+            }
+        }
+    }
+
+    func fullTrackIDs(_ id: Int64) -> [Int64]? { details[id]?.trackIDs }
+
+    func createAccountPlaylist(name: String, isPublic: Bool, creatorName: String) async throws -> Int64 {
+        guard let owner = userID else { throw NeteaseAccountError.authenticationRequired }
+        guard !isOffline else { throw PlaylistWriteFailure.message("新建网易云歌单需要联网。") }
+        let revision = generation
+        let id: Int64
+        do {
+            id = try await run { [client] in try await client.createPlaylist(name: name, isPublic: isPublic, credential: $0) }
+        } catch {
+            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+            switch error {
+            case NeteaseAccountError.network, NeteaseAccountError.invalidResponse, is URLError, is DecodingError:
+                _ = await refreshPlaylists(userID: owner, revision: revision)
+                guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+                throw PlaylistWriteFailure.creationUnconfirmed
+            default: throw error
+            }
+        }
+        guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+        let item = NeteaseMusicPlaylist(id: id, title: name, creator: creatorName, creatorID: owner,
+            artworkURL: nil, trackCount: 0, isFavorites: false, createTime: Date(),
+            privacy: isPublic ? 0 : 10, specialType: 0)
+        listWriteRevision = UUID()
+        playlists.removeAll { $0.id == id }
+        playlists.insert(item, at: 0)
+        apply(.init(playlist: item, songs: [], addedTimes: [:], trackIDs: [], loadedTrackCount: 0))
+        saveSummary()
+        onChange?()
+        return id
+    }
+
+    func changeAccountPlaylist(_ id: Int64, change: NeteasePlaylistChange) async throws {
+        guard let owner = userID, playlists.contains(where: { $0.id == id && $0.isManageable(by: owner) }) else {
+            throw NeteaseAccountError.authenticationRequired
+        }
+        guard !isOffline else { throw PlaylistWriteFailure.message("这项歌单修改需要联网。") }
+        let revision = generation
+        guard writingPlaylistIDs.insert(id).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
+        defer { if revision == generation { writingPlaylistIDs.remove(id) } }
+        if let pending = detailTasks[id] { _ = await pending.value }
+        guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+        do {
+            let detail = try await run { [client] in try await client.write(change, id: id, owner: owner, credential: $0) }
+            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+            if let detail {
+                if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = detail.playlist }
+                apply(detail)
+                detailDates[id] = Date()
+            } else {
+                let lists = try await run { [client] in try await client.playlists(userID: owner, credential: $0) }
+                guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+                guard !lists.contains(where: { $0.id == id }) else { throw PlaylistWriteFailure.message("网易云尚未确认删除。") }
+                playlists = lists
+                details[id] = nil
+                playlistTracks[id] = nil
+                morePlaylistIDs.remove(id)
+            }
+            listWriteRevision = UUID()
+            saveSummary()
+            onChange?()
+        } catch {
+            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+            // An acknowledged first step may already have changed membership.
+            if let fresh = try? await run({ [client] in try await client.detail(id: id, credential: $0, trackLimit: 100) }),
+               generation == revision {
+                apply(fresh)
+                if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = fresh.playlist }
+                listWriteRevision = UUID()
+                saveSummary()
+                onChange?()
+            }
+            throw error
+        }
+    }
 }

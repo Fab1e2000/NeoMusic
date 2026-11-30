@@ -109,6 +109,7 @@ struct AppShell<Library: View>: View {
             .environment(referencePlayer)
             .environment(referenceLibrary)
             .environment(playlistLibrary)
+            .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login)) })
             .environment(makePlayerActions(openFromPlayer,
                 account.music == nil ? nil : { showsAudioQualitySettings = true }))
             .onChange(of: playlistLibrary.pendingAddition != nil) { _, pending in

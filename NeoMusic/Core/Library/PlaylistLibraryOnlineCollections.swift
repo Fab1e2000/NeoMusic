@@ -52,6 +52,7 @@ extension PlaylistLibrary {
         downloadedSnapshotItems = items.filter { seen.insert($0.id).inserted }.map { item in
             var item = item
             item.isDownloadedSnapshot = true
+            item.isAccountEditable = false
             item.sourceOwnerID = nil
             return item
         }
@@ -309,7 +310,7 @@ extension PlaylistLibrary {
         else if !loaded && loadedOnlinePlaylistIDs.contains(playlistID) { loadedOnlinePlaylistIDs.remove(playlistID) }
     }
 
-    private var onlinePreferencesURL: URL? {
+    var onlinePreferencesURL: URL? {
         guard let owner = onlineOwnerID, owner.allSatisfy(\.isNumber), let persistenceURL else { return nil }
         return persistenceURL.deletingLastPathComponent().appendingPathComponent("online-playlist-preferences-\(owner).json", isDirectory: false)
     }
@@ -317,7 +318,7 @@ extension PlaylistLibrary {
     func saveOnlinePreferences(force: Bool = false) {
         let previous = onlinePreferences
         for item in playlists where item.sourceOwnerID == onlineOwnerID && onlineOwnerID != nil {
-            onlinePreferences[item.id] = OnlinePreference(favorite: item.isFavorite, pinned: item.isPinned, folder: placement[item.id], firstSeen: item.addedAt, lastPlayed: item.lastPlayedAt, retained: onlinePreferences[item.id]?.retained)
+            onlinePreferences[item.id] = OnlinePreference(favorite: item.isFavorite, pinned: item.isPinned, folder: placement[item.id], firstSeen: item.addedAt, lastPlayed: item.lastPlayedAt, retained: onlinePreferences[item.id]?.retained, localTracks: onlinePreferences[item.id]?.localTracks)
         }
         guard let owner = onlineOwnerID else { return }
         preferencesByOwner[owner] = onlinePreferences
@@ -327,11 +328,11 @@ extension PlaylistLibrary {
     }
 
     func releaseRetainedOnlinePlaylist(_ id: String) {
-        let hadPreference = onlinePreferences.removeValue(forKey: id) != nil
-        if hadPreference { saveOnlinePreferences(force: true) }
-        guard playlist(id)?.isReadOnly == true else { return }
-        playlists.removeAll { $0.id == id }
-        placement[id] = nil
-        contents[id] = nil
+        if playlist(id)?.isReadOnly == true {
+            playlists.removeAll { $0.id == id }
+            placement[id] = nil
+            contents[id] = nil
+        }
+        if onlinePreferences.removeValue(forKey: id) != nil { saveOnlinePreferences(force: true) }
     }
 }

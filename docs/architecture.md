@@ -182,6 +182,8 @@ flowchart TD
 - `AppStoragePaths` 声明音乐目录、应用状态与缓存路径。`AtomicJSONStore` 统一原子 JSON 读写，`AppDefaultsKey` 集中管理偏好键。封面取色共用 `Caches/ArtworkBackdrops.json`。
 - `ImageSourceThumbnail` 负责封面、头像与选图的 ImageIO 缩略图解码。普通缩略图加载与详情页的背景取色分别触发。歌曲列表以封面显示宽度和屏幕倍率请求缩略图。同一首歌更换封面文件时保留现图直至新图就绪，已有图片直接替换，占位图加载出封面时可淡入。
 - 全部歌曲、专辑、歌单与喜爱歌曲共用 `NativePlaylistTrackList`。按名称或艺人排序的全部歌曲使用 UIKit diffable data source 提供 Section 和原生索引。专辑与歌单的列表使用 `GenericCollectionList`，其网格与资料库艺人专辑共用 `LibraryCollectionGrid`。
+- `AccountPlaylistWriting` 连接资料库表单和当前登录账号。网易云业务层按创建者及歌单类型校验写权限，以服务端歌单 ID 写入并重新读取变更。普通本地歌单继续使用原有快照。
+- 自建在线歌单中的本地音频以曲目标识和下一首在线歌曲的位置保存在该账号的歌单整理文件中。展示与播放共用合并后的曲序。发送到网易云的曲目操作只包含在线歌曲 ID。
 - 歌单移到文件夹时，由 `LibraryToastCenter` 显示可打开目标文件夹的提示。
 
 ### 播放与音频管线（`Core/Playback`、`Features/Player`）

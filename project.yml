@@ -5,6 +5,8 @@ options:
     iOS: "27.0"
   xcodeVersion: "27.0"
   developmentLanguage: zh-Hans
+configFiles:
+  Debug: Config/Debug.xcconfig
 settings:
   base:
     SWIFT_VERSION: "6.0"

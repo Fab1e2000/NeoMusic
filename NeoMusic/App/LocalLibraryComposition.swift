@@ -546,6 +546,10 @@ extension AppContainer {
                 default: break
                 }
             },
+            usesHostDeletionConfirmation: { route in
+                guard case .playlist(let id) = route else { return false }
+                return self.playlistLibrary.playlist(id)?.isAccountEditable == true
+            },
             usesManagedCollectionActions: CatalogRouteIdentity.isCatalogID,
             togglePin: { route in
                 switch route {
@@ -566,13 +570,13 @@ extension AppContainer {
             playbackSource: { self.player.isPlaying ? self.player.sourceTitle : nil },
             requestMove: { self.playlistLibrary.pendingMove = self.playlistLibrary.playlist($0) },
             showsPlaylistEditingActions: { id in
-                if case .account = PlaylistRouteIdentity(id) { return false }
+                if case .account = PlaylistRouteIdentity(id) { return self.playlistLibrary.playlist(id)?.isAccountEditable == true }
                 return true
             },
             canDelete: { route in
                 if self.catalog.handles(route) { return false }
                 return switch route {
-                case .playlist(let id): self.playlistLibrary.canDelete(id) || self.playlistLibrary.canUnsubscribe(id)
+                case .playlist(let id): self.playlistLibrary.playlist(id)?.isAccountEditable == true || self.playlistLibrary.canDelete(id) || self.playlistLibrary.canUnsubscribe(id)
                 case .album: true
                 default: false
                 }
@@ -594,7 +598,9 @@ extension AppContainer {
                 switch route {
                 case .playlist(let id):
                     if !self.playlistLibrary.canUnsubscribe(id) { LibraryHaptics.mediumImpact() }
-                    self.playlistLibrary.deletePlaylist(id)
+                    if self.playlistLibrary.playlist(id)?.isAccountEditable == true {
+                        self.playlistLibrary.pendingDeletion = self.playlistLibrary.playlist(id)
+                    } else { self.playlistLibrary.deletePlaylist(id) }
                 case .album(let id):
                     LibraryHaptics.mediumImpact()
                     let removed = self.albumSongs(id)

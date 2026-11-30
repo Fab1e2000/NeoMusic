@@ -59,3 +59,10 @@ MeloX/Features/Search
 MeloX/Core/Networking/NeteaseAPI+SearchSuggestions.swift
 NeoMusic provides its native search tab/controller, SF Symbols category cards,
 account-owned cancellation and a complete library index using system SQLite.
+
+Account playlist write parameters and the cover upload flow were checked against
+NeteaseCloudMusicApiEnhanced/api-enhanced (modules playlist_create, playlist_delete,
+playlist_name_update, playlist_desc_update, playlist_tracks, song_order_update,
+playlist_privacy, playlist_cover_update and plugins/upload.js).
+https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced
+NeoMusic implements the requests in Swift and verifies changes against the account library.

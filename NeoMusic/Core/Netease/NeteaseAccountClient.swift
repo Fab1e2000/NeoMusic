@@ -21,6 +21,13 @@ final class NeteaseAccountClient: Sendable {
         self.session = session ?? URLSession(configuration: Self.sessionConfiguration())
     }
 
+    @concurrent func uploadCover(_ data: Data, request: URLRequest) async throws {
+        let (_, response) = try await session.upload(for: request, from: data)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw NeteaseAccountError.invalidResponse
+        }
+    }
+
     static func sessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
