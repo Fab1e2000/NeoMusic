@@ -115,19 +115,27 @@ final class LibraryDownloads {
 }
 
 extension View {
-    func downloadRemovalConfirmation() -> some View { modifier(DownloadRemovalConfirmation()) }
+    func downloadRemovalConfirmation(colorScheme: ColorScheme? = nil) -> some View {
+        modifier(DownloadRemovalConfirmation(colorScheme: colorScheme))
+    }
 }
 private struct DownloadRemovalConfirmation: ViewModifier {
+    let colorScheme: ColorScheme?
     @Environment(\.libraryDownloads) private var downloads
+
     func body(content: Content) -> some View {
-        content.alert("", isPresented: Binding(
-            get: { downloads?.pendingRemoval.isEmpty == false },
-            set: { if !$0 { downloads?.cancelRemoval() } })) {
-                Button("移除下载", role: .destructive) { downloads?.confirmRemoval() }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将移除所选歌曲的本机文件。使用同一文件的其他播放列表也需要联网播放，收藏和播放列表会保留。")
-            }
+        content.nativeAlert(
+            message: "将移除所选歌曲的本机文件。使用同一文件的其他播放列表也需要联网播放，收藏和播放列表会保留。",
+            isPresented: Binding(
+                get: { downloads?.pendingRemoval.isEmpty == false },
+                set: { if !$0 { downloads?.cancelRemoval() } }
+            ),
+            colorScheme: colorScheme,
+            actions: [
+                NativeAlertAction("移除下载", style: .destructive) { downloads?.confirmRemoval() },
+                NativeAlertAction("取消", style: .cancel),
+            ]
+        )
     }
 }
 

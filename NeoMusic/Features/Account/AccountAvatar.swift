@@ -115,6 +115,7 @@ struct AccountAvatar: View {
 
 struct AccountButton: View {
     @Environment(NeteaseAccount.self) private var account
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isPresented = false
 
     var body: some View {
@@ -124,7 +125,9 @@ struct AccountButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("账户")
         .accessibilityIdentifier("account.open")
-        .sheet(isPresented: $isPresented) { AccountPage(account: account) }
+        .sheet(isPresented: $isPresented) {
+            AccountPage(account: account).preferredColorScheme(colorScheme)
+        }
     }
 }
 

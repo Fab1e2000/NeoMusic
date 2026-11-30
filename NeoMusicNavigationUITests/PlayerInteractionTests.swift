@@ -272,6 +272,32 @@ final class PlayerInteractionTests: XCTestCase {
         app.terminate()
     }
 
+    @MainActor func testPlaybackFailureOpensAndDismissesOverExpandedPlayer() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-onlineLibraryPreview", "queue", "-missingPreviewAudio"]
+        app.launch()
+
+        let closePlayer = app.buttons["收起播放器"]
+        XCTAssertTrue(closePlayer.waitForExistence(timeout: 8))
+        let play = try XCTUnwrap(app.buttons.matching(identifier: "播放").allElementsBoundByIndex.first(where: \.isHittable))
+        for attempt in 0..<2 {
+            play.tap()
+            let error = app.alerts["无法播放"]
+            XCTAssertTrue(error.waitForExistence(timeout: 5))
+            XCTAssertTrue(error.staticTexts["文件已移除或不可用"].exists)
+            if attempt == 0 {
+                let capture = XCTAttachment(screenshot: app.screenshot())
+                capture.name = "Playback alert over expanded player"
+                capture.lifetime = .keepAlways
+                add(capture)
+            }
+            error.buttons["好"].tap()
+            XCTAssertTrue(error.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(closePlayer.isHittable)
+        }
+    }
+
     @MainActor func testMiniPlayerAndQueueHeaderTrackSwipeOnLiveShell() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

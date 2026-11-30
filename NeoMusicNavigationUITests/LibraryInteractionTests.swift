@@ -307,6 +307,76 @@ final class LibraryInteractionTests: XCTestCase {
         }
     }
 
+    @MainActor func testAlbumDownloadConfirmationResetsForNextPresentation() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-frontendReviewPreview", "library-audit", "-libraryAuditPage", "album"]
+        app.launch()
+
+        let more = app.navigationBars.buttons["更多"]
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        let alert = app.alerts.firstMatch
+        for shouldConfirm in [false, true] {
+            more.tap()
+            let remove = app.buttons["移除下载"].firstMatch
+            XCTAssertTrue(remove.waitForExistence(timeout: 5))
+            remove.tap()
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            if !shouldConfirm {
+                let capture = XCTAttachment(screenshot: app.screenshot())
+                capture.name = "Album download removal confirmation"
+                capture.lifetime = .keepAlways
+                add(capture)
+            }
+            alert.buttons[shouldConfirm ? "移除下载" : "取消"].tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        }
+        more.tap()
+        XCTAssertTrue(app.buttons["添加到队列"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["移除下载"].exists)
+    }
+
+    @MainActor func testFolderNamingAndPlaylistDiscardKeepNativePresentation() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-onlineLibraryPreview", "playlists"]
+        app.launch()
+
+        let create = app.navigationBars.buttons["新建"]
+        XCTAssertTrue(create.waitForExistence(timeout: 8))
+        create.tap()
+        app.buttons["创建新文件夹"].tap()
+        let folder = app.alerts["新建文件夹"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
+        let name = folder.textFields.firstMatch
+        let confirm = folder.buttons["创建"]
+        XCTAssertFalse(confirm.isEnabled)
+        name.tap()
+        name.typeText("Appearance Audit")
+        XCTAssertTrue(confirm.isEnabled)
+        confirm.tap()
+        XCTAssertTrue(folder.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Appearance Audit"].waitForExistence(timeout: 5))
+
+        create.tap()
+        app.buttons["新建播放列表"].tap()
+        let title = app.textFields["播放列表标题"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        title.tap()
+        title.typeText("Unsaved")
+        let close = app.navigationBars["新建播放列表"].buttons["取消"]
+        for shouldDiscard in [false, true] {
+            close.tap()
+            let discard = app.alerts.firstMatch
+            XCTAssertTrue(discard.waitForExistence(timeout: 5))
+            discard.buttons[shouldDiscard ? "放弃更改" : "取消"].tap()
+            XCTAssertTrue(discard.waitForNonExistence(timeout: 5))
+            if !shouldDiscard { XCTAssertEqual(title.value as? String, "Unsaved") }
+        }
+        XCTAssertTrue(create.isHittable)
+        XCTAssertFalse(app.staticTexts["Unsaved"].exists)
+    }
+
     @MainActor func testNewPlaylistCoverMenuUsesSystemPickers() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

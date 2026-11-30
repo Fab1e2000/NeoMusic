@@ -39,8 +39,12 @@ struct OnlineLibraryShellPreview: View {
                                 artwork: .image(Image("AlbumSample17")), duration: 240)
             ]
         }
-        _player = State(initialValue: NowPlayingModel(queue: songs, currentIndex: 0, isPlaying: false, elapsed: 0))
+        let player = NowPlayingModel(queue: songs, currentIndex: 0, isPlaying: false, elapsed: 0)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("NeoMusicOnlinePreview", isDirectory: true)
+        if ProcessInfo.processInfo.arguments.contains("-missingPreviewAudio") {
+            player.configurePlayback(resolveURL: { _ in nil }, persistenceURL: root.appendingPathComponent("missing-preview-audio.json"))
+        }
+        _player = State(initialValue: player)
         lyrics = ReferenceLibrary(reader: ReferenceLyricsReader(storageDirectory: root, root: root, resolveAudioURL: { _ in nil }))
     }
 

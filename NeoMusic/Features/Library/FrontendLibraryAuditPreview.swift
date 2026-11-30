@@ -33,6 +33,7 @@ struct FrontendLibraryAuditPreview: View {
     private var initialPath: [LibraryRoute] {
         switch LibraryAuditFixture.argument("-libraryAuditPage") {
         case "album": [.album(LibraryAuditFixture.primaryAlbumID)]
+        case "artist": [.artist(LibraryAuditFixture.artistID)]
         case "playlist": [.playlist(LibraryAuditFixture.primaryPlaylistID)]
         case "songs": [.category(.songs)]
         case "playlists": [.category(.playlists)]
@@ -420,6 +421,7 @@ private struct LibraryAuditRecentShelf: View {
 @MainActor @Observable
 private final class LibraryAuditFixture {
     static let primaryAlbumID = "catalog:album:9001"
+    static let artistID = "catalog:artist:9001"
     static let primaryPlaylistID = "library-audit-playlist-1"
 
     enum TextSize: String, CaseIterable, Identifiable {
@@ -510,7 +512,7 @@ private final class LibraryAuditFixture {
     }
 
     var artists: [LibraryArtistItem] {
-        [.init(id: "catalog:artist:9001", name: "来自北方的独立音乐人与远方朋友们组成的联合室内乐团", artwork: albums.first?.artwork)]
+        [.init(id: Self.artistID, name: "来自北方的独立音乐人与远方朋友们组成的联合室内乐团", artwork: albums.first?.artwork)]
     }
 
     var actionCount: Int { stopCount + downloadCount + playCount }
@@ -526,7 +528,8 @@ private final class LibraryAuditFixture {
 
     func artistDetail(_ id: String) -> ArtistDetail {
         ArtistDetail(name: artists[0].name, artwork: albums.first?.artwork, albums: albums,
-                     id: id, biography: "隔离资料库的示例艺人，供长文本与原生导航核验。", songs: Array(songs.prefix(6)))
+                     id: id, biography: "隔离资料库的示例艺人，供长文本与原生导航核验。",
+                     songs: Array(songs.prefix(6)), shareURL: URL(string: "https://music.apple.com/"))
     }
 
     func recordPlay(_ song: LibrarySongItem?) {
