@@ -1,3 +1,5 @@
+import Observation
+import Synchronization
 import XCTest
 @testable import NeoMusic
 
@@ -127,6 +129,138 @@ final class LocalAlbumIndexTests: XCTestCase {
         LocalLibrary.deletedAlbums.remove(id)
         XCTAssertEqual(LocalLibrary.albumDetail(id)?.songs.first?.id, track.id)
         XCTAssertTrue(LocalLibrary.songLibrary.albumIndex === index)
+    }
+
+    func testExternalPagesDoNotRecomputeRetainedLibraryDetailsOrDownloadAliases() throws {
+        let app = AppContainer(albumDefaults: UserDefaults(suiteName: UUID().uuidString)!)
+        defer { app.player.shutdownPlayback() }
+        let local = song("local-track", track: 1)
+        let retained = (1...64).map { song("netease:42:\($0)", track: $0) }
+        app.songLibrary.replace([local])
+        app.songLibrary.replaceOnline(retained)
+        let playlist = try XCTUnwrap(app.playlistLibrary.createPlaylist(named: "Local", artwork: .playlist, in: nil))
+        XCTAssertEqual(app.playlistLibrary.addSongs([local], to: playlist.id), 1)
+
+        var retainedAliasReads = 0
+        let retainedIDs = Set(retained.map(\.id))
+        app.songLibrary.downloadedFileID = { id in
+            if retainedIDs.contains(id) { retainedAliasReads += 1 }
+            return nil
+        }
+        app.songLibrary.refreshDownloadPresentation()
+        retainedAliasReads = 0
+        let albumChanges = Mutex(0), recentChanges = Mutex(0), mergedChanges = Mutex(0)
+        for (offset, source) in ["search", "home", "artists"].enumerated() {
+            withObservationTracking { _ = app.albumDetail(local.albumID) } onChange: { albumChanges.withLock { $0 += 1 } }
+            withObservationTracking { _ = app.recentlyAdded } onChange: { recentChanges.withLock { $0 += 1 } }
+            withObservationTracking { _ = app.songLibrary.allSongs } onChange: { mergedChanges.withLock { $0 += 1 } }
+            app.songLibrary.replaceExternalSongs([song("netease:42:\(100 + offset)", track: 1)], source: source)
+        }
+        XCTAssertEqual(albumChanges.withLock { $0 }, 0)
+        XCTAssertEqual(recentChanges.withLock { $0 }, 0)
+        XCTAssertEqual(mergedChanges.withLock { $0 }, 3)
+        XCTAssertEqual(retainedAliasReads, 0)
+        XCTAssertEqual(app.songLibrary.allSongs.count, 68)
+
+        var modified = local
+        modified.duration = 250
+        app.songLibrary.replace([modified])
+        XCTAssertGreaterThan(albumChanges.withLock { $0 }, 0)
+        XCTAssertGreaterThan(recentChanges.withLock { $0 }, 0)
+        XCTAssertEqual(app.albumDetail(local.albumID)?.songs.first?.duration, 250)
+    }
+
+    func testLocalFavoriteEditsSkipCatalogAliasResolutionAndPreserveOrder() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tracks = (1...32).map { song("local-\($0)", track: $0) }
+        let online = (1...64).map { song("netease:42:\($0)", track: $0) }
+        let library = SongLibrary(songs: tracks, defaults: defaults)
+        var future = online[0]
+        future.isFavorite = true
+        future.favoriteAddedAt = .distantFuture
+        library.replaceOnline([future] + online.dropFirst())
+        var aliasReads = 0
+        library.downloadedFileID = { _ in aliasReads += 1; return nil }
+        library.refreshDownloadPresentation()
+        aliasReads = 0
+        library.setFavorite(tracks[3].id, true)
+        library.setFavorite(tracks[7].id, true)
+        XCTAssertEqual(library.favoriteSongs.map(\.id), [future.id, tracks[7].id, tracks[3].id])
+        library.setFavorite(tracks[3].id, false)
+        XCTAssertEqual(library.favoriteSongs.map(\.id), [future.id, tracks[7].id])
+        XCTAssertEqual(aliasReads, 0)
+        XCTAssertEqual(library.allSongs.prefix(32).map(\.id), tracks.map(\.id))
+        XCTAssertEqual(library.allSongs[7].isFavorite, true)
+        XCTAssertEqual(library.visibleSong(id: tracks[3].id)?.isFavorite, false)
+    }
+
+    func testIndexedObservationFollowsMissingHiddenAndRestoredOnlineSong() {
+        let local = song("Downloads/local", track: 1)
+        let remote = song("netease:42:10", track: 1)
+        let library = SongLibrary(songs: [local])
+        let arrivals = Mutex(0), visibility = Mutex(0)
+        withObservationTracking { _ = library.song(id: remote.id) } onChange: { arrivals.withLock { $0 += 1 } }
+        library.replaceExternalSongs([song("netease:42:99", track: 1)], source: "search")
+        XCTAssertEqual(arrivals.withLock { $0 }, 0)
+        library.replaceExternalSongs([remote], source: "home")
+        XCTAssertEqual(arrivals.withLock { $0 }, 1)
+        XCTAssertEqual(library.visibleSong(id: remote.id), remote)
+        withObservationTracking { _ = library.visibleSong(id: remote.id) } onChange: { visibility.withLock { $0 += 1 } }
+        library.downloadedFileID = { $0 == remote.id ? local.id : nil }
+        library.refreshDownloadPresentation()
+        XCTAssertEqual(visibility.withLock { $0 }, 1)
+        XCTAssertNil(library.visibleSong(id: remote.id))
+        XCTAssertEqual(library.song(id: remote.id), remote)
+        withObservationTracking { _ = library.visibleSong(id: remote.id) } onChange: { visibility.withLock { $0 += 1 } }
+        library.downloadedFileID = nil
+        library.refreshDownloadPresentation()
+        XCTAssertEqual(visibility.withLock { $0 }, 2)
+        XCTAssertEqual(library.visibleSong(id: remote.id), remote)
+        withObservationTracking { _ = library.song(id: remote.id) } onChange: { arrivals.withLock { $0 += 1 } }
+        library.replaceExternalSongs([], source: "home")
+        XCTAssertEqual(arrivals.withLock { $0 }, 2)
+        XCTAssertNil(library.song(id: remote.id))
+    }
+
+    func testExternalCoverVisitsOnlyOccurrencesInTheRequestedSource() {
+        let library = SongLibrary(songs: [])
+        let tracks = (0..<128).map { song("netease:42:\($0)", track: $0) }
+        let target = tracks[3]
+        let duplicate = song(target.id, track: 3)
+        let home = song(target.id, track: 3)
+        library.replaceExternalSongs([home], source: "home")
+        library.replaceExternalSongs(tracks + [duplicate], source: "search")
+
+        var visits = 0
+        library.onExternalArtworkCandidate = { visits += 1 }
+        var cover = target
+        cover.artwork = .favorites
+        library.updateOnlineArtwork([target.id: cover], source: "search")
+        XCTAssertEqual(visits, 2)
+        XCTAssertEqual(target.artwork, .favorites)
+        XCTAssertEqual(duplicate.artwork, .favorites)
+        XCTAssertEqual(home.artwork, .missing)
+
+        let replacement = song(target.id, track: 3)
+        library.replaceExternalSongs([replacement], source: "search")
+        cover.artwork = .playlist
+        library.updateOnlineArtwork([target.id: cover], source: "search")
+        XCTAssertEqual(visits, 3)
+        XCTAssertEqual(replacement.artwork, .playlist)
+        XCTAssertEqual(target.artwork, .favorites)
+    }
+
+    func testMeasureInitialOnlineCatalogPublication() {
+        let tracks = (1...2048).map { song("netease:42:\($0)", track: $0) }
+        measureMetrics([.wallClockTime], automaticallyStartMeasuring: false) {
+            let library = SongLibrary(songs: [])
+            startMeasuring()
+            library.replaceOnline(tracks)
+            stopMeasuring()
+            XCTAssertEqual(library.song(id: tracks.last!.id), tracks.last)
+        }
     }
 
     private func song(_ id: String, track: Int, album: String = "Album", artist: String = "Artist", directory: String = "index") -> LibrarySongItem {

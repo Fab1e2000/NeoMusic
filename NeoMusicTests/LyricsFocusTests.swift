@@ -423,7 +423,7 @@ final class LyricsFocusTests: XCTestCase {
         state.topOverlayHeight = 69.25
         let window = try await mount(state, size: .large)
         defer { window.isHidden = true }
-        let scrollView = try XCTUnwrap(scrollViews(in: window).first)
+        let scrollView = try XCTUnwrap(scrollViews(in: window).compactMap { $0 as? NativeLyricsScrollView }.first)
         let overscan = NativeLyricsScrollView.viewportOverscan
         scrollView.setNeedsLayout()
         scrollView.layoutIfNeeded()
@@ -441,7 +441,9 @@ final class LyricsFocusTests: XCTestCase {
             XCTAssertLessThan(top + height, hidden ? 600 : 480)
             let bottom: CGFloat = hidden ? 600 : 480
             let edgeSettled = try await waitUntil {
-                self.edgeMasks(in: scrollView.layer).contains { owner, mask in
+                guard !scrollView.isInterfaceFadeAnimating,
+                      abs(scrollView.interfaceFadeHeight - bottom) < 2 else { return false }
+                return self.edgeMasks(in: scrollView.layer).contains { owner, mask in
                     let ownerFrame = scrollView.layer.convert(owner.bounds, from: owner)
                     let frame = scrollView.layer.convert(mask.frame, from: owner)
                     return ownerFrame.intersects(scrollView.bounds)

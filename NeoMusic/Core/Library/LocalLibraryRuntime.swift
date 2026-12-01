@@ -89,11 +89,21 @@ final class LocalLibraryRuntime {
     }
 
     var localSongs: [LibrarySongItem] {
-        songLibrary.songs.filter { !deletedAlbums.ids.contains($0.albumID) }
+        let hidden = deletedAlbums.ids
+        guard !hidden.isEmpty else { return songLibrary.songs }
+        return songLibrary.songs.filter { !hidden.contains($0.albumID) }
     }
 
     var allSongs: [LibrarySongItem] {
-        songLibrary.allSongs.filter { $0.isOnline || !deletedAlbums.ids.contains($0.albumID) }
+        let hidden = deletedAlbums.ids
+        guard !hidden.isEmpty else { return songLibrary.allSongs }
+        return songLibrary.allSongs.filter { $0.isOnline || !hidden.contains($0.albumID) }
+    }
+
+    func visibleSong(id: String) -> LibrarySongItem? {
+        guard let song = songLibrary.visibleSong(id: id),
+              song.isOnline || !deletedAlbums.ids.contains(song.albumID) else { return nil }
+        return song
     }
 
     static func setFlag(_ id: String, value: Bool, key: String, defaults: UserDefaults = .standard) {
@@ -128,8 +138,9 @@ final class LocalLibraryRuntime {
         PerformanceDiagnostics.event("LibraryContentPresented")
     }
 
-    func completeInitialPlaybackRestoration(ownerID: String?, songs: [LibrarySongItem]) {
+    func completeInitialPlaybackRestoration(ownerID: String?, songs catalog: @autoclosure () -> [LibrarySongItem]) {
         guard hasRestoredPlayback || player.hasCurrent, !isInitialPlaybackReady else { return }
+        let songs = catalog()
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {

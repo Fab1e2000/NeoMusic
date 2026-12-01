@@ -5,26 +5,40 @@ import Observation
     let session: UUID?
     private var cards: [Int64: [ArtworkResourceState<Artwork>]] = [:]
     private var remoteByPlaylist: [Int64: URL] = [:]
+    private var playlistsByRemote: [URL: Set<Int64>] = [:]
 
     init(session: UUID?) { self.session = session }
 
     mutating func register(_ card: ArtworkResourceState<Artwork>, playlist: Int64, remote: URL?) {
         cards[playlist, default: []].append(card)
-        remoteByPlaylist[playlist] = remote
+        setRemote(remote, for: playlist)
     }
 
     mutating func update(playlist: Int64, remote: URL?, session: UUID, cover: @autoclosure () -> Artwork) {
         guard self.session == session, let targets = cards[playlist] else { return }
-        remoteByPlaylist[playlist] = remote
+        setRemote(remote, for: playlist)
         let replacement = cover()
         for card in targets { card.update(replacement) }
     }
 
+    private mutating func setRemote(_ remote: URL?, for playlist: Int64) {
+        guard remoteByPlaylist[playlist] != remote else { return }
+        if let old = remoteByPlaylist[playlist] {
+            playlistsByRemote[old]?.remove(playlist)
+            if playlistsByRemote[old]?.isEmpty == true { playlistsByRemote[old] = nil }
+        }
+        remoteByPlaylist[playlist] = remote
+        if let remote { playlistsByRemote[remote, default: []].insert(playlist) }
+    }
+
     func publish(filesFor urls: Set<URL>, session: UUID, artwork: (URL) -> Artwork) {
         guard self.session == session else { return }
-        for (id, remote) in remoteByPlaylist where urls.contains(remote) {
-            let cover = artwork(remote)
-            for card in cards[id] ?? [] { card.update(cover) }
+        for url in urls {
+            guard let playlists = playlistsByRemote[url] else { continue }
+            let cover = artwork(url)
+            for playlist in playlists {
+                for card in cards[playlist] ?? [] { card.update(cover) }
+            }
         }
     }
 }

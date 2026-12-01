@@ -4,6 +4,54 @@ import SwiftUI
 
 @MainActor
 final class AppStartupPerformanceTests: XCTestCase {
+    func testVisibleCatalogReusesSongBuffersUntilAnAlbumIsHidden() throws {
+        let suite = "VisibleCatalog.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppContainer(albumDefaults: defaults)
+        let songs = (0..<256).map { index in
+            LibrarySongItem(id: "local/\(index)", title: "Song", artist: "Artist", album: "Album \(index % 2)",
+                            albumArtist: "Artist", trackNumber: index, artwork: .missing)
+        }
+        let online = LibrarySongItem(id: "netease:42:123", title: "Online", artist: "Artist", album: "Album 0",
+                                     albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        app.songLibrary.replace(songs)
+        app.songLibrary.replaceOnline([online])
+
+        func sharesBuffer(_ lhs: [LibrarySongItem], _ rhs: [LibrarySongItem]) -> Bool {
+            lhs.withUnsafeBufferPointer { first in
+                rhs.withUnsafeBufferPointer { second in first.baseAddress == second.baseAddress }
+            }
+        }
+        XCTAssertTrue(sharesBuffer(app.songs, app.songLibrary.songs))
+        XCTAssertTrue(sharesBuffer(app.allSongs, app.songLibrary.allSongs))
+        app.deletedAlbums.insert(songs[0].albumID)
+        XCTAssertEqual(app.songs, songs.filter { $0.albumID != songs[0].albumID })
+        XCTAssertEqual(app.allSongs, app.songLibrary.allSongs.filter { $0.isOnline || $0.albumID != songs[0].albumID })
+        XCTAssertTrue(app.allSongs.contains { $0.id == online.id })
+    }
+
+    func testPlaybackReadinessEvaluatesCatalogOnlyForFirstEligibleCall() {
+        let app = AppContainer()
+        let song = LibrarySongItem(id: "local/song", title: "Song", artist: "Artist", album: "Album",
+                                   albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        var catalogReads = 0
+        func catalog() -> [LibrarySongItem] {
+            catalogReads += 1
+            return [song]
+        }
+        app.runtime.completeInitialPlaybackRestoration(ownerID: nil, songs: catalog())
+        XCTAssertEqual(catalogReads, 0)
+        XCTAssertFalse(app.runtime.isInitialPlaybackReady)
+        app.player.occurrences = [.init(song)]
+        app.runtime.completeInitialPlaybackRestoration(ownerID: nil, songs: catalog())
+        XCTAssertTrue(app.runtime.isInitialPlaybackReady)
+        for _ in 0..<8 {
+            app.runtime.completeInitialPlaybackRestoration(ownerID: nil, songs: catalog())
+        }
+        XCTAssertEqual(catalogReads, 1)
+    }
+
     func testPinnedShelfProjectionKeepsArtistArtworkAndUsesVisiblePinnedAlbumIDs() throws {
         let defaults = UserDefaults.standard
         let key = AppDefaultsKey.libraryArtistPreferences

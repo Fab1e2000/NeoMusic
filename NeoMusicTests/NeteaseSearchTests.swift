@@ -29,6 +29,53 @@ import XCTest
         XCTAssertFalse(NeteaseSearchStore.merging(merged, page([1, 2, 3], offset: 7)).hasMore)
         XCTAssertFalse(NeteaseSearchStore.merging(a, page([3], offset: 2)).hasMore)
     }
+    func testFailedPaginationProjectsZeroExistingSearchRows() async throws {
+        let rows = (1...30).map { ["id": $0, "name": "Artist \($0)"] as [String: Any] }
+        let firstPage = try JSONSerialization.data(withJSONObject: [
+            "code": 200, "result": ["artists": rows, "artistCount": 31]
+        ])
+        let lastPage = Data(#"{"code":200,"result":{"artists":[{"id":31,"name":"Final"}],"artistCount":31}}"#.utf8)
+        let (client, network) = client(responses: [
+            "/eapi/search/get": [firstPage, Data(#"{"code":503}"#.utf8), lastPage],
+            "/eapi/playlist/catalogue": [Data(#"{"code":200,"sub":[]}"#.utf8)]
+        ])
+        defer { network.invalidateAndCancel() }
+        let suite = "search-projection-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = NeteaseSearchStore(client: client, defaults: defaults)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, search: store)
+        let integration = SearchMusicIntegration(account: account, container: AppContainer())
+        let model = integration.model
+        integration.connect()
+        await store.loadCategories()
+        model.kind = .artist
+        model.query = "Artist"
+        model.submitted = true
+        var projections = 0
+        integration.onProjectGroup = { projections += $0 }
+        await model.onRefresh?()
+        let original = model.groups.first?.items.map(\.id)
+        XCTAssertEqual(original?.count, 30)
+        XCTAssertGreaterThanOrEqual(projections, 30)
+        projections = 0
+
+        await store.loadMore()
+        try await waitForPublication { model.moreError != nil && !model.isLoadingMore }
+        XCTAssertEqual(projections, 0)
+        XCTAssertEqual(model.groups.first?.items.map(\.id), original)
+        XCTAssertTrue(model.hasMore)
+
+        await store.loadMore()
+        try await waitForPublication { model.groups.first?.items.count == 31 && !model.isLoadingMore }
+        XCTAssertEqual(projections, 31)
+        XCTAssertEqual(model.groups.first?.items.last?.id, "100:31")
+        XCTAssertNil(model.moreError)
+        XCTAssertFalse(model.hasMore)
+    }
+
     func testGuestRequestsUseSearchProfileWithoutCredentials() throws {
         let transport = NeteaseAccountClient()
         let request = try transport.makeRequest(credential: nil, path: "/api/search/get", fields: ["s": "test"], profile: .search)

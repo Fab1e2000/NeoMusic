@@ -130,16 +130,100 @@ final class LocalAlbumIndex {
     }
 }
 
-@MainActor @Observable
-final class SongLibrary {
-    private(set) var songs: [LibrarySongItem] {
-        didSet {
-            rebuildCatalog()
-            if !LocalAlbumIndex.hasSameMetadata(oldValue, songs) {
-                albumIndex = LocalAlbumIndex(songs: songs.filter { $0.onlineAlbumID == nil })
+// Retained tracks precede browsing results. Each partition owns only its own
+// download aliases, so publishing a browsing page never walks the retained tracks.
+@MainActor
+private final class SongCatalogPartition: Observable {
+    struct Entry: Equatable {
+        let song: LibrarySongItem
+        let sourceIndex: Int
+        var visibleIndex: Int?
+        var hasDuplicates = false
+    }
+
+    private var observation: ObservationRegistrar?
+    private var entries: [String: Entry] = [:]
+    private var occupiedFiles: Set<String> = []
+    private(set) var visible: [LibrarySongItem] = []
+    private(set) var favorites: [LibrarySongItem] = []
+
+    subscript(id: String) -> Entry? {
+        if observation == nil { observation = ObservationRegistrar() }
+        observation?.access(self, keyPath: \.[id])
+        return entries[id]
+    }
+
+    func replace(_ tracks: [LibrarySongItem], localFiles: Set<String> = [], after preceding: SongCatalogPartition? = nil,
+                 downloadedFileID: (@MainActor (String) -> String?)?) {
+        var files = localFiles
+        var next: [String: Entry] = [:]
+        var visible: [LibrarySongItem] = []
+        var favorites: [LibrarySongItem] = []
+        next.reserveCapacity(tracks.count)
+        visible.reserveCapacity(tracks.count)
+        for (index, track) in tracks.enumerated() where preceding?.entries[track.id] == nil {
+            var show = true
+            if track.isOnline, let file = downloadedFileID?(track.id) {
+                show = preceding?.occupiedFiles.contains(file) != true && files.insert(file).inserted
+            }
+            if next[track.id] == nil {
+                next[track.id] = Entry(song: track, sourceIndex: index, visibleIndex: show ? visible.count : nil)
+            } else {
+                next[track.id]?.hasDuplicates = true
+                if show, next[track.id]?.visibleIndex == nil { next[track.id]?.visibleIndex = visible.count }
+            }
+            if show {
+                visible.append(track)
+                if track.isFavorite { favorites.append(track) }
+            }
+        }
+        replaceEntries(next)
+        occupiedFiles = files
+        self.visible = visible
+        self.favorites = favorites
+    }
+
+    private func replaceEntries(_ next: [String: Entry]) {
+        // Before the first lookup no key can have a reader, including a reader
+        // waiting for a missing song. Install the initial index in one assignment.
+        guard let observation else {
+            entries = next
+            return
+        }
+        for id in entries.keys where next[id] == nil {
+            observation.withMutation(of: self, keyPath: \.[id]) { entries[id] = nil }
+        }
+        for (id, entry) in next {
+            let previous = entries[id]
+            if previous?.song != entry.song || previous?.song.artworkIdentity != entry.song.artworkIdentity
+                || (previous?.visibleIndex == nil) != (entry.visibleIndex == nil) {
+                observation.withMutation(of: self, keyPath: \.[id]) { entries[id] = entry }
+            } else if previous != entry {
+                entries[id] = entry
             }
         }
     }
+
+    func updateFavorite(_ song: LibrarySongItem, entry: Entry, visibleIndex: Int) {
+        let replacement = Entry(song: song, sourceIndex: entry.sourceIndex, visibleIndex: visibleIndex)
+        if let observation {
+            observation.withMutation(of: self, keyPath: \.[song.id]) { entries[song.id] = replacement }
+        } else {
+            entries[song.id] = replacement
+        }
+        visible[visibleIndex] = song
+        if song.isFavorite {
+            let insertion = favorites.firstIndex { (entries[$0.id]?.sourceIndex ?? .max) > entry.sourceIndex }
+            favorites.insert(song, at: insertion ?? favorites.endIndex)
+        } else {
+            favorites.removeAll { $0.id == song.id }
+        }
+    }
+}
+
+@MainActor @Observable
+final class SongLibrary {
+    private(set) var songs: [LibrarySongItem]
     var localSongs: [LibrarySongItem] { songs }
     private(set) var albumIndex = LocalAlbumIndex(songs: [])
     @ObservationIgnored private var onlineSongsByID: [String: LibrarySongItem] = [:]
@@ -149,22 +233,48 @@ final class SongLibrary {
             rebuildCatalog()
         }
     }
-    private(set) var externalSongs: [LibrarySongItem] = [] { didSet { rebuildCatalog() } }
-    private var externalSources: [String: [LibrarySongItem]] = [:]
-    private(set) var allSongs: [LibrarySongItem] = []
+    private(set) var externalSongs: [LibrarySongItem] = []
+    private struct ExternalSongSource {
+        let songs: [LibrarySongItem]
+        let indexes: [String: [Int]]
+
+        init(_ songs: [LibrarySongItem]) {
+            self.songs = songs
+            indexes = Dictionary(grouping: songs.indices, by: { songs[$0].id })
+        }
+    }
+    @ObservationIgnored private var externalSources: [String: ExternalSongSource] = [:]
+    @ObservationIgnored var onExternalArtworkCandidate: (() -> Void)?
+    private let retained = SongCatalogPartition()
+    private let browsing = SongCatalogPartition()
+    @ObservationIgnored private var mergedSongs: [LibrarySongItem]?
+    var allSongs: [LibrarySongItem] {
+        access(keyPath: \.allSongs)
+        if let mergedSongs { return mergedSongs }
+        let combined = retained.visible + browsing.visible
+        mergedSongs = combined
+        return combined
+    }
     private(set) var favoriteSongs: [LibrarySongItem] = []
-    private var songsByID: [String: LibrarySongItem] = [:]
-    @ObservationIgnored private var visibleSongIDs: Set<String> = []
     @ObservationIgnored private(set) var catalogRevision = 0
-    private var isBatching = false
     @ObservationIgnored var downloadedFileID: (@MainActor (String) -> String?)?
     @ObservationIgnored var downloadedFavoriteAction: (@MainActor (LibrarySongItem, Bool) -> Bool)?
 
     func refreshDownloadPresentation() { rebuildCatalog() }
 
+    private func setLocalSongs(_ updated: [LibrarySongItem]) -> Bool {
+        guard songs != updated else { return false }
+        let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(songs, updated)
+        songs = updated
+        if albumMetadataChanged {
+            albumIndex = LocalAlbumIndex(songs: updated.filter { $0.onlineAlbumID == nil })
+        }
+        return true
+    }
+
     func updateLocalMetadata(_ replacements: [String: LibrarySongItem]) {
         let updated = songs.map { replacements[$0.id] ?? $0 }
-        if songs != updated { songs = updated }
+        if setLocalSongs(updated) { rebuildCatalog() }
     }
 
     func applyBatch(localMetadata: [String: LibrarySongItem]? = nil,
@@ -174,90 +284,57 @@ final class SongLibrary {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            let wasBatching = isBatching
-            isBatching = true
-            var needsRebuild = forceCatalogRefresh
+            var retainedChanged = forceCatalogRefresh
             if let localMetadata {
                 let updated = songs.map { localMetadata[$0.id] ?? $0 }
-                if songs != updated {
-                    songs = updated
-                    needsRebuild = true
-                }
+                retainedChanged = setLocalSongs(updated) || retainedChanged
             }
-            if let externalValues, externalSources[externalSource] != externalValues {
-                externalSources[externalSource] = externalValues
+            var externalChanged = false
+            if let externalValues, externalSources[externalSource]?.songs != externalValues {
+                externalSources[externalSource] = ExternalSongSource(externalValues)
                 var seen = Set<String>()
-                let updated = externalSources.keys.sorted().flatMap { externalSources[$0] ?? [] }
+                let updated = externalSources.keys.sorted().flatMap { externalSources[$0]?.songs ?? [] }
                     .filter { $0.isOnline && seen.insert($0.id).inserted }
                 if externalSongs != updated {
                     externalSongs = updated
-                    needsRebuild = true
+                    externalChanged = true
                 }
             }
-            isBatching = wasBatching
-            if !isBatching && needsRebuild { rebuildCatalog() }
+            if retainedChanged || externalChanged { rebuildCatalog(retainedChanged: retainedChanged) }
         }
     }
 
-    func song(id: String) -> LibrarySongItem? { songsByID[id] }
+    func song(id: String) -> LibrarySongItem? {
+        (retained[id] ?? browsing[id])?.song
+    }
 
     func visibleSong(id: String) -> LibrarySongItem? {
-        _ = allSongs
-        return visibleSongIDs.contains(id) ? songsByID[id] : nil
+        guard let entry = retained[id] ?? browsing[id], entry.visibleIndex != nil else { return nil }
+        return entry.song
     }
 
-    private func rebuildCatalog() {
-        guard !isBatching else { return }
-        var existing = Set<String>()
-        existing.reserveCapacity(songs.count + onlineSongs.count)
-        for song in songs { existing.insert(song.id) }
-        for song in onlineSongs { existing.insert(song.id) }
-
-        var candidates: [LibrarySongItem] = []
-        candidates.reserveCapacity(songs.count + onlineSongs.count + externalSongs.count)
-        candidates.append(contentsOf: songs)
-        candidates.append(contentsOf: onlineSongs)
-        for song in externalSongs where !existing.contains(song.id) {
-            candidates.append(song)
+    private func rebuildCatalog(retainedChanged: Bool = true) {
+        let oldRetained = retained.visible
+        let oldBrowsing = browsing.visible
+        let oldRetainedFavorites = retained.favorites
+        let oldBrowsingFavorites = browsing.favorites
+        if retainedChanged {
+            retained.replace(songs + onlineSongs, localFiles: Set(songs.map(\.id)), downloadedFileID: downloadedFileID)
         }
-
-        var visibleFileIDs = Set<String>()
-        visibleFileIDs.reserveCapacity(songs.count)
-        for song in songs { visibleFileIDs.insert(song.id) }
-
-        var updated: [LibrarySongItem] = []
-        updated.reserveCapacity(candidates.count)
-        for song in candidates {
-            if song.isOnline, let localID = downloadedFileID?(song.id) {
-                guard visibleFileIDs.insert(localID).inserted else { continue }
-            }
-            updated.append(song)
-        }
-        if allSongs != updated {
+        browsing.replace(externalSongs, after: retained, downloadedFileID: downloadedFileID)
+        if (retainedChanged && oldRetained != retained.visible) || oldBrowsing != browsing.visible {
+            withMutation(keyPath: \.allSongs) { mergedSongs = nil }
             catalogRevision &+= 1
-            visibleSongIDs = Set(updated.map(\.id))
-            allSongs = updated
-            let updatedFavorites = Self.orderedFavorites(updated)
-            if favoriteSongs != updatedFavorites { favoriteSongs = updatedFavorites }
         }
-        var byID: [String: LibrarySongItem] = [:]
-        byID.reserveCapacity(candidates.count)
-        for candidate in candidates where byID[candidate.id] == nil {
-            byID[candidate.id] = candidate
+        if (retainedChanged && oldRetainedFavorites != retained.favorites) || oldBrowsingFavorites != browsing.favorites {
+            favoriteSongs = Self.orderedFavorites(retained.favorites + browsing.favorites)
         }
-        songsByID = byID
     }
+
     func replaceExternalSongs(_ values: [LibrarySongItem], source: String = "home") {
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            guard externalSources[source] != values else { return }
-            externalSources[source] = values
-            var seen = Set<String>()
-            let updated = externalSources.keys.sorted().flatMap { externalSources[$0] ?? [] }.filter { $0.isOnline && seen.insert($0.id).inserted }
-            if externalSongs != updated { externalSongs = updated }
-        }
+        applyBatch(externalSongs: values, externalSource: source)
     }
+
     @ObservationIgnored var onlineFavoriteAction: (@MainActor (String, Bool) -> Void)?
     private let defaults: UserDefaults
     init(songs: [LibrarySongItem], defaults: UserDefaults = .standard) {
@@ -276,7 +353,7 @@ final class SongLibrary {
                 if song.isFavorite { song.favoriteAddedAt = dates[song.id].map(Date.init(timeIntervalSince1970:)) }
                 return song
             }
-            if self.songs != updated { self.songs = updated }
+            if setLocalSongs(updated) { rebuildCatalog() }
         }
     }
 
@@ -316,8 +393,12 @@ final class SongLibrary {
     func updateOnlineArtwork(_ replacements: [String: LibrarySongItem], source: String? = nil) {
         guard !replacements.isEmpty else { return }
         if let source {
-            for item in externalSources[source] ?? [] {
-                if let replacement = replacements[item.id] { item.publishArtwork(from: replacement) }
+            guard let snapshot = externalSources[source] else { return }
+            for (id, replacement) in replacements {
+                for index in snapshot.indexes[id] ?? [] {
+                    onExternalArtworkCandidate?()
+                    snapshot.songs[index].publishArtwork(from: replacement)
+                }
             }
             return
         }
@@ -343,8 +424,9 @@ final class SongLibrary {
             onlineFavoriteAction?(id, value)
             return
         }
-        guard let index = songs.firstIndex(where: { $0.id == id }), songs[index].isFavorite != value else { return }
-        var updated = songs[index]
+        guard let entry = retained[id], songs.indices.contains(entry.sourceIndex),
+              entry.song.isFavorite != value else { return }
+        var updated = entry.song
         updated.isFavorite = value
         var ids = Set(defaults.stringArray(forKey: AppDefaultsKey.favoriteSongs) ?? [])
         if value { ids.insert(id) } else { ids.remove(id) }
@@ -354,7 +436,24 @@ final class SongLibrary {
         dates[id] = date?.timeIntervalSince1970
         defaults.set(dates, forKey: AppDefaultsKey.favoriteSongDates)
         updated.favoriteAddedAt = date
-        songs[index] = updated
+        songs[entry.sourceIndex] = updated
+        guard !entry.hasDuplicates, let index = entry.visibleIndex else {
+            rebuildCatalog()
+            return
+        }
+        retained.updateFavorite(updated, entry: entry, visibleIndex: index)
+        withMutation(keyPath: \.allSongs) { mergedSongs?[index] = updated }
+        catalogRevision &+= 1
+        if let date {
+            let insertion = favoriteSongs.firstIndex { other in
+                guard let otherDate = other.favoriteAddedAt else { return true }
+                if date != otherDate { return date > otherDate }
+                return entry.sourceIndex < (retained[other.id]?.sourceIndex ?? .max)
+            }
+            favoriteSongs.insert(updated, at: insertion ?? favoriteSongs.endIndex)
+        } else {
+            favoriteSongs.removeAll { $0.id == id }
+        }
     }
 
     func toggleFavorite(_ id: String) {
@@ -365,8 +464,12 @@ final class SongLibrary {
     func togglePin(_ id: String) {
         guard let index = songs.firstIndex(where: { $0.id == id }) else { return }
         songs[index].isPinned.toggle()
+        rebuildCatalog()
         LocalLibraryRuntime.setFlag(id, value: songs[index].isPinned, key: AppDefaultsKey.pinnedSongs, defaults: defaults)
     }
 
-    func delete(_ id: String) { LocalLibraryRuntime.setFlag(id, value: true, key: AppDefaultsKey.hiddenSongs, defaults: defaults); songs.removeAll { $0.id == id } }
+    func delete(_ id: String) {
+        LocalLibraryRuntime.setFlag(id, value: true, key: AppDefaultsKey.hiddenSongs, defaults: defaults)
+        if setLocalSongs(songs.filter { $0.id != id }) { rebuildCatalog() }
+    }
 }

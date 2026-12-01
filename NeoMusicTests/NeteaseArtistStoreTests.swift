@@ -363,6 +363,10 @@ import UIKit
         integration.connect()
         let artistIDs: [Int64] = [7, 8, 9, 10]
         for id in artistIDs { await store.loadArtistSongs(id: id) }
+        var inspected: [Int] = []
+        integration.onInspectOrphanCandidates = { inspected.append($0) }
+        store.onArtworkChange?([remote])
+        XCTAssertEqual(inspected, [0], "Songs still owned by detail routes need no orphan check")
         let queued = try XCTUnwrap(LocalLibrary.songLibrary.song(id: "netease:42:70"))
         let savedSong = try XCTUnwrap(LocalLibrary.songLibrary.song(id: "netease:42:80"))
         let otherOwner = LibrarySongItem(id: "netease:43:100", title: "Other owner", artist: "Artist", album: "Album",
@@ -397,7 +401,9 @@ import UIKit
 
         player.removeQueueEntry(at: try XCTUnwrap(player.queue.firstIndex { $0.id == queued.id }))
         library.removeSong(savedSong.id, from: playlist.id)
+        inspected = []
         store.onArtworkChange?([remote])
+        XCTAssertEqual(inspected, [2], "Only the previously retained queue and playlist songs need a new check")
         XCTAssertNil(LocalLibrary.songLibrary.song(id: queued.id), "Unused retained metadata leaves on the next publication")
         XCTAssertNil(LocalLibrary.songLibrary.song(id: savedSong.id))
         await store.invalidate()

@@ -1153,7 +1153,17 @@ final class NowPlayingModel {
         return updated
     }
 
-    func reconcileAvailability(songs: [LibrarySongItem]) {
+    func reconcileAvailability(songs: some Sequence<LibrarySongItem>) {
+        reconcileAvailability(candidates: { _ in songs })
+    }
+
+    func reconcileAvailability(songForID: (String) -> LibrarySongItem?) {
+        reconcileAvailability(candidates: { ids in ids.compactMap(songForID) })
+    }
+
+    private func reconcileAvailability<Candidates: Sequence>(
+        candidates: (Set<String>) -> Candidates
+    ) where Candidates.Element == LibrarySongItem {
         guard !occurrences.isEmpty else {
             if !offlineSongIDs.isEmpty { offlineSongIDs = [] }
             if !unavailableIDs.isEmpty { unavailableIDs = [] }
@@ -1174,7 +1184,7 @@ final class NowPlayingModel {
 
         var refreshed: [String: LibrarySongItem] = [:]
         refreshed.reserveCapacity(queueIDs.count)
-        for song in songs where queueIDs.contains(song.id) {
+        for song in candidates(queueIDs) where queueIDs.contains(song.id) {
             if let owner = song.onlineOwnerID, !(hasResolvedOnlineIdentity && owner == resolvedOnlineOwnerID) {
                 continue
             }

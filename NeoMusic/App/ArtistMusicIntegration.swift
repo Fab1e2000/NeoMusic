@@ -23,6 +23,8 @@ import Observation
     @ObservationIgnored private var albumRoutes: [Int64: Set<String>] = [:]
     @ObservationIgnored private var songValues: [Int64: NeteaseMusicSong] = [:]
     @ObservationIgnored private var independentSongIDs: Set<Int64> = []
+    @ObservationIgnored private var retainedUnroutedSongIDs: Set<Int64> = []
+    @ObservationIgnored var onInspectOrphanCandidates: ((Int) -> Void)?
     private let projectionCache = OnlineSongProjectionCache()
     @ObservationIgnored private var projectedSongs: [Int64: LibrarySongItem] = [:]
     @ObservationIgnored private var subscribedArtistIDs: Set<Int64> = []
@@ -172,6 +174,7 @@ import Observation
                 projectionCache.removeAll()
                 artworkSongs = [:]; artworkRoutes = [:]; routeArtwork = [:]; routeSongs = [:]
                 songRoutes = [:]; artistRoutes = [:]; albumRoutes = [:]; routeArtists = [:]; routeAlbums = [:]; songValues = [:]; projectedSongs = [:]; independentSongIDs = []
+                retainedUnroutedSongIDs = []
                 subscribedArtistIDs = []; subscribedAlbumIDs = []
             }
             guard let store, store.isReady, store.userID == owner else {
@@ -251,14 +254,20 @@ import Observation
         songsPublishGeneration &+= 1
         container.songLibrary.replaceExternalSongs(projectedSongs.keys.sorted().compactMap { projectedSongs[$0] }, source: "artists")
     }
-    @discardableResult private func discardUnreferencedSongs() -> Bool {
-        let orphanCandidates = songValues.keys.filter {
+    @discardableResult private func discardUnreferencedSongs(removedFromRoute: Set<Int64> = []) -> Bool {
+        let candidates = retainedUnroutedSongIDs.union(removedFromRoute)
+        onInspectOrphanCandidates?(candidates.count)
+        let orphanCandidates = candidates.filter {
             songRoutes[$0]?.isEmpty != false && !independentSongIDs.contains($0)
         }
-        guard !orphanCandidates.isEmpty else { return false }
+        guard !orphanCandidates.isEmpty else {
+            retainedUnroutedSongIDs = []
+            return false
+        }
         let referenced = Set(ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
             .filter { $0.onlineOwnerID == owner.map(String.init) }.compactMap(\.onlineSongID))
-        let unused = orphanCandidates.filter { !referenced.contains($0) }
+        retainedUnroutedSongIDs = orphanCandidates.intersection(referenced)
+        let unused = orphanCandidates.subtracting(referenced)
         for id in unused {
             if let url = songValues[id]?.artworkURL { artworkSongs[url]?.removeAll { $0.id == id } }
             songValues[id] = nil; projectedSongs[id] = nil; songRoutes[id] = nil
@@ -330,13 +339,14 @@ import Observation
         guard shouldUpdateSongs, routeSongs[route] != values else { return }
         let previousIDs = Set((routeSongs[route] ?? []).map(\.id))
         let currentIDs = Set(values.map(\.id))
-        for id in previousIDs.subtracting(currentIDs) {
+        let removedIDs = previousIDs.subtracting(currentIDs)
+        for id in removedIDs {
             songRoutes[id]?.remove(route)
         }
         for value in values { songRoutes[value.id, default: []].insert(route) }
         routeSongs[route] = values
         let changed = updateSongs(values)
-        let removed = discardUnreferencedSongs()
+        let removed = discardUnreferencedSongs(removedFromRoute: removedIDs)
         if shouldPublish && (changed || removed) { publishSongs() }
     }
     private func artwork(_ remote: URL?) -> Artwork {

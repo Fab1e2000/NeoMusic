@@ -23,6 +23,7 @@ final class SearchMusicIntegration {
     @ObservationIgnored private var displayedQuery = ""
 
     @ObservationIgnored var prepareNavigation: ((LibraryNavigationPreview) -> Void)?
+    @ObservationIgnored var onProjectGroup: ((Int) -> Void)?
     @ObservationIgnored var onPublication: (() -> Void)?
 
     convenience init(account: NeteaseAccount, player: NowPlayingModel = AppContainer.shared.player,
@@ -74,16 +75,14 @@ final class SearchMusicIntegration {
         }
         store?.onArtworkChange = { [weak self] in self?.publishArtwork($0) }
         observeSearch()
+        observeStatus()
         observeSongState()
     }
 
     private func observeSearch() {
         withObservationTracking {
-            _ = store?.sessionID; _ = store?.page; _ = store?.suggestions; _ = store?.history
-            _ = store?.isLoading; _ = store?.isLoadingMore; _ = store?.error; _ = store?.moreError; _ = store?.suggestionError
-            _ = store?.categories; _ = store?.isLoadingCategories; _ = store?.categoriesError
-            _ = store?.categoryPage; _ = store?.isLoadingCategory; _ = store?.isLoadingMoreCategory
-            _ = store?.categoryError; _ = store?.categoryMoreError
+            _ = store?.sessionID; _ = store?.request; _ = store?.page; _ = store?.suggestions
+            _ = store?.categories; _ = store?.category; _ = store?.categoryPage
         } onChange: { [weak self] in Task { @MainActor in self?.observeSearch() } }
         if sessionID != store?.sessionID {
             let owner = store?.sessionOwnerID
@@ -105,6 +104,17 @@ final class SearchMusicIntegration {
             }
         }
         publish()
+    }
+
+    private func observeStatus() {
+        withObservationTracking {
+            _ = store?.history; _ = store?.isLoading; _ = store?.isLoadingMore
+            _ = store?.error; _ = store?.moreError; _ = store?.suggestionError
+            _ = store?.isLoadingCategories; _ = store?.categoriesError
+            _ = store?.isLoadingCategory; _ = store?.isLoadingMoreCategory
+            _ = store?.categoryError; _ = store?.categoryMoreError
+        } onChange: { [weak self] in Task { @MainActor in self?.observeStatus() } }
+        if let store, isCurrentSession { publishStatus(store) }
     }
 
     private func clearSearchSelection() {
@@ -180,34 +190,47 @@ final class SearchMusicIntegration {
         guard let store, isCurrentSession else { return }
         assign(\.ownerID, store.sessionOwnerID)
         assign(\.categories, Self.categoryItems(store.categories))
-        assign(\.history, store.recent())
         if model.submitted {
-            let matches = store.request?.query == model.query && store.request?.kind.rawValue == model.kind.rawValue
-            let groups = matches ? (store.page?.groups.map(mapGroup) ?? []) : []
+            let groups = matchesCurrentRequest(store) ? (store.page?.groups.map(mapGroup) ?? []) : []
             assign(\.groups, groups)
-            assign(\.isLoading, matches ? store.isLoading : model.isLoading)
-            assign(\.error, matches ? store.error : nil)
-            assign(\.moreError, matches ? store.moreError : nil)
-            assign(\.hasMore, matches && store.page?.hasMore == true && model.kind != .combined)
-            assign(\.isLoadingMore, store.isLoadingMore)
             if model.cachedGroups[model.kind] != groups { model.cachedGroups[model.kind] = groups }
         } else if model.isSearching {
             assign(\.keywords, store.suggestions.keywords)
             assign(\.suggestions, store.suggestions.resources.map(mapItem))
+        }
+        if store.category == model.category {
+            assign(\.categoryItems, store.categoryPage?.groups.flatMap(\.items).map(mapItem) ?? [])
+        }
+        publishStatus(store)
+        publishSongs()
+    }
+
+    private func matchesCurrentRequest(_ store: NeteaseSearchStore) -> Bool {
+        store.request?.query == model.query && store.request?.kind.rawValue == model.kind.rawValue
+    }
+
+    private func publishStatus(_ store: NeteaseSearchStore) {
+        assign(\.history, store.recent())
+        if model.submitted {
+            let matches = matchesCurrentRequest(store)
+            if matches { assign(\.isLoading, store.isLoading) }
+            assign(\.error, matches ? store.error : nil)
+            assign(\.moreError, matches ? store.moreError : nil)
+            assign(\.hasMore, matches && store.page?.hasMore == true && model.kind != .combined)
+            assign(\.isLoadingMore, store.isLoadingMore)
+        } else if model.isSearching {
             assign(\.error, store.suggestionError)
         } else {
             assign(\.isLoading, store.isLoadingCategories)
             assign(\.error, store.categoriesError)
         }
         if store.category == model.category {
-            assign(\.categoryItems, store.categoryPage?.groups.flatMap(\.items).map(mapItem) ?? [])
             assign(\.categoryLoading, store.isLoadingCategory)
             assign(\.categoryMoreLoading, store.isLoadingMoreCategory)
             assign(\.categoryHasMore, store.categoryPage?.hasMore == true)
             assign(\.categoryError, store.categoryError)
             assign(\.categoryMoreError, store.categoryMoreError)
         }
-        publishSongs()
     }
 
     static func categoryItems(_ categories: [NeteaseSearchCategory]) -> [MusicSearchCategory] {
@@ -221,7 +244,8 @@ final class SearchMusicIntegration {
     }
 
     private func mapGroup(_ group: NeteaseSearchGroup) -> MusicSearchGroup {
-        .init(kind: MusicSearchKind(rawValue: group.kind.rawValue) ?? .song, items: group.items.map(mapItem), hasMore: group.hasMore)
+        onProjectGroup?(group.items.count)
+        return .init(kind: MusicSearchKind(rawValue: group.kind.rawValue) ?? .song, items: group.items.map(mapItem), hasMore: group.hasMore)
     }
     private func mapItem(_ resource: NeteaseSearchResource) -> MusicSearchItem {
         mapItem(resource, retainingPreviousArtwork: true)

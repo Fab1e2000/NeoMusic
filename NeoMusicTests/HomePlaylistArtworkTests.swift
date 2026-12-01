@@ -50,17 +50,35 @@ import SwiftUI
         let url = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).png")
         try XCTUnwrap(solidCover().pngData()).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
+        let missing = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).png")
+        let replacementRead = XCTestExpectation(description: "Missing replacement finished decoding")
+        let provider = RecordingHomeArtworkProvider { requested, image in
+            guard requested == missing else { return }
+            XCTAssertNil(image)
+            replacementRead.fulfill()
+        }
         let probe = HomeArtworkVisibilityProbe(artwork: .file(url))
-        let window = try await makeVisibilityHost(probe)
+        let rendered = XCTestExpectation(description: "The initial file cover is visible")
+        probe.onVisibility = { if $0 { rendered.fulfill() } }
+        let window = try await makeVisibilityHost(probe, provider: provider)
         defer { window.isHidden = true; window.rootViewController = nil }
-        try await waitForVisibility(true, probe: probe)
+        guard await XCTWaiter.fulfillment(of: [rendered], timeout: 10) == .completed else {
+            XCTFail("The initial file cover never became visible")
+            return
+        }
+        probe.onVisibility = nil
         XCTAssertEqual(probe.values, [false, true], "A file becomes visible after its pixels are rendered")
 
-        probe.artwork = .file(URL.temporaryDirectory.appending(path: "\(UUID().uuidString).png"))
-        try await Task.sleep(for: .milliseconds(200))
+        probe.artwork = .file(missing)
+        guard await XCTWaiter.fulfillment(of: [replacementRead], timeout: 10) == .completed else {
+            XCTFail("The view did not finish reading the replacement")
+            return
+        }
+        window.rootViewController?.view.layoutIfNeeded()
         XCTAssertEqual(probe.values, [false, true], "The existing rendered cover remains visible after a failed replacement")
         probe.artwork = nil
         try await waitForVisibility(false, probe: probe)
+        XCTAssertEqual(probe.values, [false, true, false])
     }
 
     func testBlurPreservesOpaqueWhiteAtBottomAndSideEdges() async throws {
@@ -85,9 +103,11 @@ import SwiftUI
         }
     }
 
-    private func makeVisibilityHost(_ probe: HomeArtworkVisibilityProbe) async throws -> UIWindow {
+    private func makeVisibilityHost(_ probe: HomeArtworkVisibilityProbe,
+                                    provider: (any FrontAMArtworkProvider)? = nil) async throws -> UIWindow {
         let window = UIWindow(windowScene: try await applicationWindowScene())
-        let controller = UIHostingController(rootView: HomeArtworkVisibilityProbeView(probe: probe))
+        let controller = UIHostingController(rootView: HomeArtworkVisibilityProbeView(probe: probe)
+            .environment(\.artworkLoadAction, ArtworkLoadAction(artworkProvider: provider)))
         window.rootViewController = controller
         window.makeKeyAndVisible()
         controller.view.layoutIfNeeded()
@@ -114,6 +134,11 @@ import SwiftUI
 @MainActor @Observable private final class HomeArtworkVisibilityProbe {
     var artwork: Artwork?
     var values: [Bool] = []
+    @ObservationIgnored var onVisibility: ((Bool) -> Void)?
+    func record(_ visible: Bool) {
+        values.append(visible)
+        onVisibility?(visible)
+    }
     init(artwork: Artwork?) { self.artwork = artwork }
 }
 
@@ -121,9 +146,27 @@ private struct HomeArtworkVisibilityProbeView: View {
     let probe: HomeArtworkVisibilityProbe
     var body: some View {
         HomeQuickActionArtwork(item: .init(action: .dailySongs, artwork: probe.artwork, subtitle: ""),
-                               onVisibleArtworkChange: { probe.values.append($0) })
+                               onVisibleArtworkChange: probe.record)
             .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .environment(\.artworkLoadAction, ArtworkLoadAction())
     }
+}
+
+@MainActor private final class RecordingHomeArtworkProvider: FrontAMArtworkProvider {
+    private let provider = FrontAMLocalArtworkProvider.shared
+    private let didLoad: (URL, UIImage?) -> Void
+
+    init(didLoad: @escaping (URL, UIImage?) -> Void) { self.didLoad = didLoad }
+
+    func load(_ url: URL, pixels: Int) async -> UIImage? {
+        let image = await provider.load(url, pixels: pixels)
+        didLoad(url, image)
+        return image
+    }
+
+    func cached(_ url: URL, pixels: Int) -> UIImage? { provider.cached(url, pixels: pixels) }
+    func resolvedURL(for id: String) -> URL? { provider.resolvedURL(for: id) }
+    func registerResolvedArtwork(_ id: String, url: URL) { provider.registerResolvedArtwork(id, url: url) }
+    func cachedBackdrop(for artwork: Artwork) -> AlbumArtworkBackdrop? { provider.cachedBackdrop(for: artwork) }
+    func loadBackdrop(for url: URL) async -> AlbumArtworkBackdrop? { await provider.loadBackdrop(for: url) }
 }

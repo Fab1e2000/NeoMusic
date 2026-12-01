@@ -480,7 +480,7 @@ final class OnlineLibraryIntegration {
             }
             container.songLibrary.updateOnlineFavorites(replacements, order: favoriteOrder.map { OnlineSongIdentity.format(owner: owner, song: $0) })
             container.playlistLibrary.updateSongFavorites(replacements)
-            container.player.reconcileAvailability(songs: container.allSongs)
+            container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
             published = content
             notifiedChange = true
         case .full(let content, let order, let newArtworkSongs, let newRetainedByID, let ownerChanged, let removedProjectedIDs, let uniqueArtworkURLs):
@@ -544,7 +544,7 @@ final class OnlineLibraryIntegration {
             container.playlistLibrary.replaceOnlinePlaylists(items: playlists, songs: contents, ownerID: ownerID)
             if songsChanged || ownerChanged {
                 container.playlistLibrary.reconcileOnlineSongs(container.allSongs, excludingReadOnly: true)
-                container.player.reconcileAvailability(songs: container.allSongs)
+                container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
             }
         }
         let localFavoritesCount = container.songLibrary.localSongs.filter(\.isFavorite).count

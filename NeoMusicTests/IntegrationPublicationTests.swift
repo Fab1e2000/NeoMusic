@@ -100,6 +100,27 @@ import XCTest
         }
     }
 
+    func testHomePlaylistCoverBatchResolvesSharedFileOnce() {
+        let session = UUID()
+        let common = URL(fileURLWithPath: "/covers/shared")
+        let other = URL(fileURLWithPath: "/covers/other")
+        let cards = (0..<128).map { _ in ArtworkResourceState<Artwork>(.playlist) }
+        var index = HomeFeedPlaylistCovers(session: session)
+        for (id, card) in cards.enumerated() {
+            index.register(card, playlist: Int64(id), remote: common)
+        }
+        index.update(playlist: 0, remote: other, session: session, cover: .missing)
+
+        var resolutions = 0
+        index.publish(filesFor: [common], session: session) { remote in
+            resolutions += 1
+            return .file(remote)
+        }
+        XCTAssertEqual(resolutions, 1)
+        XCTAssertEqual(cards[0].value, .missing)
+        XCTAssertTrue(cards.dropFirst().allSatisfy { $0.value == .file(common) })
+    }
+
     func testRebuiltHomePlaylistCoverIndexRejectsPreviousAccountSession() {
         let previous = UUID(), current = UUID()
         let remote = URL(string: "https://example.com/shared.jpg")!
@@ -790,6 +811,57 @@ import XCTest
         player.reconcileAvailability(songs: catalog)
         XCTAssertEqual(player.queue.count, 1)
         XCTAssertEqual(player.queue.first?.title, "Catalog 1")
+    }
+
+    func testIndexedQueueReconciliationLooksUpOnlyDistinctQueuedSongs() {
+        let catalog = (1...512).map { song($0) }
+        let container = AppContainer()
+        container.songLibrary.replaceOnline(catalog)
+        let queue = [512, 1, 512].map { LibrarySongItem.unavailable(song($0).id) }
+        let linear = NowPlayingModel(queue: queue, currentIndex: 0, isPlaying: false)
+        let indexed = NowPlayingModel(queue: queue, currentIndex: 0, isPlaying: false)
+        defer { linear.shutdownPlayback(); indexed.shutdownPlayback() }
+        for player in [linear, indexed] { player.restoreOnlineIdentity(ownerID: "42") }
+        let entries = indexed.occurrences.map(\.id)
+        var scanned = 0
+        linear.reconcileAvailability(songs: catalog.lazy.map { item in
+            scanned += 1
+            return item
+        })
+        var lookups: [String] = []
+        indexed.reconcileAvailability(songForID: { id in
+            lookups.append(id)
+            return container.runtime.visibleSong(id: id)
+        })
+        XCTAssertEqual(scanned, catalog.count)
+        XCTAssertEqual(lookups.sorted(), [song(1).id, song(512).id].sorted())
+        XCTAssertEqual(indexed.queue, linear.queue)
+        XCTAssertEqual(indexed.current.title, song(512).title)
+        XCTAssertEqual(indexed.unavailableIDs, linear.unavailableIDs)
+        XCTAssertEqual(indexed.occurrences.map(\.id), entries)
+    }
+
+    func testIndexedQueueCatalogMatchesHiddenAlbumsAndDownloadedAliasPrecedence() throws {
+        let suite = "QueueCatalog.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let container = AppContainer(albumDefaults: defaults)
+        let file = LibrarySongItem(id: "download.flac", title: "Download", artist: "Artist", album: "Download",
+                                   albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        let hidden = LibrarySongItem(id: "hidden.flac", title: "Hidden", artist: "Artist", album: "Hidden",
+                                     albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        let alias = song(1)
+        let external = song(2)
+        container.songLibrary.downloadedFileID = { $0 == alias.id ? file.id : nil }
+        container.songLibrary.replace([file, hidden])
+        container.songLibrary.replaceOnline([alias])
+        container.songLibrary.replaceExternalSongs([external], source: "home")
+        container.deletedAlbums.insert(hidden.albumID)
+
+        let candidates = [file, hidden, alias, external]
+        let indexed = candidates.compactMap { container.runtime.visibleSong(id: $0.id) }
+        XCTAssertEqual(indexed.map(\.id), [file.id, external.id])
+        XCTAssertEqual(indexed, container.runtime.allSongs)
     }
 
     func testDownloadRemovalRelinksOnlyLocalPathsToTheOriginalOwner() {

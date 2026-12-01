@@ -358,7 +358,7 @@ final class DownloadMusicIntegration {
         publishStates()
         container.refreshDownloadedPlaylistsPresentation()
         if container.songLibrary.catalogRevision != previousCatalogRevision {
-            container.player.reconcileAvailability(songs: container.allSongs)
+            container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
         } else {
             container.player.reconcileOfflineAvailability()
         }
