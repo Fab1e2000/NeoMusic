@@ -21,15 +21,34 @@ final class LibraryArtistPreferences {
         var localIDs: [String: UUID] = [:]
         var favorites: Set<LibraryArtistIdentity> = []
         var pins: [LibraryArtistIdentity: String] = [:]
+        var isComplete = true
+
+        private enum CodingKeys: String, CodingKey { case localIDs, favorites, pins }
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            let ids = try? fields.decode([String: UUID].self, forKey: .localIDs)
+            let likes = try? fields.decode(Set<LibraryArtistIdentity>.self, forKey: .favorites)
+            let pinned = try? fields.decode([LibraryArtistIdentity: String].self, forKey: .pins)
+            localIDs = ids ?? [:]
+            favorites = likes ?? []
+            pins = pinned ?? [:]
+            isComplete = ids != nil && likes != nil && pinned != nil
+        }
     }
 
     private var snapshot: Snapshot
+    private let canSave: Bool
     private let defaults: UserDefaults
     private let key = AppDefaultsKey.libraryArtistPreferences
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        snapshot = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) } ?? Snapshot()
+        let stored = defaults.object(forKey: AppDefaultsKey.libraryArtistPreferences)
+        let decoded = (stored as? Data).flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
+        canSave = stored == nil || decoded?.isComplete == true
+        snapshot = decoded ?? Snapshot()
     }
 
     static func localCredits(for song: LibrarySongItem) -> [String] {
@@ -107,7 +126,7 @@ final class LibraryArtistPreferences {
     }
 
     private func save(_ updated: Snapshot) {
-        guard let data = try? JSONEncoder().encode(updated) else { return }
+        guard canSave, let data = try? JSONEncoder().encode(updated) else { return }
         defaults.set(data, forKey: key)
         snapshot = updated
     }

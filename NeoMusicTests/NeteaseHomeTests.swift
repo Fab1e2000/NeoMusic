@@ -1049,6 +1049,68 @@ import Synchronization
         let request = try NeteaseAccountClient().makeRequest(credential: nil, path: "/api/personalized/playlist")
         XCTAssertFalse(request.value(forHTTPHeaderField: "Cookie")?.contains("MUSIC_U") == true)
     }
+    func testDailyArchiveRejectsInvalidKeysAndMismatchedIdentity() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseHomeStore(directory: root)
+        let pages = NeteasePageCache(directory: root)
+        let snapshot = NeteaseDailySnapshot(date: "2024-02-29", songs: [])
+        let otherID = UUID().uuidString
+        for key in ["invalid", "2024-02-30", otherID, "2024-03-01"] {
+            try await pages.save(snapshot, scope: "42", key: "daily:" + key)
+        }
+        try await pages.save(snapshot, scope: "42", key: "daily:" + snapshot.date)
+        await store.activate(try savedSession(), refresh: false)
+        var publications = 0
+        store.onChange = { publications += 1 }
+        for key in ["invalid", "2024-02-30", otherID, "2024-03-01"] {
+            let result = try await store.loadDailySnapshot(id: key)
+            XCTAssertNil(result)
+        }
+        XCTAssertEqual(publications, 0)
+        let result = try await store.loadDailySnapshot(id: snapshot.date)
+        XCTAssertEqual(result?.id, snapshot.id)
+    }
+
+    func testDailyShortcutRejectsYesterdayAfterFailedRefreshButHistoryStillOpens() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let yesterday = Date(timeIntervalSince1970: 1_700_000_000)
+        var now = yesterday
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HomeFailureProtocol.self]
+        let network = URLSession(configuration: config)
+        defer { network.invalidateAndCancel() }
+        let song = NeteaseMusicSong(id: 1, title: "Yesterday", artist: "", album: "", artworkURL: nil, duration: 1)
+        let snapshot = NeteaseDailySnapshot(date: NeteaseHomeStore.day(yesterday), songs: [song])
+        try await NeteasePageCache(directory: root).save(snapshot, scope: "42", key: "daily:" + snapshot.date)
+        let store = NeteaseHomeStore(client: .init(transport: .init(session: network)), directory: root, now: { now })
+        await store.activate(try savedSession(), refresh: false)
+        guard case .daily(let current) = try await store.performQuickAction(.dailySongs) else { return XCTFail() }
+        XCTAssertEqual(current.id, snapshot.id)
+        now = yesterday.addingTimeInterval(86_400)
+        do { _ = try await store.performQuickAction(.dailySongs); XCTFail("Yesterday published as today") }
+        catch { XCTAssertNotNil(store.dailyError) }
+        let historical = try await store.loadDailySnapshot(id: snapshot.id)
+        XCTAssertEqual(historical?.id, snapshot.id)
+    }
+
+    func testReplacingNativeNewSongsSectionFetchesSupplementOnce() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let network = try paginationNetwork(count: 1)
+        defer { network.invalidateAndCancel() }
+        HomePaginationProtocol.state.withLock { $0.responses["/eapi/v1/discovery/new/songs"] = songResponse([7], key: "data") }
+        let cached = NeteaseHomeFeed(blocks: [feedBlock("NEOMUSIC_NEW_SONGS", id: 1)], hasMore: false, cursor: nil)
+        try await NeteasePageCache(directory: root).save(cached, scope: "42", key: "feed")
+        let store = NeteaseHomeStore(client: .init(transport: .init(session: network)), directory: root)
+        await store.activate(try savedSession(), refresh: false)
+        XCTAssertTrue(store.feed?.blocks.contains(where: { $0.category == .newSongs && $0.hasDisplayableResources }) == true)
+        await store.refresh()
+        XCTAssertEqual(store.newSongs?.resources.compactMap(\.song).map(\.id), [7])
+        XCTAssertEqual(HomePaginationProtocol.count("/eapi/v1/discovery/new/songs"), 1)
+    }
+
     func testCacheIsolationAndDailyHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1079,11 +1141,11 @@ import Synchronization
         defer { try? FileManager.default.removeItem(at: root) }
         let support = root.appending(path: "Application Support/NeteaseHome", directoryHint: .isDirectory)
         let caches = root.appending(path: "Caches/NeteaseHome", directoryHint: .isDirectory)
-        let snapshot = NeteaseDailySnapshot(date: "2026-11-01", songs: [], id: "historic")
-        let archive = support.appending(path: "DailyHistory/42/historic.json")
+        let snapshot = NeteaseDailySnapshot(date: "2026-11-01", songs: [])
+        let archive = support.appending(path: "DailyHistory/42/\(snapshot.id).json")
         try AtomicJSONStore.write(snapshot, to: archive)
         let previousCache = NeteasePageCache(directory: support)
-        try await previousCache.save(snapshot, scope: "42", key: "daily:historic")
+        try await previousCache.save(snapshot, scope: "42", key: "daily:" + snapshot.id)
 
         let home = NeteaseHomeStore(directory: support, cacheDirectory: caches)
         await home.activate(try savedSession(), refresh: false)
@@ -1105,8 +1167,8 @@ import Synchronization
         let song = NeteaseMusicSong(id: 9, title: "Song", artist: "Artist", album: "Album", artworkURL: nil, duration: 10)
         let playlist = NeteaseMusicPlaylist(id: 12, title: "List", creator: "", creatorID: 42, artworkURL: nil, trackCount: 1, isFavorites: false)
         let detail = NeteasePlaylistDetail(playlist: playlist, songs: [song], addedTimes: [:])
-        let first = NeteaseDailySnapshot(date: "2026-11-03", songs: [song], id: "first")
-        let second = NeteaseDailySnapshot(date: first.date, songs: [], id: "second")
+        let first = NeteaseDailySnapshot(date: "2026-11-03", songs: [song])
+        let second = NeteaseDailySnapshot(date: first.date, songs: [])
         let pageCache = NeteasePageCache(directory: root)
         try await pageCache.save(first, scope: "42", key: "daily:\(first.id)")
         try await pageCache.save(second, scope: "42", key: "daily:\(second.id)")
@@ -1138,8 +1200,8 @@ import Synchronization
         func song(_ id: Int64) -> NeteaseMusicSong {
             .init(id: id, title: "Song", artist: "Artist", album: "Album", artworkURL: nil, duration: 10)
         }
-        let today = NeteaseDailySnapshot(date: NeteaseHomeStore.day(), songs: [song(1)], id: "today")
-        let historical = NeteaseDailySnapshot(date: "2026-10-01", songs: [song(2)], id: "history")
+        let today = NeteaseDailySnapshot(date: NeteaseHomeStore.day(), songs: [song(1)])
+        let historical = NeteaseDailySnapshot(date: "2026-10-01", songs: [song(2)])
         let detail = NeteasePlaylistDetail(playlist: playlist, songs: [song(3)], addedTimes: [:])
         let pages = NeteasePageCache(directory: root)
         try await pages.save([playlist], scope: "42", key: "recommendations")
@@ -1203,8 +1265,8 @@ import Synchronization
         try await pages.save(NeteasePlaylistDetail(playlist: playlist, songs: [song(8), song(80)], addedTimes: [:]), scope: "42", key: "playlist:13")
         let history = root.appendingPathComponent("DailyHistory/42", isDirectory: true)
         try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
-        try JSONEncoder().encode(NeteaseDailySnapshot(date: "2026-10-01", songs: [song(9), song(90)], id: "old"))
-            .write(to: history.appendingPathComponent("old.json"))
+        let archived = NeteaseDailySnapshot(date: "2026-10-01", songs: [song(9), song(90)])
+        try JSONEncoder().encode(archived).write(to: history.appendingPathComponent("\(archived.id).json"))
         let store = NeteaseHomeStore(directory: root)
         await store.activate(try savedSession(), refresh: false)
         let recovered = await store.restoreCachedSongs(ids: [7, 8, 9])
@@ -1212,7 +1274,7 @@ import Synchronization
         XCTAssertTrue(store.cachedSongs.isEmpty)
         XCTAssertNil(store.cachedDetail(id: 12))
         XCTAssertNil(store.cachedDetail(id: 13))
-        XCTAssertNil(store.dailySnapshot(id: "old"))
+        XCTAssertNil(store.dailySnapshot(id: archived.id))
         await store.activate(try savedSession(99), refresh: false)
         let otherOwner = await store.restoreCachedSongs(ids: [7, 8, 9])
         XCTAssertTrue(otherOwner.isEmpty)
@@ -1512,7 +1574,7 @@ import Synchronization
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let song = NeteaseMusicSong(id: 9, title: "History", artist: "Artist", album: "Album", artworkURL: nil, duration: 10)
-        let snapshot = NeteaseDailySnapshot(date: "2026-10-01", songs: [song], id: "historic")
+        let snapshot = NeteaseDailySnapshot(date: "2026-10-01", songs: [song])
         let historyDir = root.appendingPathComponent("DailyHistory/42", isDirectory: true)
         try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
         try JSONEncoder().encode(snapshot).write(to: historyDir.appendingPathComponent("\(snapshot.id).json"))

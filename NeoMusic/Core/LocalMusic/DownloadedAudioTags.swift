@@ -2,6 +2,7 @@ import AudioTagBridge
 import AVFoundation
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 nonisolated enum DownloadedAudioTags {
     struct Metadata: Sendable, Equatable {
@@ -31,10 +32,10 @@ nonisolated enum DownloadedAudioTags {
         var document: [String: Any] = ["values": values]
         if let image = metadata.artwork, image.count <= 20 * 1024 * 1024,
            let source = CGImageSourceCreateWithData(image as CFData, nil),
-           CGImageSourceGetCount(source) > 0 {
+           CGImageSourceGetCount(source) > 0, let type = CGImageSourceGetType(source) as String?,
+           let mime = UTType(type)?.preferredMIMEType, mime.hasPrefix("image/") {
             document["cover"] = image.base64EncodedString()
-            let type = CGImageSourceGetType(source) as String?
-            document["mime"] = type == "public.png" ? "image/png" : "image/jpeg"
+            document["mime"] = mime
         }
         let json = String(decoding: try JSONSerialization.data(withJSONObject: document), as: UTF8.self)
         try Task.checkCancellation()

@@ -5,7 +5,12 @@ extension NowPlayingModel {
         if isAutomaticContinuationEnabled { stopAutomaticContinuation(); return }
         guard hasCurrent, let owner = recommendationOwner?(current), fetchRecommendations != nil else { return }
         repeatMode = .off
-        continuation = PlaybackQueueContinuation(ownerID: owner, kind: .recommendations)
+        let token = PlaybackQueueContinuation(ownerID: owner, kind: .recommendations)
+        if let roaming = continuation, roaming.ownerID == owner, roaming.kind != .recommendations {
+            pendingRecommendation = token
+        } else {
+            continuation = token
+        }
         saveQueue()
         requestRecommendations()
     }
@@ -21,7 +26,8 @@ extension NowPlayingModel {
     func stopAutomaticContinuation() {
         guard isAutomaticContinuationEnabled else { return }
         let ended = endedWaitingForRecommendations && advanceAfterRecommendations == (hasCurrent ? occurrences[currentIndex].id : nil)
-        continuation = nil
+        if pendingRecommendation == nil { continuation = nil }
+        pendingRecommendation = nil
         hasRecommendationBatch = false
         recommendationTask?.cancel()
         recommendationTask = nil
@@ -57,14 +63,20 @@ extension NowPlayingModel {
     }
 
     private func requestRecommendations() {
-        guard let token = continuation, recommendationTask == nil, let fetchRecommendations else { return }
+        guard let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
         let seed = current
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let batch = try? await fetchRecommendations(seed)
-            guard let self, !Task.isCancelled, continuation == token else { return }
+            guard let self, !Task.isCancelled, (pendingRecommendation ?? continuation) == token else { return }
             recommendationTask = nil
             guard recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
+            if batch == nil, hasRecommendationBatch {
+                if endedWaitingForRecommendations { isPlaying = false }
+                advanceAfterRecommendations = nil
+                endedWaitingForRecommendations = false
+                return
+            }
             // Only the first successful response takes over the source queue.
             let ordinary = hasRecommendationBatch ? [] : occurrences.dropFirst(currentIndex + 1).filter {
                 !userQueuedIDs.contains($0.id) && !recommendedEntries.contains($0.id)
@@ -75,6 +87,10 @@ extension NowPlayingModel {
             guard !additions.isEmpty else {
                 stopAutomaticContinuation()
                 return
+            }
+            if pendingRecommendation != nil {
+                continuation = token
+                pendingRecommendation = nil
             }
             if !parked.isEmpty {
                 suspended = ordinary

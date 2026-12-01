@@ -28,20 +28,22 @@ struct AppShell<Library: View>: View {
     @State private var showsAudioQualitySettings = false
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var loginIncludesHome = false
-    @State private var tabNavigations = AppTabNavigationRegistry()
+    @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
     @Environment(\.homeMusicIntegration) private var home
     @Environment(\.artistMusicIntegration) private var artists
     @Environment(\.searchMusicIntegration) private var search
     @Environment(NeteaseAccount.self) private var account
     private var detailNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .library) }
-    private var homeNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .home) }
-    private var searchNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .search) }
     private var playlistTabItems: [AppTabPlaylist] {
         playlistLibrary.playlists.compactMap { item in
             guard !item.isSystem, !item.isDownloadedSnapshot, !item.id.isEmpty, !item.id.contains(",") else { return nil }
             return AppTabPlaylist(id: item.id, title: item.title)
         }
+    }
+    private var artworkSessions: Set<UUID> {
+        Set([account.music?.sessionRevision, account.home?.sessionRevision,
+             account.artists?.sessionRevision, account.search?.sessionID].compactMap { $0 })
     }
     private var chromeColorScheme: ColorScheme? {
         tabNavigations.colorScheme(for: selection)
@@ -54,14 +56,13 @@ struct AppShell<Library: View>: View {
     var body: some View {
         FrontAMShell(isPlayerPresented: $isPlayerPresented, currentRoute: { currentNavigation.topRoute },
                      openInCurrentTab: openInCurrentTab) { openFromPlayer, popupClosed in
-            LibraryAppTabs(selection: $selection, navigation: detailNavigation,
+            LibraryAppTabs(selection: $selection,
                 library: library.libraryToasts(toasts).playlistDeletionConfirmation(playlistLibrary),
                 destination: { AnyView((artists?.destination($0) ?? detailDestination($0)).libraryToasts(toasts)) },
                 initialPath: libraryPath, colorScheme: chromeColorScheme,
-                homeNavigation: homeNavigation,
                 homeContent: AnyView(HomeFeedView(model: home?.model ?? emptyHome).libraryToasts(toasts)),
                 homeDestination: { AnyView((artists?.destination($0) ?? home?.destination(for: $0) ?? detailDestination($0)).libraryToasts(toasts)) },
-                searchNavigation: searchNavigation, searchContent: effectiveSearchContent, searchDestination: searchDestination ?? searchDetail,
+                searchContent: effectiveSearchContent, searchDestination: searchDestination ?? searchDetail,
                 sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems)
             .onChange(of: playlistTabItems.map(\.id)) { _, ids in
                 tabNavigations.prunePlaylists(keeping: Set(ids))
@@ -89,6 +90,9 @@ struct AppShell<Library: View>: View {
                     .environment(\.songRowPlayback, nowPlaying)
                     .preferredColorScheme(presentationColorScheme)
                 }
+            }
+            .onChange(of: artworkSessions) { previous, current in
+                LocalArtworkImages.removeResolvedArtwork(sessions: previous.subtracting(current))
             }
             .onChange(of: account.profile?.userID) { _, id in
                 if id != nil { home?.resumePendingPlayback() }

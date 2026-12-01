@@ -33,6 +33,35 @@ final class DownloadedAudioTagsTests: XCTestCase {
         }
     }
 
+    func testEmbeddedPictureMIMEMatchesJPEGPNGAndWebPBytesInBothContainers() async throws {
+        let directory = try directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let png = try image(.green)
+        let jpeg = try XCTUnwrap(UIImage(data: png)?.jpegData(compressionQuality: 0.85))
+        let webp = try XCTUnwrap(Data(base64Encoded: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"))
+        for format in ["mp3", "flac"] {
+            let url = directory.appendingPathComponent("audio." + format)
+            try NeteaseDownloadedAudioTests.fixture("audio-local-tags", extension: format).write(to: url)
+            for (bytes, mime) in [(jpeg, "image/jpeg"), (png, "image/png"), (webp, "image/webp")] {
+                let metadata = DownloadedAudioTags.Metadata(title: "Song", artist: "Artist", album: "Album",
+                    albumArtist: "Artist", trackNumber: 1, discNumber: 1, artwork: bytes)
+                try await DownloadedAudioTags.write(metadata, to: url)
+                let tagged = try Data(contentsOf: url)
+                let picture = try XCTUnwrap(try pictureRanges(in: tagged, format: format).first { tagged[$0.type] == 3 })
+                let mimeBytes = Data(mime.utf8)
+                if format == "mp3" {
+                    XCTAssertEqual(tagged[(picture.frame.lowerBound + 11)..<(picture.type - 1)], mimeBytes)
+                } else {
+                    let lengthBytes = tagged[(picture.type + 1)..<(picture.type + 5)]
+                    let length = lengthBytes.reduce(0) { ($0 << 8) | Int($1) }
+                    XCTAssertEqual(tagged[(picture.type + 5)..<(picture.type + 5 + length)], mimeBytes)
+                }
+                let readback = try await DownloadedAudioTags.read(url)
+                XCTAssertEqual(readback.artwork, bytes)
+            }
+        }
+    }
+
     func testMissingOptionalMetadataPreservesExistingCoverAndLyrics() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

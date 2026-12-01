@@ -4,6 +4,42 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class NeteaseSearchTests: XCTestCase {
+    func testProjectedDurationPreservesOtherSongsAndTruncatesOrdinarySeconds() {
+        let representableButUnsafe = Double(Int.max).nextDown
+        XCTAssertNotNil(Int(exactly: representableButUnsafe))
+        let values = [1.75, -1, Double.infinity, .nan, Double(Int.max), representableButUnsafe,
+                      Double(UInt32.max) + 1, 1200.25]
+        let tracks = values.enumerated().map { index, value in
+            let song = NeteaseMusicSong(id: Int64(index + 1), title: "Track", artist: "", album: "", artworkURL: nil, duration: value)
+            return OnlineSongProjector.makeSong(song, id: String(index), artwork: .missing, artworkURL: nil, favorite: .unliked)
+        }
+        XCTAssertEqual(tracks.map(\.duration), [1, 0, 0, 0, 0, 0, 0, 1200])
+        let page = TrackFilterProjection.fastPath(.init(tracks: tracks, query: ""))
+        XCTAssertEqual(page?.totalDuration, 1201)
+        XCTAssertEqual(page?.tracks.count, tracks.count)
+    }
+
+    func testSuggestionsPublishEitherSuccessfulSourceAndReportDoubleFailure() async throws {
+        let successWords = Data(#"{"code":200,"result":{"allMatch":[{"keyword":"Name"}]}}"#.utf8)
+        let successArtists = Data(#"{"code":200,"result":{"artist":[{"id":7,"name":"Artist"}]}}"#.utf8)
+        let failed = Data(#"{"code":503}"#.utf8)
+        let (search, network) = client(responses: [
+            "/weapi/search/suggest/keyword": [failed, successWords, failed],
+            "/eapi/search/suggest/multimatch": [successArtists, failed, failed]
+        ])
+        defer { network.invalidateAndCancel() }
+        let artists = try await search.suggestions("artist", credential: nil)
+        XCTAssertEqual(artists.resources.map(\.resourceID), [7])
+        XCTAssertTrue(artists.keywords.isEmpty)
+        let words = try await search.suggestions("name", credential: nil)
+        XCTAssertEqual(words.keywords, ["Name"])
+        XCTAssertTrue(words.resources.isEmpty)
+        do {
+            _ = try await search.suggestions("unavailable", credential: nil)
+            XCTFail("Both sources failed")
+        } catch { XCTAssertFalse(error is CancellationError) }
+    }
+
     func testCombinedKeepsServerOrderFiltersUnknownAndDeduplicatesIdentities() throws {
         let data = Data(#"{"code":200,"result":{"order":["voice","artist","song","album","song","playList"],"artist":{"artists":[{"id":2,"name":"Artist"}],"more":true},"song":{"songs":[{"id":1,"name":"Song","ar":[],"dt":1000},{"id":1,"name":"Duplicate"}]},"album":{"albums":[{"id":1,"name":"Album"}]},"playList":{"playLists":[]}}}"#.utf8)
         let page = try NeteaseSearchClient.parse(data, kind: .combined, offset: 0)

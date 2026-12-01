@@ -542,6 +542,52 @@ final class LyricsFocusTests: XCTestCase {
         }
     }
 
+    func testResumePlaybackAfterPausedBrowseFollowsVisibleLine() async throws {
+        let state = LyricsFocusTestState()
+        state.isPlaying = false
+        state.reducesMotion = true
+        let window = try await mount(state, size: .large)
+        defer { window.isHidden = true }
+        try await assertFocus(40, in: state)
+        let table = try XCTUnwrap(scrollViews(in: window).compactMap { $0 as? NativeLyricsScrollView }.first)
+        table.delegate?.scrollViewWillBeginDragging?(table)
+        table.contentOffset.y += 12
+        table.delegate?.scrollViewDidEndDragging?(table, willDecelerate: false)
+        state.isPlaying = true
+        try await assertFocus(40, in: state)
+        state.activeID = 41
+        try await assertFocus(41, in: state)
+    }
+
+    func testResumePlaybackPreservesOffscreenBrowsingAndAnActiveDrag() async throws {
+        let state = LyricsFocusTestState()
+        state.isPlaying = false
+        state.reducesMotion = true
+        let window = try await mount(state, size: .large)
+        defer { window.isHidden = true }
+        try await assertFocus(40, in: state)
+        let table = try XCTUnwrap(scrollViews(in: window).compactMap { $0 as? NativeLyricsScrollView }.first)
+
+        table.delegate?.scrollViewWillBeginDragging?(table)
+        table.contentOffset.y += 18
+        let trackingOffset = table.contentOffset.y
+        state.isPlaying = true
+        let resumedDuringDrag = try await waitUntil { state.renderedIsPlaying == true }
+        XCTAssertTrue(resumedDuringDrag)
+        XCTAssertEqual(table.contentOffset.y, trackingOffset, accuracy: 1)
+
+        state.isPlaying = false
+        let pausedAgain = try await waitUntil { state.renderedIsPlaying == false }
+        XCTAssertTrue(pausedAgain)
+        table.setContentOffset(CGPoint(x: 0, y: -table.adjustedContentInset.top), animated: false)
+        table.delegate?.scrollViewDidEndDragging?(table, willDecelerate: false)
+        let browsedOffset = table.contentOffset.y
+        state.isPlaying = true
+        let resumedOffscreen = try await waitUntil { state.renderedIsPlaying == true }
+        XCTAssertTrue(resumedOffscreen)
+        XCTAssertEqual(table.contentOffset.y, browsedOffset, accuracy: 1)
+    }
+
     func testBrowseRevealControlsAndIdleResumeDoesNotHang() async throws {
         let state = LyricsFocusTestState()
         state.isInterfaceHidden = true
@@ -1352,6 +1398,7 @@ private struct LyricsTestArtworkMeasurement: ViewModifier {
 
 @MainActor @Observable
 private final class LyricsFocusTestState {
+    var isPlaying = true
     var activeID: Int?
     var isActive = true
     var isInterfaceHidden = false
@@ -1359,6 +1406,7 @@ private final class LyricsFocusTestState {
     var geometry = LyricsRowGeometry()
     var viewportHeight: CGFloat = 0
     var renderedActiveID: Int?
+    var renderedIsPlaying: Bool?
     var renderedIsActive: Bool?
     var presentationScale: CGFloat = 1
     var seekCount = 0
@@ -1415,7 +1463,7 @@ private struct LyricsFocusTestContent: View {
                 state.activeID = state.lyrics.activeLine(at: $0) ?? 0
             },
             topOverlayHeight: state.topOverlayHeight, showsTranslation: state.showsTranslation,
-            timelineAnchor: state.timelineAnchor,
+            isPlaying: state.isPlaying, timelineAnchor: state.timelineAnchor,
             onUserInteractionChange: state.onUserInteractionChange,
             rowGeometry: state.geometry
         )
@@ -1426,6 +1474,7 @@ private struct LyricsFocusTestContent: View {
         .coordinateSpace(name: "LyricsFocusTests")
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { state.viewportHeight = $0 }
         .onChange(of: state.activeID, initial: true) { _, id in state.renderedActiveID = id }
+        .onChange(of: state.isPlaying, initial: true) { _, active in state.renderedIsPlaying = active }
         .onChange(of: state.isActive, initial: true) { _, active in state.renderedIsActive = active }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

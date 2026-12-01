@@ -11,8 +11,8 @@ final class AutoMixPlaybackTests: XCTestCase {
         for count in [0, 1, 441, 706, BeatNetFeatureExtractor.sampleRate + 23, windowSize - 1] {
             let samples = (0..<count).map { Float($0 % 59 - 29) / 64 }
             let fullWindow = samples + Array(repeating: Float.zero, count: windowSize - count)
-            let expected = extractor.extract(from: fullWindow)
-            let partial = extractor.extract(from: samples)
+            let expected = try extractor.extract(from: fullWindow)
+            let partial = try extractor.extract(from: samples)
             XCTAssertTrue(partial.values == expected.values, "\(count) PCM samples")
             XCTAssertTrue(partial.normalizedEnergy == expected.normalizedEnergy, "\(count) PCM samples")
             XCTAssertTrue(partial.loudnessDecibels == expected.loudnessDecibels, "\(count) PCM samples")
@@ -20,6 +20,68 @@ final class AutoMixPlaybackTests: XCTestCase {
             XCTAssertTrue(partial.midFrequencyRatios == expected.midFrequencyRatios, "\(count) PCM samples")
             XCTAssertTrue(partial.highFrequencyRatios == expected.highFrequencyRatios, "\(count) PCM samples")
             XCTAssertTrue(partial.spectralNovelty == expected.spectralNovelty, "\(count) PCM samples")
+        }
+    }
+
+    func testBeatNetRejectsNonfiniteOrOverflowingPCMAndCancelsBetweenFFTChunks() throws {
+        let extractor = try BeatNetFeatureExtractor()
+        for sample: Float in [.nan, .infinity, -.infinity, .greatestFiniteMagnitude] {
+            XCTAssertThrowsError(try extractor.extract(from: [sample])) { error in
+                guard case AutoMixAnalysisError.invalidAudioBuffer = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+        }
+        var chunks = 0
+        XCTAssertThrowsError(try extractor.extract(from: Array(repeating: 0, count: 441 * 40)) {
+            chunks += 1
+            if chunks == 2 { throw CancellationError() }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(chunks, 2)
+        let valid = try extractor.extract(from: [0])
+        XCTAssertTrue(valid.values.allSatisfy(\.isFinite))
+    }
+
+    func testOnlyLastWaiterCancellationStopsSharedAnalysisBeforePrediction() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let audio = directory.appendingPathComponent("song.caf")
+        try Data([1]).write(to: audio)
+        let song = AnalyzedSong(duration: 1, track: .init(bpm: 120, confidence: 1, beats: [0], downbeats: [0],
+            regionStart: 0, normalizedEnergy: [], loudnessDecibels: [], lowFrequencyRatios: [], midFrequencyRatios: [],
+            highFrequencyRatios: [], spectralNovelty: [], modelBeatActivations: [], modelDownbeatActivations: []))
+        for cancelBoth in [true, false] {
+            let gate = AsyncStream<Void>.makeStream()
+            let predictions = Atomic<Int>(0)
+            let cache = AutoMixAnalysisCache(directory: directory.appendingPathComponent(UUID().uuidString)) { _ in
+                for await _ in gate.stream { break }
+                try Task.checkCancellation()
+                predictions.wrappingAdd(1, ordering: .relaxed)
+                return song
+            }
+            func awaitWaiters(_ number: Int) async {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while await cache.pendingWaiterCount != number && ContinuousClock.now < deadline { await Task.yield() }
+                let count = await cache.pendingWaiterCount
+                XCTAssertEqual(count, number)
+            }
+            let first = Task { try await cache.song(id: "shared", url: audio) }
+            let second = Task { try await cache.song(id: "shared", url: audio) }
+            await awaitWaiters(2)
+            first.cancel()
+            await awaitWaiters(1)
+            if cancelBoth {
+                second.cancel()
+                await awaitWaiters(0)
+            }
+            gate.continuation.finish()
+            do { _ = try await first.value; XCTFail("Cancelled consumer received analysis") } catch is CancellationError {}
+            if cancelBoth {
+                do { _ = try await second.value; XCTFail("Cancelled consumer received analysis") } catch is CancellationError {}
+            } else {
+                let result = try await second.value
+                XCTAssertEqual(result.duration, song.duration)
+            }
+            XCTAssertEqual(predictions.load(ordering: .relaxed), cancelBoth ? 0 : 1)
         }
     }
 
@@ -101,6 +163,34 @@ final class AutoMixPlaybackTests: XCTestCase {
             XCTFail("A revoked account cannot access or repopulate analysis")
         } catch is CancellationError {}
         XCTAssertEqual(analyzed.load(ordering: .relaxed), 4)
+    }
+
+    func testLocalAnalysisBudgetsEvictOnlyDerivedEntriesAndLeaveAudioUntouched() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = directory.appendingPathComponent("analysis")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let audio = directory.appendingPathComponent("original.caf")
+        let original = Data([1, 2, 3])
+        try original.write(to: audio)
+        let unrelated = store.appendingPathComponent("artwork.plist")
+        try original.write(to: unrelated)
+        let song = AnalyzedSong(duration: 1, track: .init(bpm: 120, confidence: 1, beats: [0], downbeats: [0],
+            regionStart: 0, normalizedEnergy: [], loudnessDecibels: [], lowFrequencyRatios: [], midFrequencyRatios: [],
+            highFrequencyRatios: [], spectralNovelty: [], modelBeatActivations: [], modelDownbeatActivations: []))
+        let cache = AutoMixAnalysisCache(directory: store, localEntryLimit: 1) { _ in song }
+        _ = try await cache.song(id: "one", url: audio)
+        let first = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: store.path).first { $0 != unrelated.lastPathComponent })
+        _ = try await cache.song(id: "two", url: audio)
+        let files = try FileManager.default.contentsOfDirectory(atPath: store.path)
+        XCTAssertEqual(files.count, 2)
+        XCTAssertFalse(files.contains(first))
+        let byteLimited = AutoMixAnalysisCache(directory: store, localByteLimit: 1) { _ in song }
+        let result = try await byteLimited.song(id: "large", url: audio)
+        XCTAssertEqual(result.track.beats, song.track.beats)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: store.path)), Set(files))
+        XCTAssertEqual(try Data(contentsOf: audio), original)
+        XCTAssertEqual(try Data(contentsOf: unrelated), original)
     }
 
     func testThresholdChoosesDifferentPlansForTheSameGrid() throws {

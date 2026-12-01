@@ -12,6 +12,7 @@ typedef struct {
     double rate;
     BOOL supported;
     _Atomic(unsigned int) consumers;
+    _Atomic(unsigned long) generation, displayedGeneration;
     _Atomic(float) levels[5];
     _Atomic(unsigned long) samples;
 } Analysis;
@@ -19,6 +20,16 @@ static void initializeWindow(Analysis *s) {
     vDSP_hann_window(s->window,N,vDSP_HANN_NORM);
     s->ceiling=-20;
     s->hop=MAX(1,MIN(N,(int)lround(s->rate/120)));
+}
+// Only the audio writer resets the non-atomic window and smoothing state.
+static void beginSubscribedBuffer(Analysis *s) {
+    unsigned long generation = atomic_load(&s->generation);
+    if (generation == atomic_load(&s->displayedGeneration)) return;
+    s->filled = 0;
+    s->ceiling = -20;
+    memset(s->displayed, 0, sizeof(s->displayed));
+    for (int i = 0; i < 5; i++) atomic_store(&s->levels[i], 0);
+    atomic_store(&s->displayedGeneration, generation);
 }
 static void analyze(Analysis *s) {
     vDSP_vmul(s->input,1,s->window,1,s->work,1,N);
@@ -67,6 +78,7 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
     if(MTAudioProcessingTapGetSourceAudio(tap,frames,buffers,outFlags,NULL,outFrames)!=noErr) { *outFrames=0; return; }
     Analysis *s=MTAudioProcessingTapGetStorage(tap);
     if(!atomic_load_explicit(&s->consumers, memory_order_relaxed) || !s->supported || !buffers->mNumberBuffers) return;
+    beginSubscribedBuffer(s);
     for(int i=0;i<*outFrames;i++) {
         float mono=0;
         int count=0;
@@ -91,12 +103,20 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
     MTAudioProcessingTapRef _tap;
     Analysis *_state;
 }
+// Both realtime setup and one-shot analysis use the same fallible allocation.
++ (void *)allocateAnalysisStorage { return calloc(1, sizeof(Analysis)); }
++ (FFTSetup)createAnalysisFFT { return vDSP_create_fftsetup(11, kFFTRadix2); }
++ (Analysis *)allocateAnalysis {
+    Analysis *s = [self allocateAnalysisStorage];
+    if (!s) return NULL;
+    s->fft = [self createAnalysisFFT];
+    if (!s->fft) { free(s); return NULL; }
+    return s;
+}
 - (instancetype)init {
     if ((self = [super init])) {
-        _state = calloc(1, sizeof(Analysis));
+        _state = [[self class] allocateAnalysis];
         if (!_state) return nil;
-        _state->fft = vDSP_create_fftsetup(11, kFFTRadix2);
-        if (!_state->fft) { free(_state); _state = NULL; return nil; }
         _state->rate = 44100;
         initializeWindow(_state);
     }
@@ -106,7 +126,14 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
     if (_state) atomic_fetch_add_explicit(&_state->consumers, 1, memory_order_relaxed);
 }
 - (void)removeConsumer {
-    if (_state) atomic_fetch_sub_explicit(&_state->consumers, 1, memory_order_relaxed);
+    if (!_state) return;
+    unsigned int consumers = atomic_load(&_state->consumers);
+    while (consumers > 0) {
+        if (atomic_compare_exchange_weak(&_state->consumers, &consumers, consumers - 1)) {
+            if (consumers == 1) atomic_fetch_add(&_state->generation, 1);
+            return;
+        }
+    }
 }
 - (void)consumeBuffer:(AVAudioPCMBuffer *)buffer {
     [self consumePCMBufferList:buffer.audioBufferList frameCount:buffer.frameLength format:buffer.format];
@@ -115,6 +142,7 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
                      format:(AVAudioFormat *)format {
     Analysis *s = _state;
     if (!s || !atomic_load_explicit(&s->consumers, memory_order_relaxed) || _tap || format.commonFormat != AVAudioPCMFormatFloat32) return;
+    beginSubscribedBuffer(s);
     double rate = format.sampleRate;
     if (rate <= 0) return;
     if (s->rate != rate) {
@@ -142,10 +170,8 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
 }
 - (BOOL)attachToItem:(AVPlayerItem *)item track:(AVAssetTrack *)track {
     if(_tap || item.audioMix != nil) return NO;
-    Analysis *s=calloc(1,sizeof(Analysis));
+    Analysis *s = [[self class] allocateAnalysis];
     if (!s) return NO;
-    s->fft=vDSP_create_fftsetup(11,kFFTRadix2);
-    if (!s->fft) { free(s); return NO; }
     atomic_init(&s->consumers, atomic_load(&_state->consumers));
     initializeWindow(s);
     MTAudioProcessingTapCallbacks callbacks={kMTAudioProcessingTapCallbacksVersion_0,s,initTap,finalizeTap,prepareTap,NULL,processTap};
@@ -159,12 +185,16 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
     AVMutableAudioMix *mix=[AVMutableAudioMix audioMix]; mix.inputParameters=@[parameters]; item.audioMix=mix;
     return YES;
 }
-- (float)levelAtIndex:(NSInteger)i { return _state && i>=0 && i<5 ? atomic_load(&_state->levels[i]):0; }
+- (float)levelAtIndex:(NSInteger)i {
+    if (!_state || i < 0 || i >= 5 || atomic_load(&_state->generation) != atomic_load(&_state->displayedGeneration)) return 0;
+    return atomic_load(&_state->levels[i]);
+}
 - (unsigned long)sampleCount { return _state?atomic_load(&_state->samples):0; }
 + (NSArray<NSNumber *> *)levelsForPCM:(NSData *)pcm sampleRate:(double)rate {
-    if (rate <= 0 || pcm.length < N*sizeof(float)) return @[@0,@0,@0,@0,@0];
-    Analysis *s=calloc(1,sizeof(Analysis));
-    s->rate=rate; s->fft=vDSP_create_fftsetup(11,kFFTRadix2);
+    if (!isfinite(rate) || rate <= 0 || pcm.length < N*sizeof(float)) return @[@0,@0,@0,@0,@0];
+    Analysis *s = [self allocateAnalysis];
+    if (!s) return @[@0,@0,@0,@0,@0];
+    s->rate=rate;
     initializeWindow(s);
     memcpy(s->input,pcm.bytes,N*sizeof(float)); analyze(s);
     NSArray *result=@[@(atomic_load(&s->levels[0])),@(atomic_load(&s->levels[1])),@(atomic_load(&s->levels[2])),@(atomic_load(&s->levels[3])),@(atomic_load(&s->levels[4]))];

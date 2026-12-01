@@ -3,6 +3,19 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class PlaylistPaginationTests: XCTestCase {
+    func testSavedOffsetBoundsAndLegacyPageLength() throws {
+        let playlist = NeteaseMusicPlaylist(id: 4, title: "List", creator: "", creatorID: 1,
+            artworkURL: nil, trackCount: 2, isFavorites: true)
+        let song = NeteaseMusicSong(id: 1, title: "A", artist: "", album: "", artworkURL: nil, duration: 1)
+        for (stored, expected): (Int?, Int) in [(nil, 1), (0, 0), (-1, 0), (99, 2)] {
+            let detail = NeteasePlaylistDetail(playlist: playlist, songs: [song], addedTimes: [:],
+                trackIDs: [1, 2], loadedTrackCount: stored)
+            let restored = try JSONDecoder().decode(NeteasePlaylistDetail.self, from: JSONEncoder().encode(detail))
+            XCTAssertEqual(restored.nextOffset, expected)
+            XCTAssertEqual(NeteaseMusicStore.firstPage(restored).loadedTrackCount, expected)
+        }
+    }
+
     func testPreparingCollectionCompletesOnceAndReusesLoadedSongs() async {
         let library = PlaylistLibrary(playlists: [])
         let item = LibraryPlaylistItem(id: "netease-playlist:1:2", title: "List", artwork: .playlist, sourceOwnerID: "1")

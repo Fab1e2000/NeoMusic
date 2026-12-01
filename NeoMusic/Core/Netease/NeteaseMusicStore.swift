@@ -134,7 +134,7 @@ final class NeteaseMusicStore {
                     }
                     guard revision == generation, !Task.isCancelled else { return }
                     if let preview, preview.playlist.id == favorites.id, !restoredPlaylists.contains(favorites.id) {
-                        apply(firstPage(preview), persist: false, favoriteRead: read)
+                        apply(Self.firstPage(preview), persist: false, favoriteRead: read)
                     }
                     if summary.favoritesPreview == nil { saveSummary() }
                 }
@@ -190,7 +190,7 @@ final class NeteaseMusicStore {
             let value: T
             do { value = try await resultTask.value } catch {
                 guard generation == revision else { throw CancellationError() }
-                sessionScope.report(error, revision: revision, signedIn: true)
+                sessionScope.report((error as? NeteasePartialTrackWrite)?.cause ?? error, revision: revision, signedIn: true)
                 throw error
             }
             try Task.checkCancellation()
@@ -449,7 +449,7 @@ final class NeteaseMusicStore {
         }
     }
 
-    private func firstPage(_ detail: NeteasePlaylistDetail) -> NeteasePlaylistDetail {
+    static func firstPage(_ detail: NeteasePlaylistDetail) -> NeteasePlaylistDetail {
         let count = min(NeteasePlaylistDetail.initialPageSize, detail.nextOffset)
         let ids = Set(detail.orderedTrackIDs.prefix(count))
         return .init(playlist: detail.playlist, songs: Array(detail.songs.prefix(count)),
@@ -745,7 +745,7 @@ final class NeteaseMusicStore {
         var individuallyKnownLikes: Set<Int64>?
     }
     private func summarySnapshot() -> Summary {
-        let favorites = playlists.first(where: \.isFavorites).flatMap { details[$0.id] }.map(firstPage)
+        let favorites = playlists.first(where: \.isFavorites).flatMap { details[$0.id] }.map(Self.firstPage)
         return Summary(playlists: playlists, liked: confirmedLikes, times: confirmedLikeDates, favoritesPreview: favorites,
                        hasCompleteLikes: hasCompleteLikes, individuallyKnownLikes: individuallyKnownLikes)
     }
@@ -773,8 +773,8 @@ extension NeteaseMusicStore {
         }
     }
 
-    /// Re-read the server order before resuming the local half of a confirmed playlist edit.
-    func confirmEditingOrder(_ id: Int64, expected: [Int64]) async throws -> Bool {
+    /// Read the authoritative order before retrying a partially completed edit.
+    func confirmedEditingOrder(_ id: Int64) async throws -> [Int64] {
         guard let owner = userID else { throw NeteaseAccountError.authenticationRequired }
         let revision = generation
         let existing = details[id]
@@ -790,7 +790,7 @@ extension NeteaseMusicStore {
         }
         apply(detail)
         onChange?()
-        return ids == expected
+        return ids
     }
 
     func fullTrackIDs(_ id: Int64) -> [Int64]? { details[id]?.trackIDs }
@@ -805,7 +805,8 @@ extension NeteaseMusicStore {
         } catch {
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
             switch error {
-            case NeteaseAccountError.network, NeteaseAccountError.invalidResponse, is URLError, is DecodingError:
+            case NeteaseAccountError.http(500...599), NeteaseAccountError.http(408),
+                 NeteaseAccountError.network, NeteaseAccountError.invalidResponse, is URLError, is DecodingError:
                 _ = await refreshPlaylists(userID: owner, revision: revision)
                 guard generation == revision, !Task.isCancelled else { throw CancellationError() }
                 throw PlaylistWriteFailure.creationUnconfirmed

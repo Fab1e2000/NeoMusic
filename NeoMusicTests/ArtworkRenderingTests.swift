@@ -5,6 +5,37 @@ import SwiftUI
 
 @MainActor
 final class ArtworkRenderingTests: XCTestCase {
+    func testRetiringSessionKeepsVisibleNativeSourceAndCapturedNavigationCover() async throws {
+        let session = UUID(), activeSession = UUID()
+        let url = fileURL()
+        let id = DeferredArtworkKey(domain: .home, session: session, url: url).rawValue
+        let current = DeferredArtworkKey(domain: .home, session: activeSession, url: url).rawValue
+        defer { LocalArtworkImages.removeResolvedArtwork(sessions: [activeSession]) }
+        LocalArtworkImages.registerResolvedArtwork(id, url: url)
+        LocalArtworkImages.registerResolvedArtwork(current, url: url)
+        let artwork = Artwork.deferred(id: id, placeholder: .playlist)
+        let preview = LibraryNavigationPreview(route: .playlist("42"), ownerID: "account-1",
+                                              title: "Playlist", artwork: artwork)
+        let decoder = ControlledArtworkDecoder()
+        let host = try await makeHost(state: ArtworkRenderingState(artwork, contentID: "account-1:42"),
+                                      decoder: decoder, native: true)
+        defer { host.window.isHidden = true; decoder.finishAll() }
+        _ = await frames(host, count: 3)
+        XCTAssertTrue(decoder.hasPending(url))
+        let source = try XCTUnwrap(nativeSurface(host.controller.view))
+        decoder.finish(url, with: solid(.red))
+        let before = await settledFrames(host, count: 2)
+        LocalArtworkImages.removeResolvedArtwork(sessions: [session])
+        XCTAssertNil(LocalArtworkImages.resolvedURL(for: id))
+        XCTAssertEqual(LocalArtworkImages.resolvedURL(for: current), url)
+        let after = await frames(host, count: 3)
+        XCTAssertTrue(nativeSurface(host.controller.view) === source)
+        XCTAssertTrue(after.allSatisfy { $0.pixels == before.last?.pixels })
+        XCTAssertEqual(preview.retainingResolvedArtwork.artwork, .file(url))
+        XCTAssertEqual(preview.retainingResolvedArtwork.ownerID, "account-1")
+        XCTAssertFalse(preview.matches(owner: "account-2"))
+    }
+
     func testDefaultImageLoadsSkipColorUntilTheBackdropIsRequested() async throws {
         let url = fileURL()
         try XCTUnwrap(solid(.red).pngData()).write(to: url)

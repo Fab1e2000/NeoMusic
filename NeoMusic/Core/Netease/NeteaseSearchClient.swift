@@ -103,8 +103,33 @@ final class NeteaseSearchClient: Sendable {
     @concurrent func suggestions(_ query: String, credential: NeteaseCredential?,
         onAuthenticationRequired: (@MainActor @Sendable () -> Void)? = nil) async throws -> NeteaseSearchSuggestions {
         async let words = keywords(query, credential: credential)
-        async let matches = entities(query, credential: credential, onAuthenticationRequired: onAuthenticationRequired)
-        return try await .init(keywords: words, resources: matches)
+        async let matches = entities(query, credential: credential)
+        let suggestions: [String]
+        let keywordFailure: (any Error)?
+        do {
+            suggestions = try await words
+            keywordFailure = nil
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            suggestions = []
+            keywordFailure = error
+        }
+        do {
+            let resources = try await matches
+            try Task.checkCancellation()
+            if keywordFailure as? NeteaseAccountError == .authenticationRequired { await onAuthenticationRequired?() }
+            return .init(keywords: suggestions, resources: resources)
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            if let keywordFailure {
+                if error as? NeteaseAccountError == .authenticationRequired { throw error }
+                throw keywordFailure
+            }
+            if error as? NeteaseAccountError == .authenticationRequired { await onAuthenticationRequired?() }
+            return .init(keywords: suggestions, resources: [])
+        }
     }
 
     @concurrent private func keywords(_ query: String, credential: NeteaseCredential?) async throws -> [String] {
@@ -121,27 +146,19 @@ final class NeteaseSearchClient: Sendable {
         return Array((response.result?.allMatch ?? []).map(\.keyword).filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(8))
     }
 
-    @concurrent private func entities(_ query: String, credential: NeteaseCredential?,
-        onAuthenticationRequired: (@MainActor @Sendable () -> Void)?) async throws -> [NeteaseSearchResource] {
+    @concurrent private func entities(_ query: String, credential: NeteaseCredential?) async throws -> [NeteaseSearchResource] {
         struct Response: Decodable {
             struct Result: Decodable { let artist: [Artist]?; let album: [Album]?; let orders: [String]? }
             let result: Result?
         }
-        do {
-            let response: Response = try await transport.decoded(path: "/api/search/suggest/multimatch",
-                fields: ["s": query, "type": 1], credential: credential, profile: .search, retryTLS: true)
-            guard let result = response.result else { return [] }
-            return Self.unique((result.orders ?? ["artist", "album"]).flatMap { key -> [NeteaseSearchResource] in
-                return switch key { case "artist": (result.artist ?? []).map(\.resource)
-                case "album": (result.album ?? []).map(\.resource)
-                default: [] }
-            }).prefix(3).map { $0 }
-        } catch is CancellationError { throw CancellationError() }
-        catch {
-            try Task.checkCancellation()
-            if error as? NeteaseAccountError == .authenticationRequired { await onAuthenticationRequired?() }
-            return []
-        }
+        let response: Response = try await transport.decoded(path: "/api/search/suggest/multimatch",
+            fields: ["s": query, "type": 1], credential: credential, profile: .search, retryTLS: true)
+        guard let result = response.result else { return [] }
+        return Self.unique((result.orders ?? ["artist", "album"]).flatMap { key -> [NeteaseSearchResource] in
+            return switch key { case "artist": (result.artist ?? []).map(\.resource)
+            case "album": (result.album ?? []).map(\.resource)
+            default: [] }
+        }).prefix(3).map { $0 }
     }
 
     static func parse(_ data: Data, kind: NeteaseSearchKind, offset: Int) throws -> NeteaseSearchPage {

@@ -51,7 +51,7 @@ nonisolated final class BeatNetFeatureExtractor {
 
     deinit { vDSP_destroy_fftsetup(fftSetup) }
 
-    func extract(from inputSamples: [Float]) -> BeatNetFeatures {
+    func extract(from inputSamples: [Float], checkCancellation: () throws -> Void = Task.checkCancellation) throws -> BeatNetFeatures {
         let requiredSamples = Self.sampleRate * Int(Self.windowDuration)
         let samples = inputSamples.prefix(requiredSamples)
 
@@ -68,6 +68,7 @@ nonisolated final class BeatNetFeatureExtractor {
         var magnitudes = [Float](repeating: 0, count: Self.fftBinCount)
 
         for frameIndex in 0..<Self.frameCount {
+            if frameIndex.isMultiple(of: 16) { try checkCancellation() }
             let startSample = frameIndex * Self.hopSize - Self.frameSize / 2
             // Once the window has passed the audio, the remaining bands and
             // positive spectral deltas are zero. BeatNet still receives a full window.
@@ -81,6 +82,7 @@ nonisolated final class BeatNetFeatureExtractor {
                 vDSP.multiply(frameSamples, window[windowRange], result: &destination)
             }
             let energy = frameSamples.reduce(Float.zero) { $0 + $1 * $1 }
+            guard energy.isFinite else { throw AutoMixAnalysisError.invalidAudioBuffer }
             rawEnergy[frameIndex] = sqrt(energy / Float(Self.frameSize))
 
             transform(input: &fftInput, real: &real, imaginary: &imaginary, magnitudes: &magnitudes)
@@ -99,6 +101,7 @@ nonisolated final class BeatNetFeatureExtractor {
                     filteredMagnitude += magnitudes[weightedBin.index] * weightedBin.weight
                 }
                 let logarithmicMagnitude = log10f(filteredMagnitude + 1)
+                guard logarithmicMagnitude.isFinite else { throw AutoMixAnalysisError.invalidAudioBuffer }
                 let positiveDelta = max(logarithmicMagnitude - previousBands[bandIndex], 0)
                 featureValues[featureOffset + bandIndex] = logarithmicMagnitude
                 featureValues[featureOffset + Self.bandCount + bandIndex] = positiveDelta

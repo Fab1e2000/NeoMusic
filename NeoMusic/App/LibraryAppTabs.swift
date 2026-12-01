@@ -8,7 +8,7 @@ struct LibraryAppTabs<Library: View>: View {
     var storesOrder = true
     @AppStorage(AppTabOrder.storageKey) private var storedOrder = AppTabOrder.defaultRaw
     @AppStorage(AppTabOrder.hiddenKey) private var hiddenTabs: String?
-    let navigation: LibraryDetailNavigation
+    var navigation: LibraryDetailNavigation? = nil
     let library: Library
     let destination: (LibraryRoute) -> AnyView
     var initialPath: [LibraryRoute] = []
@@ -28,47 +28,57 @@ struct LibraryAppTabs<Library: View>: View {
         let order = storesOrder
             ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
             : tabOrder
-        FrontAMTabs(selection: $selection, colorScheme: colorScheme, order: { order }, items: items)
+        let playlistTitles = Dictionary(playlistTabs.lazy.filter { !$0.id.isEmpty && !$0.id.contains(",") }
+            .map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        FrontAMTabs(selection: $selection, colorScheme: colorScheme, order: { order }, retainsHiddenTab: {
+            if case .playlist(let id) = $0 { return playlistTitles[id] != nil }
+            return true
+        }) { environment in
+            fallbackNavigations.prunePlaylists(keeping: Set(playlistTitles.keys))
+            return items(for: order, playlistTitles: playlistTitles, environment: environment)
+        }
     }
 
-    private func items(_ environment: EnvironmentValues) -> [FrontAMTabItem<AppTab>] {
-        let homeBridge = homeNavigation ?? fallbackNavigations.navigation(for: .home)
-        let homeRoot = homeContent ?? AnyView(HomeFeedView(model: emptyHome))
-        navigation.configure(environment: environment, destination: destination)
-        homeBridge.configure(environment: environment, destination: homeDestination ?? destination)
-        searchNavigation?.configure(environment: environment, destination: searchDestination ?? destination)
-        fallbackNavigations.prunePlaylists(keeping: Set(playlistTabs.map(\.id)))
-
-        var tabs = [
-            tab(.home, image: UIImage(named: "HomeTabIcon"), navigation: homeBridge) {
-                homeBridge.makeNavigationController(root: homeRoot, rootTitle: AppTab.home.title)
-            },
-            tab(.library, navigation: navigation) {
-                navigation.makeNavigationController(root: AnyView(library), initialPath: initialPath)
-            },
-            FrontAMTabItem(id: .search, identifier: AppTab.search.rawValue, title: AppTab.search.title,
-                           isSearch: true, makeController: {
-                if let searchNavigation, let searchContent {
-                    return searchNavigation.makeNavigationController(root: searchContent, rootTitle: AppTab.search.title)
+    func items(for order: [AppTab], playlistTitles: [String: String],
+               environment: EnvironmentValues) -> [FrontAMTabItem<AppTab>] {
+        order.compactMap { id in
+            switch id {
+            case .home:
+                let bridge = homeNavigation ?? sectionNavigation?(.home) ?? fallbackNavigations.navigation(for: .home)
+                bridge.configure(environment: environment, destination: homeDestination ?? destination)
+                let root = homeContent ?? AnyView(HomeFeedView(model: emptyHome))
+                return tab(id, image: UIImage(named: "HomeTabIcon"), navigation: bridge) {
+                    bridge.makeNavigationController(root: root, rootTitle: id.title)
                 }
-                return UIHostingController(rootView: EmptyView())
-            }),
-        ]
-        for item in AppTab.reorderable {
-            guard let route = item.rootRoute else { continue }
-            let bridge = configureSection(item, environment: environment)
-            tabs.append(tab(item, navigation: bridge) {
-                bridge.makeNavigationController(root: destination(route), rootTitle: item == .favorites ? "" : item.title)
-            })
+            case .library:
+                let navigation = self.navigation ?? sectionNavigation?(.library) ?? fallbackNavigations.navigation(for: .library)
+                navigation.configure(environment: environment, destination: destination)
+                return tab(id, navigation: navigation) {
+                    navigation.makeNavigationController(root: AnyView(library), initialPath: initialPath)
+                }
+            case .search:
+                let searchNavigation = self.searchNavigation ?? sectionNavigation?(.search)
+                searchNavigation?.configure(environment: environment, destination: searchDestination ?? destination)
+                return FrontAMTabItem(id: id, identifier: id.rawValue, title: id.title, isSearch: true, makeController: {
+                    if let searchNavigation, let searchContent {
+                        return searchNavigation.makeNavigationController(root: searchContent, rootTitle: id.title)
+                    }
+                    return UIHostingController(rootView: EmptyView())
+                })
+            default:
+                guard let route = id.rootRoute else { return nil }
+                var title: String?
+                if case .playlist(let key) = id {
+                    guard let playlistTitle = playlistTitles[key] else { return nil }
+                    title = playlistTitle
+                }
+                let bridge = configureSection(id, environment: environment)
+                let rootTitle = title != nil || id == .favorites ? "" : id.title
+                return tab(id, title: title, navigation: bridge) { [destination] in
+                    bridge.makeNavigationController(root: destination(route), rootTitle: rootTitle)
+                }
+            }
         }
-        for item in playlistTabs where !item.id.isEmpty && !item.id.contains(",") {
-            let id = AppTab.playlist(item.id)
-            let bridge = configureSection(id, environment: environment)
-            tabs.append(tab(id, title: item.title, navigation: bridge) {
-                bridge.makeNavigationController(root: destination(.playlist(item.id)), rootTitle: "")
-            })
-        }
-        return tabs
     }
 
     private func configureSection(_ id: AppTab, environment: EnvironmentValues) -> LibraryDetailNavigation {

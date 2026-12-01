@@ -5,6 +5,7 @@ import FrontAMPlayer
 @MainActor @Observable final class NeoMusicPlaybackSource: PlayerPlaybackSource {
     private let model: NowPlayingModel
     @ObservationIgnored private var queuePresentation: (version: PlayerQueueVersion, entries: [PlayerQueueEntry])?
+    @ObservationIgnored private var historyPresentation: (version: NowPlayingHistory.Version, entries: [PlayerHistoryEntry])?
     var tracks: [PlayerTrack] { model.occurrences.map { Self.convert($0.song) } }
     var isPlaying: Bool {
         get { model.isPlaying }
@@ -87,12 +88,16 @@ import FrontAMPlayer
     }
 
     var playbackHistory: [PlayerHistoryEntry] {
-        model.playbackHistory.map { event in
+        let version = model.playbackHistoryVersion
+        if let historyPresentation, historyPresentation.version == version { return historyPresentation.entries }
+        let entries = model.playbackHistory.map { event in
             let song = event.song
-            return PlayerHistoryEntry(id: event.id, artworkIdentity: song.artworkIdentity, song: Self.convert(song)) {
+            return PlayerHistoryEntry(id: event.id, artworkIdentity: song.artworkIdentity) {
                 Self.convert(song)
             }
         }
+        historyPresentation = (version, entries)
+        return entries
     }
 
     init(model: NowPlayingModel) { self.model = model }
@@ -119,6 +124,11 @@ import FrontAMPlayer
     func enqueue(_ track: PlayerTrack, next: Bool) {
         guard let song = model.occurrences.first(where: { $0.song.id == track.id })?.song else { return }
         if next { model.insertNext([song]) } else { model.appendLater([song]) }
+    }
+    func enqueueHistoryEvent(_ eventID: UUID, next: Bool) -> Bool {
+        guard let event = model.playbackHistory.first(where: { $0.id == eventID }) else { return false }
+        if next { model.insertNext([event.song]) } else { model.appendLater([event.song]) }
+        return true
     }
     func toggleShuffle() { model.isShuffled.toggle() }
     func cycleRepeatMode() { model.cycleRepeat() }

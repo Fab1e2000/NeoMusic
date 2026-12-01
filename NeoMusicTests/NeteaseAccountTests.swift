@@ -14,6 +14,25 @@ final class NeteaseAccountTests: XCTestCase {
         try NeteaseCredential(musicU: value)
     }
 
+    func testFailedLoginCandidatesReleaseOnlyTheirOwnCookieStorage() async throws {
+        let active = try credential("active")
+        var removed: [String] = []
+        var allowLogin = true
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in
+                guard allowLogin else { throw NeteaseAccountError.authenticationRequired }
+                return self.first
+            }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            clearSessionCookies: { removed.append($0.musicU) })
+        try await account.completeLogin(credential: active)
+        allowLogin = false
+        for value in ["invalid-a", "invalid-b", "active"] {
+            do { try await account.completeLogin(credential: credential(value)); XCTFail("Invalid login accepted") }
+            catch { XCTAssertEqual(account.profile?.userID, first.userID) }
+        }
+        XCTAssertEqual(removed, ["invalid-a", "invalid-b"])
+    }
+
     func testCachedContentRestorationFinishesBeforeNetworkValidation() async throws {
         let storage = AccountTestStorage()
         storage.saved = NeteaseSavedSession(profile: first, credential: try credential("saved"))

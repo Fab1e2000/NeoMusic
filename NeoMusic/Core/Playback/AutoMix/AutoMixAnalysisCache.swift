@@ -26,20 +26,27 @@ actor AutoMixAnalysisCache {
         var waiters: Set<UUID>
     }
     private var pending: [Key: Job] = [:]
+    var pendingWaiterCount: Int { pending.values.reduce(0) { $0 + $1.waiters.count } }
+
     // Keep the actively used local pair warm across seeks. Online results stay
     // on disk so the account can revoke access and remove them as one unit.
     private var recentLocal: [(key: Key, song: AnalyzedSong)] = []
     private let directory: URL
-    private let onlineByteLimit: Int64
-    private let onlineEntryLimit: Int
+    private struct Budget {
+        let bytes: Int64
+        let entries: Int
+    }
+    private let onlineBudget: Budget
+    private let localBudget: Budget
     private let analyze: @Sendable (URL) async throws -> AnalyzedSong
 
     init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BeatNet-4934cc9-v1"),
          onlineByteLimit: Int64 = 32 * 1024 * 1024, onlineEntryLimit: Int = 128,
+         localByteLimit: Int64 = 32 * 1024 * 1024, localEntryLimit: Int = 128,
          analyze: @escaping @Sendable (URL) async throws -> AnalyzedSong = AutoMixAudioAnalyzer.analyzeLocalFile) {
         self.directory = directory
-        self.onlineByteLimit = max(0, onlineByteLimit)
-        self.onlineEntryLimit = max(0, onlineEntryLimit)
+        onlineBudget = Budget(bytes: max(0, onlineByteLimit), entries: max(0, onlineEntryLimit))
+        localBudget = Budget(bytes: max(0, localByteLimit), entries: max(0, localEntryLimit))
         self.analyze = analyze
     }
 
@@ -68,12 +75,13 @@ actor AutoMixAnalysisCache {
         let file = key.directory.appendingPathComponent(digest + ".plist")
         if let data = try? Data(contentsOf: file), let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
            entry.signature == key.signature, entry.version == key.version {
-            if let lease {
-                try lease.access.whileValid {
-                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
-                    try? pruneOnline(in: key.directory, keeping: file)
-                }
-            } else {
+            let touch = {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+                _ = try? self.prune(in: key.directory, keeping: file, budget: lease == nil ? self.localBudget : self.onlineBudget)
+            }
+            if let lease { try lease.access.whileValid(touch) }
+            else {
+                touch()
                 rememberLocal(entry.song, key: key)
             }
             return entry.song
@@ -94,17 +102,16 @@ actor AutoMixAnalysisCache {
                 // A full disk may prevent caching but the current pair can still use its measured analysis.
                 do {
                     let data = try PropertyListEncoder().encode(Entry(signature: key.signature, version: key.version, song: song))
+                    let budget = lease == nil ? localBudget : onlineBudget
                     let write = {
+                        let size = Int64(data.count)
+                        guard budget.entries > 0, size <= budget.bytes,
+                              try self.prune(in: key.directory, keeping: file, budget: budget, reserving: size) else { return }
                         try FileManager.default.createDirectory(at: key.directory, withIntermediateDirectories: true)
                         try data.write(to: file, options: .atomic)
                     }
                     if let lease {
-                        try lease.access.whileValid {
-                            let size = Int64(data.count)
-                            guard size <= onlineByteLimit, onlineEntryLimit > 0,
-                                  try pruneOnline(in: key.directory, keeping: file, reserving: size) else { return }
-                            try write()
-                        }
+                        try lease.access.whileValid(write)
                     } else {
                         try write()
                     }
@@ -127,15 +134,16 @@ actor AutoMixAnalysisCache {
         }
     }
 
-    /// Evict unused online analysis only within the lease's account directory.
+    /// Only hash-named analysis entries in this cache directory participate in the budget.
     @discardableResult
-    private func pruneOnline(in directory: URL, keeping file: URL, reserving bytes: Int64? = nil) throws -> Bool {
+    private func prune(in directory: URL, keeping file: URL, budget: Budget, reserving bytes: Int64? = nil) throws -> Bool {
         let manager = FileManager.default
         guard manager.fileExists(atPath: directory.path) else { return true }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         let files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
             .compactMap { url -> (url: URL, size: Int64, used: Date)? in
-                guard url.pathExtension == "plist", url.deletingPathExtension().lastPathComponent.count == 64,
+                guard url.pathExtension == "plist", url.deletingPathExtension().lastPathComponent.utf8.count == 64,
+                      url.deletingPathExtension().lastPathComponent.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
                       let values = try? url.resourceValues(forKeys: keys),
                       values.isRegularFile == true, values.isSymbolicLink == false,
                       let size = values.fileSize, bytes == nil || url != file else { return nil }
@@ -143,7 +151,7 @@ actor AutoMixAnalysisCache {
             }
         var size = files.reduce(bytes ?? 0) { $0 + $1.size }
         var count = files.count + (bytes == nil ? 0 : 1)
-        guard size > onlineByteLimit || count > onlineEntryLimit else { return true }
+        guard size > budget.bytes || count > budget.entries else { return true }
         let protected = Set(pending.values.map(\.file)).union([file])
         let candidates = files.filter { !protected.contains($0.url) }.sorted {
             $0.used == $1.used ? $0.url.lastPathComponent < $1.url.lastPathComponent : $0.used < $1.used
@@ -152,7 +160,7 @@ actor AutoMixAnalysisCache {
             try manager.removeItem(at: victim.url)
             size -= victim.size
             count -= 1
-            if size <= onlineByteLimit, count <= onlineEntryLimit { return true }
+            if size <= budget.bytes, count <= budget.entries { return true }
         }
         return false
     }

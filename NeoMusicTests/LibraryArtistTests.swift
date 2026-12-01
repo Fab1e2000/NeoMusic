@@ -1,4 +1,5 @@
 import XCTest
+@testable import FrontAMPages
 @testable import NeoMusic
 
 @MainActor
@@ -17,6 +18,58 @@ final class LibraryArtistTests: XCTestCase {
                         onlineAlbumID: providerAlbum, artistReferences: providerArtist.map {
                             [.init(id: $0, name: artist)]
                         } ?? [], year: year)
+    }
+
+    func testPickerUsesLibraryArtistIdentityForOfflineAndSameNameArtists() throws {
+        let key = AppDefaultsKey.libraryArtistPreferences
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        let host = AppContainer()
+        let name = "Picker-Artist-\(UUID().uuidString)"
+        let a = track("one", artist: name, album: "Local", directory: "one")
+        let b = track("two", artist: name, album: "Downloaded", directory: "shared", providerArtist: "catalog:artist:2")
+        let c = track("three", artist: name, album: "Downloaded", directory: "shared", providerArtist: "catalog:artist:3")
+        host.artistPreferences.registerLocalCredits(in: [a, b, c])
+        host.songLibrary.replace([a, b, c])
+        let localID = try XCTUnwrap(host.artistPreferences.localIdentity(for: name))
+        let picker = MusicPickerSession()
+        picker.prepareIfNeeded(using: host.musicPickerSource)
+        for (label, track) in [(localID.itemID, a), ("catalog:artist:2", b), ("catalog:artist:3", c)] {
+            let artist = try XCTUnwrap(picker.artist(id: label))
+            XCTAssertEqual(artist.name, name)
+            XCTAssertEqual(picker.songs(for: artist).map(\.id), [track.id])
+            XCTAssertEqual(picker.albums(for: artist).map(\.id), [track.albumID])
+            XCTAssertEqual(picker.libraryArtistTracks(label, albumID: track.albumID)?.map(\.id), [track.id])
+        }
+    }
+
+    func testDamagedArtistPreferencesSurviveScanAndEdits() throws {
+        try withPreferences { defaults, preferences in
+            let song = track("first.mp3", artist: "First")
+            preferences.registerLocalCredits(in: [song])
+            let local = try XCTUnwrap(preferences.localIdentity(for: "First"))
+            preferences.toggleFavorite(local, owner: nil)
+            for owner in ["42", "43"] {
+                preferences.togglePin(.catalog(id: "catalog:artist:7", ownerID: owner), name: owner, owner: owner)
+            }
+            let key = AppDefaultsKey.libraryArtistPreferences
+            let clean = try XCTUnwrap(defaults.data(forKey: key))
+            XCTAssertEqual(LibraryArtistPreferences(defaults: defaults).localIdentity(for: "First"), local)
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: clean) as? [String: Any])
+            json["favorites"] = 17
+            let damaged = try JSONSerialization.data(withJSONObject: json)
+            defaults.set(damaged, forKey: key)
+            let restored = LibraryArtistPreferences(defaults: defaults)
+            XCTAssertEqual(restored.localIdentity(for: "First"), local)
+            for owner in ["42", "43"] {
+                let id = LibraryArtistIdentity.catalog(id: "catalog:artist:7", ownerID: owner)
+                XCTAssertEqual(restored.pins(for: owner)[id], owner)
+            }
+            restored.registerLocalCredits(in: [track("second.mp3", artist: "Second")])
+            restored.toggleFavorite(local, owner: nil)
+            restored.togglePin(local, name: "First", owner: nil)
+            XCTAssertEqual(defaults.data(forKey: key), damaged)
+        }
     }
 
     func testFiltersAndPinyinSearchUseLibraryMembership() throws {

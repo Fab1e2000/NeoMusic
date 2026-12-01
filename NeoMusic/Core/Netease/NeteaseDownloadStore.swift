@@ -510,7 +510,7 @@ final class NeteaseDownloadStore {
         guard size > 0, job.expectedSize.map({ $0 == Int64(size) }) ?? true else { throw NeteaseDownloadError.invalidFile }
         set(.processing, for: job.metadata.song.id)
         let song = job.metadata.song
-        async let cover = optionalArtwork(song.artworkURL)
+        async let cover = Self.optionalArtwork(song.artworkURL, session: artworkSession)
         async let lyrics = optionalLyrics(song.id, credential: saved.credential, revision: revision)
         let (artwork, lyricText) = await (cover, lyrics)
         try check(job.id, revision: revision)
@@ -607,10 +607,20 @@ final class NeteaseDownloadStore {
             return nil
         }
     }
-    private func optionalArtwork(_ url: URL?) async -> Data? {
-        guard let url, let (data, response) = try? await artworkSession.data(from: url),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), data.count <= 20_000_000 else { return nil }
-        return data
+    @concurrent static func optionalArtwork(_ url: URL?, session: URLSession, limit: Int = 20_000_000) async -> Data? {
+        guard let url, !Task.isCancelled else { return nil }
+        do {
+            let (bytes, response) = try await session.bytes(from: url)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  response.expectedContentLength <= Int64(limit) else { return nil }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit else { return nil }
+                data.append(byte)
+            }
+            return Task.isCancelled ? nil : data
+        } catch { return nil }
     }
     private func restartTransfersForNetworkPolicy() async {
         guard !changingNetwork, !changingSession else { return }

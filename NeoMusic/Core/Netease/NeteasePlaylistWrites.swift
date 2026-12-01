@@ -10,6 +10,16 @@ enum PlaylistWriteFailure: LocalizedError {
     }
 }
 
+/// Membership and ordering are separate writes. Retain the acknowledged baseline if a later step fails.
+struct NeteasePartialTrackWrite: LocalizedError {
+    let original: [Int64]
+    let intermediate: [Int64]
+    let target: [Int64]
+    let cause: any Error
+
+    var errorDescription: String? { cause.localizedDescription }
+}
+
 enum NeteaseTrackChange: Sendable {
     case prepend([Int64])
     case remove(Set<Int64>)
@@ -104,24 +114,51 @@ extension NeteaseMusicClient {
                     _ = try await transport.requestWeb(path: "/api/playlist/manipulate/tracks",
                         fields: ["pid": id, "trackIds": json, "op": operation, "imme": "true"], credential: credential)
                 }
-                if !removing.isEmpty { try await writeTracks(removing, operation: "del") }
-                if !adding.isEmpty { try await writeTracks(adding, operation: "add") }
-                let current = adding.isEmpty && removing.isEmpty ? original : try await readDetail().orderedTrackIDs
-                let survivors = original.filter(wanted.contains)
-                guard Set(current) == wanted, current.filter(known.contains) == survivors else {
-                    throw PlaylistWriteFailure.message("歌单内容已变化，请刷新核对后再编辑。")
+                var intermediate = original
+                do {
+                    if !removing.isEmpty {
+                        try await writeTracks(removing, operation: "del")
+                        intermediate = original.filter(wanted.contains)
+                    }
+                    if !adding.isEmpty {
+                        try await writeTracks(adding, operation: "add")
+                        intermediate += adding
+                    }
+                    let current = adding.isEmpty && removing.isEmpty ? original : try await readDetail().orderedTrackIDs
+                    let survivors = original.filter(wanted.contains)
+                    guard current.count == wanted.count, Set(current) == wanted, current.filter(known.contains) == survivors else {
+                        throw PlaylistWriteFailure.message("歌单内容已变化，请刷新核对后再编辑。")
+                    }
+                    intermediate = current
+                    if current != desired { try await writeTracks(desired, operation: "update") }
+                } catch {
+                    try Task.checkCancellation()
+                    guard intermediate != original else { throw error }
+                    throw NeteasePartialTrackWrite(original: original, intermediate: intermediate, target: desired, cause: error)
                 }
-                if current != desired { try await writeTracks(desired, operation: "update") }
             }
         }
-        let result = try await detail(id: id, credential: credential, trackLimit: NeteasePlaylistDetail.initialPageSize)
+        let result: NeteasePlaylistDetail
+        do {
+            result = try await detail(id: id, credential: credential, trackLimit: NeteasePlaylistDetail.initialPageSize)
+        } catch {
+            try Task.checkCancellation()
+            guard let expectedOrder, expectedOrder != before.orderedTrackIDs else { throw error }
+            throw NeteasePartialTrackWrite(original: before.orderedTrackIDs, intermediate: expectedOrder,
+                                          target: expectedOrder, cause: error)
+        }
         let verified: Bool
         switch change {
         case .name(let value): verified = result.playlist.title == value
         case .description(let value): verified = (result.playlist.description ?? "") == value
         case .publish: verified = result.playlist.privacy == 0
         case .cover: verified = result.playlist.coverID == coverID
-        case .tracks: verified = result.orderedTrackIDs == expectedOrder
+        case .tracks:
+            verified = result.orderedTrackIDs == expectedOrder
+            if !verified, let expectedOrder, before.orderedTrackIDs != expectedOrder {
+                throw NeteasePartialTrackWrite(original: before.orderedTrackIDs, intermediate: expectedOrder, target: expectedOrder,
+                    cause: PlaylistWriteFailure.message("网易云尚未确认这次修改，请刷新歌单后核对。"))
+            }
         case .confirmCreation, .delete: verified = false
         }
         guard verified else { throw PlaylistWriteFailure.message("网易云尚未确认这次修改，请刷新歌单后核对。") }

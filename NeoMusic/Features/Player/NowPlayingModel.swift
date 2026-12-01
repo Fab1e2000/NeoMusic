@@ -10,8 +10,24 @@ final class NowPlayingModel {
     private let history = NowPlayingHistory()
     private var currentEntryID: UUID? { hasCurrent ? occurrences[currentIndex].id : nil }
 
+    var playbackHistoryVersion: NowPlayingHistory.Version {
+        history.version(owner: resolvedOnlineOwnerID, generation: playbackGeneration, entry: currentEntryID)
+    }
+
     var playbackHistory: [TrackPlaybackEvent] {
         history.visible(owner: resolvedOnlineOwnerID, generation: playbackGeneration, entry: currentEntryID)
+    }
+
+    @ObservationIgnored private var recentSongCache: (version: NowPlayingHistory.Version, songs: [LibrarySongItem])?
+
+    var recentlyPlayedSongs: [LibrarySongItem] {
+        let version = history.version(owner: resolvedOnlineOwnerID, generation: 0, entry: nil)
+        if let cache = recentSongCache, cache.version == version { return cache.songs }
+        var seen = Set<String>()
+        let songs: [LibrarySongItem] = history.visible(owner: resolvedOnlineOwnerID, generation: 0, entry: nil)
+            .reversed().compactMap { seen.insert($0.song.id).inserted ? $0.song : nil }
+        recentSongCache = (version, songs)
+        return songs
     }
 
     func clearPlaybackHistory() { history.clear(owner: resolvedOnlineOwnerID) }
@@ -116,7 +132,8 @@ final class NowPlayingModel {
     var fetchRecommendations: (@MainActor (LibrarySongItem) async throws -> [LibrarySongItem])?
     var onRecommendationsQueued: (() -> Void)?
     var canAutomaticallyContinue: Bool { hasCurrent && recommendationOwner?(current) != nil }
-    var isAutomaticContinuationEnabled: Bool { continuation?.kind == .recommendations }
+    var pendingRecommendation: PlaybackQueueContinuation?
+    var isAutomaticContinuationEnabled: Bool { pendingRecommendation != nil || continuation?.kind == .recommendations }
     var hasRecommendationBatch = false
     var suspended: [QueueOccurrence] = [] { didSet { cachedQueueContent = nil } }
     var recommendedEntries = Set<UUID>()
@@ -1024,6 +1041,7 @@ final class NowPlayingModel {
                 PerformanceDiagnostics.restoration("queue.restore.empty")
                 return true
             }
+            pendingRecommendation = nil
             recommendationTask?.cancel()
             recommendationTask = nil
             advanceAfterRecommendations = nil
@@ -1111,6 +1129,7 @@ final class NowPlayingModel {
         }
         var changed = false
         var currentChanged = false
+        var historyArtwork: [String: (song: LibrarySongItem, isOffline: Bool)] = [:]
         for (id, incoming) in replacements {
             let offline = offlineSong?(id)
             var replacement = incoming
@@ -1135,9 +1154,10 @@ final class NowPlayingModel {
                     }
                 }
             }
-            changed = history.updateArtwork(id: id, replacement: replacement, isOffline: offline != nil,
-                hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID) || changed
+            historyArtwork[id] = (replacement, offline != nil)
         }
+        changed = history.updateArtwork(hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID,
+                                        lookup: { historyArtwork[$0] }) || changed
         if changed || currentChanged { cachedQueueContent = nil }
         if currentChanged { updateNowPlaying() }
     }
@@ -1237,6 +1257,7 @@ final class NowPlayingModel {
     }
 
     func shutdownPlayback() {
+        pendingRecommendation = nil
         recommendationTask?.cancel(); recommendationTask = nil
         pendingCollection = nil
         pendingPlay = nil

@@ -15,6 +15,34 @@ import MetalKit
         }
     }
 
+    func testFailedImportPreservesDocumentAndNextSuccessfulImportReloads() async {
+        let model = NowPlayingLyricsModel()
+        let song = "active"
+        let original = PlayerLyrics(plainText: "original")
+        await model.load(trackID: song) { original }
+        let url = URL(fileURLWithPath: "/lyrics")
+        let failing = PlayerLyricsSource(load: { _ in original }, importFile: { _, _ in throw URLError(.cannotDecodeContentData) })
+        await model.importFile(url, trackID: song, reader: failing)
+        XCTAssertNotNil(model.importError)
+        XCTAssertEqual(model.availability(for: song), .available)
+        XCTAssertEqual(model.lyrics, original)
+        XCTAssertEqual(model.revision, 0)
+        let firstFailure = model.importError
+        await model.importFile(url, trackID: song, reader: failing)
+        XCTAssertNotEqual(firstFailure?.id, model.importError?.id)
+        firstFailure?.dismiss()
+        XCTAssertNotNil(model.importError)
+        model.importError?.dismiss()
+        XCTAssertNil(model.error)
+        let replacement = PlayerLyrics(plainText: "new")
+        let succeeding = PlayerLyricsSource(load: { _ in replacement }, importFile: { _, _ in })
+        await model.importFile(url, trackID: song, reader: succeeding)
+        XCTAssertNil(model.importError)
+        XCTAssertEqual(model.revision, 1)
+        await model.load(trackID: song) { try await succeeding.load(trackID: song) }
+        XCTAssertEqual(model.lyrics, replacement)
+    }
+
     func testLateLyricsCannotReplaceTheNewTrackOrItsFailure() async {
         let model = NowPlayingLyricsModel()
         var resume: CheckedContinuation<PlayerLyrics, Never>?

@@ -99,6 +99,16 @@ class ModuleBoundaryTests(unittest.TestCase):
                                               'let host = "https://music.163.com"'))
         self.assertTrue(boundaries.check_source(Path("NeoMusic/Modules/Other/Client.swift"), "import Foundation"))
 
+    def test_native_framework_imports_follow_the_same_owner_rules(self):
+        analyzer = Path("NeoMusic/Core/Playback/AudioSpectrumAnalyzer.m")
+        self.assertEqual(boundaries.check_source(analyzer, '#import "AudioSpectrumAnalyzer.h"\n#import <Accelerate/Accelerate.h>\n#include <stdatomic.h>'), [])
+        for suffix in [".m", ".mm", ".c", ".h"]:
+            path = Path("NeoMusic/Core/Playback/Other" + suffix)
+            for declaration in ['#import <WebKit/WebKit.h>', '#include "CoreML/CoreML.h"', '@import Security;']:
+                self.assertTrue(boundaries.check_source(path, declaration), (path, declaration))
+        self.assertEqual(boundaries.check_source(Path("NeoMusic/Features/Account/Bridge.h"), '#import<WebKit/WebKit.h>'), [])
+        self.assertEqual(boundaries.check_source(Path("NeoMusic/Core/Netease/Client.mm"), '@import Security;'), [])
+
     def test_network_monitor_belongs_to_the_music_service(self):
         self.assertEqual(boundaries.check_source(Path("NeoMusic/Core/Netease/NeteaseMusicStore.swift"), "import Network"), [])
         for path in ["NeoMusic/App/OnlineMusicIntegration.swift", "NeoMusic/Core/Playback/LocalPlaybackEngine.swift",

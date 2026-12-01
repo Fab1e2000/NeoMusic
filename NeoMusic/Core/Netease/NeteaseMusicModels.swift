@@ -49,7 +49,7 @@ struct NeteasePlaylistDetail: Codable, Sendable {
     static let initialPageSize = 100
     var initialPageCount: Int { min(Self.initialPageSize, orderedTrackIDs.count) }
     var hasInitialPage: Bool { nextOffset >= initialPageCount }
-    var nextOffset: Int { min(loadedTrackCount ?? songs.count, orderedTrackIDs.count) }
+    var nextOffset: Int { min(max(0, loadedTrackCount ?? songs.count), orderedTrackIDs.count) }
     var isComplete: Bool { nextOffset >= orderedTrackIDs.count }
 }
 enum NeteaseMusicQuality: String, Codable, CaseIterable, Sendable {

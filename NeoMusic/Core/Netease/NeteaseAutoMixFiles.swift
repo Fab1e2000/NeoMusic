@@ -16,7 +16,8 @@ final class NeteaseAutoMixFiles {
         let url: URL
     }
 
-    private var unknownVersions: [SourceURL: (id: String, version: String)] = [:]
+    // A cached file needs only its latest unversioned source URL.
+    private var unknownVersions: [URL: (source: SourceURL, version: String)] = [:]
     private var activeTransfer: NeteaseAutoMixTransfer?
     private var transferWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
@@ -78,16 +79,35 @@ final class NeteaseAutoMixFiles {
 
         let version = stream.contentVersion ?? stream.quality.rawValue + ":" + digest
         let key = Self.key(songID: songID, version: version)
-        let url = directory.appendingPathComponent(key).appendingPathExtension(ext)
+        let canonical = directory.appendingPathComponent(key).appendingPathExtension(ext)
+        var url = canonical
         let size = try scratch.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        try prune(in: directory, reserving: 0)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            try prune(in: directory, reserving: Int64(size))
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: scratch, to: url)
+        let manager = FileManager.default
+        var reuse = false
+        if leases[canonical] != nil {
+            // An older lease can open its URL again. Keep those bytes in place.
+            if isUsable(canonical, expectedBytes: Int64(size)) {
+                let existingDigest = try? await Self.digest(file: canonical, expectsMD5: stream.checksum != nil)
+                try checkCurrent(access)
+                reuse = existingDigest == digest
+            }
+            if !reuse {
+                url = directory.appendingPathComponent(key + "-" + UUID().uuidString).appendingPathExtension(ext)
+            }
+        }
+        if !reuse {
+            try prune(in: directory, reserving: Int64(size), replacing: url)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            if manager.fileExists(atPath: url.path) {
+                _ = try manager.replaceItemAt(url, withItemAt: scratch, options: .usingNewMetadataOnly)
+            } else {
+                try manager.moveItem(at: scratch, to: url)
+            }
         }
         if stream.contentVersion == nil {
-            unknownVersions[SourceURL(songID: songID, quality: stream.quality, url: stream.url)] = (key, version)
+            let source = SourceURL(songID: songID, quality: stream.quality, url: stream.url)
+            unknownVersions = unknownVersions.filter { $0.value.source != source }
+            unknownVersions[url] = (source, version)
         }
         return lease(for: url, version: version, owner: owner, access: access)
     }
@@ -119,15 +139,35 @@ final class NeteaseAutoMixFiles {
     private func cached(owner: Int64, songID: Int64, stream: NeteaseMusicStream, extension ext: String,
                         access: AutoMixFileAccess) throws -> AutoMixFileLease? {
         try checkCurrent(access)
-        let identity = stream.contentVersion.map { (Self.key(songID: songID, version: $0), $0) }
-            ?? unknownVersions[SourceURL(songID: songID, quality: stream.quality, url: stream.url)].map { ($0.id, $0.version) }
-        guard let (key, version) = identity else { return nil }
-        let url = audioDirectory(owner).appendingPathComponent(key).appendingPathExtension(ext)
+        let directory = audioDirectory(owner)
+        if let version = stream.contentVersion {
+            let key = Self.key(songID: songID, version: version)
+            let canonical = directory.appendingPathComponent(key).appendingPathExtension(ext)
+            if isUsable(canonical, expectedBytes: stream.byteCount) {
+                return lease(for: canonical, version: version, owner: owner, access: access)
+            }
+            // A repair made while the original was leased has a distinct filename.
+            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            if let repaired = files.first(where: { $0.lastPathComponent.hasPrefix(key + "-")
+                && $0.pathExtension == ext && isUsable($0, expectedBytes: stream.byteCount) }) {
+                return lease(for: repaired, version: version, owner: owner, access: access)
+            }
+        } else {
+            let source = SourceURL(songID: songID, quality: stream.quality, url: stream.url)
+            if let (url, alias) = unknownVersions.first(where: { $0.value.source == source }),
+               url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL,
+               isUsable(url, expectedBytes: stream.byteCount) {
+                return lease(for: url, version: alias.version, owner: owner, access: access)
+            }
+        }
+        return nil
+    }
+
+    private func isUsable(_ url: URL, expectedBytes: Int64?) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.creationDateKey, .fileSizeKey]),
               let size = values.fileSize, size > 0, Int64(size) <= Self.fileLimit,
-              stream.byteCount == nil || stream.byteCount == Int64(size),
-              Date().timeIntervalSince(values.creationDate ?? .distantPast) < Self.lifetime else { return nil }
-        return lease(for: url, version: version, owner: owner, access: access)
+              expectedBytes == nil || expectedBytes == Int64(size) else { return false }
+        return Date().timeIntervalSince(values.creationDate ?? .distantPast) < Self.lifetime
     }
 
     private func lease(for url: URL, version: String, owner: Int64, access: AutoMixFileAccess) -> AutoMixFileLease {
@@ -143,15 +183,18 @@ final class NeteaseAutoMixFiles {
         }
     }
 
-    private func prune(in directory: URL, reserving bytes: Int64) throws {
+    private func prune(in directory: URL, reserving bytes: Int64, replacing: URL? = nil) throws {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? []
-        var files = urls.compactMap { url in
+        let present = Set(urls)
+        unknownVersions = unknownVersions.filter { present.contains($0.key) }
+        var files = urls.filter { $0 != replacing }.compactMap { url in
             (try? url.resourceValues(forKeys: keys)).map { (url, $0) }
         }.sorted { ($0.1.contentModificationDate ?? .distantPast) < ($1.1.contentModificationDate ?? .distantPast) }
         for (url, values) in files where leases[url] == nil
             && Date().timeIntervalSince(values.creationDate ?? .distantPast) >= Self.lifetime {
             try FileManager.default.removeItem(at: url)
+            unknownVersions[url] = nil
             files.removeAll { $0.0 == url }
         }
         let maximumCount = bytes > 0 ? 2 : 3
@@ -160,6 +203,7 @@ final class NeteaseAutoMixFiles {
             guard let index = files.firstIndex(where: { leases[$0.0] == nil }) else { throw NeteaseAutoMixFileError.busy }
             let (url, values) = files.remove(at: index)
             try FileManager.default.removeItem(at: url)
+            unknownVersions[url] = nil
             total -= Int64(values.fileSize ?? 0)
         }
     }

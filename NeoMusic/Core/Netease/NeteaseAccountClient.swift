@@ -12,6 +12,7 @@ final class NeteaseAccountClient: Sendable {
 
     private struct PreparedRequest {
         let request: URLRequest
+        let authenticated: Bool
         let cookieStorage: HTTPCookieStorage?
         let sessionCookie: HTTPCookie?
     }
@@ -119,7 +120,7 @@ final class NeteaseAccountClient: Sendable {
         if profile == .account { request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer") }
         request.setValue(Self.cookieHeader(fields: cookies, sessionCookie: cookie), forHTTPHeaderField: "Cookie")
         request.httpBody = Data(("params=" + encrypted.map { String(format: "%02X", $0) }.joined()).utf8)
-        return PreparedRequest(request: request, cookieStorage: storage, sessionCookie: cookie)
+        return PreparedRequest(request: request, authenticated: credential != nil, cookieStorage: storage, sessionCookie: cookie)
     }
 
     @concurrent func request(path: String, fields: [String: any Sendable] = [:], credential: NeteaseCredential?, profile: EAPIProfile = .account, retryTLS: Bool = false) async throws -> Data {
@@ -173,12 +174,8 @@ final class NeteaseAccountClient: Sendable {
     private func dataWithTLSRetry(for prepared: PreparedRequest, enabled: Bool) async throws -> (Data, URLResponse) {
         try Task.checkCancellation()
         let request = prepared.request
-        let redirects: CookieScopedRedirects?
-        if let cookie = prepared.sessionCookie, let storage = prepared.cookieStorage {
-            redirects = CookieScopedRedirects(cookie: cookie, storage: storage)
-        } else {
-            redirects = nil
-        }
+        let redirects = CookieScopedRedirects(authenticated: prepared.authenticated, cookie: prepared.sessionCookie,
+                                              storage: prepared.cookieStorage)
         let result: (Data, URLResponse)
         do {
             result = try await session.data(for: request, delegate: redirects)
@@ -205,21 +202,27 @@ final class NeteaseAccountClient: Sendable {
         return host.lowercased() == target.host?.lowercased() && (source.port ?? 443) == (target.port ?? 443)
     }
 
-    private final class CookieScopedRedirects: NSObject, URLSessionTaskDelegate {
-        private let cookie: HTTPCookie
-        private let storage: HTTPCookieStorage
+    final class CookieScopedRedirects: NSObject, URLSessionTaskDelegate {
+        private let cookie: HTTPCookie?
+        private let storage: HTTPCookieStorage?
 
-        init(cookie: HTTPCookie, storage: HTTPCookieStorage) {
+        init?(authenticated: Bool, cookie: HTTPCookie?, storage: HTTPCookieStorage?) {
+            guard authenticated || cookie != nil else { return nil }
             self.cookie = cookie
             self.storage = storage
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? {
-            guard let url = request.url, NeteaseAccountClient.sameOrigin(response.url, url) else { return nil }
-            return storage.cookies(for: url)?.contains(where: {
+            allows(from: response.url, to: request.url) ? request : nil
+        }
+
+        func allows(from origin: URL?, to target: URL?) -> Bool {
+            guard let url = target, NeteaseAccountClient.sameOrigin(origin, url) else { return false }
+            guard let cookie else { return true }
+            return storage?.cookies(for: url)?.contains(where: {
                 $0.name == cookie.name && $0.domain == cookie.domain && $0.path == cookie.path && $0.value == cookie.value
-            }) == true ? request : nil
+            }) == true
         }
     }
 
@@ -374,7 +377,7 @@ final class NeteaseAccountClient: Sendable {
         if cookie == nil { cookies["NMTID"] = "00O" + Self.randomHex(byteCount: 19) }
         request.setValue(Self.cookieHeader(fields: cookies, sessionCookie: cookie), forHTTPHeaderField: "Cookie")
         request.httpBody = Data("params=\(encoded)&encSecKey=\(rsa)".utf8)
-        return PreparedRequest(request: request, cookieStorage: storage, sessionCookie: cookie)
+        return PreparedRequest(request: request, authenticated: credential != nil, cookieStorage: storage, sessionCookie: cookie)
     }
     @concurrent func requestWeb(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, retryTLS: Bool = false) async throws -> Data {
         try Task.checkCancellation()

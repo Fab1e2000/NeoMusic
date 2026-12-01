@@ -1003,6 +1003,39 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
         await store.invalidate()
     }
 
+    @MainActor func testGatewayTimeoutReadsBackCreatedPlaylistWithoutResendingCreate() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let readback = #"{"code":200,"playlist":[{"id":42,"name":"Mix","creator":{"userId":1,"nickname":"User"},"trackCount":0}],"more":false}"#
+        let store = NeteaseMusicStore(client: makeClient(["gateway-timeout", readback]), directory: directory)
+        await store.activate(try .init(profile: .init(userID: 1, nickname: "User", avatarURL: nil),
+                                       credential: credential()), refresh: false)
+        do {
+            _ = try await store.createAccountPlaylist(name: "Mix", isPublic: false, creatorName: "User")
+            XCTFail("The list alone cannot identify the result of this request")
+        } catch PlaylistWriteFailure.creationUnconfirmed {}
+        XCTAssertEqual(store.playlists.map(\.id), [42])
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, ["/weapi/playlist/create", "/eapi/user/playlist"])
+        await store.invalidate()
+    }
+
+    @MainActor func testExplicitCreationRejectionAllowsCorrectedRetryWithoutReadback() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = NeteaseMusicStore(client: makeClient([#"{"code":400,"msg":"名称不可用"}"#, #"{"code":200,"id":42}"#]),
+                                     directory: directory)
+        await store.activate(try .init(profile: .init(userID: 1, nickname: "User", avatarURL: nil),
+                                       credential: credential()), refresh: false)
+        do {
+            _ = try await store.createAccountPlaylist(name: "Mix", isPublic: false, creatorName: "User")
+            XCTFail("An explicit rejection should reach the form")
+        } catch let error as NeteaseWebResponseError { XCTAssertEqual(error.code, 400) }
+        let id = try await store.createAccountPlaylist(name: "Edited", isPublic: false, creatorName: "User")
+        XCTAssertEqual(id, 42)
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, Array(repeating: "/weapi/playlist/create", count: 2))
+        await store.invalidate()
+    }
+
     @MainActor func testAccountPlaylistPartialSaveRetriesWithoutCreatingAnotherPlaylist() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1316,10 +1349,11 @@ private final class MusicFixtureProtocol: URLProtocol, @unchecked Sendable {
             Self.started.withLock { $0 }?()
             return
         }
+        if response == "gateway-timeout" { finish("", status: 504); return }
         finish(response)
     }
-    func finish(_ response: String) {
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+    func finish(_ response: String, status: Int = 200) {
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: response == "cached artwork" ? NeteaseArtworkTestFixture.png : Data(response.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }

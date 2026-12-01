@@ -167,6 +167,42 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         XCTAssertTrue(trackCell.accessories.isEmpty)
     }
 
+    func testQueueActionsResolveMovedOccurrenceAndNeighborAfterPlaybackAdvances() async throws {
+        let tracks = ["current", "duplicate", "other", "duplicate", "end"].map {
+            PlayerTrack(id: $0, title: $0, artists: "", albumTitle: "", coverURL: nil, duration: 60)
+        }
+        let owner = PlayerTestFixtures.owner(tracks: tracks)
+        owner.repeatMode = .off
+        let inputs = QueueListTestInputs()
+        inputs.player = PlayerState(model: owner)
+        inputs.entries = inputs.player.upcomingQueueEntries
+        inputs.onMove = { source, target in
+            owner.reorderUpcoming(indices: inputs.player.upcomingQueueEntries.map(\.queueIndex),
+                                  fromOffsets: source, toOffset: target)
+        }
+        inputs.onPlay = { owner.select($0) }
+        let ids = owner.entryIDs
+        let (window, host) = try mount(inputs)
+        defer { window.isHidden = true; owner.shutdownPlayback(); inputs.onMove = { _, _ in } }
+        try await settle(host)
+        let coordinator = try coordinator(in: host.view)
+        let dataSource = try XCTUnwrap(coordinator.dataSource)
+        let oldPath = try XCTUnwrap(dataSource.indexPath(for: .track(ids[1])))
+        let swipe = try XCTUnwrap(coordinator.trailingActions(at: oldPath)?.actions.first)
+
+        owner.select(1)
+        coordinator.moveUpcoming(ids[3], relativeTo: ids[4], after: true)
+        XCTAssertEqual(owner.entryIDs, [ids[0], ids[1], ids[2], ids[4], ids[3]])
+        var removed = true
+        swipe.handler(swipe, UIView()) { removed = $0 }
+        XCTAssertFalse(removed)
+        XCTAssertEqual(owner.entryIDs.count, 5)
+        coordinator.playUpcoming(ids[3])
+        XCTAssertEqual(owner.entryIDs[owner.currentIndex], ids[3])
+        coordinator.moveUpcoming(ids[3], relativeTo: ids[4], after: false)
+        XCTAssertEqual(owner.entryIDs.last, ids[3])
+    }
+
     func testNativeInteractiveMovementInLongQueueCommitsStableOccurrencesOnce() async throws {
         let tracks = (0..<2_000).map { index in
             PlayerTrack(id: "song-\(index % 50)", title: "Song \(index % 50)", artists: "Artist",
@@ -1171,6 +1207,7 @@ private final class QueueListTestInputs {
     var visualsActive = true
     var actions = PlayerTestFixtures.actions()
     var player = PlayerTestFixtures.state(tracks: [])
+    var onPlay: (Int) -> Void = { _ in }
     var onMove: (IndexSet, Int) -> Void = { _, _ in }
     @ObservationIgnored var artworkRequests: [String] = []
     let library = PlayerTestFixtures.library()
@@ -1188,7 +1225,7 @@ private struct QueueListTestView: View {
                             subtitle: inputs.subtitle,
                             songHeader: NowPlayingQueueSongHeader(song: inputs.song, artworkNamespace: artworkNamespace),
                             headerHeight: inputs.headerHeight, horizontalInset: 32,
-                            onPlay: { _ in }, onMove: inputs.onMove, onScroll: { _ in })
+                            onPlay: inputs.onPlay, onMove: inputs.onMove, onScroll: { _ in })
             .environment(inputs.player)
             .environment(inputs.actions)
             .environment(inputs.services)

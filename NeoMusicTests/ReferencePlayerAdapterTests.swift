@@ -257,6 +257,69 @@ private struct HitTarget: UIViewRepresentable {
 }
 
 @MainActor final class ReferencePlayerAdapterTests: XCTestCase {
+    func testHistoryArtworkBatchLooksUpEachEventOnceAndSkipsForeignOwner() {
+        let history = NowPlayingHistory()
+        let song = LibrarySongItem(id: "netease:42:1", title: "Artist", artist: "Artist", album: "",
+                                   albumArtist: "", trackNumber: 0, artwork: .missing)
+        let count = 10_000
+        for index in 0..<count {
+            history.record(song, generation: UInt64(index), entry: UUID(), owner: "42")
+        }
+        var lookups = 0
+        let missing = Dictionary(uniqueKeysWithValues: (0..<100).map { ("other-\($0)", song) })
+        XCTAssertFalse(history.updateArtwork(hasResolvedIdentity: true, owner: "42") { id in
+            lookups += 1
+            return missing[id].map { ($0, false) }
+        })
+        XCTAssertEqual(lookups, count)
+        var replacement = song
+        replacement.artworkURL = URL(fileURLWithPath: "/new-cover")
+        XCTAssertFalse(history.updateArtwork(hasResolvedIdentity: true, owner: "43") { _ in (replacement, false) })
+        XCTAssertTrue(history.updateArtwork(hasResolvedIdentity: true, owner: "42") { _ in (replacement, false) })
+        XCTAssertEqual(history.visible(owner: "42", generation: UInt64(count), entry: nil).first?.song.artworkURL, replacement.artworkURL)
+    }
+
+    func testHistoricalEnqueueUsesVisibleEventAfterQueueReplacement() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let audio = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("song.wav"), seconds: 10)
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let owner = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        defer { owner.shutdownPlayback() }
+        owner.configurePlayback(resolveURL: { _ in audio }, persistenceURL: directory.appendingPathComponent("queue.json"))
+        owner.restoreOnlineIdentity(ownerID: "42")
+        func song(_ id: String) -> LibrarySongItem {
+            .init(id: id, title: id, artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing)
+        }
+        let old = song("netease:42:8")
+        owner.play([old], from: "old", shuffled: false)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !engine.isPlaybackConfirmed, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+        owner.play([song("local"), song("tail")], from: "new", shuffled: false)
+        let player = PlayerState(model: owner)
+        let rows = player.playbackHistory
+        let event = try XCTUnwrap(rows.first(where: { $0.song.id == old.id }))
+        var updated = old
+        updated.artworkURL = directory.appendingPathComponent("history-cover.png")
+        owner.updateArtwork([old.id: updated])
+        let refreshedRows = player.playbackHistory
+        rows.withUnsafeBufferPointer { before in
+            refreshedRows.withUnsafeBufferPointer { after in
+                XCTAssertEqual(before.baseAddress, after.baseAddress, "Artwork retains the same projected history array")
+            }
+        }
+        XCTAssertEqual(event.song.coverURL, updated.artworkURL)
+        XCTAssertTrue(player.enqueueHistoryEvent(event.id, next: true))
+        XCTAssertTrue(player.enqueueHistoryEvent(event.id, next: false))
+        XCTAssertEqual(owner.queue.map(\.id), ["local", old.id, "tail", old.id])
+        owner.invalidateOnlinePlayback(ownerID: nil)
+        let afterLogout = owner.entryIDs
+        XCTAssertFalse(player.enqueueHistoryEvent(event.id, next: true))
+        XCTAssertEqual(owner.entryIDs, afterLogout)
+        await owner.flushQueuePersistence()
+    }
+
     private func track(_ id: String) -> PlayerTrack {
         PlayerTrack(id: id, title: id, artists: "Artist", albumTitle: "Album", coverURL: nil, duration: 210)
     }
@@ -345,7 +408,7 @@ private struct HitTarget: UIViewRepresentable {
         let model = NowPlayingLyricsModel()
         await model.load(trackID: "old") { LyricsDocument.parse("[00:01]old").playerLyrics }
         let content = NowPlayingLyricsContent(availability: model.availability(for: "new"),
-                                             lyrics: model.lyrics, error: "Old track error")
+                                             lyrics: model.lyrics, error: .init(read: "Old track error", failedImport: nil))
         XCTAssertNil(content.lyrics)
         XCTAssertNil(content.error)
         let loaded = NowPlayingLyricsContent(availability: model.availability(for: "old"),

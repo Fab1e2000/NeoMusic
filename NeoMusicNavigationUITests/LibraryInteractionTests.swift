@@ -77,9 +77,17 @@ final class LibraryInteractionTests: XCTestCase {
         for _ in 0..<8 where !favoriteHandle.isHittable { app.swipeDown() }
         for index in 0..<5 {
             let target = app.buttons[index.isMultiple(of: 2) ? "对主页重新排序" : "对资料库重新排序"]
-            let previousY = favoriteHandle.frame.minY
-            favoriteHandle.press(forDuration: 0.2, thenDragTo: target)
-            XCTAssertNotEqual(favoriteHandle.frame.minY, previousY)
+            let headerBottom = app.navigationBars.firstMatch.frame.maxY
+            for _ in 0..<8 where min(favoriteHandle.frame.minY, target.frame.minY) < headerBottom {
+                app.swipeDown()
+            }
+            XCTAssertTrue(favoriteHandle.isHittable && target.isHittable)
+            let wasAbove = favoriteHandle.frame.midY < target.frame.midY
+            let handle = favoriteHandle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let destination = target.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: wasAbove ? 0.85 : 0.15))
+            handle.press(forDuration: 0.2, thenDragTo: destination)
+            XCTAssertNotEqual(favoriteHandle.frame.midY < target.frame.midY, wasAbove,
+                              "The dragged tab must cross the target in the displayed order")
         }
     }
 

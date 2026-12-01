@@ -10,6 +10,37 @@ final class PlaybackTests: XCTestCase {
         LibrarySongItem(id: id, title: id, artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing)
     }
 
+    func testMusicPickerRecentPlaysUseLatestConfirmedOccurrenceAndActiveAccount() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let audio = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("history.wav"), seconds: 10)
+        let host = AppContainer()
+        let player = host.player
+        let picker = host.musicPickerSource
+        defer { player.shutdownPlayback() }
+        player.configurePlayback(resolveURL: { $0 == "missing" ? nil : audio },
+                                 persistenceURL: directory.appendingPathComponent("queue.json"))
+        func confirm(_ id: String) async throws {
+            player.play([song(id)], from: "Album", shuffled: false)
+            try await waitForTrackHistory { picker.recentlyPlayed().first?.id == id }
+        }
+        XCTAssertTrue(picker.recentlyPlayed().isEmpty)
+        player.restoreOnlineIdentity(ownerID: "42")
+        let online = "netease:42:7"
+        try await confirm("local")
+        try await confirm(online)
+        try await confirm("local")
+        XCTAssertEqual(picker.recentlyPlayed().map(\.id), ["local", online])
+        player.play([song("missing")], from: "Album", shuffled: false)
+        XCTAssertEqual(picker.recentlyPlayed().map(\.id), ["local", online])
+        player.invalidateOnlinePlayback(ownerID: nil)
+        XCTAssertEqual(picker.recentlyPlayed().map(\.id), ["local"])
+        player.restoreOnlineIdentity(ownerID: "43")
+        try await confirm("netease:43:7")
+        XCTAssertEqual(picker.recentlyPlayed().map(\.id), ["netease:43:7", "local"])
+        await player.flushQueuePersistence()
+    }
+
     func testTrackHistoryRecordsConfirmedOccurrencesAndReplaysWithoutReplacingUpcomingQueue() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -2,6 +2,136 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class OnlinePlaylistLibraryTests: XCTestCase {
+    func testOfflineMixedQueueSkipsMissingLocalAnchorUntilRescan() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = AppContainer()
+        let library = host.playlistLibrary
+        let url = root.appending(path: "playlists.json")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        var item = LibraryPlaylistItem(id: "cloud:1:42", title: "Mix", artwork: .playlist, sourceOwnerID: "1")
+        item.isAccountEditable = true
+        let local = LibrarySongItem(id: "B.m4a", title: "B", artist: "", album: "", albumArtist: "", trackNumber: 1, artwork: .missing)
+        let downloaded = LibrarySongItem(id: "netease:1:10", title: "A", artist: "", album: "", albumArtist: "", trackNumber: 1, artwork: .missing)
+        library.replaceOnlinePlaylists(items: [item], songs: [item.id: [downloaded]], ownerID: "1")
+        library.localTrackForPlaylist = { host.songLibrary.song(id: $0) }
+        library.completeAccountOrder = { _ in [downloaded.id] }
+        try await library.saveLocalTracks([.init(id: local.id, before: downloaded.id)], in: item.id)
+        host.player.configureOfflineSongs { $0 == downloaded.id ? downloaded : nil }
+        host.player.restoreOnlineIdentity(ownerID: "1")
+        let missing = try XCTUnwrap(library.songs(in: item.id).first)
+        XCTAssertEqual(missing.id, local.id)
+        XCTAssertNotNil(missing.unavailabilityReason)
+        LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: { XCTFail() })) {
+            host.player.requestPlay(library.songs(in: item.id), from: item.title, shuffled: false, givesFeedback: false)
+            XCTAssertEqual(host.player.queue.map(\.id), [downloaded.id])
+            host.songLibrary.replace([local])
+            XCTAssertNil(library.songs(in: item.id).first?.unavailabilityReason)
+            host.player.requestPlay(library.songs(in: item.id), from: item.title, shuffled: false, givesFeedback: false)
+            XCTAssertEqual(host.player.queue.map(\.id), [local.id, downloaded.id])
+        }
+        host.player.shutdownPlayback()
+        await library.flushPersistence()
+    }
+
+    func testPickerSelectAllWaitsForCloudPagesAndRejectsFailureAndAccountChange() async {
+        let host = AppContainer()
+        let library = host.playlistLibrary
+        let source = host.musicPickerSource
+        var revision = UUID()
+        host.catalog.activeArtistSession = { revision }
+        let item = LibraryPlaylistItem(id: "cloud:1:42", title: "Cloud", artwork: .playlist, sourceOwnerID: "1")
+        let local = LibraryPlaylistItem(id: "local", title: "Local", artwork: .playlist)
+        let first = LibrarySongItem.unavailable("first"), last = LibrarySongItem.unavailable("last")
+        library.setExternalCollection(item: local, songs: [last])
+        library.replaceOnlinePlaylists(items: [item], songs: [:], ownerID: "1")
+        var calls: [String] = []
+        library.loadOnlinePlaylist = { id in
+            calls.append("first")
+            library.setPlaylistDetailReceived(true, for: id)
+            library.contents[id] = [first]
+            library.setOnlineHasMore(id, true, totalCount: 2)
+        }
+        var switchAccount = false
+        var succeeding = false
+        library.completeOnlinePlaylist = { id in
+            calls.append("next")
+            guard succeeding else { return false }
+            if switchAccount { revision = UUID() }
+            library.contents[id] = [first, last]
+            library.setOnlineHasMore(id, false, totalCount: 2)
+            return true
+        }
+        let localTracks = await source.completePlaylistTracks(local) { [] }
+        XCTAssertEqual(localTracks?.map(\.id), [last.id])
+        XCTAssertTrue(calls.isEmpty)
+        let partial = await source.completePlaylistTracks(item) { [first] }
+        XCTAssertNil(partial)
+        XCTAssertEqual(calls, ["first", "next"])
+        succeeding = true
+        let complete = await source.completePlaylistTracks(item) { [first] }
+        XCTAssertEqual(complete?.map(\.id), [first.id, last.id])
+        XCTAssertEqual(calls, ["first", "next", "next"])
+        switchAccount = true
+        library.setOnlineHasMore(item.id, true)
+        let stale = await source.completePlaylistTracks(item) { [first] }
+        XCTAssertNil(stale)
+    }
+
+    func testRemoteMembershipRetryOnlyFinishesPendingOrderAndRejectsThirdPartyChanges() async throws {
+        func detail(_ ids: [Int]) throws -> String {
+            let tracks: [[String: Any]] = ids.map {
+                ["id": $0, "name": "Song", "ar": [], "al": ["name": "Album"], "dt": 1000]
+            }
+            let list: [String: Any] = ["id": 2, "name": "List", "specialType": 0, "trackCount": ids.count,
+                "creator": ["userId": 1, "nickname": "User"], "trackIds": ids.map { ["id": $0] }, "tracks": tracks]
+            return String(decoding: try JSONSerialization.data(withJSONObject: ["code": 200, "playlist": list]), as: UTF8.self)
+        }
+        let before = try detail([11]), appended = try detail([11, 22]), target = try detail([22, 11])
+        let ok = #"{"code":200}"#
+        for conflict in [false, true] {
+            let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var replies = [#"{"code":200,"id":2}"#, before, before, ok, appended, #"{"code":500}"#, appended]
+            replies += conflict ? [try detail([99, 11, 22])] : [appended, appended, ok, target]
+            let network = NeteaseReplySequenceProtocol.session(replies)
+            defer { network.invalidateAndCancel() }
+            let saved = try NeteaseSavedSession(profile: .init(userID: 1, nickname: "User", avatarURL: nil),
+                                               credential: .init(musicU: "fixture"))
+            let store = NeteaseMusicStore(client: .init(transport: .init(session: network)), directory: root)
+            let account = NeteaseAccount(readSession: { saved }, saveSession: { _ in }, deleteSession: {},
+                validateCredential: { _ in saved.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+                clearAvatarCache: {}, music: store)
+            await account.restoreCachedContent()
+            let container = AppContainer()
+            let writer = OnlineLibraryIntegration(account: account, container: container)
+            writer.connect()
+            XCTAssertTrue(container.playlistLibrary.configurePersistence(url: root.appendingPathComponent("playlists.json"), songs: []))
+            let route = try await writer.createAccountPlaylist(title: "List", isPublic: false, folderID: nil)
+            await store.loadPlaylist(id: 2, force: true)
+            XCTAssertEqual(store.fullTrackIDs(2), [11], "The server baseline must load before attempting an edit")
+            var item = LibraryPlaylistItem(id: route, title: "List", artwork: .playlist, sourceOwnerID: "1")
+            item.isAccountEditable = true
+            container.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [route: [.unavailable("netease:1:11")]], ownerID: "1")
+            let draft = AccountPlaylistDraft()
+            let edit = AccountPlaylistEdit.add([.unavailable("netease:1:22")])
+            do { _ = try await writer.apply(edit, to: route, draft: draft); XCTFail("First order write should fail") }
+            catch { XCTAssertEqual(store.fullTrackIDs(2), [11, 22]) }
+            if conflict {
+                do { _ = try await writer.apply(edit, to: route, draft: draft); XCTFail("Foreign change was overwritten") }
+                catch { XCTAssertTrue(error is PlaylistWriteFailure) }
+            } else {
+                let count = try await writer.apply(edit, to: route, draft: draft)
+                XCTAssertEqual(count, 1)
+                XCTAssertEqual(store.fullTrackIDs(2), [22, 11])
+            }
+            let writes = NeteaseReplySequenceProtocol.state.withLock { $0.paths.filter { $0.hasSuffix("/manipulate/tracks") } }
+            XCTAssertEqual(writes.count, conflict ? 2 : 3)
+            await store.invalidate()
+        }
+    }
+
     func testInMemoryPreferencesDoNotBecomeTheBaselineWhenPersistenceIsAttached() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

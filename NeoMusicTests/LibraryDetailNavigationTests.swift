@@ -90,6 +90,61 @@ final class LibraryDetailNavigationTests: XCTestCase {
 
     private func settle() async throws { try await Task.sleep(for: .milliseconds(1400)) }
 
+    func testSeparateHostingControllerReceivesSignInPageAndPickerAlbumResolver() async throws {
+        struct HostedFormProbe: View {
+            @Environment(\.playlistSignInPage) var signIn
+            @Environment(\.musicPickerSource) var picker
+            let inspected: () -> Void
+
+            var body: some View {
+                Color.clear.task {
+                    _ = signIn?()
+                    _ = try? await picker?.loadAlbumSongs?("album-42")
+                    inspected()
+                }
+            }
+        }
+        let reached = expectation(description: "Independent detail hosting controller used its environment")
+        var signIns = 0, albums: [String] = []
+        var environment = EnvironmentValues()
+        environment[NeteaseAccount.self] = account
+        environment.playlistSignInPage = { signIns += 1; return AnyView(EmptyView()) }
+        environment.musicPickerSource = MusicPickerSource(loadAlbumSongs: { albums.append($0); return [] })
+        let bridge = LibraryDetailNavigation()
+        bridge.configure(environment: environment) { _ in AnyView(HostedFormProbe { reached.fulfill() }) }
+        let scene = try await applicationWindowScene()
+        let window = UIWindow(windowScene: scene)
+        let nav = bridge.makeNavigationController(root: AnyView(EmptyView()), initialPath: [.category(.playlists)])
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        await fulfillment(of: [reached], timeout: 3)
+        XCTAssertTrue(nav.topViewController is LibraryDetailHostingController)
+        XCTAssertEqual(signIns, 1)
+        XCTAssertEqual(albums, ["album-42"])
+    }
+
+    func testHiddenThousandPlaylistCandidatesConstructNoPlaylistNavigations() {
+        let catalog = (0..<1000).map { AppTabPlaylist(id: String($0), title: "List \($0)") }
+        let titles = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0.title) })
+        let registry = AppTabNavigationRegistry(initialTabs: [])
+        let view = LibraryAppTabs(selection: .constant(.library), navigation: LibraryDetailNavigation(),
+            library: EmptyView(), destination: { _ in AnyView(EmptyView()) },
+            sectionNavigation: registry.navigation(for:), playlistTabs: catalog)
+        let hiddenOrder = AppTabOrder.displayed(order: AppTabOrder.defaultRaw, playlists: catalog.map(\.id))
+        XCTAssertEqual(view.items(for: hiddenOrder, playlistTitles: titles, environment: EnvironmentValues()).map(\.id), hiddenOrder)
+        XCTAssertTrue(registry.items.isEmpty)
+        let visibleOrder = [AppTab.library, .playlist("42"), .search]
+        let visible = view.items(for: visibleOrder, playlistTitles: titles, environment: EnvironmentValues())
+        XCTAssertEqual(visible.map(\.id), visibleOrder)
+        XCTAssertEqual(visible[1].title, "List 42")
+        XCTAssertEqual(Set(registry.items.keys), ["42"])
+        XCTAssertEqual(AppTabOrder.resolve(AppTabOrder.defaultRaw, playlists: catalog.map(\.id)).filter {
+            if case .playlist = $0 { return true }
+            return false
+        }.count, 1000)
+    }
+
     func testListProjectionReusesInputsAndImmediatelyReflectsDataAndControls() {
         let cache = LibraryListProjection<SongsListView.ProjectionInput, SongsListView.Projection>()
         var calculations = 0

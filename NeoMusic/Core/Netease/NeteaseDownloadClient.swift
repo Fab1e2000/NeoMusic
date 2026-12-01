@@ -62,7 +62,7 @@ extension NeteaseMusicClient {
         for id in songs.keys {
             guard var value = songs[id], let albumID = value.song.albumID, let album = albums[albumID] else { continue }
             if !album.album.artist.isEmpty { value.albumArtist = album.album.artist }
-            value.year = album.album.publishTime.map { Calendar.current.component(.year, from: $0) }
+            value.year = album.album.releaseYear
             if value.trackNumber == 0, let position = album.songs.firstIndex(where: { $0.id == id }) { value.trackNumber = position + 1 }
             songs[id] = value
         }

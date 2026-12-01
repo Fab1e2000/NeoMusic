@@ -185,7 +185,7 @@ flowchart TD
 - 全部歌曲、专辑、歌单与喜爱歌曲共用 `NativePlaylistTrackList`。按名称或艺人排序的全部歌曲使用 UIKit diffable data source 提供 Section 和原生索引。专辑与歌单的列表使用 `GenericCollectionList`，其网格与资料库艺人专辑共用 `LibraryCollectionGrid`。
 - `AccountPlaylistWriting` 连接资料库表单和当前登录账号。网易云业务层按创建者及歌单类型校验写权限，以服务端歌单 ID 写入并重新读取变更。普通本地歌单继续使用原有快照。
 - 自建在线歌单中的本地音频以曲目标识和下一首在线歌曲的位置保存在该账号的歌单整理文件中。展示与播放共用合并后的曲序。发送到网易云的曲目操作只包含在线歌曲 ID。
-- 混合歌单的云端曲序确认后，宿主为当前账号会话的编辑草稿保留待保存的本地位置。写盘失败后重试时会核对云端曲序和原本地位置。发现冲突后，该草稿提示重新打开编辑页。
+- 在线歌单编辑草稿按账号会话保存目标曲序、已确认的云端中间结果和待保存的本地位置。重试时先读回云端曲序，并在保存本地位置前核对原锚点。检测到其他编辑时报告冲突。
 - 歌单移到文件夹时，由 `LibraryToastCenter` 显示可打开目标文件夹的提示。
 
 ### 播放与音频管线（`Core/Playback`、`Features/Player`）
@@ -273,7 +273,7 @@ NeoMusic 的 `PlayerPopup` 适配层保留资料库播放指示器，并注入�
 ### 导航与 Tab 壳层（`FrontAMNavigation`）
 
 - `FrontAMTabs` 将宿主提供的 `FrontAMTabItem` 交给 `UITabBarController`。搜索使用固定的 `UISearchTab`。标签排序沿用原生列表编辑，应用顺序由 `FrontAMTabOrder` 计算，NeoMusic 使用 `@AppStorage` 观察 `appTabOrder.v1` 与 `appTabHidden.v1`，将可见标签顺序交给宿主视图。
-- `FrontAMTabNavigations` 按标签保存各自的 `FrontAMNavigationStack`。栈使用 `UINavigationController` 执行 push、pop 及交互式 Zoom。`FrontAMNavigationChrome` 管理导航标题、搜索控制器和当前页面配色，标签栏与迷你播放器读取所选栈的配色。
+- 标签编辑器持有完整候选目录。宿主按可见顺序提供标签，`FrontAMTabs` 按需创建 `UITab`，`FrontAMTabNavigations` 保留已访问且仍有效的标签导航栈。栈使用 `UINavigationController` 执行 push、pop 及交互式 Zoom。`FrontAMNavigationChrome` 管理导航标题、搜索控制器和当前页面配色，标签栏与迷你播放器读取所选栈的配色。
 - `FrontAMNavigationContainer` 可独立承载一条栈。宿主按路由提供页面、预览、标题初值、Zoom 源或对齐区域，以及通过 `FrontAMSearchPresentation` 提供的搜索状态与动作。账号匹配、封面预览和各页的业务环境由宿主提供。
 - `FrontAMShell` 提供播放器路由与关闭回调。播放器发起路由时立即更新当前导航栈，然后关闭弹层，关闭期间的相同请求合并。账户和音质设置、清除队列确认与 Toast 由 NeoMusic 的 `AppShell` 装配。
 

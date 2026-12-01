@@ -2,7 +2,25 @@ import XCTest
 import AVFoundation
 @testable import NeoMusic
 
+// Override just the allocation on a test subclass; other analyzers keep their allocator.
+private final class MissingSpectrumStorage: AudioSpectrumAnalyzer {
+    @objc(allocateAnalysisStorage) nonisolated class func failStorageAllocation() -> UnsafeMutableRawPointer? { nil }
+}
+
+private final class MissingSpectrumFFT: AudioSpectrumAnalyzer {
+    @objc(createAnalysisFFT) nonisolated class func failFFTAllocation() -> UnsafeMutableRawPointer? { nil }
+}
+
 final class AudioSpectrumTests: XCTestCase {
+    func testOneShotSpectrumReturnsZeroWhenStorageOrFFTAllocationFails() {
+        let signal = (0..<2048).map { Float(sin(Double($0) * 2 * .pi * 200 / 44100)) }
+        let pcm = signal.withUnsafeBytes { Data($0) }
+        XCTAssertTrue(AudioSpectrumAnalyzer.levels(forPCM: pcm, sampleRate: 44100).contains { $0.floatValue > 0 })
+        for analyzer: AudioSpectrumAnalyzer.Type in [MissingSpectrumStorage.self, MissingSpectrumFFT.self] {
+            XCTAssertEqual(analyzer.levels(forPCM: pcm, sampleRate: 44100).map(\.floatValue), [0, 0, 0, 0, 0])
+        }
+    }
+
     func testSilenceProducesZeroLevels() {
         let samples = [Float](repeating: 0, count: 2048)
         let data = samples.withUnsafeBytes { Data($0) }
@@ -29,6 +47,29 @@ final class AudioSpectrumTests: XCTestCase {
         analyzer.addConsumer()
         analyzer.consume(buffer)
         XCTAssertEqual(analyzer.sampleCount(), 6144)
+        analyzer.removeConsumer()
+    }
+
+    func testSubscriptionGapClearsPublishedLevelsAndPartialWindow() throws {
+        let analyzer = AudioSpectrumAnalyzer()
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2048))
+        buffer.frameLength = 2048
+        let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+        for i in 0..<2048 { channel[i] = Float(sin(2 * .pi * 200 * Double(i) / 44100)) }
+        analyzer.addConsumer()
+        analyzer.addConsumer()
+        analyzer.consume(buffer)
+        let continuous = analyzer.level(at: 1)
+        XCTAssertGreaterThan(continuous, 0)
+        analyzer.removeConsumer()
+        XCTAssertEqual(analyzer.level(at: 1), continuous)
+        analyzer.removeConsumer()
+        analyzer.addConsumer()
+        XCTAssertEqual(analyzer.level(at: 1), 0)
+        channel.update(repeating: 0, count: 2048)
+        analyzer.consume(buffer)
+        for i in 0..<5 { XCTAssertEqual(analyzer.level(at: i), 0) }
         analyzer.removeConsumer()
     }
 

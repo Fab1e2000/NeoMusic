@@ -87,7 +87,18 @@ private struct LibraryNavigationPreviewScope: View {
     let account: NeteaseAccount?
     var body: some View {
         content.environment(\.libraryNavigationPreview,
-            preview?.matches(owner: account?.profile.map { String($0.userID) }) == true ? preview : nil)
+            preview?.matches(owner: account?.profile.map { String($0.userID) }) == true ? preview?.retainingResolvedArtwork : nil)
+    }
+}
+
+extension LibraryNavigationPreview {
+    /// Keep the handoff file captured by the source for the lifetime of this navigation page.
+    @MainActor var retainingResolvedArtwork: Self {
+        guard case .deferred = artwork, let backdropFile else { return self }
+        var handoff = Self(route: route, ownerID: ownerID, title: title, subtitle: subtitle,
+                           artwork: .file(backdropFile), albumBackdrop: albumBackdrop)
+        handoff.requiresMatchingAccount = requiresMatchingAccount
+        return handoff
     }
 }
 
@@ -105,6 +116,8 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
             .environment(\.songMenuActions, sourceEnvironment.songMenuActions)
             .environment(\.songRowPlayback, sourceEnvironment.songRowPlayback)
             .environment(\.songPlaybackIndicatorsActive, sourceEnvironment.songPlaybackIndicatorsActive)
+            .environment(\.playlistSignInPage, sourceEnvironment.playlistSignInPage)
+            .environment(\.musicPickerSource, sourceEnvironment.musicPickerSource)
             .environment(\.libraryDownloads, sourceEnvironment.libraryDownloads)
             .environment(\.artworkLoadAction, sourceEnvironment.artworkLoadAction)
             .environment(\.frontAMPageToolbarAccessory, .init { AccountButton() })

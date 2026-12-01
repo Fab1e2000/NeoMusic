@@ -10,8 +10,19 @@ extension NowPlayingModel {
 
 @MainActor @Observable
 final class NowPlayingHistory {
-    private var events: [NowPlayingModel.TrackPlaybackEvent] = []
+    struct Version: Equatable {
+        let revision: UInt64
+        let owner: String?
+        let excludedEvent: UUID?
+    }
+
+    private var revision: UInt64 = 0
+    private var events: [NowPlayingModel.TrackPlaybackEvent] = [] { didSet { revision &+= 1 } }
     private var recorded: (generation: UInt64, entry: UUID, event: UUID)?
+
+    func version(owner: String?, generation: UInt64, entry: UUID?) -> Version {
+        Version(revision: revision, owner: owner, excludedEvent: currentEvent(generation: generation, entry: entry))
+    }
 
     func visible(owner: String?, generation: UInt64, entry: UUID?) -> [NowPlayingModel.TrackPlaybackEvent] {
         let current = currentEvent(generation: generation, entry: entry)
@@ -42,13 +53,14 @@ final class NowPlayingHistory {
         events.append(event)
     }
 
-    func updateArtwork(id: String, replacement: LibrarySongItem, isOffline: Bool,
-                       hasResolvedIdentity: Bool, owner: String?) -> Bool {
+    func updateArtwork(hasResolvedIdentity: Bool, owner: String?,
+                       lookup: (String) -> (song: LibrarySongItem, isOffline: Bool)?) -> Bool {
         var changed = false
-        for event in events where event.song.id == id {
-            if !isOffline, let songOwner = event.song.onlineOwnerID,
+        for event in events {
+            guard let replacement = lookup(event.song.id) else { continue }
+            if !replacement.isOffline, let songOwner = event.song.onlineOwnerID,
                !hasResolvedIdentity || songOwner != owner { continue }
-            changed = event.song.publishArtwork(from: replacement) || changed
+            changed = event.song.publishArtwork(from: replacement.song) || changed
         }
         return changed
     }

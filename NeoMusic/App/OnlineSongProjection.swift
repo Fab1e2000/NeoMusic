@@ -37,6 +37,8 @@ enum OnlineSongProjector {
                          downloaded: DownloadedFields? = nil) -> LibrarySongItem {
         let metadata = downloaded?.record.metadata
         let local = downloaded?.localSong
+        // UInt32 seconds covers over 136 years per recording and leaves room for playlist sums in Int64.
+        let seconds = UInt32(exactly: value.duration.rounded(.towardZero)) ?? 0
         return LibrarySongItem(
             id: id,
             title: value.title,
@@ -50,7 +52,7 @@ enum OnlineSongProjector {
             artworkData: local?.artworkData,
             artworkURL: artworkURL,
             artworkBackdrop: local?.artworkBackdrop,
-            duration: Int(value.duration),
+            duration: Int(seconds),
             isPinned: local?.isPinned ?? false,
             addedOrder: local?.addedOrder ?? 0,
             isFavorite: favorite.isFavorite,

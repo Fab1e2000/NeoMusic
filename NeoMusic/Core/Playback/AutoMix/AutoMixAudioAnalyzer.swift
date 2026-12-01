@@ -89,7 +89,8 @@ actor AutoMixAudioAnalyzer {
     private func analyzeWindow(
         _ samples: [Float], regionStart: TimeInterval, featureExtractor: BeatNetFeatureExtractor
     ) throws -> AutoMixTrackAnalysis {
-        let features = featureExtractor.extract(from: samples)
+        let features = try featureExtractor.extract(from: samples)
+        try Task.checkCancellation()
         let activations = try predict(features.values)
         return BeatNetTemporalDecoder.decode(
             activations: activations, energy: features.normalizedEnergy, loudnessDecibels: features.loudnessDecibels,
@@ -191,6 +192,7 @@ actor AutoMixAudioAnalyzer {
     private func activations(from model: MLModel, provider: MLFeatureProvider) throws -> [(
         beat: Float, downbeat: Float
     )] {
+        try Task.checkCancellation()
         let prediction = try model.prediction(from: provider)
         guard let output = prediction.featureValue(for: "activations")?.multiArrayValue,
             output.shape.map(\.intValue) == [1, BeatNetFeatureExtractor.frameCount, 2]

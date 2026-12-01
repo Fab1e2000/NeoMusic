@@ -5,6 +5,61 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class HomeRoamingRefillTests: XCTestCase {
+    func testRecommendationRefillTimeoutRetainsPreparedOccurrenceAndMode() async throws {
+        let model = NowPlayingModel(queue: [song(1), song(2)], currentIndex: 0, isPlaying: false)
+        model.recommendationOwner = { $0.onlineOwnerID }
+        model.fetchRecommendations = { _ in [self.song(3), self.song(4)] }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        let token = try XCTUnwrap(model.continuation)
+        let queued = model.entryIDs
+        XCTAssertEqual(model.queue.map(\.id), [song(1).id, song(3).id, song(4).id])
+
+        model.fetchRecommendations = { _ in throw URLError(.timedOut) }
+        model.select(1)
+        await model.recommendationTask?.value
+        XCTAssertEqual(model.entryIDs, queued)
+        XCTAssertEqual(model.continuation, token)
+        XCTAssertTrue(model.isAutomaticContinuationEnabled)
+
+        model.fetchRecommendations = { _ in [self.song(5)] }
+        model.replenish(token, false, false)
+        await model.recommendationTask?.value
+        XCTAssertEqual(model.queue.last?.id, song(5).id)
+    }
+
+    func testRecommendationTakesRoamingOwnershipOnlyAfterSuccessfulFirstBatch() async throws {
+        let model = NowPlayingModel(queue: [song(1), song(2)], currentIndex: 0, isPlaying: false)
+        let roaming = PlaybackQueueContinuation(ownerID: "42")
+        model.continuation = roaming
+        model.recommendationOwner = { $0.onlineOwnerID }
+        model.fetchRecommendations = { _ in throw URLError(.timedOut) }
+        model.toggleAutomaticContinuation()
+        XCTAssertEqual(model.continuation, roaming)
+        await model.recommendationTask?.value
+        XCTAssertEqual(model.continuation, roaming)
+        XCTAssertFalse(model.isAutomaticContinuationEnabled)
+        var requested: PlaybackQueueContinuation?
+        model.replenishQueue = { token, _, _ in requested = token }
+        model.replenish(roaming, false, false)
+        XCTAssertEqual(requested, roaming)
+
+        model.fetchRecommendations = { _ in [self.song(3)] }
+        model.toggleAutomaticContinuation()
+        XCTAssertEqual(model.continuation, roaming)
+        await model.recommendationTask?.value
+        XCTAssertEqual(model.continuation?.kind, .recommendations)
+        XCTAssertEqual(model.queue.last?.id, song(3).id)
+
+        model.play([song(7)], from: "Replacement", shuffled: false, continuation: roaming)
+        model.toggleAutomaticContinuation()
+        let pending = model.recommendationTask
+        model.invalidateOnlinePlayback(ownerID: "43")
+        await pending?.value
+        XCTAssertNil(model.continuation)
+        XCTAssertFalse(model.isAutomaticContinuationEnabled)
+    }
+
     func testPausingWhileTailAdvanceWaitsKeepsTheNextBatchPaused() async throws {
         try await withRoamingFixture { _, player, _ in
             let continuation = PlaybackQueueContinuation(ownerID: "42")

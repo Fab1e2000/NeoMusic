@@ -6,6 +6,23 @@ import XCTest
 @testable import NeoMusic
 
 final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
+    func testAuthenticatedRedirectsRequireSameOriginWithOrWithoutAuxiliaryCookie() throws {
+        let origin = URL(string: "https://music.163.com")!
+        let jar = try XCTUnwrap(URLSessionConfiguration.ephemeral.httpCookieStorage)
+        let auxiliary = cookie("NMTID", "fixture")
+        jar.setCookie(auxiliary)
+        for value in [nil, auxiliary] {
+            let policy = try XCTUnwrap(NeteaseAccountClient.CookieScopedRedirects(authenticated: true, cookie: value, storage: jar))
+            XCTAssertTrue(policy.allows(from: origin, to: origin.appendingPathComponent("account")))
+            XCTAssertFalse(policy.allows(from: origin, to: URL(string: "https://example.org")))
+            XCTAssertFalse(policy.allows(from: origin, to: URL(string: "http://music.163.com")))
+            XCTAssertFalse(policy.allows(from: origin, to: URL(string: "https://music.163.com:444")))
+        }
+        jar.deleteCookie(auxiliary)
+        let expired = try XCTUnwrap(NeteaseAccountClient.CookieScopedRedirects(authenticated: true, cookie: auxiliary, storage: jar))
+        XCTAssertFalse(expired.allows(from: origin, to: origin))
+    }
+
     func testCredentialAcceptsOnlyLiveCookiesFromExactNeteaseDomains() throws {
         let credential = try NeteaseCredential(cookies: [
             cookie("MUSIC_U", "foreign", domain: "evil163.com"),

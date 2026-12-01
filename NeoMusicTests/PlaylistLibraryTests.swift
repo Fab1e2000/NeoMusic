@@ -305,6 +305,34 @@ final class PlaylistLibraryTests: XCTestCase {
         XCTAssertTrue(library.folders.isEmpty)
     }
 
+    func testDuplicateFolderRecoveryKeepsValidRowsAndOriginalSnapshot() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("playlists.json")
+        let first = PlaylistFolder(id: "a", name: "Same")
+        let second = PlaylistFolder(id: "b", name: "Same")
+        let child = PlaylistFolder(id: "c", name: "Child", parentID: first.id)
+        let saved = PlaylistLibrary.Snapshot(playlists: [], folders: [first, second, first, child],
+                                            placement: [:], nextOrder: 3)
+        try AtomicJSONStore.write(saved, to: url)
+        let original = try Data(contentsOf: url)
+        let library = PlaylistLibrary(playlists: [])
+        XCTAssertFalse(library.configurePersistence(url: url, songs: []))
+        XCTAssertEqual(library.folders(in: nil), [first, second])
+        XCTAssertEqual(library.folders(in: first.id), [child])
+        XCTAssertNotNil(library.persistenceError)
+        library.persist()
+        await library.flushPersistence()
+        XCTAssertEqual(try Data(contentsOf: url), original)
+
+        let repaired = PlaylistLibrary.Snapshot(playlists: [], folders: [first, second, child],
+                                               placement: [:], nextOrder: 3)
+        try AtomicJSONStore.write(repaired, to: url)
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        XCTAssertNil(library.persistenceError)
+        XCTAssertEqual(library.folders, [first, second, child])
+    }
+
     func testSameNamedFolderMenuTargetsKeepIndependentIdentityAndMoveActions() throws {
         let library = library()
         let first = library.createFolder(named: "播放列表", in: nil)

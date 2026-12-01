@@ -206,6 +206,7 @@ final class PlaylistLibrary {
                 let snapshot: Snapshot?
                 if let restoredState { snapshot = try restoredState.get() }
                 else { snapshot = try AtomicJSONStore.read(Snapshot.self, from: url) }
+                var hadDuplicateFolders = false
                 if let saved = snapshot {
                     let onlineItems = playlists.filter { $0.sourceOwnerID != nil }
                     let onlineIDs = Set(onlineItems.map(\.id))
@@ -224,7 +225,9 @@ final class PlaylistLibrary {
                             isFavorite: item.isFavorite, isPinned: item.isPinned, isSystem: item.isSystem,
                             addedOrder: item.addedOrder, lastPlayedOrder: item.lastPlayedOrder, updatedOrder: item.updatedOrder, addedAt: item.addedAt, lastPlayedAt: item.lastPlayedAt, updatedAt: item.updatedAt)
                     }
-                    folders = saved.folders
+                    var folderIDs = Set<String>()
+                    folders = saved.folders.filter { folderIDs.insert($0.id).inserted }
+                    hadDuplicateFolders = folders.count != saved.folders.count
                     placement = saved.placement
                     nextOrder = saved.nextOrder
                     songAddedAt = saved.songAddedAt ?? [:]
@@ -253,6 +256,8 @@ final class PlaylistLibrary {
                     savedArtwork = restoredArtwork
                 }
                 publishDownloadedPlaylists(onto: playlists.filter { !$0.isDownloadedSnapshot })
+                // Present recoverable entries while the existing read-error path protects the original file.
+                guard !hadDuplicateFolders else { throw CocoaError(.fileReadCorruptFile) }
                 persistenceURL = url
                 localPlaylistReadError = nil
                 retryOnlinePreferences()

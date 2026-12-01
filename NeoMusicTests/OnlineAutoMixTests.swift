@@ -148,6 +148,54 @@ final class OnlineAutoMixTests: XCTestCase {
     }
 
     @MainActor
+    func testVerifiedRedownloadRepairsCorruptCacheWhileOriginalLeaseRemainsReadable() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("song.wav"), seconds: 1)
+        let server = try await AutoMixHTTPFixture.start(file: file)
+        defer { server.listener.cancel() }
+        let cache = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("cache"))
+        let stream = try Self.stream(url: server.base.appendingPathComponent("song.wav"), file: file)
+        let gate = AutoMixTransferGate(initial: true)
+        let original = try await cache.acquire(owner: 1, songID: 3, stream: stream, access: cache.sessionAccess, gate: gate)
+        let truncated = Data([1, 2, 3])
+        try truncated.write(to: original.url)
+        let repaired = try await cache.acquire(owner: 1, songID: 3, stream: stream, access: cache.sessionAccess, gate: gate)
+        XCTAssertEqual(try Data(contentsOf: repaired.url), try Data(contentsOf: file))
+        XCTAssertEqual(try Data(contentsOf: original.url), truncated)
+        let hit = try await cache.acquire(owner: 1, songID: 3, stream: stream, access: cache.sessionAccess, gate: gate)
+        XCTAssertEqual(hit.url, repaired.url)
+        XCTAssertEqual(server.requests.count, 2)
+        cache.revoke()
+        XCTAssertFalse(original.access.isValid)
+        XCTAssertFalse(repaired.access.isValid)
+    }
+
+    @MainActor
+    func testRotatingUnversionedSourceRetainsOnlyLatestAliasForCachedContent() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("song.wav"), seconds: 1)
+        let server = try await AutoMixHTTPFixture.start(file: file)
+        defer { server.listener.cancel() }
+        let cache = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("cache"))
+        let gate = AutoMixTransferGate(initial: true)
+        func stream(_ index: Int, expired: Bool = false) -> NeteaseMusicStream {
+            .init(url: server.base.appendingPathComponent("source-\(index).wav"),
+                  expiresAt: expired ? .distantPast : .distantFuture, quality: .lossless, fileExtension: "wav")
+        }
+        for i in 0..<6 {
+            _ = try await cache.acquire(owner: 1, songID: 7, stream: stream(i), access: cache.sessionAccess, gate: gate)
+        }
+        _ = try await cache.acquire(owner: 1, songID: 7, stream: stream(5, expired: true), access: cache.sessionAccess, gate: gate)
+        do {
+            _ = try await cache.acquire(owner: 1, songID: 7, stream: stream(0, expired: true), access: cache.sessionAccess, gate: gate)
+            XCTFail("An obsolete URL still mapped to the file")
+        } catch NeteaseAutoMixFileError.expired {}
+        XCTAssertEqual(server.requests.count, 6)
+    }
+
+    @MainActor
     func testRevocationDrainsSuspendedTransferAndPartialResponseIsRejected() async throws {
         let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

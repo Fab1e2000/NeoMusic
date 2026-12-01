@@ -36,6 +36,13 @@ private actor NeoMusicArtworkBackdropDecoder {
     static func registerResolvedArtwork(_ id: String, url: URL) { provider.registerResolvedArtwork(id, url: url) }
     static func cachedResolved(_ id: String, pixels: Int) -> UIImage? { provider.cachedResolved(id, pixels: pixels) }
     static func resolvedURL(for id: String) -> URL? { provider.resolvedURL(for: id) }
+    static func removeResolvedArtwork(sessions: Set<UUID>) {
+        guard !sessions.isEmpty else { return }
+        let retired = Set(sessions.map(\.uuidString))
+        memory.removeResolvedArtwork { id in
+            DeferredArtworkKey(rawValue: id).map { retired.contains($0.session) } ?? false
+        }
+    }
     static func cachedBackdrop(for artwork: Artwork) -> AlbumArtworkBackdrop? { provider.cachedBackdrop(for: artwork) }
     static func loadBackdrop(for url: URL) async -> AlbumArtworkBackdrop? { await provider.loadBackdrop(for: url) }
     static func load(_ url: URL, pixels: Int) async -> UIImage? { await provider.load(url, pixels: pixels) }

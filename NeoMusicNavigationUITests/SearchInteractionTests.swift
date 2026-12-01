@@ -37,24 +37,30 @@ final class SearchInteractionTests: XCTestCase {
     @MainActor func testPreviewStatesAndCategoryReturn() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        for screen in ["browse", "results", "songs", "category", "syncing", "error", "dark-results"] {
+        for screen in ["browse", "recent", "suggestions", "results", "songs", "category", "dark-results"] {
             let mode = screen == "dark-results" ? "results" : screen
             app.launchArguments = ["-searchPreview", "-searchPreviewPage", mode]
             if screen == "dark-results" { app.launchArguments += ["-searchPreviewDark"] }
             app.launch()
-            if mode == "browse" {
-                let category = app.buttons["流行"].firstMatch
-                XCTAssertTrue(category.waitForExistence(timeout: 20))
-                category.tap()
-                XCTAssertTrue(app.navigationBars["流行"].waitForExistence(timeout: 5))
-                app.navigationBars.buttons["BackButton"].tap()
-                XCTAssertTrue(category.waitForExistence(timeout: 5))
-            } else if mode != "category" {
+            switch mode {
+            case "browse":
+                XCTAssertTrue(app.staticTexts["无最近搜索"].waitForExistence(timeout: 10))
+            case "recent":
+                XCTAssertTrue(app.buttons["周杰伦"].firstMatch.waitForExistence(timeout: 10))
+            case "suggestions":
+                XCTAssertTrue(app.buttons["洛天依 权御天下"].firstMatch.waitForExistence(timeout: 10))
+            case "category":
+                XCTAssertTrue(app.navigationBars["流行"].waitForExistence(timeout: 10))
+                let playlist = app.scrollViews.buttons.firstMatch
+                XCTAssertTrue(playlist.waitForExistence(timeout: 20))
+                app.tabBars.buttons["资料库"].tap()
+                XCTAssertTrue(app.staticTexts["搜索效果稿"].waitForExistence(timeout: 10))
+                app.tabBars.buttons["搜索"].tap()
+                XCTAssertTrue(app.navigationBars["流行"].waitForExistence(timeout: 10))
+                XCTAssertTrue(playlist.isHittable)
+            default:
                 XCTAssertTrue(app.buttons["综合"].waitForExistence(timeout: 10))
                 XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "洛天依")).firstMatch.waitForExistence(timeout: 20))
-            } else {
-                XCTAssertTrue(app.navigationBars["流行"].waitForExistence(timeout: 10))
-                XCTAssertTrue(app.scrollViews.buttons.firstMatch.waitForExistence(timeout: 20))
             }
             capture(app, screen)
             app.terminate()
@@ -66,25 +72,22 @@ final class SearchInteractionTests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         app.tabBars.buttons["搜索"].tap()
-        let category = app.buttons["流行"].firstMatch
-        XCTAssertTrue(category.waitForExistence(timeout: 20))
-        capture(app, "production-browse")
-        category.tap()
-        XCTAssertTrue(app.navigationBars["流行"].waitForExistence(timeout: 5))
-        let playlist = app.scrollViews.buttons.firstMatch
-        XCTAssertTrue(playlist.waitForExistence(timeout: 25))
-        playlist.tap()
-        XCTAssertTrue(app.buttons["随机播放"].waitForExistence(timeout: 15))
-        capture(app, "production-playlist")
-        app.navigationBars.buttons["BackButton"].tap()
-        XCTAssertTrue(app.navigationBars["流行"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons["BackButton"].tap()
         let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        capture(app, "production-browse")
         field.tap(); field.typeText("洛天依\n")
         XCTAssertTrue(app.buttons["综合"].waitForExistence(timeout: 10))
         let artist = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "洛天依")).firstMatch
         XCTAssertTrue(artist.waitForExistence(timeout: 25))
         capture(app, "production-combined")
+        app.buttons["歌单"].firstMatch.tap()
+        let playlist = app.collectionViews["search.results.1000"].buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "search.result.1000:")).firstMatch
+        waitUntilHittable(playlist)
+        playlist.tap()
+        XCTAssertTrue(app.buttons["随机播放"].waitForExistence(timeout: 15))
+        capture(app, "production-playlist")
+        app.navigationBars.buttons["BackButton"].tap()
+        XCTAssertEqual(field.value as? String, "洛天依")
         app.buttons["艺人"].firstMatch.tap()
         XCTAssertTrue(artist.waitForExistence(timeout: 20))
         let artistResult = app.collectionViews["search.results.100"].buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "search.result.100:")).firstMatch

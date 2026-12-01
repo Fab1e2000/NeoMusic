@@ -48,6 +48,28 @@ enum LibraryAlbumIdentity {
     }
 }
 
+nonisolated enum DailySnapshotKey {
+    static func isDate(_ text: String) -> Bool {
+        guard text.utf8.count == 10 else { return false }
+        let bytes = Array(text.utf8)
+        guard bytes[4] == 45, bytes[7] == 45,
+              bytes.enumerated().allSatisfy({ i, byte in i == 4 || i == 7 || (48...57).contains(byte) }),
+              let year = Int(text.prefix(4)), let month = Int(text.dropFirst(5).prefix(2)),
+              let day = Int(text.suffix(2)), year > 0 else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let components = DateComponents(year: year, month: month, day: day)
+        return components.isValidDate(in: calendar)
+    }
+
+    static func isValid(_ text: String) -> Bool {
+        if text.utf8.count == 36, let uuid = UUID(uuidString: text) {
+            return uuid.uuidString.caseInsensitiveCompare(text) == .orderedSame
+        }
+        return isDate(text)
+    }
+}
+
 enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
     case favorites
     case account(ownerID: String, playlistID: Int64)
@@ -66,7 +88,7 @@ enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
             self = .account(ownerID: String(parts[1]), playlistID: id)
         } else if parts.count == 3, parts[0] == "home", parts[1] == "playlist", let id = Int64(parts[2]) {
             self = .homePlaylist(playlistID: id)
-        } else if parts.count == 4, parts[0] == "home", parts[1] == "daily", !parts[2].isEmpty, !parts[3].isEmpty {
+        } else if parts.count == 4, parts[0] == "home", parts[1] == "daily", !parts[2].isEmpty, DailySnapshotKey.isValid(String(parts[3])) {
             self = .daily(ownerID: String(parts[2]), date: String(parts[3]))
         } else if parts.count == 3, parts[0] == "downloaded", parts[1] == "playlist", let id = Int64(parts[2]) {
             self = .downloaded(playlistID: id)

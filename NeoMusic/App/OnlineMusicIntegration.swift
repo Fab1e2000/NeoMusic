@@ -744,9 +744,10 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         case add([String]), remove(String), order(original: [String], desired: [String])
     }
 
-    /// A confirmed remote edit whose device-only positions still need to be saved.
+    /// A draft keeps the confirmed server baseline until both cloud order and local anchors are saved.
     private struct UnfinishedTrackEdit {
         let request: TrackEdit
+        var remainingRemote: NeteasePartialTrackWrite? = nil
         let remoteOrder: [Int64]
         let previousLocal: [PlaylistLocalTrack]
         let desiredLocal: [PlaylistLocalTrack]
@@ -826,15 +827,32 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
             trackEditsByDraft.setObject(history, forKey: draft)
         }
         if history.edits[route]?.conflicted == true { throw conflict }
-        if let edit = history.edits[route], edit.request == request {
+        if let edit = history.edits[route] {
+            guard edit.request == request else { throw conflict }
             try checkSession()
-            let remoteMatches = try await music.confirmEditingOrder(id, expected: edit.remoteOrder)
+            let server = try await music.confirmedEditingOrder(id)
             try checkLocalTrackBaseline()
-            guard remoteMatches, (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else {
+            guard (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else {
                 history.edits[route]?.conflicted = true
                 throw conflict
             }
-            try await library.saveLocalTracks(edit.desiredLocal, in: route)
+            if server != edit.remoteOrder {
+                guard let pending = edit.remainingRemote, server == pending.intermediate else {
+                    history.edits[route]?.conflicted = true
+                    throw conflict
+                }
+                do { try await write(.tracks(.edit(original: server, desired: edit.remoteOrder))) }
+                catch let partial as NeteasePartialTrackWrite {
+                    history.edits[route]?.remainingRemote = partial
+                    throw partial.cause
+                }
+                history.edits[route]?.remainingRemote = nil
+                try checkLocalTrackBaseline()
+            }
+            if edit.previousLocal != edit.desiredLocal {
+                guard (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else { throw conflict }
+                try await library.saveLocalTracks(edit.desiredLocal, in: route)
+            }
             try checkSession()
             history.edits.removeValue(forKey: route)
             publish()
@@ -886,12 +904,16 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         let localIDs = Set(desired.filter { OnlineSongIdentity.parse($0) == nil })
         let anchors = PlaylistLocalTrack.capture(desired, localIDs: localIDs)
         if let remoteChange {
-            if anchors == previous {
-                try await write(.tracks(remoteChange))
-            } else {
-                let before = current.compactMap { OnlineSongIdentity.parse($0)?.song }
-                let after = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
-                try await write(.tracks(.edit(original: before, desired: after)))
+            let before = current.compactMap { OnlineSongIdentity.parse($0)?.song }
+            let after = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
+            do {
+                try await write(.tracks(anchors == previous ? remoteChange : .edit(original: before, desired: after)))
+            } catch let partial as NeteasePartialTrackWrite {
+                history.edits[route] = UnfinishedTrackEdit(request: request, remainingRemote: partial,
+                    remoteOrder: partial.target, previousLocal: previous, desiredLocal: anchors, addedCount: count)
+                throw partial.cause
+            }
+            if anchors != previous {
                 history.edits[route] = UnfinishedTrackEdit(request: request,
                     remoteOrder: after, previousLocal: previous, desiredLocal: anchors, addedCount: count)
             }

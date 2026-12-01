@@ -129,11 +129,18 @@ extension AppContainer {
     var musicPickerSource: MusicPickerSource {
         MusicPickerSource(
             songs: { self.allSongs },
-            artists: { self.artists },
+            libraryArtists: { self.libraryArtists },
             albums: { self.albums.map(self.withPinState) },
             downloadedAlbums: { self.downloadedAlbumItems.map(self.withPinState) },
             recentlyAdded: { self.allRecentlyAdded },
-            recentlyPlayed: { self.recentPlaybackFixture },
+            recentlyPlayed: { self.player.recentlyPlayedSongs },
+            sessionID: { self.catalog.activeArtistSession?() },
+            favoriteSongs: { self.favorites },
+            prepareCompletePlaylist: { id in
+                if let complete = self.playlistLibrary.completeOnlinePlaylist { return await complete(id) }
+                return await self.playlistLibrary.prepareCompleteCollection(id)
+            },
+            hasReceivedPlaylistDetail: playlistLibrary.hasReceivedPlaylistDetail(for:),
             playlistLibrary: playlistLibrary,
             albumSongs: { self.albumSongs($0) },
             loadAlbumSongs: { id in
@@ -183,7 +190,6 @@ extension AppContainer {
         return pinnedOrder.reorder(visible: visible, to: requested)
     }
 
-    var recentPlaybackFixture: [LibrarySongItem] { [] }
 
     var downloadedPlaylists: PlaylistLibrary { downloadedPlaylistView }
 
@@ -819,7 +825,7 @@ extension AppContainer {
             if id == "favorites" { LocalFavoritesDetail(container: self) }
             else {
                 PlaylistDetailView(playlistID: id, library: playlistLibrary, songs: [], availableSongs: { self.allSongs },
-                                   recentlyPlayedSongs: recentPlaybackFixture, prepareAddition: { present in
+                                   prepareAddition: { present in
                     self.withCollection(.playlist(id)) { present($0.songs) }
                 })
             }

@@ -23,10 +23,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
               albumArtist: "Album Artist", trackNumber: 2, discNumber: 1)
     }
     private func client(_ responses: [String]) -> NeteaseMusicClient {
-        DownloadFixtureProtocol.state.withLock { $0 = .init(replies: responses) }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [DownloadFixtureProtocol.self]
-        return NeteaseMusicClient(transport: NeteaseAccountClient(session: URLSession(configuration: configuration)))
+        NeteaseMusicClient(transport: NeteaseAccountClient(session: NeteaseReplySequenceProtocol.session(responses)))
     }
     @MainActor private func store(_ root: URL, transport override: NeteaseDownloadTransport? = nil,
                                   responses: [String] = [], processor: NeteaseDownloadStore.Processor? = nil, writer: NeteaseDownloadStore.IndexWriter? = nil) -> NeteaseDownloadStore {
@@ -85,36 +82,52 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         ])
         let result = try await client.downloadSource(id: 12, quality: .hiRes, credential: saved().credential)
         XCTAssertEqual(result.quality, .high); XCTAssertEqual(result.url.scheme, "https"); XCTAssertEqual(result.size, 200)
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.count }, 3)
-        XCTAssertTrue(DownloadFixtureProtocol.state.withLock { $0.paths.allSatisfy { $0.contains("/download/") } })
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 3)
+        XCTAssertTrue(NeteaseReplySequenceProtocol.state.withLock { $0.paths.allSatisfy { $0.contains("/download/") } })
     }
     @MainActor func testUnavailableDownloadNeverFallsBackToPlayerEndpoint() async throws {
         let client = client([#"{"code":200,"data":null}"#])
         do { _ = try await client.downloadSource(id: 12, quality: .standard, credential: saved().credential); XCTFail() }
         catch { XCTAssertTrue(error is NeteaseDownloadError) }
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.count }, 1)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 1)
     }
     @MainActor func testSongPlanningReadsAllBatchesAndOmitsMissingIdentities() async throws {
         let client = client(Array(repeating: #"{"code":200,"songs":[]}"#, count: 3))
         let result = try await client.downloadSongs(ids: Array(1...201) + [1], credential: saved().credential)
         XCTAssertTrue(result.isEmpty)
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.count }, 3)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 3)
     }
     @MainActor func testSongPlanningKeepsArtistIdentityAndAlbumYearForOfflineLibrary() async throws {
+        let previousZone = NSTimeZone.default
+        NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        defer { NSTimeZone.default = previousZone }
         let client = client([
             #"{"code":200,"songs":[{"id":12,"name":"Song","ar":[{"id":7,"name":"Artist"}],"al":{"id":3,"name":"Album"},"dt":60000}]}"#,
             #"""
-            {"code":200,"album":{"id":3,"name":"Album","size":1,"publishTime":1688169600000},
+            {"code":200,"album":{"id":3,"name":"Album","size":1,"publishTime":1672502400000},
              "songs":[{"id":12,"name":"Song","ar":[{"id":7,"name":"Artist"}],"al":{"id":3,"name":"Album"},"dt":60000}]}
             """#
         ])
         let songs = try await client.downloadSongs(ids: [12], credential: saved().credential)
         let item = try XCTUnwrap(songs.first)
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths },
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths },
                        ["/eapi/v3/song/detail", "/eapi/v1/album/3"])
         XCTAssertEqual(item.song.artists?.map(\.id), [7])
         XCTAssertEqual(item.year, 2023)
     }
+    func testOptionalArtworkBoundsAdvertisedAndStreamedSizes() async {
+        let url = URL(string: "https://example.org/cover")!
+        for (body, headers, expected): (String, [String: String], Data?) in [
+            ("good", [:], Data("good".utf8)), ("large", [:], nil), ("ok", ["Content-Length": "9"], nil)
+        ] {
+            let session = NeteaseReplySequenceProtocol.session([body])
+            defer { session.invalidateAndCancel() }
+            NeteaseReplySequenceProtocol.state.withLock { $0.headerFields = headers }
+            let received = await NeteaseDownloadStore.optionalArtwork(url, session: session, limit: 4)
+            XCTAssertEqual(received, expected)
+        }
+    }
+
     @MainActor func testStagedBackgroundDownloadWaitsForAccountAndCommitsMetadata() async throws {
         let root = try directory(), job = try stage(root)
         try persist(Saved(jobs: [job]), root: root)
@@ -126,7 +139,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
             return output
         }
         await store.restore()
-        XCTAssertNil(store.resource(songID: 12)); XCTAssertTrue(DownloadFixtureProtocol.state.withLock { $0.paths.isEmpty })
+        XCTAssertNil(store.resource(songID: 12)); XCTAssertTrue(NeteaseReplySequenceProtocol.state.withLock { $0.paths.isEmpty })
         await store.activate(try saved()); await store.waitForProcessing()
         let file = try XCTUnwrap(store.resource(songID: 12))
         XCTAssertEqual(try Data(contentsOf: file), Data("fLaC-fixture".utf8))
@@ -484,7 +497,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         try await store.enqueue(songIDs: [12]); await store.waitForProcessing()
         XCTAssertEqual(store.records[12], record); XCTAssertNil(store.resource(songID: 12))
         guard case .failed = store.states[12] else { return XCTFail("Expected real download attempt") }
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.filter { $0.contains("/download/") }.count }, 3)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.filter { $0.contains("/download/") }.count }, 3)
     }
     @MainActor func testMissingDownloadPublicationRemovesOnlyRequestedCachePaths() async throws {
         let root = try directory()
@@ -526,7 +539,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let root = try directory(), store = store(root)
         await store.restore(); await store.activate(try saved())
         let started = expectation(description: "playlist metadata requested")
-        DownloadFixtureProtocol.state.withLock { value in
+        NeteaseReplySequenceProtocol.state.withLock { value in
             value.holdNext = true
             value.onRequest = { started.fulfill() }
         }
@@ -541,7 +554,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(store.states.isEmpty); XCTAssertTrue(store.records.isEmpty)
         XCTAssertNil(store.error)
         XCTAssertNil(store.collections["playlist:55"])
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.count }, 1)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 1)
     }
 
     @MainActor func testStoppingLocalPlaylistCancelsSongSelectionPlanning() async throws {
@@ -549,7 +562,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await store.restore()
         await store.activate(try saved())
         let started = expectation(description: "song selection metadata requested")
-        DownloadFixtureProtocol.state.withLock {
+        NeteaseReplySequenceProtocol.state.withLock {
             $0.holdNext = true
             $0.onRequest = { started.fulfill() }
         }
@@ -566,7 +579,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(store.states.isEmpty)
         XCTAssertTrue(store.records.isEmpty)
         XCTAssertNil(store.error)
-        XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.count }, 1)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 1)
     }
     @MainActor func testConcurrentSameSongRequestsSharePlanningAndTransferAttempt() async throws {
         let root = try directory()
@@ -580,7 +593,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         async let second: Void = store.enqueue(songIDs: [12])
         _ = try await (first, second)
         await store.waitForProcessing()
-        let paths = DownloadFixtureProtocol.state.withLock { $0.paths }
+        let paths = NeteaseReplySequenceProtocol.state.withLock { $0.paths }
         XCTAssertEqual(paths.filter { $0.contains("/v3/song/detail") }.count, 1)
         XCTAssertEqual(paths.filter { $0.contains("/download/") }.count, 3)
         XCTAssertEqual(store.states.count, 1)
@@ -700,7 +713,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await account.restoreCachedContent()
         XCTAssertEqual(store.states[12], .queued)
         XCTAssertNil(store.userID)
-        XCTAssertTrue(DownloadFixtureProtocol.state.withLock { $0.paths.isEmpty })
+        XCTAssertTrue(NeteaseReplySequenceProtocol.state.withLock { $0.paths.isEmpty })
         await account.resumeRestoredDownloads()
         await gate.waitUntilStarted()
         let logout = Task { try await account.logout() }
@@ -839,14 +852,21 @@ private actor DownloadProcessingGate {
     func open() { release?.resume(); release = nil }
 }
 
-private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
+final class NeteaseReplySequenceProtocol: URLProtocol, @unchecked Sendable {
     struct State {
         var replies: [String]
         var paths: [String] = []
+        var headerFields: [String: String] = [:]
         var holdNext = false
         var onRequest: (@Sendable () -> Void)?
     }
     static let state = Mutex(State(replies: []))
+    static func session(_ replies: [String]) -> URLSession {
+        state.withLock { $0 = .init(replies: replies) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NeteaseReplySequenceProtocol.self]
+        return URLSession(configuration: configuration)
+    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -857,7 +877,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         }
         callback?()
         guard let response else { return }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: Self.state.withLock { $0.headerFields })!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(response.utf8)); client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}

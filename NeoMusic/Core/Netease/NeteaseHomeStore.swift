@@ -81,8 +81,12 @@ import Observation
         var snapshots: [String: NeteaseDailySnapshot] = [:]
         var details: [Int64: NeteasePlaylistDetail] = [:]
     }
+    private let now: @MainActor () -> Date
+
     init(client: NeteaseMusicClient = NeteaseMusicClient(), directory: URL? = nil, cacheDirectory: URL? = nil,
-         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil) {
+         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil,
+         now: @escaping @MainActor () -> Date = { Date() }) {
+        self.now = now
         self.client = client
         let archiveLocation = directory ?? AppStoragePaths.legacyNeteaseHome
         dailyHistoryDirectory = directory.map(AppStoragePaths.dailyHistory(in:)) ?? AppStoragePaths.neteaseDailyHistory
@@ -124,12 +128,12 @@ import Observation
             await sessionScope.cancelAndDrain(pending).value
             guard revision == generation, !Task.isCancelled else { return }
             userID = session?.profile.userID; credential = session?.credential
-            let owner = scope, date = Self.day(), signedIn = userID != nil
+            let owner = scope, date = Self.day(now()), signedIn = userID != nil
             let loadedRecommendations = (try? await pageCache.load([NeteaseMusicPlaylist].self, scope: owner, key: "recommendations")) ?? []
             let today = signedIn ? try? await pageCache.load(NeteaseDailySnapshot.self, scope: owner, key: "daily:" + date) : nil
             guard revision == generation, !Task.isCancelled else { return }
             var snapshots: [String: NeteaseDailySnapshot] = [:]
-            if signedIn, let today {
+            if signedIn, let today, Self.matches(today, key: date) {
                 snapshots[date] = today
                 snapshots[today.id] = today
             }
@@ -149,7 +153,7 @@ import Observation
             roamingCache = loadedRoaming
             rebuildSongCatalog()
             recommendations = cache.recommendations
-            daily = userID == nil ? nil : cache.snapshots[Self.day()]
+            daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
             for id in Set([hotChart?.numericID, radarPlaylist?.numericID].compactMap { $0 }) {
                 _ = try? await restoreCachedDetail(id: id)
                 guard revision == generation, !Task.isCancelled else { return }
@@ -175,7 +179,7 @@ import Observation
             guard generation == revision, !Task.isCancelled else { return }
             if let replacement = refreshTask { await replacement.value; return }
         }
-        if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 300, userID == nil || daily?.date == Self.day() { return }
+        if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 300, userID == nil || daily?.date == Self.day(now()) { return }
         let credential = credential, id = UUID()
         refreshID = id; refreshIsForced = force
         let task = sessionScope.task { [self] in
@@ -184,14 +188,16 @@ import Observation
             async let charts: Void = refreshSource(.charts, credential: credential, revision: revision, force: force)
             async let followed: Void = refreshSource(.followedReleases, credential: credential, revision: revision, force: force)
             async let roaming: Void = refreshRoaming(force: force)
-            async let newSongs: Void = refreshSource(.newSongs, credential: credential, revision: revision, force: force)
+            let deferNewSongs = feedHasNewSongs
+            async let eagerNewSongs: Void = deferNewSongs ? () : refreshSource(.newSongs, credential: credential, revision: revision, force: force)
             await feed
+            async let deferredNewSongs: Void = deferNewSongs ? refreshSource(.newSongs, credential: credential, revision: revision, force: force) : ()
             async let recommendations: Void = refreshSource(.recommendations, credential: credential, revision: revision, force: force)
             await charts
             if revision == generation, !Task.isCancelled {
                 await refreshQuickActionCovers(force: force)
             }
-            _ = await (daily, newSongs, recommendations, followed, roaming)
+            _ = await (daily, eagerNewSongs, deferredNewSongs, recommendations, followed, roaming)
             if revision == generation, refreshID == id {
                 refreshTask = nil; refreshID = nil
                 if !Task.isCancelled, recommendationsError == nil, dailyError == nil, feedError == nil,
@@ -273,8 +279,12 @@ import Observation
         return seed
     }
 
+    private var feedHasNewSongs: Bool {
+        feed?.blocks.contains { $0.category == .newSongs && $0.hasDisplayableResources } == true
+    }
+
     private func refreshNewSongs(credential: NeteaseCredential?, revision: UUID) async {
-        guard !(feed?.blocks.contains { $0.category == .newSongs && $0.hasDisplayableResources } ?? false) else {
+        guard !feedHasNewSongs else {
             newSongsError = nil
             return
         }
@@ -303,7 +313,7 @@ import Observation
     }
     func canOpenCachedQuickAction(_ action: NeteaseHomeQuickAction) -> Bool {
         switch action {
-        case .dailySongs: daily?.date == Self.day() && daily?.songs.isEmpty == false
+        case .dailySongs: daily?.date == Self.day(now()) && daily?.songs.isEmpty == false
         case .hotSongs: hotChart?.numericID.flatMap { cachedDetail(id: $0) }?.hasInitialPage == true
         case .privateRadar: radarPlaylist?.numericID.flatMap { cachedDetail(id: $0) }?.hasInitialPage == true
         default: false
@@ -478,11 +488,11 @@ import Observation
                 let result: NeteaseHomeQuickActionResult
                 switch action {
                 case .dailySongs:
-                    if daily?.date != Self.day() || daily?.songs.isEmpty != false {
+                    if daily?.date != Self.day(now()) || daily?.songs.isEmpty != false {
                         await refreshDaily(credential: credential, revision: revision)
                     }
                     try Task.checkCancellation()
-                    guard let daily, !daily.songs.isEmpty else {
+                    guard let daily, daily.date == Self.day(now()), !daily.songs.isEmpty else {
                         if let dailyError { throw NeteaseHomeActionError.requestFailed(dailyError) }
                         throw NeteaseHomeActionError.emptySongs
                     }
@@ -632,13 +642,13 @@ import Observation
         guard let credential else { return }
         do {
             try Task.checkCancellation()
-            let date = Self.day()
+            let date = Self.day(now())
             let songs = try await client.dailyRecommendations(credential: credential)
             try Task.checkCancellation()
             guard generation == revision else { return }
             let previous = cache.snapshots[date]
             let snapshot = NeteaseDailySnapshot(date: date, songs: songs, id: previous?.songs.map(\.id) == songs.map(\.id) ? previous!.id : UUID().uuidString)
-            try await AtomicJSONStore.writeInBackground(snapshot, to: dailyArchiveURL(snapshot.id))
+            try await Self.writeDailyArchive(snapshot, root: dailyHistoryDirectory, scope: scope)
             try Task.checkCancellation()
             guard generation == revision else { return }
             cache.snapshots[snapshot.id] = snapshot
@@ -680,7 +690,7 @@ import Observation
             if missing.isEmpty { return found }
         }
         let snapshots = (try? await pageCache.entries(NeteaseDailySnapshot.self, scope: scope, prefix: "daily:")) ?? [:]
-        for snapshot in snapshots.values {
+        for (key, snapshot) in snapshots where matches(snapshot, key: String(key.dropFirst("daily:".count))) {
             try Task.checkCancellation()
             collect(snapshot.songs)
             if missing.isEmpty { return found }
@@ -689,7 +699,10 @@ import Observation
         let files = (try? FileManager.default.contentsOfDirectory(at: history, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         for file in files where file.pathExtension == "json" {
             try Task.checkCancellation()
-            if let snapshot = try? AtomicJSONStore.read(NeteaseDailySnapshot.self, from: file) { collect(snapshot.songs) }
+            let key = file.deletingPathExtension().lastPathComponent
+            if let snapshot = try? readDailyArchive(key: key, root: dailyHistoryDirectory, scope: scope) {
+                collect(snapshot.songs)
+            }
             if missing.isEmpty { return found }
         }
         return found
@@ -703,16 +716,46 @@ import Observation
     func dailySnapshot(id: String) -> NeteaseDailySnapshot? { cache.snapshots[id] }
     func dailySnapshot(date: String) -> NeteaseDailySnapshot? { cache.snapshots[date] }
     func cachedDetail(id: Int64) -> NeteasePlaylistDetail? { cache.details[id] }
-    private func dailyArchiveURL(_ id: String) -> URL {
-        dailyHistoryDirectory
-            .appendingPathComponent(scope, isDirectory: true).appendingPathComponent(id).appendingPathExtension("json")
+    nonisolated private static func matches(_ snapshot: NeteaseDailySnapshot, key: String) -> Bool {
+        DailySnapshotKey.isValid(snapshot.id) && DailySnapshotKey.isDate(snapshot.date)
+            && (snapshot.id == key || snapshot.date == key)
+            && (UUID(uuidString: snapshot.id) != nil || snapshot.id == snapshot.date)
     }
+
+    nonisolated private static func dailyArchiveURL(key: String, root: URL, scope: String) -> URL? {
+        guard DailySnapshotKey.isValid(key), let owner = Int64(scope), owner > 0, scope == String(owner) else { return nil }
+        let directory = root.resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(scope, isDirectory: true)
+        let file = directory.appendingPathComponent(key).appendingPathExtension("json")
+        guard directory.resolvingSymlinksInPath().standardizedFileURL.path == directory.path,
+              file.resolvingSymlinksInPath().standardizedFileURL.path == file.path else { return nil }
+        return file
+    }
+
+    nonisolated private static func readDailyArchive(key: String, root: URL, scope: String) throws -> NeteaseDailySnapshot? {
+        guard let file = dailyArchiveURL(key: key, root: root, scope: scope),
+              let snapshot = try AtomicJSONStore.read(NeteaseDailySnapshot.self, from: file),
+              matches(snapshot, key: key) else { return nil }
+        return snapshot
+    }
+
+    @concurrent private static func writeDailyArchive(_ snapshot: NeteaseDailySnapshot, root: URL, scope: String) async throws {
+        guard let file = dailyArchiveURL(key: snapshot.id, root: root, scope: scope) else { throw CocoaError(.fileWriteInvalidFileName) }
+        try AtomicJSONStore.write(snapshot, to: file)
+    }
+
+    @concurrent private static func loadDailyArchive(key: String, root: URL, scope: String) async throws -> NeteaseDailySnapshot? {
+        try readDailyArchive(key: key, root: root, scope: scope)
+    }
+
     func loadDailySnapshot(id: String) async throws -> NeteaseDailySnapshot? {
         try Task.checkCancellation()
+        guard userID != nil, DailySnapshotKey.isValid(id) else { return nil }
         if let cached = cache.snapshots[id] { return cached }
-        let revision = generation, owner = scope, archiveURL = dailyArchiveURL(id)
+        let revision = generation, owner = scope
         var snapshot = try? await pageCache.load(NeteaseDailySnapshot.self, scope: owner, key: "daily:" + id)
-        if snapshot == nil { snapshot = try? await AtomicJSONStore.readInBackground(NeteaseDailySnapshot.self, from: archiveURL) }
+        if snapshot.map({ Self.matches($0, key: id) }) != true {
+            snapshot = try? await Self.loadDailyArchive(key: id, root: dailyHistoryDirectory, scope: owner)
+        }
         try Task.checkCancellation()
         guard revision == generation else { throw CancellationError() }
         if let cached = cache.snapshots[id] { return cached }

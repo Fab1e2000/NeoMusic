@@ -46,7 +46,7 @@ final class NeteaseAccount {
     @ObservationIgnored private let clearAvatarCache: @MainActor () -> Void
     @ObservationIgnored private let loadStartupAvatar: @Sendable () async -> NeteaseAvatarSnapshot?
     @ObservationIgnored private let saveAvatarSnapshot: @MainActor (Data, NeteaseProfile) async -> Void
-    @ObservationIgnored private var accountTransport: NeteaseAccountClient?
+    @ObservationIgnored private let clearSessionCookies: @MainActor (NeteaseCredential) -> Void
     @ObservationIgnored private var startupAvatar: NeteaseAvatarSnapshot?
     @ObservationIgnored private var session: NeteaseSavedSession?
     private(set) var hasRestored = false
@@ -71,6 +71,7 @@ final class NeteaseAccount {
          cachedAvatar: @escaping @MainActor (URL) async -> Data?,
          loadAvatar: @escaping @MainActor (URL) async throws -> Data,
          clearAvatarCache: @escaping @MainActor () -> Void,
+         clearSessionCookies: @escaping @MainActor (NeteaseCredential) -> Void = { _ in },
          startupAvatar: NeteaseAvatarSnapshot? = nil,
          loadStartupAvatar: @escaping @Sendable () async -> NeteaseAvatarSnapshot? = { nil },
          music: NeteaseMusicStore? = nil,
@@ -87,6 +88,7 @@ final class NeteaseAccount {
         self.readSession = readSession
         self.saveSession = saveSession
         self.deleteSession = deleteSession
+        self.clearSessionCookies = clearSessionCookies
         self.validateCredential = validateCredential
         self.cachedAvatar = cachedAvatar
         self.loadAvatar = loadAvatar
@@ -125,6 +127,7 @@ final class NeteaseAccount {
                       avatarSnapshotStore.clear()
                       avatarClient.clearCache()
                   },
+                  clearSessionCookies: { client.clearSessionCookies(for: $0) },
                   loadStartupAvatar: { await avatarSnapshotStore.loadInBackground() },
                   music: NeteaseMusicStore(client: musicClient),
                   home: NeteaseHomeStore(client: musicClient),
@@ -132,7 +135,6 @@ final class NeteaseAccount {
                   downloads: NeteaseDownloadStore(client: musicClient),
                   search: NeteaseSearchStore(client: NeteaseSearchClient(transport: client)),
                   saveAvatarSnapshot: { await avatarSnapshotStore.save($0, for: $1) })
-        accountTransport = client
     }
 
     func restore() async {
@@ -362,6 +364,7 @@ final class NeteaseAccount {
         error = nil
         let task = Task { [self] in
             defer {
+                if session?.credential.musicU != credential.musicU { clearSessionCookies(credential) }
                 if loginID == id { loginTask = nil; loginID = nil; isAuthenticating = false }
             }
             do {
@@ -495,7 +498,7 @@ final class NeteaseAccount {
     }
 
     private func endCookieSession() {
-        if let credential = session?.credential { accountTransport?.clearSessionCookies(for: credential) }
+        if let credential = session?.credential { clearSessionCookies(credential) }
     }
 
     private func setError(_ failure: Error, message: String? = nil) {

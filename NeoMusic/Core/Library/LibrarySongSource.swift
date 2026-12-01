@@ -53,7 +53,8 @@ extension LibrarySongItem {
                         artwork: .missing, unavailabilityReason: "请登录原网易云账号后重试")
         }
         return Self(id: id, title: URL(fileURLWithPath: id).deletingPathExtension().lastPathComponent,
-             artist: "文件不可用", album: "", albumArtist: "", trackNumber: 0, artwork: .missing)
+             artist: "文件不可用", album: "", albumArtist: "", trackNumber: 0, artwork: .missing,
+             unavailabilityReason: "文件不可用")
     }
 
     var isNeteaseCatalogSong: Bool { hasCatalogActions }

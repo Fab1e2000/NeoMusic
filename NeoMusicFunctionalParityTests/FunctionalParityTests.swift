@@ -276,29 +276,34 @@ final class FunctionalParityTests: XCTestCase {
             app.navigationBars.buttons["更多"].tap(); app.buttons["编辑"].tap()
             XCTAssertTrue(app.buttons["添加音乐"].waitForExistence(timeout: 5))
             app.toolbars.buttons["添加音乐"].firstMatch.tap()
-            let query = app.textFields["歌曲、艺人或专辑"]
+            let query = name == "candidate" ? app.searchFields["艺人、歌曲或专辑"] : app.textFields["歌曲、艺人或专辑"]
             XCTAssertTrue(query.waitForExistence(timeout: 5))
             try capture(app, "26-music-picker")
             query.tap(); query.typeText("Moon")
             let song = app.buttons["Moon，Borealis"]
             XCTAssertTrue(song.waitForExistence(timeout: 5)); song.tap()
             try capture(app, "27-music-selection")
-            app.navigationBars.buttons["关闭"].tap()
+            let pickerHeader = app.navigationBars["已将1首歌曲添加到“Parity Mix”"]
+            let closePicker = name == "candidate" ? pickerHeader.buttons.matching(identifier: "关闭").firstMatch : app.navigationBars.buttons["关闭"]
+            closePicker.tap()
             XCTAssertTrue(app.buttons["保留所选内容"].waitForExistence(timeout: 3))
             try capture(app, "28-selection-discard-confirmation")
             app.buttons["保留所选内容"].tap()
-            try tapVisible(app.navigationBars.buttons.matching(identifier: "完成"))
+            try tapVisible(app.navigationBars.buttons.matching(identifier: name == "candidate" ? "添加1首" : "完成"))
             XCTAssertTrue(app.textFields["播放列表标题"].waitForExistence(timeout: 5))
             try tapVisible(app.navigationBars.buttons.matching(identifier: "完成"))
-            if !app.staticTexts["Moon"].firstMatch.isHittable { app.swipeUp() }
-            XCTAssertTrue(app.staticTexts["Moon"].firstMatch.waitForExistence(timeout: 5))
+            let addedSong = name == "candidate"
+                ? app.descendants(matching: .any)["library.track.Night/Moon.m4a"].firstMatch
+                : app.staticTexts["Moon"].firstMatch
+            if !addedSong.isHittable { app.swipeUp() }
+            XCTAssertTrue(addedSong.waitForExistence(timeout: 5))
             try capture(app, "29-playlist-added-song")
             app.terminate()
             app.launch()
             XCTAssertTrue(app.navigationBars["资料库"].waitForExistence(timeout: 10))
             open("播放列表", in: app); app.staticTexts["Parity Mix"].firstMatch.tap()
-            if !app.staticTexts["Moon"].firstMatch.isHittable { app.swipeUp() }
-            XCTAssertTrue(app.staticTexts["Moon"].firstMatch.waitForExistence(timeout: 5))
+            if !addedSong.isHittable { app.swipeUp() }
+            XCTAssertTrue(addedSong.waitForExistence(timeout: 5))
             app.terminate()
         }
     }
@@ -1394,13 +1399,15 @@ final class FunctionalParityTests: XCTestCase {
         version = "candidate"
         let app = launch("com.elsterlee.NeoMusic")
         open("歌曲", in: app)
-        let row = app.collectionViews.cells.containing(.button, identifier: "Alpha、Aurora").firstMatch
+        let row = app.collectionViews.cells.containing(.any, identifier: "library.track.Sunrise/Alpha.m4a").firstMatch
         row.buttons["更多"].tap()
         try capture(app, "109-song-ellipsis-menu")
         try tapVisible(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "前往专辑")))
         XCTAssertTrue(app.staticTexts["Sunrise"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Dawn"].firstMatch.exists)
-        XCTAssertTrue(app.staticTexts["Echo"].firstMatch.exists)
+        for title in ["Dawn", "Echo"] {
+            let track = app.collectionViews.cells.buttons[title].firstMatch
+            XCTAssertTrue(track.waitForExistence(timeout: 5), title)
+        }
         try capture(app, "110-song-ellipsis-album-route")
         back(app)
         XCTAssertTrue(app.navigationBars["歌曲"].waitForExistence(timeout: 5))

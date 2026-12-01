@@ -15,6 +15,26 @@ SWIFT_IMPORT = re.compile(r"(?:^|;)\s*(?:@\w+(?:\([^\n]*?\))?\s+)*(?:(?:public|p
                           re.MULTILINE)
 
 
+NATIVE_IMPORT = re.compile(r'^\s*(?:#\s*(?:import|include)\s*([<"])([^>"\n]+)[>"]|@import\s+(\w+))', re.MULTILINE)
+C_STANDARD_HEADERS = {"stdatomic.h", "stddef.h", "stdint.h", "stdbool.h", "stdlib.h", "string.h", "math.h",
+                      "stdio.h", "limits.h", "float.h", "assert.h", "errno.h"}
+
+
+def imported_modules(relative: Path, text: str):
+    if relative.suffix.lower() == ".swift":
+        yield from SWIFT_IMPORT.findall(text)
+        return
+    for delimiter, header, module in NATIVE_IMPORT.findall(text):
+        if module:
+            yield module
+        elif header in C_STANDARD_HEADERS:
+            continue
+        elif delimiter == '"' and (local := (ROOT / relative.parent / header).resolve()).is_relative_to(ROOT / "NeoMusic") and local.is_file():
+            continue
+        else:
+            yield header.split("/", 1)[0].removesuffix(".h")
+
+
 def check_source(relative: Path, text: str) -> list[str]:
     errors = []
     netease = relative.is_relative_to("NeoMusic/Core/Netease")
@@ -28,31 +48,32 @@ def check_source(relative: Path, text: str) -> list[str]:
         errors.append("online source code belongs in Core/Netease")
     if feature and re.search(r"\bLocalLibrary\s*\.", text):
         errors.append("features must receive library dependencies from App assembly")
-    if relative.suffix == ".swift":
-        for module in SWIFT_IMPORT.findall(text):
-            allowed = module in (NETEASE_IMPORTS if netease else COMMON_IMPORTS)
-            allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/AutoMixAudioAnalyzer.swift") and module == "CoreML"
-            allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/BeatNetFeatureExtractor.swift") and module == "Accelerate"
-            allowed |= player and module in PLAYER_IMPORTS
-            allowed |= account_ui and module == "WebKit"
-            allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseMusicStore.swift") and module == "Network"
-            allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseArtworkCache.swift") and module == "Nuke"
-            allowed |= relative == Path("NeoMusic/Core/Netease/NeteasePageCache.swift") and module == "SQLite3"
-            allowed |= relative == Path("NeoMusic/Core/Playback/StreamingPlaybackDeck.swift") and module == "AudioStreaming"
-            allowed |= relative == Path("NeoMusic/Core/PerformanceDiagnostics.swift") and module in {"os", "OSLog"}
-            allowed |= relative == Path("NeoMusic/Core/LocalMusic/DownloadedAudioTags.swift") and module == "AudioTagBridge"
-            allowed |= (app or player) and module in {"FrontAM", "FrontAMPlayer", "FrontAMCore"}
-            allowed |= player and module == "FrontAMPopup"
-            allowed |= (app or feature) and module == "FrontAMNavigation"
-            allowed |= (app or feature) and module == "FrontAMPages"
-            allowed |= relative in {
-                Path("NeoMusic/Core/Library/AlbumArtworkBackdropPreparer.swift"),
-                Path("NeoMusic/Core/Library/LocalArtworkImages.swift"),
-                Path("NeoMusic/Core/Library/LibrarySongSource.swift"),
-            } and module == "FrontAMCore"
-            allowed |= relative == Path("NeoMusic/Core/Library/LibrarySongSource.swift") and module == "FrontAMPages"
-            if not allowed:
-                errors.append(f"import {module} is outside this source's dependency boundary")
+    for module in imported_modules(relative, text):
+        allowed = module in (NETEASE_IMPORTS if netease else COMMON_IMPORTS)
+        allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/AutoMixAudioAnalyzer.swift") and module == "CoreML"
+        allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/BeatNetFeatureExtractor.swift") and module == "Accelerate"
+        allowed |= relative == Path("NeoMusic/Core/Playback/AudioSpectrumAnalyzer.m") and module in {"Accelerate", "MediaToolbox"}
+        allowed |= player and relative.suffix == ".metal" and module == "metal_stdlib"
+        allowed |= player and module in PLAYER_IMPORTS
+        allowed |= account_ui and module == "WebKit"
+        allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseMusicStore.swift") and module == "Network"
+        allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseArtworkCache.swift") and module == "Nuke"
+        allowed |= relative == Path("NeoMusic/Core/Netease/NeteasePageCache.swift") and module == "SQLite3"
+        allowed |= relative == Path("NeoMusic/Core/Playback/StreamingPlaybackDeck.swift") and module == "AudioStreaming"
+        allowed |= relative == Path("NeoMusic/Core/PerformanceDiagnostics.swift") and module in {"os", "OSLog"}
+        allowed |= relative == Path("NeoMusic/Core/LocalMusic/DownloadedAudioTags.swift") and module == "AudioTagBridge"
+        allowed |= (app or player) and module in {"FrontAM", "FrontAMPlayer", "FrontAMCore"}
+        allowed |= player and module == "FrontAMPopup"
+        allowed |= (app or feature) and module == "FrontAMNavigation"
+        allowed |= (app or feature) and module == "FrontAMPages"
+        allowed |= relative in {
+            Path("NeoMusic/Core/Library/AlbumArtworkBackdropPreparer.swift"),
+            Path("NeoMusic/Core/Library/LocalArtworkImages.swift"),
+            Path("NeoMusic/Core/Library/LibrarySongSource.swift"),
+        } and module == "FrontAMCore"
+        allowed |= relative == Path("NeoMusic/Core/Library/LibrarySongSource.swift") and module == "FrontAMPages"
+        if not allowed:
+            errors.append(f"import {module} is outside this source's dependency boundary")
     # Literal paths from the shared storage registry should not count as type references.
     type_text = re.sub(r'"[A-Za-z_][\w./-]*"', '""', text)
     if not (netease or account_ui or app) and re.search(r"\bNetease\w*\b", type_text):
