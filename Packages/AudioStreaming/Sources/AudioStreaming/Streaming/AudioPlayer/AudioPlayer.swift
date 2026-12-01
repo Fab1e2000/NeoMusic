@@ -132,6 +132,12 @@ open class AudioPlayer {
         let frames = rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount }
         return Double(frames) / outputAudioFormat.sampleRate
     }
+    /// Called on the decoder queue after new PCM is committed to the output buffer.
+    public var bufferedFramesDidChange: (@Sendable (TimeInterval) -> Void)? {
+        get { rendererContext.lock.withLock { rendererContext.bufferedFramesDidChange } }
+        set { rendererContext.lock.withLock { rendererContext.bufferedFramesDidChange = newValue } }
+    }
+
     private let usesExternalRenderOutput: Bool
 
     /// Keeps track of the player's state before being paused.
@@ -152,11 +158,17 @@ open class AudioPlayer {
     private let playerContext: AudioPlayerContext
 
     private let fileStreamProcessor: AudioFileStreamProcessor
+    var hasActiveDecoderResources: Bool {
+        dispatchPrecondition(condition: .onQueue(sourceQueue))
+        return fileStreamProcessor.isFileStreamOpen || fileStreamProcessor.audioConverter != nil
+    }
+
     private let playerRenderProcessor: AudioPlayerRenderProcessor
     private let frameFilterProcessor: FrameFilterProcessor
 
     private let serializationQueue: DispatchQueue
     public let sourceQueue: DispatchQueue
+    private let sourceQueueKey = DispatchSpecificKey<Bool>()
 
     private let entryProvider: AudioEntryProviding
 
@@ -170,7 +182,7 @@ open class AudioPlayer {
         self.configuration = configuration.normalizeValues()
         let engine = AVAudioEngine()
         audioEngine = engine
-        rendererContext = AudioRendererContext(configuration: configuration, outputAudioFormat: outputAudioFormat)
+        rendererContext = AudioRendererContext(configuration: self.configuration, outputAudioFormat: outputAudioFormat)
         playerContext = AudioPlayerContext()
         entriesQueue = PlayerQueueEntries()
 
@@ -200,15 +212,16 @@ open class AudioPlayer {
                 engine.mainMixerNode
             }
         )
+        sourceQueue.setSpecific(key: sourceQueueKey, value: true)
         configPlayerContext()
         configPlayerNode()
         setupEngine()
     }
 
     deinit {
+        playerContext.audioReadingEntry?.close()
         playerContext.audioPlayingEntry?.close()
         clearQueue()
-        rendererContext.clean()
     }
 
     // MARK: Public
@@ -253,11 +266,11 @@ open class AudioPlayer {
     private func play(audioEntry: AudioEntry) {
         audioEntry.delegate = self
 
-        checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
             clearQueue()
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             playerContext.setInternalState(to: .pendingNext)
+            rendererContext.wakeDecoder()
             do {
                 try self.startEngineIfNeeded()
             } catch {
@@ -272,10 +285,10 @@ open class AudioPlayer {
     }
 
     public func playNextInQueue() {
-        checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
             if entriesQueue.count(for: .upcoming) > 0 {
                 playerContext.setInternalState(to: .pendingNext)
+                rendererContext.wakeDecoder()
             }
             do {
                 try self.startEngineIfNeeded()
@@ -328,7 +341,7 @@ open class AudioPlayer {
                 }
             }
         }
-        checkRenderWaitingAndNotifyIfNeeded()
+        rendererContext.wakeDecoder()
         sourceQueue.async { [weak self] in
             self?.processSource()
         }
@@ -355,7 +368,7 @@ open class AudioPlayer {
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             }
         }
-        checkRenderWaitingAndNotifyIfNeeded()
+        rendererContext.wakeDecoder()
         sourceQueue.async { [weak self] in
             self?.processSource()
         }
@@ -372,7 +385,7 @@ open class AudioPlayer {
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             }
         }
-        checkRenderWaitingAndNotifyIfNeeded()
+        rendererContext.wakeDecoder()
         sourceQueue.async { [weak self] in
             self?.processSource()
         }
@@ -385,11 +398,10 @@ open class AudioPlayer {
         serializationQueue.sync {
             stopEngine(reason: .userAction)
         }
-        checkRenderWaitingAndNotifyIfNeeded()
+        rendererContext.wakeDecoder()
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
-            self.playerContext.audioReadingEntry?.delegate = nil
-            self.playerContext.audioReadingEntry?.close()
+            self.releaseReadingEntry()
             if let playingEntry = self.playerContext.audioPlayingEntry {
                 self.processFinishPlaying(entry: playingEntry, with: nil)
             }
@@ -398,7 +410,6 @@ open class AudioPlayer {
                 self.clearQueue()
             }
             self.playerContext.entriesLock.lock()
-            self.playerContext.audioReadingEntry = nil
             self.playerContext.audioPlayingEntry = nil
             self.playerContext.entriesLock.unlock()
 
@@ -437,7 +448,7 @@ open class AudioPlayer {
                 }
                 playingEntry.resume()
             }
-            startPlayer(resetBuffers: false)
+            startPlayer()
         }
         sourceQueue.async { [weak self] in self?.processSource() }
     }
@@ -465,7 +476,7 @@ open class AudioPlayer {
         if !alreadyRequestedToSeek {
             // The parser may still need incoming packets to learn the format and bitrate.
             // processSource repositions the source once it has both.
-            checkRenderWaitingAndNotifyIfNeeded()
+            rendererContext.wakeDecoder()
             sourceQueue.async { [weak self] in
                 self?.processSource()
             }
@@ -594,6 +605,11 @@ open class AudioPlayer {
                 }
             case let .raiseError(error):
                 self.raiseUnexpected(error: error)
+                let failedEntry = self.playerContext.audioReadingEntry
+                self.sourceQueue.async { [weak self] in
+                    guard let self, let failedEntry, self.playerContext.audioReadingEntry === failedEntry else { return }
+                    self.releaseReadingEntry()
+                }
             }
         }
     }
@@ -661,23 +677,18 @@ open class AudioPlayer {
     ///
     /// - parameter reason: A value of `AudioPlayerStopReason` indicating the reason the engine stopped.
     private func stopEngine(reason: AudioPlayerStopReason) {
+        playerContext.setInternalState(to: .stopped)
+        playerContext.stopReason.write { $0 = reason }
+        rendererContext.resetBuffers()
         audioEngine.stop()
         if !usesExternalRenderOutput {
             player.auAudioUnit.stopHardware()
         }
-        rendererContext.resetBuffers()
-        playerContext.setInternalState(to: .stopped)
-        playerContext.stopReason.write { $0 = reason }
         Logger.debug("engine stopped 🛑", category: .generic)
     }
 
-    /// Starts the audio player, resetting the buffers if requested
-    ///
-    /// - parameter resetBuffers: A `Bool` value indicating if the buffers should be reset, prior starting the player.
-    private func startPlayer(resetBuffers: Bool) {
-        if resetBuffers {
-            rendererContext.resetBuffers()
-        }
+    /// Starts the currently configured player and output.
+    private func startPlayer() {
         do {
             try startEngineIfNeeded()
             if !usesExternalRenderOutput {
@@ -700,17 +711,12 @@ open class AudioPlayer {
             let entry = entriesQueue.dequeue(type: .upcoming)
             playerContext.setInternalState(to: .waitingForData)
             setCurrentReading(entry: entry, startPlaying: true, shouldClearQueue: true)
-            rendererContext.resetBuffers()
         } else if let playingEntry = playerContext.audioPlayingEntry,
                   playingEntry.seekRequest.requested,
                   playingEntry != playerContext.audioReadingEntry
         {
             playingEntry.audioStreamState.processedDataFormat = false
             playingEntry.reset()
-            if let readingEntry = playerContext.audioReadingEntry {
-                readingEntry.delegate = nil
-                readingEntry.close()
-            }
             if configuration.flushQueueOnSeek {
                 playerContext.setInternalState(to: .waitingForDataAfterSeek)
                 setCurrentReading(entry: playingEntry, startPlaying: true, shouldClearQueue: true)
@@ -766,32 +772,33 @@ open class AudioPlayer {
     private func setCurrentReading(entry: AudioEntry?, startPlaying: Bool, shouldClearQueue: Bool) {
         guard let entry = entry else { return }
         Logger.debug("Setting current reading entry to: %@", category: .generic, args: entry.debugDescription)
-        if startPlaying {
-            rendererContext.fillSilenceAudioBuffer()
-        }
-
-        fileStreamProcessor.closeFileStreamIfNeeded()
-
-        if let readingEntry = playerContext.audioReadingEntry {
-            readingEntry.delegate = nil
-            readingEntry.close()
-        }
-
+        releaseReadingEntry()
         entry.delegate = self
-        entry.seek(at: 0)
-        playerContext.entriesLock.lock()
-        playerContext.audioReadingEntry = entry
-        playerContext.entriesLock.unlock()
+        playerContext.entriesLock.withLock { playerContext.audioReadingEntry = entry }
 
         if startPlaying {
+            rendererContext.resetBuffers()
             if shouldClearQueue {
                 clearQueue()
             }
             processFinishPlaying(entry: playerContext.audioPlayingEntry, with: entry)
-            startPlayer(resetBuffers: true)
+            startPlayer()
         } else {
             entriesQueue.enqueue(item: entry, type: .buffering)
         }
+        entry.seek(at: 0)
+    }
+
+    /// Decoder queue only. By this point no parser or converter call is in flight.
+    private func releaseReadingEntry() {
+        dispatchPrecondition(condition: .onQueue(sourceQueue))
+        let entry = playerContext.entriesLock.withLock {
+            defer { playerContext.audioReadingEntry = nil }
+            return playerContext.audioReadingEntry
+        }
+        entry?.delegate = nil
+        entry?.close()
+        fileStreamProcessor.releaseResources()
     }
 
     private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?) {
@@ -866,7 +873,7 @@ open class AudioPlayer {
         sourceQueue.async { [weak self] in
             self?.processSource()
         }
-        checkRenderWaitingAndNotifyIfNeeded()
+        rendererContext.wakeDecoder()
     }
 
     /// Clears pending queues and informs the delegate
@@ -881,15 +888,9 @@ open class AudioPlayer {
         }
     }
 
-    /// Signals the packet process
-    private func checkRenderWaitingAndNotifyIfNeeded() {
-        if rendererContext.waiting.value {
-            rendererContext.packetsSemaphore.signal()
-        }
-    }
-
     private func raiseUnexpected(error: AudioPlayerError) {
         playerContext.setInternalState(to: .error)
+        rendererContext.wakeDecoder()
         asyncOnMain { [weak self] in
             guard let self = self else { return }
             self.delegate?.audioPlayerUnexpectedError(player: self, error: error)
@@ -900,6 +901,12 @@ open class AudioPlayer {
 
 extension AudioPlayer: AudioStreamSourceDelegate {
     public func dataAvailable(source: CoreAudioStreamSource, data: Data) {
+        guard DispatchQueue.getSpecific(key: sourceQueueKey) == true else {
+            sourceQueue.async { [weak self] in self?.dataAvailable(source: source, data: data) }
+            return
+        }
+        let state = playerContext.internalState
+        guard state != .stopped, state != .pendingNext, state != .error else { return }
         guard let readingEntry = playerContext.audioReadingEntry, readingEntry.has(same: source) else {
             return
         }
@@ -909,6 +916,7 @@ extension AudioPlayer: AudioStreamSourceDelegate {
             guard openFileStreamStatus == noErr else {
                 let streamError = AudioFileStreamError(status: openFileStreamStatus)
                 raiseUnexpected(error: .audioSystemError(.fileStreamError(streamError)))
+                releaseReadingEntry()
                 return
             }
         }
@@ -920,34 +928,35 @@ extension AudioPlayer: AudioStreamSourceDelegate {
                     let streamBytesError = AudioFileStreamError(status: streamBytesStatus)
                     raiseUnexpected(error: .streamParseBytesFailure(streamBytesError))
                 }
+                releaseReadingEntry()
                 return
-            }
-
-            if playerContext.audioReadingEntry == nil {
-                source.close()
             }
         }
     }
 
     public func errorOccurred(source: CoreAudioStreamSource, error: Error) {
+        guard DispatchQueue.getSpecific(key: sourceQueueKey) == true else {
+            sourceQueue.async { [weak self] in self?.errorOccurred(source: source, error: error) }
+            return
+        }
         guard let entry = playerContext.audioReadingEntry, entry.has(same: source) else { return }
         raiseUnexpected(error: .networkError(.failure(error)))
+        releaseReadingEntry()
     }
 
     public func endOfFileOccurred(source: CoreAudioStreamSource) {
+        guard DispatchQueue.getSpecific(key: sourceQueueKey) == true else {
+            sourceQueue.async { [weak self] in self?.endOfFileOccurred(source: source) }
+            return
+        }
+        let state = playerContext.internalState
+        guard state != .stopped, state != .pendingNext, state != .error else { return }
         let hasSameSource = playerContext.audioReadingEntry?.has(same: source) ?? false
         guard playerContext.audioReadingEntry == nil || hasSameSource else {
             source.delegate = nil
             source.close()
             return
         }
-        let queuedItemId = playerContext.audioReadingEntry?.id
-        asyncOnMain { [weak self] in
-            guard let self = self else { return }
-            guard let itemId = queuedItemId else { return }
-            self.delegate?.audioPlayerDidFinishBuffering(player: self, with: itemId)
-        }
-
         guard let readingEntry = playerContext.audioReadingEntry else {
             source.delegate = nil
             source.close()
@@ -957,7 +966,7 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         let status = fileStreamProcessor.finishFileStream()
         guard status == noErr else {
             raiseUnexpected(error: .streamParseBytesFailure(AudioFileStreamError(status: status)))
-            source.close()
+            releaseReadingEntry()
             return
         }
         readingEntry.lock.lock()
@@ -965,12 +974,12 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         readingEntry.lock.unlock()
         fileStreamProcessor.completePausedSeek()
 
-        readingEntry.delegate = nil
-        readingEntry.close()
-
-        playerContext.entriesLock.lock()
-        playerContext.audioReadingEntry = nil
-        playerContext.entriesLock.unlock()
+        let queuedItemId = readingEntry.id
+        asyncOnMain { [weak self] in
+            guard let self else { return }
+            self.delegate?.audioPlayerDidFinishBuffering(player: self, with: queuedItemId)
+        }
+        releaseReadingEntry()
 
         sourceQueue.async { [weak self] in
             guard let self = self else { return }

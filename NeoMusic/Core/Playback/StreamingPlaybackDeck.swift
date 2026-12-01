@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 @preconcurrency import AudioStreaming
+import Foundation
 
 @PlaybackAudioActor final class StreamingPlaybackDeck: NSObject, AudioPlayerDelegate {
     var onChange: (() -> Void)?
@@ -8,7 +9,7 @@
     private(set) var isLoading = false
     private(set) var error: Error?
     private nonisolated let graph: SharedAudioGraph
-    private static let startupBuffer: TimeInterval = 0.15
+    private nonisolated static let startupBuffer: TimeInterval = 0.15
     private var preparation: Task<Void, Never>?
     private var operationStarted = ProcessInfo.processInfo.systemUptime
     private var operation = "load"
@@ -19,6 +20,8 @@
     private var stagedNode: LocalFilePlaybackNode?
     private(set) var autoMixFile: AutoMixFileLease?
     private var usesAutoMixFile = false
+
+    var isStreamingNetwork: Bool { source?.isFileURL == false && !usesAutoMixFile }
 
     var effects: AutoMixEffects? { localNode?.effects ?? streamEffects }
     private(set) var localNode: LocalFilePlaybackNode?
@@ -41,8 +44,9 @@
         super.init()
     }
     var rate: Float {
-        if let localNode { return wantsPlayback && localNode.isPlaying ? 1 : 0 }
-        return wantsPlayback && !isLoading && audio?.state == .playing ? 1 : 0
+        guard wantsPlayback, graph.engine.isRunning, !isLoading, error == nil else { return 0 }
+        if let localNode { return localNode.isPlaying ? 1 : 0 }
+        return audio?.state == .playing ? 1 : 0
     }
     var currentPlaybackTime: Double? {
         if let localNode { return localNode.currentTime }
@@ -71,7 +75,8 @@
         // A standby stream has no render clock yet. Inspect decoded samples
         // without briefly playing (and losing) the beginning of the song.
         guard let audio, initialPosition == nil, !audio.isSeeking else { return false }
-        return audio.bufferedDuration >= min(seconds, playbackDuration ?? .infinity)
+        let remaining = playbackDuration.map { max(0, $0 - audio.progress) } ?? .infinity
+        return audio.bufferedDuration > 0 && audio.bufferedDuration >= min(seconds, remaining)
     }
 
     func exactEndHostTime() -> UInt64? {
@@ -103,9 +108,11 @@
                         self.onChange?()
                         self.onEnded?()
                     }
+                    node.onFailure = { [weak self] error in self?.failPreparation(error) }
                     self.localNode = node
                     self.isLoading = false
                     if self.wantsPlayback { node.play() }
+                    guard self.error == nil else { return }
                     AppLogger.playback.notice("stream.\(self.operation, privacy: .public).ready elapsed_ms=\((ProcessInfo.processInfo.systemUptime - self.operationStarted) * 1000) position=\(node.currentTime ?? 0)")
                     self.finishReadiness(.success(()))
                     self.onChange?()
@@ -136,18 +143,8 @@
             let node = Self.makeSourceNode(gate: gate, format: renderFormat)
             node.volume = self.volume
             do {
-                if self.graph.autoMixEnabled {
-                    self.graph.engine.attach(node)
-                    do {
-                        self.streamEffects = try self.graph.connectAutoMix(node, format: nodeFormat, volume: self.volume)
-                        node.volume = 1
-                    } catch {
-                        AppLogger.failure(AppLogger.playback, "automix.stream.graph", error: error)
-                        try self.graph.attach(node, format: nodeFormat)
-                    }
-                } else {
-                    try self.graph.attach(node, format: nodeFormat)
-                }
+                self.streamEffects = try self.graph.attachPlaybackNode(node, format: nodeFormat, volume: self.volume)
+                if self.streamEffects != nil { node.volume = 1 }
             } catch {
                 self.failPreparation(error)
                 return
@@ -158,15 +155,39 @@
             player.volume = 1
             player.delegate = self
             if self.wantsPlayback {
+                guard self.startGraph() else { return }
                 gate.activate(startHostTime: 0)
-                self.startGraph()
             }
+            self.observeStandbyBuffer(player)
             player.play(url: url)
         }
     }
+    private func observeStandbyBuffer(_ player: AudioStreaming.AudioPlayer) {
+        guard !wantsPlayback, let identity = itemID else { return }
+        let notification = StandbyBufferNotification()
+        player.bufferedFramesDidChange = { [weak self] duration in
+            guard duration >= Self.startupBuffer, notification.claim() else { return }
+            Task { @PlaybackAudioActor [weak self] in
+                guard let self, self.itemID == identity else { return }
+                self.finishStandbyIfReady()
+            }
+        }
+    }
+
+    private func finishStandbyIfReady() {
+        guard !wantsPlayback, isLoading, isReadyForHandoff() else { return }
+        audio?.bufferedFramesDidChange = nil
+        isLoading = false
+        audio?.volume = 1
+        finishReadiness(.success(()))
+        onChange?()
+    }
+
     private func failPreparation(_ error: Error) {
         AppLogger.failure(AppLogger.playback, "deck.prepare", error: error)
         self.error = error
+        audio?.bufferedFramesDidChange = nil
+        renderGate?.deactivate()
         isLoading = false
         wantsPlayback = false
         finishReadiness(.failure(error))
@@ -187,18 +208,35 @@
             return
         }
         guard let audio else { return }
+        audio.bufferedFramesDidChange = nil
+        guard startGraph() else { return }
         renderGate?.activate(startHostTime: hostTime ?? 0)
-        startGraph()
         audio.resumeAfterSeek = true
         if audio.state == .stopped { seek(to: 0) }
         audio.resume()
     }
-    private func startGraph() {
-        do { try graph.startIfNeeded() }
-        catch { AppLogger.failure(AppLogger.playback, "deck.graph.start", error: error) }
+    @discardableResult
+    private func startGraph() -> Bool {
+        do {
+            try graph.startIfNeeded()
+            return true
+        } catch {
+            failPreparation(error)
+            return false
+        }
+    }
+
+    func recoverAfterConfigurationChange() {
+        if let localNode {
+            localNode.recoverAfterConfigurationChange()
+        } else if wantsPlayback, audio != nil {
+            renderGate?.deactivate()
+            if startGraph() { renderGate?.activate(startHostTime: 0) }
+        }
     }
 
     func pause() {
+        let wasPlaying = wantsPlayback
         wantsPlayback = false
         renderGate?.deactivate()
         if let localNode {
@@ -207,7 +245,11 @@
             return
         }
         audio?.resumeAfterSeek = false
-        if !isLoading { audio?.pause() }
+        if wasPlaying, !isLoading { audio?.pause() }
+        if let audio, isLoading {
+            observeStandbyBuffer(audio)
+            finishStandbyIfReady()
+        }
     }
     func seek(to seconds: Double) {
         guard itemID != nil else { return }
@@ -222,8 +264,16 @@
         guard let audio else { initialPosition = seconds; return }
         finishedPosition = nil; isLoading = true; audio.volume = 0
         if initialPosition != nil { initialPosition = seconds }
-        else if audio.state == .stopped, let source { initialPosition = seconds; audio.play(url: source) }
-        else { audio.seek(to: seconds, resumeAfterSeek: wantsPlayback); audio.resume() }
+        else if audio.state == .stopped, let source {
+            initialPosition = seconds
+            observeStandbyBuffer(audio)
+            audio.play(url: source)
+        } else {
+            audio.seek(to: seconds, resumeAfterSeek: wantsPlayback)
+            observeStandbyBuffer(audio)
+            audio.resume()
+            finishStandbyIfReady()
+        }
     }
     /// Both sources feed the same silent standby rack. The stream remains buffered
     /// and is available until the cached node has actually been scheduled.
@@ -252,6 +302,7 @@
             self.onChange?()
             self.onEnded?()
         }
+        stagedNode.onFailure = { [weak self] error in self?.failPreparation(error) }
         renderGate?.deactivate()
         self.stagedNode = nil
         localNode = stagedNode
@@ -283,6 +334,7 @@
             streamEffects = nil
             renderGate = nil
         }
+        audio?.bufferedFramesDidChange = nil
         audio?.delegate = nil
         audio?.stop()
         audio = nil
@@ -303,6 +355,7 @@
             self.sourceNode = nil
             streamEffects = nil
         }
+        audio?.bufferedFramesDidChange = nil
         audio?.delegate = nil; audio?.stop(); audio = nil
         itemID = nil; source = nil; initialPosition = nil; finishedPosition = nil
         entryID = nil; wantsPlayback = false; isLoading = false; error = nil
@@ -341,6 +394,10 @@
         initialPosition = nil
         if position > 0 {
             player.seek(to: position, resumeAfterSeek: wantsPlayback)
+            observeStandbyBuffer(player)
+            finishStandbyIfReady()
+        } else {
+            finishStandbyIfReady()
         }
     }
     nonisolated func audioPlayerStateChanged(player: AudioStreaming.AudioPlayer, with newState: AudioPlayerState, previous: AudioPlayerState) {
@@ -351,7 +408,7 @@
         }
     }
     private func handleStateChanged(player: AudioStreaming.AudioPlayer, newState: AudioPlayerState) {
-        guard player === audio, !usesAutoMixFile else { return }
+        guard player === audio, !usesAutoMixFile, error == nil else { return }
         switch newState {
         case .playing:
             guard initialPosition == nil, !player.isSeeking, player.state == .playing else { return }
@@ -363,23 +420,17 @@
             if !wantsPlayback {
                 renderGate?.deactivate()
                 player.pause()
-            } else {
-                renderGate?.activate(startHostTime: 0)
             }
             player.volume = 1
             if streamEffects == nil { sourceNode?.volume = volume }
             finishReadiness(.success(()))
         case .paused:
-            if initialPosition == nil, !player.isSeeking, player.state == .paused {
-                isLoading = false
-                player.volume = 1
-                if streamEffects == nil { sourceNode?.volume = volume }
-                finishReadiness(.success(()))
-                if wantsPlayback { player.resume() }
-            }
+            guard initialPosition == nil, !player.isSeeking, player.state == .paused else { return }
+            if wantsPlayback { player.resume() }
+            else { finishStandbyIfReady() }
         case .bufferring, .running:
             guard player.state == newState else { return }
-            isLoading = true
+            if wantsPlayback || player.isSeeking { isLoading = true }
         default: break
         }
         onChange?()
@@ -408,13 +459,31 @@
     private func handleUnexpectedError(player: AudioStreaming.AudioPlayer, error: AudioPlayerError) {
         guard player === audio, !usesAutoMixFile else { return }
         AppLogger.failure(AppLogger.playback, "deck.stream.failed", error: error)
-        self.error = error; isLoading = false; wantsPlayback = false
-        finishReadiness(.failure(error))
-        onChange?()
+        failPreparation(error)
     }
-    nonisolated func audioPlayerDidFinishBuffering(player: AudioStreaming.AudioPlayer, with entryId: AudioEntryId) {}
+    nonisolated func audioPlayerDidFinishBuffering(player: AudioStreaming.AudioPlayer, with entryId: AudioEntryId) {
+        let playerBox = UncheckedSendableBox(value: player)
+        let entryBox = UncheckedSendableBox(value: entryId)
+        Task { @PlaybackAudioActor [weak self] in
+            guard let self, self.audio === playerBox.value, self.entryID == entryBox.value else { return }
+            self.finishStandbyIfReady()
+        }
+    }
     nonisolated func audioPlayerDidCancel(player: AudioStreaming.AudioPlayer, queuedItems: [AudioEntryId]) {}
     nonisolated func audioPlayerDidReadMetadata(player: AudioStreaming.AudioPlayer, metadata: [String: String]) {}
+}
+
+private final class StandbyBufferNotification: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sent = false
+
+    func claim() -> Bool {
+        lock.withLock {
+            guard !sent else { return false }
+            sent = true
+            return true
+        }
+    }
 }
 
 private struct UncheckedSendableBox<Value>: @unchecked Sendable {

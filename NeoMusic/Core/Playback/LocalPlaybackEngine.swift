@@ -15,6 +15,7 @@ struct PlaybackResource: Sendable {
     private(set) var isPlaying = false
     private(set) var isActivating = false
     private(set) var isLoading = false
+    private(set) var isStreamingNetwork = false
     private(set) var duration: Double = 0
     private(set) var error: String?
     private(set) var isCrossfading = false
@@ -79,12 +80,11 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored var onTimeChange: (() -> Void)?
     enum SeekSource: String, Sendable { case interaction, remote, previous, load, restore, resource }
 
-    init(activateSession: @escaping @Sendable () async throws -> Bool = LocalPlaybackEngine.activateAudioSession) {
+    init(backend: PlaybackAudioBackend = PlaybackAudioBackend(), activateSession: @escaping @Sendable () async throws -> Bool = LocalPlaybackEngine.activateAudioSession) {
         self.activateSession = activateSession
-        let createdBackend = PlaybackAudioBackend()
-        self.backend = createdBackend
-        self.backendReadyTask = Task { @PlaybackAudioActor [weak self, createdBackend] in
-            createdBackend.bootstrap(
+        self.backend = backend
+        self.backendReadyTask = Task { @PlaybackAudioActor [weak self, backend] in
+            backend.bootstrap(
                 onSnapshot: { [weak self] snapshot in
                     Task { @MainActor [weak self] in
                         self?.apply(snapshot: snapshot)
@@ -165,6 +165,7 @@ struct PlaybackResource: Sendable {
         let previousError = error
 
         isLoading = snapshot.isLoading
+        isStreamingNetwork = snapshot.isStreamingNetwork
         canPreloadNetwork = snapshot.canPreloadNetwork
         if let failed = snapshot.failedNextURL, preparedResource?.url == failed {
             preparedResource = nil
@@ -182,7 +183,7 @@ struct PlaybackResource: Sendable {
             cancelActivation()
         }
         let rawElapsed = snapshot.elapsed ?? timelineAnchor.elapsed(at: snapshot.hostTimestamp)
-        let rate: Double = (isPlaying && !isLoading && error == nil && snapshot.isAdvancing) ? 1.0 : 0.0
+        let rate: Double = playRequested && isPlaying && !isLoading && error == nil ? snapshot.playbackRate : 0
         isPlaybackConfirmed = rate > 0
         let resolvedElapsed: Double = if rate == 0, !previousLoading, !isLoading,
                                          timelineAnchor.rate == 0,
@@ -212,29 +213,34 @@ struct PlaybackResource: Sendable {
         // A queue edit can reach the main actor just as the render backend hands off.
         // Discard that superseded handoff and resolve the updated queue normally.
         if snapshot.sequence < preparationSequence {
+            let shouldAdvance = playRequested
             stop()
-            onFinished?()
+            if shouldAdvance { onFinished?() }
             return
         }
         preparedResource = nil
         canPreloadNetwork = snapshot.canPreloadNetwork
         isCrossfading = false
         isLoading = snapshot.isLoading
+        isStreamingNetwork = snapshot.isStreamingNetwork
         duration = snapshot.duration ?? 0
-        if let failure = snapshot.error {
+        if let failure = snapshot.error, snapshot.sequence >= commandSequence {
             error = failure
             isPlaying = false
             playRequested = false
         }
         let resolvedElapsed = snapshot.elapsed ?? 0
-        let rate: Double = (isPlaying && !isLoading && error == nil && snapshot.isAdvancing) ? 1.0 : 0.0
+        let rate = snapshot.sequence >= commandSequence && playRequested && isPlaying && !isLoading && error == nil ? snapshot.playbackRate : 0
         isPlaybackConfirmed = rate > 0
         updateAnchor(baseElapsed: resolvedElapsed, rate: rate, duration: duration, hostTimestamp: snapshot.hostTimestamp)
-        onAdvanced?(rate > 0 && autoMixEnabled && snapshot.sequence >= commandSequence ? snapshot.autoMixHandoff : nil)
+        onAdvanced?(rate > 0 && autoMixEnabled ? snapshot.autoMixHandoff : nil)
+        if snapshot.sequence < commandSequence {
+            enqueueBackend { $0.publishTransportSnapshot(generation: nextGeneration) }
+        }
     }
 
     private func handleBackendFinished(backendGeneration: Int, snapshot: PlaybackBackendSnapshot) {
-        guard backendGeneration == generation else { return }
+        guard backendGeneration == generation, snapshot.sequence >= commandSequence, playRequested else { return }
         autoMixHandoff = nil
         preparedResource = nil
         canPreloadNetwork = false
@@ -276,6 +282,7 @@ struct PlaybackResource: Sendable {
         }
         hasLoadedItem = true
         let startPosition = max(0, position)
+        isStreamingNetwork = !url.isFileURL
         isLoading = true
         preparedResource = next
         updateAnchor(baseElapsed: startPosition, rate: 0, duration: 0)
@@ -316,6 +323,7 @@ struct PlaybackResource: Sendable {
         let nextGen = generation
         cancelActivation()
         preparedResource = nil
+        isStreamingNetwork = !resource.url.isFileURL
         canPreloadNetwork = false
         isCrossfading = false
         isLoading = true
@@ -375,6 +383,7 @@ struct PlaybackResource: Sendable {
             let wantResume = self.playRequested && shouldResume()
             self.generation = nextGen
             self.isPlaybackConfirmed = false
+            self.isStreamingNetwork = !resource.url.isFileURL
             self.cancelActivation()
             self.isCrossfading = false
             self.isLoading = true
@@ -415,9 +424,6 @@ struct PlaybackResource: Sendable {
         if isPlaying {
             let gen = generation
             let seq = nextSequence()
-            if !isLoading {
-                updateAnchor(baseElapsed: elapsed, rate: 1.0, duration: duration)
-            }
             enqueueBackend { backend in
                 backend.play(generation: gen, sequence: seq)
             }
@@ -432,22 +438,25 @@ struct PlaybackResource: Sendable {
             do {
                 let activated = try await activate()
                 guard !Task.isCancelled, let self, self.generation == token, self.playRequested else { return }
-                self.activation = nil
                 self.isActivating = false
                 guard activated else {
+                    self.activation = nil
                     AppLogger.playback.error("engine.session.activation_declined")
                     self.activationDidFail()
                     return
                 }
                 self.isPlaying = true
-                if !self.isLoading {
-                    self.updateAnchor(baseElapsed: self.elapsed, rate: 1.0, duration: self.duration)
-                }
                 let seq = self.nextSequence()
                 self.enqueueBackend { backend in
                     backend.play(generation: token, sequence: seq)
                 }
+                let playCommand = self.backendReadyTask
                 self.onStateChange?()
+                await playCommand?.value
+                let snapshot = await self.backend.waitForLocalPlaybackSnapshot(generation: token)
+                guard !Task.isCancelled, self.generation == token, self.playRequested else { return }
+                self.activation = nil
+                if let snapshot { self.apply(snapshot: snapshot) }
             } catch {
                 guard !Task.isCancelled, let self, self.generation == token, self.playRequested else { return }
                 self.activation = nil
@@ -533,6 +542,7 @@ struct PlaybackResource: Sendable {
         playRequested = false
         cancelActivation()
         hasLoadedItem = false
+        isStreamingNetwork = false
         preparedResource = nil
         canPreloadNetwork = false
         isPlaying = false

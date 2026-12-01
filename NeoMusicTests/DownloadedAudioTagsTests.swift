@@ -49,6 +49,106 @@ final class DownloadedAudioTagsTests: XCTestCase {
         }
     }
 
+    func testWritingFrontCoverPreservesEveryNonFrontPictureInMP3AndFLAC() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let originalCover = try image(.blue)
+        let newCover = try image(.green)
+        for format in ["mp3", "flac"] {
+            let url = root.appendingPathComponent("audio.\(format)")
+            try NeteaseDownloadedAudioTests.fixture("audio-local-tags", extension: format).write(to: url)
+            var metadata = DownloadedAudioTags.Metadata(title: "标题", artist: "艺人", album: "专辑",
+                albumArtist: "艺人", trackNumber: 1, discNumber: 1, artwork: originalCover)
+            try await DownloadedAudioTags.write(metadata, to: url)
+            let tagged = try Data(contentsOf: url)
+            let pictures = try pictureRanges(in: tagged, format: format)
+            let front = try XCTUnwrap(pictures.first(where: { tagged[$0.type] == 3 }))
+
+            for includesOldFront in [false, true] {
+                var source = tagged
+                var back = tagged.subdata(in: front.frame)
+                var artist = back
+                let relativeType = front.type - front.frame.lowerBound
+                if format == "flac" {
+                    back[0] &= 0x7f // These two blocks precede an existing block.
+                    artist[0] &= 0x7f
+                    back[front.frame.count - 1] ^= 0x01
+                    artist[front.frame.count - 1] ^= 0x02
+                }
+                back[relativeType] = 4
+                artist[relativeType] = 8
+                if !includesOldFront { source[front.type] = 6 }
+                source.insert(contentsOf: back + artist, at: front.frame.lowerBound)
+                if format == "mp3" {
+                    let size = syncSafeSize(source[6..<10]) + back.count + artist.count
+                    source.replaceSubrange(6..<10, with: [21, 14, 7, 0].map { UInt8((size >> $0) & 0x7f) })
+                }
+                let expectedNonFront = try nonFrontPictures(in: source, format: format)
+                XCTAssertGreaterThanOrEqual(expectedNonFront.count, includesOldFront ? 2 : 3)
+                try source.write(to: url)
+
+                metadata.artwork = newCover
+                try await DownloadedAudioTags.write(metadata, to: url)
+                let written = try Data(contentsOf: url)
+                let updated = try await DownloadedAudioTags.read(url)
+                XCTAssertEqual(updated.artwork, newCover, format)
+                XCTAssertEqual(try pictureRanges(in: written, format: format).filter { written[$0.type] == 3 }.count, 1)
+                XCTAssertEqual(try nonFrontPictures(in: written, format: format), expectedNonFront, format)
+                XCTAssertEqual(try audioPayload(written, format: format), try audioPayload(source, format: format))
+            }
+        }
+    }
+
+    private func image(_ color: UIColor) throws -> Data {
+        try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { context in
+            color.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }.pngData())
+    }
+
+    private func nonFrontPictures(in bytes: Data, format: String) throws -> [Data] {
+        try pictureRanges(in: bytes, format: format).compactMap { record in
+            guard bytes[record.type] != 3 else { return nil }
+            // Exclude block headers whose last-block bit may change on save.
+            return bytes.subdata(in: (record.frame.lowerBound + (format == "flac" ? 4 : 10))..<record.frame.upperBound)
+        }
+    }
+
+    private func pictureRanges(in bytes: Data, format: String) throws -> [(frame: Range<Int>, type: Int)] {
+        var pictures: [(Range<Int>, Int)] = []
+        if format == "flac" {
+            var offset = 4
+            while offset + 4 <= bytes.count {
+                let type = bytes[offset]
+                let length = bytes[(offset + 1)..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+                let end = offset + 4 + length
+                if type & 0x7f == 6 { pictures.append((offset..<end, offset + 7)) }
+                if type & 0x80 != 0 { break }
+                offset = end
+            }
+            return pictures
+        }
+
+        XCTAssertEqual(Data(bytes.prefix(4)), Data([0x49, 0x44, 0x33, 4]), "TagLib writes ID3v2.4")
+        let tagEnd = 10 + syncSafeSize(bytes[6..<10])
+        var offset = 10
+        while offset + 10 <= tagEnd, bytes[offset] != 0 {
+            let size = syncSafeSize(bytes[(offset + 4)..<(offset + 8)])
+            let end = offset + 10 + size
+            if Data(bytes[offset..<(offset + 4)]) == Data("APIC".utf8) {
+                // After the encoding byte and the NUL-terminated MIME string comes the picture type.
+                let mimeEnd = try XCTUnwrap(bytes[(offset + 11)..<end].firstIndex(of: 0))
+                pictures.append((offset..<end, mimeEnd + 1))
+            }
+            offset = end
+        }
+        return pictures
+    }
+
+    private func syncSafeSize(_ bytes: Data) -> Int {
+        bytes.reduce(0) { ($0 << 7) | Int($1 & 0x7f) }
+    }
+
     func testInvalidOptionalImageDoesNotDiscardPlayableAudio() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

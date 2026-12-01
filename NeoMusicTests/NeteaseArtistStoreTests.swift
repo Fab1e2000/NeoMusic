@@ -14,6 +14,71 @@ import UIKit
         await store.activate(.init(profile: .init(userID: 42, nickname: "Test", avatarURL: nil), credential: try .init(musicU: "test")), refresh: false)
         return store
     }
+    func testStaleArtistAndAlbumReadsPreserveConfirmedMembershipAndCache() async throws {
+        let artistPath = "/eapi/artist/sublist", albumPath = "/eapi/album/sublist"
+        let stale = expectation(description: "Both refresh reads are waiting")
+        stale.expectedFulfillmentCount = 2
+        let (network, directory, saved) = try subscriptionRaceFixture(paths: [artistPath, albumPath], started: stale)
+        defer { network.invalidateAndCancel(); try? FileManager.default.removeItem(at: directory) }
+        let client = NeteaseMusicClient(transport: .init(session: network))
+        let store = NeteaseArtistStore(client: client, directory: directory)
+        await store.activate(saved, refresh: false)
+        let refresh = Task { await store.refresh(force: true) }
+        await fulfillment(of: [stale], timeout: 3)
+
+        try await store.setArtistSubscribed(id: 7, subscribed: true)
+        try await store.setAlbumSubscribed(id: 8, subscribed: true)
+        let date = try XCTUnwrap(store.albumAddedDate(8))
+        SubscriptionRaceProtocol.release(artistPath, body: #"{"code":200,"data":[{"id":9,"name":"Other artist"}],"hasMore":false}"#)
+        SubscriptionRaceProtocol.release(albumPath, body: #"{"code":200,"data":[{"id":10,"name":"Other album"}],"hasMore":false}"#)
+        await refresh.value
+
+        XCTAssertEqual(Set(store.subscribedArtists.map(\.id)), [7, 9])
+        XCTAssertEqual(Set(store.subscribedAlbums.map(\.id)), [8, 10])
+        XCTAssertEqual(store.albumAddedDate(8), date)
+        await store.waitForCacheWrites()
+        let restored = NeteaseArtistStore(client: client, directory: directory)
+        await restored.activate(saved, refresh: false)
+        XCTAssertEqual(Set(restored.subscribedArtists.map(\.id)), [7, 9])
+        XCTAssertEqual(Set(restored.subscribedAlbums.map(\.id)), [8, 10])
+        XCTAssertEqual(restored.albumAddedDate(8), date)
+    }
+
+    func testStalePlaylistRefreshCannotUndoConfirmedSubscriptionOrOverwriteCache() async throws {
+        let listPath = "/eapi/user/playlist"
+        let stale = expectation(description: "Playlist refresh read is waiting")
+        let (network, directory, saved) = try subscriptionRaceFixture(paths: [listPath], started: stale)
+        defer { network.invalidateAndCancel(); try? FileManager.default.removeItem(at: directory) }
+        let client = NeteaseMusicClient(transport: .init(session: network))
+        let store = NeteaseMusicStore(client: client, directory: directory)
+        await store.activate(saved, refresh: false)
+        let refresh = Task { await store.refresh(force: true) }
+        await fulfillment(of: [stale], timeout: 3)
+
+        try await store.setPlaylistSubscribed(id: 11, subscribed: true)
+        XCTAssertEqual(store.playlists.map(\.id), [11])
+        SubscriptionRaceProtocol.release(listPath, body: #"{"code":200,"playlist":[],"more":false}"#)
+        await refresh.value
+        XCTAssertEqual(store.playlists.map(\.id), [11])
+        await store.waitForCacheWrites()
+        let restored = NeteaseMusicStore(client: client, directory: directory)
+        await restored.activate(saved, refresh: false)
+        XCTAssertEqual(restored.playlists.map(\.id), [11])
+        XCTAssertEqual(restored.playlists.first?.isSubscribed, true)
+    }
+
+    private func subscriptionRaceFixture(paths: Set<String>, started: XCTestExpectation) throws -> (URLSession, URL, NeteaseSavedSession) {
+        SubscriptionRaceProtocol.state.withLock { state in
+            state = .init(blockFirst: paths, onBlocked: { started.fulfill() })
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SubscriptionRaceProtocol.self]
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let saved = NeteaseSavedSession(profile: .init(userID: 42, nickname: "Fixture", avatarURL: nil),
+                                        credential: try .init(musicU: "fixture"))
+        return (URLSession(configuration: configuration), directory, saved)
+    }
+
     func testSuccessfulWriteWithMismatchingReadbackFails() async throws {
         let store = try await store()
         do { try await store.setArtistSubscribed(id: 7, subscribed: true); XCTFail("Mismatching state accepted") }
@@ -635,4 +700,57 @@ private struct ArtistSubscriptionsFixture: Codable, Sendable {
 private struct ArtistAlbumPageFixture: Codable, Sendable {
     let detail: NeteaseArtistAlbumDetail
     let refreshedAt: Date?
+}
+
+
+private final class SubscriptionRaceProtocol: URLProtocol, @unchecked Sendable {
+    struct State {
+        var blockFirst: Set<String> = []
+        var onBlocked: (@Sendable () -> Void)?
+        var pending: [String: SubscriptionRaceProtocol] = [:]
+    }
+
+    static let state = Mutex(State())
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url!.path
+        let onBlocked = Self.state.withLock { state -> (@Sendable () -> Void)? in
+            guard state.blockFirst.remove(path) != nil else { return nil }
+            state.pending[path] = self
+            return state.onBlocked
+        }
+        if let onBlocked { onBlocked(); return }
+
+        let body: String
+        switch path {
+        case "/eapi/artist/sublist":
+            body = #"{"code":200,"data":[{"id":7,"name":"Confirmed artist"}],"hasMore":false}"#
+        case "/eapi/album/sublist":
+            body = #"{"code":200,"data":[{"id":8,"name":"Confirmed album"}],"hasMore":false}"#
+        case "/eapi/user/playlist":
+            body = #"{"code":200,"playlist":[{"id":11,"name":"Confirmed playlist","creator":{"userId":99,"nickname":"Other"},"trackCount":0,"subscribed":true}],"more":false}"#
+        default:
+            body = #"{"code":200,"ids":[]}"#
+        }
+        deliver(body)
+    }
+
+    static func release(_ path: String, body: String) {
+        let request = state.withLock { $0.pending.removeValue(forKey: path) }
+        request?.deliver(body)
+    }
+
+    private func deliver(_ body: String) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        let path = request.url!.path
+        Self.state.withLock { if $0.pending[path] === self { $0.pending[path] = nil } }
+    }
 }

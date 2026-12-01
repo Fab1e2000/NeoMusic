@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 
 struct PlaybackDeckState: Sendable {
     let deckID: ObjectIdentifier
@@ -21,7 +21,8 @@ struct PlaybackBackendSnapshot: Sendable {
     let isCrossfading: Bool
     let elapsed: Double?
     let duration: Double?
-    let isAdvancing: Bool
+    let playbackRate: Double
+    let isStreamingNetwork: Bool
     let canPreloadNetwork: Bool
     let failedNextURL: URL?
     let error: String?
@@ -32,7 +33,7 @@ struct PlaybackBackendSnapshot: Sendable {
 
 @PlaybackAudioActor
 final class PlaybackAudioBackend {
-    nonisolated let graph = SharedAudioGraph()
+    nonisolated let graph: SharedAudioGraph
     private(set) var player: StreamingPlaybackDeck!
     private var incoming: StreamingPlaybackDeck!
     private var preparedResource: PlaybackResource?
@@ -62,17 +63,21 @@ final class PlaybackAudioBackend {
     private var isGaplessArmed: Bool { gaplessStart != nil }
     private var isPlaying = false
     private var generation = 0
+    private var automaticPredecessor: Int?
     private var latestSequence: UInt64 = 0
     private var lastAnchorElapsed: Double = 0
     private var lastAnchorTimestamp: TimeInterval = 0
     private var lastAnchorRate: Double = 0
     private var monitorTask: Task<Void, Never>?
+    private var engineConfigurationObserver: NSObjectProtocol?
 
     var onSnapshot: (@Sendable (PlaybackBackendSnapshot) -> Void)?
     var onAdvanced: (@Sendable (Int, Int, PlaybackBackendSnapshot) -> Void)?
     var onFinished: (@Sendable (Int, PlaybackBackendSnapshot) -> Void)?
 
-    nonisolated init(makePlan override: (@Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan)? = nil) {
+    nonisolated init(graph: SharedAudioGraph = SharedAudioGraph(),
+                     makePlan override: (@Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan)? = nil) {
+        self.graph = graph
         self.makePlan = { outgoing, incoming, threshold in
             if let override { return try await override(outgoing.id, outgoing.url, incoming.id, incoming.url, threshold) }
             let a = try await AutoMixAnalysisCache.shared.song(id: outgoing.id, url: outgoing.url, lease: outgoing.lease)
@@ -93,13 +98,32 @@ final class PlaybackAudioBackend {
         self.player = StreamingPlaybackDeck(graph: graph)
         self.incoming = StreamingPlaybackDeck(graph: graph)
         bindPlayer()
+        engineConfigurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: graph.engine, queue: nil
+        ) { [weak self] _ in
+            Task { @PlaybackAudioActor [weak self] in self?.recoverAfterConfigurationChange() }
+        }
+    }
+
+    private func recoverAfterConfigurationChange() {
+        guard player.itemID != nil else { return }
+        cancelFade()
+        cancelGapless()
+        discardAutoMix()
+        // Inlets retain their clients' PCM formats. The main mixer adapts to the
+        // device format, so only its output-format-dependent tap needs replacing.
+        graph.invalidateOutputTap()
+        player.recoverAfterConfigurationChange()
+        prepareAutoMix()
+        updateMonitorSchedule()
+        emitSnapshot(force: true)
     }
 
     private func bindPlayer() {
         let observed = player
         player.onChange = { [weak self, weak observed] in
             guard let self, self.player === observed else { return }
-            if self.player.error != nil, !(self.isCrossfading && self.mixStartHostTime != nil) {
+            if self.isPlaying, self.player.error != nil, !(self.isCrossfading && self.mixStartHostTime != nil) {
                 self.isPlaying = false
                 self.player.pause()
                 self.incoming.pause()
@@ -110,34 +134,16 @@ final class PlaybackAudioBackend {
             self.updateMonitorSchedule()
         }
         player.onEnded = { [weak self, weak observed] in
-            guard let self, self.player === observed else { return }
-            let previousGen = self.generation
+            guard let self, self.player === observed, self.isPlaying else { return }
             if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
                 // The monitor shortens the envelope when the audible stream ends early.
                 return
             }
-            if self.isCrossfading, self.incoming.error == nil {
-                self.generation += 1
-                let handoff = self.promoteIncomingInternal()
-                let snapshot = self.makeSnapshot(autoMixHandoff: handoff)
-                self.onAdvanced?(previousGen, self.generation, snapshot)
-            } else if self.isGaplessArmed, self.incoming.error == nil {
-                self.generation += 1
-                self.incoming.play(atHostTime: nil)
-                self.promoteIncomingInternal()
-                let snapshot = self.makeSnapshot()
-                self.onAdvanced?(previousGen, self.generation, snapshot)
-            } else if self.preparedResource?.isValid == true, self.incoming.error == nil {
-                let continuing = self.isPlaying
-                self.generation += 1
-                self.promoteIncomingInternal()
-                if continuing {
-                    self.isPlaying = true
-                    self.player.play()
-                    self.updateMonitorSchedule()
-                }
-                let snapshot = self.makeSnapshot()
-                self.onAdvanced?(previousGen, self.generation, snapshot)
+            if self.preparedResource?.isValid == true, self.incoming.error == nil {
+                // An armed gapless source may already be playing. A standby source
+                // and an underflowing fade both need their actual playback checked.
+                if !self.isCrossfading { self.incoming.play() }
+                self.finishAutomaticHandoff()
             } else {
                 self.isPlaying = false
                 self.cancelGapless()
@@ -149,6 +155,20 @@ final class PlaybackAudioBackend {
                 self.onFinished?(self.generation, snapshot)
             }
         }
+    }
+
+    private func finishAutomaticHandoff() {
+        guard isPlaying else { return }
+        let previous = generation
+        automaticPredecessor = previous
+        generation += 1
+        let handoff = promoteIncomingInternal()
+        onAdvanced?(previous, generation, makeSnapshot(autoMixHandoff: handoff))
+    }
+
+    private func acceptsTransport(generation: Int, sequence: UInt64) -> Bool {
+        sequence >= latestSequence
+            && (generation == self.generation || generation == automaticPredecessor)
     }
 
     func load(url: URL, nextURL: URL?, songID: String? = nil, nextSongID: String? = nil, position: Double, generation: Int, sequence: UInt64) {
@@ -212,7 +232,7 @@ final class PlaybackAudioBackend {
     }
 
     func play(generation: Int, sequence: UInt64) {
-        guard generation == self.generation, player.itemID != nil, player.error == nil else { return }
+        guard acceptsTransport(generation: generation, sequence: sequence), player.itemID != nil, player.error == nil else { return }
         latestSequence = max(latestSequence, sequence)
         isPlaying = true
         player.play()
@@ -222,7 +242,7 @@ final class PlaybackAudioBackend {
     }
 
     func pause(generation: Int, sequence: UInt64) {
-        guard generation == self.generation else { return }
+        guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
         isPlaying = false
         if mixStartHostTime != nil { cancelFade(); discardAutoMix(); prepareAutoMix() }
@@ -255,6 +275,7 @@ final class PlaybackAudioBackend {
 
     private func stopInternal(resetGeneration: Bool) {
         if resetGeneration { generation += 1 }
+        automaticPredecessor = nil
         isPlaying = false
         stopMonitor()
         discardAutoMix()
@@ -272,6 +293,10 @@ final class PlaybackAudioBackend {
     }
 
     func shutdown() {
+        if let engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(engineConfigurationObserver)
+            self.engineConfigurationObserver = nil
+        }
         stopInternal(resetGeneration: true)
         onSnapshot = nil
         onAdvanced = nil
@@ -284,6 +309,7 @@ final class PlaybackAudioBackend {
               !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
             return false
         }
+        automaticPredecessor = nil
         self.generation = nextGeneration
         latestSequence = sequence
         cancelFade()
@@ -337,6 +363,7 @@ final class PlaybackAudioBackend {
         cancelFade()
         cancelGapless()
         player.clear()
+        automaticPredecessor = nil
         self.generation = nextGeneration
         latestSequence = max(latestSequence, sequence)
         discardAutoMix()
@@ -346,17 +373,19 @@ final class PlaybackAudioBackend {
         prepareAutoMix()
         player.seek(to: position)
 
+        let swapSequence = latestSequence
         let resume = await onSwapped(position)
         guard self.generation == nextGeneration, player === candidate, !Task.isCancelled else {
             throw CancellationError()
         }
-        if resume {
-            isPlaying = true
-            player.play()
-        } else {
-            isPlaying = false
-            player.pause()
-            graph.pause()
+        if latestSequence == swapSequence {
+            isPlaying = resume
+            if resume {
+                player.play()
+            } else {
+                player.pause()
+                graph.pause()
+            }
         }
         updateMonitorSchedule()
         try await candidate.waitUntilReady()
@@ -459,6 +488,7 @@ final class PlaybackAudioBackend {
         publishTransferPermission(headroom: networkHeadroom)
 
         var needsPublish = wasCrossfading != isCrossfading || networkHeadroom != lastCanPreloadNetwork
+            || effectivePlaybackRate != lastAnchorRate
         if !needsPublish, let elapsed, isPlaying, !player.isLoading {
             let predicted = lastAnchorRate > 0
                 ? lastAnchorElapsed + max(0, now - lastAnchorTimestamp) * lastAnchorRate
@@ -661,10 +691,7 @@ final class PlaybackAudioBackend {
             progress = max(progress, recovery.progress + (1 - recovery.progress) * recoveryFraction)
         }
         if progress >= 1 {
-            let previous = generation
-            generation += 1
-            let handoff = promoteIncomingInternal()
-            onAdvanced?(previous, generation, makeSnapshot(autoMixHandoff: handoff))
+            finishAutomaticHandoff()
         } else {
             let outgoingEffects = player.effects
             let incomingEffects = incoming.effects
@@ -700,10 +727,7 @@ final class PlaybackAudioBackend {
         // Promote the already-rendering deck on the same clock that started it.
         if let gaplessStart, player.localNode?.effects != nil,
            mach_absolute_time() >= gaplessStart, incoming.localNode?.isPlaying == true {
-            let previous = generation
-            generation += 1
-            promoteIncomingInternal()
-            onAdvanced?(previous, generation, makeSnapshot())
+            finishAutomaticHandoff()
             return
         }
         guard !crossfadeEnabled, !isGaplessArmed, isPlaying, !player.isLoading,
@@ -739,15 +763,20 @@ final class PlaybackAudioBackend {
 
     private var canPreloadNetwork: Bool { isPlaying && player.hasPreloadHeadroom }
 
+    private var effectivePlaybackRate: Double {
+        guard isPlaying, player.rate > 0 else { return 0 }
+        return player.effects?.playbackRate ?? 1
+    }
+
     private func makeSnapshot(autoMixHandoff: AutoMixHandoff? = nil) -> PlaybackBackendSnapshot {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = player.currentPlaybackTime
         let duration = player.playbackDuration
-        let advancing = isPlaying && !player.isLoading && player.error == nil
+        let playbackRate = effectivePlaybackRate
+        lastAnchorRate = playbackRate
         if let elapsed {
             lastAnchorElapsed = elapsed
             lastAnchorTimestamp = now
-            lastAnchorRate = advancing ? 1.0 : 0.0
         }
         lastCanPreloadNetwork = canPreloadNetwork
         publishTransferPermission(headroom: lastCanPreloadNetwork)
@@ -762,7 +791,8 @@ final class PlaybackAudioBackend {
             isCrossfading: isCrossfading,
             elapsed: elapsed,
             duration: duration,
-            isAdvancing: advancing,
+            playbackRate: playbackRate,
+            isStreamingNetwork: player.isStreamingNetwork,
             canPreloadNetwork: lastCanPreloadNetwork,
             failedNextURL: incoming.error == nil ? nil : preparedResource?.url,
             error: isCrossfading && mixStartHostTime != nil ? nil : player.error?.localizedDescription,
@@ -775,6 +805,18 @@ final class PlaybackAudioBackend {
     private func emitSnapshot(force: Bool) {
         guard force || isCrossfading else { return }
         onSnapshot?(makeSnapshot())
+    }
+
+    func waitForLocalPlaybackSnapshot(generation: Int) async -> PlaybackBackendSnapshot? {
+        guard generation == self.generation, let deck = player, deck.source?.isFileURL == true else { return nil }
+        _ = try? await deck.waitUntilReady()
+        guard !Task.isCancelled, generation == self.generation, player === deck else { return nil }
+        return makeSnapshot()
+    }
+
+    func publishTransportSnapshot(generation: Int) {
+        guard generation == self.generation else { return }
+        emitSnapshot(force: true)
     }
 
     func autoMixOutput(prepared: Bool) -> AVAudioMixerNode? {

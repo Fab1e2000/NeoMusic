@@ -44,6 +44,7 @@ final class NeteaseAccount {
     @ObservationIgnored private let cachedAvatar: @MainActor (URL) async -> Data?
     @ObservationIgnored private let loadAvatar: @MainActor (URL) async throws -> Data
     @ObservationIgnored private let clearAvatarCache: @MainActor () -> Void
+    @ObservationIgnored private let loadStartupAvatar: @Sendable () async -> NeteaseAvatarSnapshot?
     @ObservationIgnored private let saveAvatarSnapshot: @MainActor (Data, NeteaseProfile) async -> Void
     @ObservationIgnored private var accountTransport: NeteaseAccountClient?
     @ObservationIgnored private var startupAvatar: NeteaseAvatarSnapshot?
@@ -71,6 +72,7 @@ final class NeteaseAccount {
          loadAvatar: @escaping @MainActor (URL) async throws -> Data,
          clearAvatarCache: @escaping @MainActor () -> Void,
          startupAvatar: NeteaseAvatarSnapshot? = nil,
+         loadStartupAvatar: @escaping @Sendable () async -> NeteaseAvatarSnapshot? = { nil },
          music: NeteaseMusicStore? = nil,
          home: NeteaseHomeStore? = nil,
          artists: NeteaseArtistStore? = nil,
@@ -90,6 +92,7 @@ final class NeteaseAccount {
         self.loadAvatar = loadAvatar
         self.clearAvatarCache = clearAvatarCache
         self.startupAvatar = startupAvatar
+        self.loadStartupAvatar = loadStartupAvatar
         self.avatarData = startupAvatar?.data
         self.avatarDataURL = startupAvatar?.avatarURL
         self.saveAvatarSnapshot = saveAvatarSnapshot
@@ -122,7 +125,7 @@ final class NeteaseAccount {
                       avatarSnapshotStore.clear()
                       avatarClient.clearCache()
                   },
-                  startupAvatar: avatarSnapshotStore.load(),
+                  loadStartupAvatar: { await avatarSnapshotStore.loadInBackground() },
                   music: NeteaseMusicStore(client: musicClient),
                   home: NeteaseHomeStore(client: musicClient),
                   artists: NeteaseArtistStore(client: musicClient),
@@ -185,6 +188,7 @@ final class NeteaseAccount {
             do {
                 if restoring {
                     AppLogger.account.notice("account.read.begin")
+                    async let savedAvatar = loadStartupAvatar()
                     let restored = try await readSession()
                     try Task.checkCancellation()
                     guard validationID == id, generation == revision else { return }
@@ -195,13 +199,19 @@ final class NeteaseAccount {
                         await downloads?.restore()
                         await activateLibraryContent(session, refresh: false)
                     }
+                    let snapshot = await savedAvatar ?? startupAvatar
                     guard validationID == id, generation == revision, !Task.isCancelled else { return }
-                    if let startupAvatar,
-                       profile.map({ startupAvatar.belongs(to: $0) && $0.avatarURL != nil }) != true {
-                        self.startupAvatar = nil
-                        avatarData = nil
-                        avatarDataURL = nil
-                        clearAvatarCache()
+                    if let snapshot {
+                        if let profile, profile.avatarURL != nil, snapshot.belongs(to: profile) {
+                            startupAvatar = snapshot
+                            avatarData = snapshot.data
+                            avatarDataURL = snapshot.avatarURL
+                        } else {
+                            startupAvatar = nil
+                            avatarData = nil
+                            avatarDataURL = nil
+                            clearAvatarCache()
+                        }
                     }
                     hasRestored = true
                     error = nil

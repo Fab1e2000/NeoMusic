@@ -24,7 +24,7 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
 
     private var mp4IsAlreadyOptimized: Bool = false
 
-    private var seekOffset: Int
+    private var mp4Prefix = Data()
 
     private let url: URL
     private let fileManager: FileManager
@@ -46,7 +46,6 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         self.readSize = readSize
         self.mp4Restructure = Mp4Restructure()
         buffer = UnsafeMutablePointer.uint8pointer(of: readSize)
-        seekOffset = 0
         position = 0
         length = 0
     }
@@ -93,7 +92,11 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         }
 
         var offset = seekOffset
-        if isMp4, mp4Restructure.dataOptimized {
+        if isMp4, seekOffset == 0 {
+            mp4IsAlreadyOptimized = false
+            mp4Prefix = Data()
+            mp4Restructure.clear()
+        } else if isMp4, mp4Restructure.dataOptimized {
             offset = mp4Restructure.seekAdjusted(offset: seekOffset)
         }
 
@@ -116,50 +119,53 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         guard let inputStream = inputStream else { return }
         let read = inputStream.read(buffer, maxLength: readSize)
         if read > 0 {
-            let data = Data(bytes: buffer, count: read)
-            if isMp4, !mp4IsAlreadyOptimized {
-                if !mp4Restructure.dataOptimized {
-                    do {
-                        if let mp4OptimizeInfo = try mp4Restructure.checkIsOptimized(data: data) {
-                            try performMp4Restructure(inputStream: inputStream, mp4OptimizeInfo: mp4OptimizeInfo)
-                        } else {
-                            mp4IsAlreadyOptimized = true
-                            delegate?.dataAvailable(source: self, data: data)
-                        }
-                    } catch {
-                        delegate?.errorOccurred(source: self, error: error)
-                    }
-                } else {
-                    delegate?.dataAvailable(source: self, data: data)
-                }
-            } else {
-                delegate?.dataAvailable(source: self, data: data)
-            }
             position += read
-        } else {
-            position += getCurrentOffsetFromStream()
+            let data = Data(bytes: buffer, count: read)
+            guard isMp4, !mp4IsAlreadyOptimized, !mp4Restructure.dataOptimized else {
+                delegate?.dataAvailable(source: self, data: data)
+                return
+            }
+
+            mp4Prefix.append(data)
+            do {
+                switch try mp4Restructure.probe(mp4Prefix, totalLength: length) {
+                case .needsMoreData:
+                    return
+                case .streamable:
+                    mp4IsAlreadyOptimized = true
+                    let prefix = mp4Prefix
+                    mp4Prefix = Data()
+                    delegate?.dataAvailable(source: self, data: prefix)
+                case let .relocateMoov(searchOffset):
+                    mp4Prefix = Data()
+                    try performMp4Restructure(inputStream: inputStream, searchOffset: searchOffset)
+                }
+            } catch {
+                delegate?.errorOccurred(source: self, error: error)
+            }
+        } else if read < 0 {
+            delegate?.errorOccurred(source: self, error: inputStream.streamError ?? AudioPlayerError.codecError)
         }
     }
 
-    func performMp4Restructure(inputStream: InputStream, mp4OptimizeInfo: Mp4OptimizeInfo) throws {
-        let offsetAccepted = inputStream.setProperty(mp4OptimizeInfo.moovOffset, forKey: .fileCurrentOffsetKey)
-        if offsetAccepted {
-            let moovDataBuffer = UnsafeMutablePointer.uint8pointer(of: mp4OptimizeInfo.moovSize)
-            defer { moovDataBuffer.deallocate() }
-            let moovRead = inputStream.read(moovDataBuffer, maxLength: mp4OptimizeInfo.moovSize)
-            if moovRead > 0 {
-                let data = Data(bytes: moovDataBuffer, count: moovRead)
-                let moovData = try mp4Restructure.restructureMoov(data: data)
-                delegate?.dataAvailable(source: self, data: moovData.initialData)
-                if !inputStream.setProperty(moovData.mdatOffset, forKey: .fileCurrentOffsetKey) {
-                    delegate?.errorOccurred(source: self, error: AudioSystemError.playerStartError)
+    private func performMp4Restructure(inputStream: InputStream, searchOffset: Int) throws {
+        // Read the tail independently so probing doesn't advance the streaming input.
+        let tail = try FileHandle(forReadingFrom: url)
+        defer { try? tail.close() }
+        try tail.seek(toOffset: UInt64(searchOffset))
+        var data = Data()
+        while let chunk = try tail.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            data.append(chunk)
+            if let movie = try mp4Restructure.restructureMoov(data: data, tailLength: length - searchOffset) {
+                guard inputStream.setProperty(movie.mdatOffset, forKey: .fileCurrentOffsetKey) else {
+                    throw inputStream.streamError ?? AudioSystemError.playerStartError
                 }
-            } else {
-                delegate?.errorOccurred(source: self, error: AudioSystemError.playerStartError)
+                position = movie.mdatOffset
+                delegate?.dataAvailable(source: self, data: movie.initialData)
+                return
             }
-        } else {
-            delegate?.errorOccurred(source: self, error: inputStream.streamError ?? AudioSystemError.playerStartError)
         }
+        throw Mp4RestructureError.missingMoovAtom
     }
 
     private func open() throws {
@@ -175,12 +181,7 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         length = (attributes[.size] as? Int) ?? 0
     }
 
-    private func getCurrentOffsetFromStream() -> Int {
-        guard let stream = inputStream else {
-            return 0
-        }
-        return (stream.property(forKey: .fileCurrentOffsetKey) as? Int) ?? 0
-    }
+
 }
 
 extension FileAudioSource: StreamDelegate {
@@ -189,7 +190,11 @@ extension FileAudioSource: StreamDelegate {
         case .hasBytesAvailable:
             dataAvailable()
         case .endEncountered:
-            delegate?.endOfFileOccurred(source: self)
+            if isMp4, !mp4IsAlreadyOptimized, !mp4Restructure.dataOptimized {
+                delegate?.errorOccurred(source: self, error: Mp4RestructureError.missingMoovAtom)
+            } else {
+                delegate?.endOfFileOccurred(source: self)
+            }
         case .errorOccurred:
             delegate?.errorOccurred(source: self, error: AudioPlayerError.codecError)
         default:

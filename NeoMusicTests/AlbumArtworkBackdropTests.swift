@@ -383,6 +383,25 @@ final class AlbumArtworkBackdropTests: XCTestCase {
         XCTAssertEqual(values, ["first": color, "second": color])
     }
 
+    func testIncrementalColorCacheBatchesWritesAndCapsEntries() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let color = AlbumArtworkBackdrop(red: 0.2, green: 0.3, blue: 0.4)
+        let cache = AlbumArtworkBackdropPreparer(cacheURL: url, entryLimit: 2, writeBatchSize: 3) { _ in color }
+        let first = try await cache.prepareAdditionalContent(["first": Data([1])])
+        let second = try await cache.prepareAdditionalContent(["second": Data([2])])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let third = try await cache.prepareAdditionalContent(["third": Data([3])])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        let keys = try [first, second, third].map { values in try XCTUnwrap(values.values.first).key }
+        let cached = try await cache.cachedColors(for: Set(keys))
+        XCTAssertEqual(Set(cached.keys), Set(keys.dropFirst()))
+        let reopened = AlbumArtworkBackdropPreparer(cacheURL: url, entryLimit: 2)
+        let persisted = try await reopened.cachedColors(for: Set(keys))
+        XCTAssertEqual(persisted, cached)
+    }
+
     func testDisplayedCachedArtworkAlreadyHasItsNavigationBackdrop() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
         defer { try? FileManager.default.removeItem(at: url) }

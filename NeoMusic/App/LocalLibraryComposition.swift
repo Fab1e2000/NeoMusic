@@ -95,7 +95,7 @@ extension AppContainer {
     private func recentAdditions(limit: Int? = nil) -> [LibraryShelfItem] {
         let playlists = playlistLibrary.playlists.filter { !$0.isSystem }.map { playlist in
             var shown = playlist
-            shown.artwork = playlistLibrary.displayArtwork(of: playlist)
+            if limit == nil { shown.artwork = playlistLibrary.displayArtwork(of: playlist) }
             var item = shown.shelfItem
             if !playlist.isReadOnly { item.subtitle = "我" }
             return (item, playlist.addedAt)
@@ -116,7 +116,14 @@ extension AppContainer {
             let song = visible ?? entry.song
             songItems.append((song, song.favoriteAddedAt.map { max($0, entry.addedAt) } ?? entry.addedAt))
         }
-        return LibraryRecentAdditions.ordered(collections: playlists + albumItems, songs: songItems, limit: limit)
+        let ordered = LibraryRecentAdditions.ordered(collections: playlists + albumItems, songs: songItems, limit: limit)
+        guard limit != nil else { return ordered }
+        return ordered.map { item in
+            guard case .playlist(let id) = item.route, let playlist = playlistLibrary.playlist(id) else { return item }
+            var shown = item
+            shown.artwork = playlistLibrary.displayArtwork(of: playlist)
+            return shown
+        }
     }
 
     var musicPickerSource: MusicPickerSource {
@@ -156,9 +163,13 @@ extension AppContainer {
     }
 
     var pinned: [LibraryShelfItem] {
-        var items = playlistLibrary.playlists.filter(\.isPinned).map(\.shelfItem) + albums.map(withPinState).filter(\.isPinned)
-        if !artistPreferences.pins(for: libraryArtistOwner).isEmpty {
-            items += libraryArtists.filter(\.isPinned).sorted(byName: \.name).map(\.shelfItem)
+        let albumIDs = pinnedAlbums.ids
+        let online = catalog.albums.filter { albumIDs.contains($0.id) }.map(withPinState)
+        let local = albumIDs.sorted().compactMap(albumItem)
+        var items = playlistLibrary.pinnedPlaylists.map(\.shelfItem) + online + local
+        let artistIDs = Set(artistPreferences.pins(for: libraryArtistOwner).keys)
+        if !artistIDs.isEmpty {
+            items += libraryArtists(matching: artistIDs).filter(\.isPinned).sorted(byName: \.name).map(\.shelfItem)
         }
         return pinnedOrder.ordered(items) { $0.route.flatMap(PinnedOrderID.init(route:)) }
     }
@@ -200,27 +211,65 @@ extension AppContainer {
 
     private var libraryArtistOwner: String? { catalog.activeArtistOwner?() }
 
-    var libraryArtists: [LibraryArtistEntry] {
+    var libraryArtists: [LibraryArtistEntry] { libraryArtists(matching: nil) }
+
+    private func libraryArtists(matching identities: Set<LibraryArtistIdentity>?) -> [LibraryArtistEntry] {
         let owner = libraryArtistOwner
-        let collected = catalog.albums.filter { $0.sourceOwnerID == owner && owner != nil }
-        let localAlbums = songLibrary.albumIndex.items.filter { !deletedAlbums.ids.contains($0.id) }.map(withPinState)
-        let additions = playlistLibrary.recentlyAddedSongs()
-        let playlistTracks = playlistLibrary.playlists.filter {
-            !$0.isSystem && ($0.sourceOwnerID == nil || $0.sourceOwnerID == owner)
-        }.flatMap { playlist in
-            playlistLibrary.songs(in: playlist.id).filter(\.isOnline).map { track in
-                var song = songLibrary.song(id: track.id) ?? track
-                if let date = additions[track.id]?.addedAt {
-                    song.addedOrder = max(song.addedOrder, Int(date.timeIntervalSince1970))
-                }
-                return song
+        let catalogIDs: Set<String>? = identities.map { ids in Set(ids.compactMap { $0.onlineRoute.flatMap { route in
+            if case .artist(let id) = route { return id }
+            return nil
+        } }) }
+        func matches(_ song: LibrarySongItem) -> Bool {
+            guard let identities else { return true }
+            if !song.artistReferences.isEmpty {
+                return song.artistReferences.contains { catalogIDs?.contains($0.id) == true }
+            }
+            guard !song.isOnline else { return false }
+            return LibraryArtistPreferences.localCredits(for: song).contains {
+                artistPreferences.localIdentity(for: $0).map(identities.contains) == true
             }
         }
+        let allLocal = songs
+        let local = identities == nil ? allLocal : allLocal.filter(matches)
+        var online: [LibrarySongItem] = []
+        var collected: [LibraryShelfItem] = []
+        var subscribed: [LibraryArtistItem] = []
+        if let owner, catalogIDs?.isEmpty != true {
+            let additions = playlistLibrary.recentlyAddedSongs()
+            let downloaded: Set<Int64> = identities == nil ? [] : Set(allLocal.compactMap { catalog.downloadedOnlineSongID?($0.id) })
+            for playlist in playlistLibrary.playlists where !playlist.isSystem
+                && (playlist.sourceOwnerID == nil || playlist.sourceOwnerID == owner) {
+                for track in playlistLibrary.songs(in: playlist.id) where track.isOnline {
+                    var song = songLibrary.song(id: track.id) ?? track
+                    guard matches(song), song.onlineSongID.map(downloaded.contains) != true else { continue }
+                    if let date = additions[track.id]?.addedAt {
+                        song.addedOrder = max(song.addedOrder, Int(date.timeIntervalSince1970))
+                    }
+                    online.append(song)
+                }
+            }
+            online += songLibrary.onlineSongs.filter {
+                $0.isFavorite && matches($0) && $0.onlineSongID.map(downloaded.contains) != true
+            }
+            let trackAlbums = identities.map { _ in Set(online.map(\.albumID) + local.map(\.albumID)) }
+            collected = catalog.albums.filter { album in
+                guard album.sourceOwnerID == owner else { return false }
+                return catalogIDs == nil || trackAlbums?.contains(album.id) == true
+                    || album.artistReferences.contains { catalogIDs?.contains($0.id) == true }
+            }
+            if catalog.artistOwnerID == owner {
+                subscribed = catalog.artists.filter { catalogIDs?.contains($0.id) != false }
+            }
+        }
+        let trackAlbumIDs = identities.map { _ in Set(local.map(\.albumID) + online.map(\.albumID)) }
+        let localAlbums = trackAlbumIDs.map { $0.compactMap(albumItem) }
+            ?? songLibrary.albumIndex.items.filter { !deletedAlbums.ids.contains($0.id) }.map(withPinState)
+        let downloadedAlbums = catalog.downloadedAlbums.filter { trackAlbumIDs?.contains($0.id) != false }
         return LibraryArtistCatalog.make(
-            local: songs,
-            online: playlistTracks + songLibrary.onlineSongs.filter(\.isFavorite),
-            subscribed: owner != nil && catalog.artistOwnerID == owner ? catalog.artists : [],
-            albums: collected + localAlbums + catalog.downloadedAlbums,
+            local: local,
+            online: online,
+            subscribed: subscribed,
+            albums: collected + localAlbums + downloadedAlbums,
             owner: owner,
             preferences: artistPreferences,
             downloadedID: { catalog.downloadedOnlineSongID?($0) }
@@ -529,7 +578,9 @@ extension AppContainer {
             toggleFavorite: { route in
                 if self.catalog.handles(route) { self.catalog.actions.toggleFavorite(route); return }
                 switch route {
-                case .playlist(let id): self.playlistLibrary.toggleFavorite(id)
+                case .playlist(let id):
+                    self.playlistLibrary.toggleFavorite(id)
+                    if case .downloaded = PlaylistRouteIdentity(id) { self.refreshDownloadedPlaylistsPresentation() }
                 case .album(let id): self.favoriteAlbums.toggle(id)
                 case .artist(let id): self.favoriteArtists.toggle(id)
                 case .libraryArtist(let id): self.toggleLibraryArtistFavorite(id)
@@ -543,7 +594,9 @@ extension AppContainer {
             usesManagedCollectionActions: CatalogRouteIdentity.isCatalogID,
             togglePin: { route in
                 switch route {
-                case .playlist(let id): self.playlistLibrary.togglePin(id)
+                case .playlist(let id):
+                    self.playlistLibrary.togglePin(id)
+                    if case .downloaded = PlaylistRouteIdentity(id) { self.refreshDownloadedPlaylistsPresentation() }
                 case .album(let id): self.pinnedAlbums.toggle(id)
                 case .libraryArtist(let id):
                     guard let artist = self.libraryArtist(id) else { return }
@@ -595,7 +648,7 @@ extension AppContainer {
                     LibraryHaptics.mediumImpact()
                     let removed = self.albumSongs(id)
                     self.deletedAlbums.insert(id)
-                    self.playlistLibrary.removeSongsEverywhere(Set(removed.map(\.id)))
+                    self.removeDeletedSongReferences(removed)
                     self.pinnedAlbums.remove(id)
                 default: break
                 }
@@ -644,7 +697,7 @@ extension AppContainer {
             playLater: { self.player.appendLater([$0]) },
             delete: { song in
                 self.songLibrary.delete(song.id)
-                self.playlistLibrary.removeSongsEverywhere([song.id])
+                self.removeDeletedSongReferences([song])
             },
             playbackSource: { self.player.isPlaying ? self.player.sourceTitle : nil },
             albumPreview: songAlbumPreview,
@@ -660,6 +713,11 @@ extension AppContainer {
             notify: { self.toasts.show($0) },
             isAsynchronousFavorite: favoriteRequiresAccount
         )
+    }
+
+    private func removeDeletedSongReferences(_ songs: [LibrarySongItem]) {
+        let local = Set(songs.filter { !favoriteRequiresAccount($0) }.map(\.id))
+        playlistLibrary.removeSongsEverywhere(Set(songs.map(\.id)), removingLocalAnchors: local)
     }
 
     func songActions(for route: LibraryRoute) -> SongMenuActions {

@@ -43,18 +43,19 @@ final class AudioPlayerContext {
                           when inState: ((AudioPlayer.InternalState) -> Bool)? = nil)
     {
         let newValues = playerStateAndStopReason(for: state)
-        if let stopReason = newValues.stopReason {
-            self.stopReason.write { $0 = stopReason }
+        var changedFrom: AudioPlayerState?
+        playerInternalState.write { current in
+            guard current != state, inState?(current) ?? true else { return }
+            current = state
+            if let stopReason = newValues.stopReason {
+                self.stopReason.write { $0 = stopReason }
+            }
+            let previous = self.state.value
+            if newValues.state != previous {
+                self.state.write { $0 = newValues.state }
+                changedFrom = previous
+            }
         }
-        guard state != internalState else { return }
-        if let inState = inState, !inState(internalState) {
-            return
-        }
-        playerInternalState.write { $0 = state }
-        let previousPlayerState = self.state.value
-        if newValues.state != previousPlayerState {
-            self.state.write { $0 = newValues.state }
-            stateChanged?(previousPlayerState, newValues.state)
-        }
+        if let changedFrom { stateChanged?(changedFrom, newValues.state) }
     }
 }

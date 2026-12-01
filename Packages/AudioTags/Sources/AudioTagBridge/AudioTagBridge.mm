@@ -6,6 +6,9 @@
 #include <tvariant.h>
 #include <mpegfile.h>
 #include <flacfile.h>
+#include <flacpicture.h>
+#include <attachedpictureframe.h>
+#include <id3v2tag.h>
 #include <memory>
 #include <cstring>
 
@@ -89,17 +92,30 @@ extern "C" char *NMTagWrite(const char *path, const char *json) {
         if(NSString *encoded = input[@"cover"]) {
             NSData *data = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
             if(!data.length || data.length > 20 * 1024 * 1024) return failure(@"封面数据无效。");
-            auto pictures = file->complexProperties("PICTURE");
-            int replaced = frontCover(pictures), index = 0;
-            List<VariantMap> updated;
-            VariantMap picture;
-            picture.insert("data", ByteVector((const char *)data.bytes, (unsigned int)data.length));
-            picture.insert("mimeType", tag(input[@"mime"] ?: @"image/jpeg"));
-            picture.insert("pictureType", String("Front Cover"));
-            picture.insert("description", String(""));
-            updated.append(picture);
-            for(const auto &existing : pictures) if(index++ != replaced) updated.append(existing);
-            if(!file->setComplexProperties("PICTURE", updated)) return failure(@"此音频无法保存封面。");
+            const ByteVector bytes((const char *)data.bytes, (unsigned int)data.length);
+            const auto mime = tag(input[@"mime"] ?: @"image/jpeg");
+            if(auto flac = dynamic_cast<FLAC::File *>(file.get())) {
+                for(auto *picture : flac->pictureList()) {
+                    if(picture->type() == FLAC::Picture::FrontCover) flac->removePicture(picture);
+                }
+                auto picture = std::make_unique<FLAC::Picture>();
+                picture->setType(FLAC::Picture::FrontCover);
+                picture->setData(bytes);
+                picture->setMimeType(mime);
+                flac->addPicture(picture.release());
+            } else if(auto mpeg = dynamic_cast<MPEG::File *>(file.get())) {
+                auto *id3 = mpeg->ID3v2Tag(true);
+                const auto frames = id3->frameList("APIC");
+                for(auto *frame : frames) {
+                    auto *picture = dynamic_cast<ID3v2::AttachedPictureFrame *>(frame);
+                    if(picture && picture->type() == ID3v2::AttachedPictureFrame::FrontCover) id3->removeFrame(frame);
+                }
+                auto picture = std::make_unique<ID3v2::AttachedPictureFrame>();
+                picture->setType(ID3v2::AttachedPictureFrame::FrontCover);
+                picture->setPicture(bytes);
+                picture->setMimeType(mime);
+                id3->addFrame(picture.release());
+            }
         }
         if(!file->save()) return failure(@"保存标签失败，请检查文件权限和剩余空间。");
         return result(@{@"ok": @YES});

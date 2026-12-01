@@ -44,7 +44,7 @@ struct HTTPHeaderParser: HTTPHeaderParsing {
     typealias Output = HTTPHeaderParserOutput?
 
     func parse(input: HTTPURLResponse) -> HTTPHeaderParserOutput? {
-        guard let headers = input.allHeaderFields as? [String: String], headers.count > 2 else { return nil }
+        guard !input.allHeaderFields.isEmpty else { return nil }
 
         var typeId: UInt32 = 0
         if let contentType = input.mimeType {
@@ -103,5 +103,19 @@ extension Parser where Self: HTTPHeaderParsing {
             return value
         }
         return nil
+    }
+}
+
+extension HTTPURLResponse {
+    var contentRangeStart: Int? {
+        guard let value = value(forHTTPHeaderField: HeaderField.contentRange),
+              let unitEnd = value.firstIndex(of: " "), value[..<unitEnd].lowercased() == "bytes",
+              let rangeEnd = value.firstIndex(of: "-"), let totalStart = value.firstIndex(of: "/"),
+              unitEnd < rangeEnd, rangeEnd < totalStart,
+              let start = Int(value[value.index(after: unitEnd)..<rangeEnd]), start >= 0,
+              let end = Int(value[value.index(after: rangeEnd)..<totalStart]), end >= start else { return nil }
+        let total = value[value.index(after: totalStart)...]
+        guard total == "*" || Int(total).map({ $0 > end }) == true else { return nil }
+        return start
     }
 }

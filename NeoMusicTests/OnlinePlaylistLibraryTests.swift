@@ -2,6 +2,156 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class OnlinePlaylistLibraryTests: XCTestCase {
+    func testInMemoryPreferencesDoNotBecomeTheBaselineWhenPersistenceIsAttached() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appending(path: "playlists.json")
+        let preferences = root.appending(path: "online-playlist-preferences-1.json")
+        let unreadable = Data("unreadable online preferences".utf8)
+        try unreadable.write(to: preferences)
+        let item = LibraryPlaylistItem(id: "cloud:1:42", title: "Mix", artwork: .playlist, sourceOwnerID: "1")
+        let library = PlaylistLibrary(playlists: [])
+        library.replaceOnlinePlaylists(items: [item], songs: [:], ownerID: "1")
+        library.togglePin(item.id)
+        XCTAssertEqual(library.playlist(item.id)?.isPinned, true)
+        XCTAssertFalse(library.canChangeOnlinePreferences)
+
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        XCTAssertFalse(library.canChangeOnlinePreferences)
+        XCTAssertNotNil(library.persistenceError)
+        library.toggleFavorite(item.id)
+        XCTAssertEqual(library.playlist(item.id)?.isFavorite, false)
+        await library.flushPersistence()
+        XCTAssertEqual(try Data(contentsOf: preferences), unreadable)
+
+        let saved = PlaylistLibrary.OnlinePreference(favorite: true, pinned: false, folder: nil,
+            firstSeen: .distantPast, lastPlayed: nil)
+        try AtomicJSONStore.write([item.id: saved], to: preferences)
+        library.retryOnlinePreferences()
+        XCTAssertTrue(library.canChangeOnlinePreferences)
+        XCTAssertEqual(library.playlist(item.id)?.isPinned, false)
+        XCTAssertEqual(library.playlist(item.id)?.isFavorite, true)
+    }
+
+    func testUnreadablePreferencesAreScopedAndRetryRestoresTheSameOwnerAnchors() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appending(path: "playlists.json")
+        let preferences = root.appending(path: "online-playlist-preferences-1.json")
+        let unreadable = Data("unreadable online preferences".utf8)
+        try unreadable.write(to: preferences)
+        var item = LibraryPlaylistItem(id: "cloud:1:42", title: "Mix", artwork: .playlist, sourceOwnerID: "1")
+        item.isAccountEditable = true
+        let remote = ["A", "C"].map(LibrarySongItem.unavailable)
+        let local = PlaylistLocalTrack(id: "B.m4a", before: "C")
+        let library = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        library.replaceOnlinePlaylists(items: [item], songs: [item.id: remote], ownerID: "1")
+        XCTAssertFalse(library.canChangeOnlinePreferences)
+        XCTAssertNotNil(library.persistenceError)
+        do {
+            try await library.saveLocalTracks([local], in: item.id)
+            XCTFail("Unreadable preferences must reject track edits")
+        } catch {}
+        library.togglePin(item.id)
+        XCTAssertEqual(library.playlist(item.id)?.isPinned, false)
+        XCTAssertNotNil(library.createPlaylist(named: "Local edit", artwork: .playlist, in: nil))
+        library.saveForBackground()
+        await library.flushPersistence()
+        XCTAssertEqual(try Data(contentsOf: preferences), unreadable)
+
+        var other = LibraryPlaylistItem(id: "cloud:2:42", title: "Other", artwork: .playlist, sourceOwnerID: "2")
+        other.isAccountEditable = true
+        library.replaceOnlinePlaylists(items: [other], songs: [other.id: remote], ownerID: "2")
+        XCTAssertTrue(library.canChangeOnlinePreferences, "Missing file is a writable empty preference store")
+        XCTAssertNil(library.persistenceError)
+        try await library.saveLocalTracks([.init(id: "other.m4a", before: nil)], in: other.id)
+        library.replaceOnlinePlaylists(items: [item], songs: [item.id: remote], ownerID: "1")
+        XCTAssertFalse(library.canChangeOnlinePreferences)
+        XCTAssertNotNil(library.persistenceError)
+        XCTAssertEqual(try Data(contentsOf: preferences), unreadable)
+
+        let restored = PlaylistLibrary.OnlinePreference(favorite: true, pinned: true, folder: nil,
+            firstSeen: .distantPast, lastPlayed: nil, localTracks: [local])
+        try AtomicJSONStore.write([item.id: restored], to: preferences)
+        let good = try Data(contentsOf: preferences)
+        library.retryOnlinePreferences()
+        await library.flushPersistence()
+        XCTAssertTrue(library.canChangeOnlinePreferences)
+        XCTAssertNil(library.persistenceError)
+        XCTAssertEqual(library.playlist(item.id)?.isPinned, true)
+        XCTAssertEqual(library.songs(in: item.id).map(\.id), ["A", local.id, "C"])
+        XCTAssertEqual(try Data(contentsOf: preferences), good)
+    }
+
+    func testExplicitLocalDeletionPersistsOnlyTheCurrentOwnersAnchors() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "playlists.json")
+        let library = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        var first = LibraryPlaylistItem(id: "cloud:1:42", title: "Mix", artwork: .playlist, sourceOwnerID: "1")
+        var second = LibraryPlaylistItem(id: "cloud:2:42", title: "Other", artwork: .playlist, sourceOwnerID: "2")
+        first.isAccountEditable = true
+        second.isAccountEditable = true
+        let remote = ["A", "C"].map(LibrarySongItem.unavailable)
+        let local = PlaylistLocalTrack(id: "B.m4a", before: "C")
+        let kept = PlaylistLocalTrack(id: "D.m4a", before: nil)
+        library.replaceOnlinePlaylists(items: [second], songs: [second.id: remote], ownerID: "2")
+        try await library.saveLocalTracks([local], in: second.id)
+        let secondURL = try XCTUnwrap(library.onlinePreferencesURL)
+        let secondBytes = try Data(contentsOf: secondURL)
+        library.replaceOnlinePlaylists(items: [first], songs: [first.id: remote], ownerID: "1")
+        try await library.saveLocalTracks([local, kept], in: first.id)
+        let localPlaylist = try XCTUnwrap(library.createPlaylist(named: "Local", artwork: .playlist, in: nil))
+        library.addSongs([.unavailable(local.id), .unavailable(kept.id)], to: localPlaylist.id)
+        library.removeSongsEverywhere([local.id], removingLocalAnchors: [local.id])
+        await library.flushPersistence()
+        XCTAssertEqual(library.songs(in: localPlaylist.id).map(\.id), [kept.id])
+        XCTAssertEqual(library.songs(in: first.id).map(\.id), ["A", "C", kept.id])
+        XCTAssertEqual(library.contents[first.id]?.map(\.id), remote.map(\.id))
+        XCTAssertEqual(try Data(contentsOf: secondURL), secondBytes)
+
+        let restored = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(restored.configurePersistence(url: url, songs: []))
+        restored.replaceOnlinePlaylists(items: [first], songs: [first.id: remote], ownerID: "1")
+        XCTAssertEqual(restored.songs(in: first.id).map(\.id), ["A", "C", kept.id])
+        restored.replaceOnlinePlaylists(items: [second], songs: [second.id: remote], ownerID: "2")
+        XCTAssertEqual(restored.songs(in: second.id).map(\.id), ["A", local.id, "C"])
+        await restored.flushPersistence()
+    }
+
+    func testExplicitLocalDeletionWaitsForUnreadableOwnerPreferencesToRecover() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appending(path: "playlists.json")
+        let preferences = root.appending(path: "online-playlist-preferences-1.json")
+        let damaged = Data("damaged preferences".utf8)
+        try damaged.write(to: preferences)
+        let library = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        var item = LibraryPlaylistItem(id: "cloud:1:42", title: "Mix", artwork: .playlist, sourceOwnerID: "1")
+        item.isAccountEditable = true
+        let successor = LibrarySongItem.unavailable("C")
+        let local = PlaylistLocalTrack(id: "B.m4a", before: successor.id)
+        library.replaceOnlinePlaylists(items: [item], songs: [item.id: [successor]], ownerID: "1")
+        library.removeSongsEverywhere([local.id], removingLocalAnchors: [local.id])
+        await library.flushPersistence()
+        XCTAssertEqual(try Data(contentsOf: preferences), damaged)
+
+        let saved = PlaylistLibrary.OnlinePreference(favorite: false, pinned: false, folder: nil,
+            firstSeen: .distantPast, lastPlayed: nil, localTracks: [local])
+        try AtomicJSONStore.write([item.id: saved], to: preferences)
+        library.retryOnlinePreferences()
+        await library.flushPersistence()
+        XCTAssertEqual(library.songs(in: item.id).map(\.id), [successor.id])
+        let recovered = try AtomicJSONStore.read([String: PlaylistLibrary.OnlinePreference].self, from: preferences)
+        XCTAssertEqual(recovered?[item.id]?.localTracks, [])
+    }
+
     func testDeviceTracksFollowCloudOrderAndStayWithTheirAccountAcrossRestart() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

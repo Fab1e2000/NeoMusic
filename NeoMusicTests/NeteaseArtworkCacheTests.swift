@@ -13,6 +13,46 @@ import XCTest
         return URLSession(configuration: configuration)
     }
 
+    func testLateArtworkDeltasRespectCompleteSnapshotAndNewerEviction() {
+        let original = URL(fileURLWithPath: "/cache/original")
+        let fresh = URL(fileURLWithPath: "/cache/fresh")
+        let target = URL(fileURLWithPath: "/cache/target")
+        var index = NeteaseArtworkCache.FileIndex()
+        _ = index.apply(.delta(revision: 8, added: ("fresh", fresh), removed: ["evicted"]))
+        _ = index.apply(.full(revision: 6, files: ["original": original, "evicted": target]))
+        _ = index.apply(.delta(revision: 5, added: ("absent", target), removed: []))
+        _ = index.apply(.delta(revision: 7, added: ("evicted", target), removed: []))
+        XCTAssertEqual(index.files, ["original": original, "fresh": fresh])
+
+        let removed = index.apply(.full(revision: 9, files: ["fresh": fresh]))
+        XCTAssertEqual(removed, ["original"])
+        _ = index.apply(.delta(revision: 8, added: ("original", original), removed: []))
+        XCTAssertEqual(index.files, ["fresh": fresh])
+    }
+
+    func testRestoreReclaimsOnlyRecognizedObsoleteArtworkVersions() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = network()
+        defer { session.invalidateAndCancel() }
+        let cache = NeteaseArtworkCache(directory: directory, session: session)
+        let sized = URL(string: "https://p1.music.126.net/abc/versioned-cover.jpg")!
+        let current = try await cache.imageURL(for: sized, scope: "42")
+        XCTAssertTrue(current.lastPathComponent.hasSuffix(".v1024.image"))
+        let stem = current.deletingPathExtension().deletingPathExtension()
+        let obsolete = stem.appendingPathExtension("v512.image")
+        let future = stem.appendingPathExtension("v2048.image")
+        let unrelated = directory.appending(path: "unrelated.v512.image")
+        for file in [obsolete, future, unrelated] { try NeteaseArtworkTestFixture.png.write(to: file) }
+
+        let reopened = NeteaseArtworkCache(directory: directory, session: session)
+        await reopened.restore(scope: "42")
+        XCTAssertEqual(reopened.cachedURL(for: sized, scope: "42"), current)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: obsolete.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: future.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
     func testConcurrentConsumersShareDownloadAndCancellingOneKeepsOtherAlive() async throws {
         let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

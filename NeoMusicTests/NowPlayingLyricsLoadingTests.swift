@@ -4,6 +4,26 @@ import XCTest
 
 @MainActor
 final class NowPlayingLyricsLoadingTests: XCTestCase {
+    func testImportedLyricsForOnlineTrackTakePrecedenceAndUseExactIdentity() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("custom.lrc")
+        try Data("[00:02]Imported".utf8).write(to: input)
+        let reader = PlayerLyricsStoreAdapter(storageDirectory: root.appendingPathComponent("imports"), root: root,
+                                              resolveAudioURL: { _ in nil })
+        await reader.configureRemoteLyrics { id in
+            LyricsDocument(plainText: "Remote \(id)")
+        }
+        try await reader.importFile(input, trackID: "netease:12:34")
+
+        let imported = try await reader.load(trackID: "netease:12:34")
+        XCTAssertEqual(imported.lines.map(\.text), ["Imported"])
+        XCTAssertEqual(imported.source, "已导入歌词")
+        let otherOwner = try await reader.load(trackID: "netease:99:34")
+        XCTAssertEqual(otherOwner.plainText, "Remote netease:99:34")
+    }
+
     func testLoadingFeedbackWaitsThreeSeconds() async throws {
         let feedback = NowPlayingLyricsLoadingFeedback()
         let started = ContinuousClock.now

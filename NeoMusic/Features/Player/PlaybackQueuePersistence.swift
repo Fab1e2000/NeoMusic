@@ -93,6 +93,11 @@ actor PlaybackQueuePersistence {
         let repeatMode: NowPlayingModel.RepeatMode
         let shuffled: Bool
         let source: String?
+        let sourceOwnerID: String?
+        let sourceIsLocal: Bool?
+        let originalOrder: [UUID]?
+        let userQueuedIDs: Set<UUID>?
+        let suspendedCount: Int?
         let crossfade: Bool?
         let continuation: PlaybackQueueContinuation?
         let recommendations: Set<UUID>?
@@ -116,7 +121,10 @@ actor PlaybackQueuePersistence {
 
     func save(_ state: NowPlayingModel.SavedQueue, contentID: UUID, to url: URL) throws {
         let key = SnapshotKey(url: url, contentID: contentID, repeatMode: state.repeatMode,
-                              shuffled: state.shuffled, source: state.source, crossfade: state.crossfadeEnabled,
+                              shuffled: state.shuffled, source: state.source,
+                              sourceOwnerID: state.sourceOwnerID, sourceIsLocal: state.sourceIsLocal,
+                              originalOrder: state.originalOrder, userQueuedIDs: state.userQueuedIDs,
+                              suspendedCount: state.suspendedCount, crossfade: state.crossfadeEnabled,
                               continuation: state.continuation, recommendations: state.recommendedEntries,
                               hasBatch: state.hasRecommendationBatch)
         if let written, written.key == key, let entries = state.entryIDs, entries.indices.contains(state.index) {

@@ -11,136 +11,121 @@ final class RemoteMp4Restructure {
         var mdatOffset: Int
     }
 
-    private var audioData: Data
-
-    private var atomOffset: Int = 0
-    private var atoms: [MP4Atom] = []
-    private var ftyp: MP4Atom?
-    private var foundMoov = false
-    private var foundMdat = false
-
+    private let lock = UnfairLock()
     private var task: NetworkDataStream?
-
-    private(set) var dataOptimized: Bool = false
-
-    private var moovAtomSize: Int = 0
-
-    private let url: URL
     private let networking: NetworkingClient
+    private let mp4Restructure = Mp4Restructure()
+    private var generation = 0
 
-    private let mp4Restructure: Mp4Restructure
-
-    init(url: URL, networking: NetworkingClient, restructure: Mp4Restructure = Mp4Restructure()) {
-        self.url = url
+    init(networking: NetworkingClient) {
         self.networking = networking
-        self.audioData = Data()
-        self.mp4Restructure = restructure
     }
 
-    func clear() {
-        mp4Restructure.clear()
-        audioData = Data()
-        task?.cancel()
-        task = nil
+    func cancel(reset: Bool = false) {
+        let cancelled = lock.withLock {
+            generation &+= 1
+            if reset { mp4Restructure.clear() }
+            defer { task = nil }
+            return task
+        }
+        remove(cancelled)
     }
 
-    /// Adjust the seekOffset of subtracting the moovAtomSize
-    /// - Parameter offset: A byte offset
-    /// - Returns: An adjusted byte offset
     func seekAdjusted(offset: Int) -> Int {
-        mp4Restructure.seekAdjusted(offset: offset)
+        lock.withLock { mp4Restructure.seekAdjusted(offset: offset) }
     }
 
-    ///
-    /// Gather audio and parse along the way, if moov atom is found, continue as usual
-    /// if mdat is found before moov:
-    ///  - Get mdat size and make a byte request Range: bytes=mdatAtomSize- for possible moov atom
-    ///  - once the request is complete search for an moov atom and restructure it
-    ///  - finally, make a byte request Range: bytes=mdatOffset- to get the mdat
-    /// Atoms needs to be as following for the AudioFileStreamParse to work
-    /// [ftyp][moov][mdat]
-    ///
-    func optimizeIfNeeded(completion: @escaping (Result<RestructuredData?, Error>) -> Void) {
-        task = networking.stream(request: urlForPartialContent(with: url, offset: 0))
-            .responseStream { [weak self] event in
-                guard let self else { return }
-                switch event {
-                case .response:
-                    break
-                case let .stream(.success(response)):
-                    guard let data = response.data else {
-                        self.audioData = Data()
-                        completion(.failure(Mp4RestructureError.unableToRestructureData))
-                        return
-                    }
-                    self.audioData.append(data)
-                    do {
-                        let value = try self.mp4Restructure.checkIsOptimized(data: self.audioData)
-                        if let value {
-                            guard response.response?.statusCode == 206 else {
-                                Logger.error("⛔️ mp4 error: no moov before mdat and the stream is not seekable", category: .networking)
-                                completion(.failure(Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek))
-                                return
-                            }
-                            // stop request, fetch moov and restructure
-                            self.audioData = Data()
-                            self.task?.cancel()
-                            self.task = nil
-                            self.fetchAndRestructureMoovAtom(offset: value.moovOffset) { result in
-                                switch result {
-                                case let .success(value):
-                                    let data = value.data
-                                    let offset = value.offset
-                                    self.dataOptimized = true
-                                    completion(.success(RestructuredData(initialData: data, mdatOffset: offset)))
-                                case let .failure(error):
-                                    completion(.failure(Mp4RestructureError.networkError(error)))
-                                }
-                            }
-                        } else {
-                            self.audioData = Data()
-                            self.task?.cancel()
-                            self.task = nil
-                            completion(.success(nil))
-                        }
-                    } catch {
-                        completion(.failure(Mp4RestructureError.invalidAtomSize))
-                    }
-                case let .stream(.failure(error)):
-                    completion(.failure(Mp4RestructureError.networkError(error)))
-                case .complete:
-                    break
-                }
+    func optimizeIfNeeded(request: URLRequest, completion: @escaping (Result<RestructuredData?, Error>) -> Void) {
+        let generation = lock.withLock { self.generation }
+        probe(request: request, offset: 0, generation: generation, inspect: { [unowned self] data, response, length, atEOF in
+            let probe = try self.mp4Restructure.probe(data, totalLength: length, atEOF: atEOF)
+            if case .relocateMoov = probe, response.statusCode != 206 {
+                throw Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek
             }
-        task?.resume()
-    }
-
-    func fetchAndRestructureMoovAtom(offset: Int, completion: @escaping (Result<(data: Data, offset: Int), Error>) -> Void) {
-        networking.task(request: urlForPartialContent(with: url, offset: offset)) { [weak self] result in
+            return probe == .needsMoreData ? nil : probe
+        }) { [weak self] result in
             guard let self else { return }
             switch result {
-            case let .success(data):
-                do {
-                    let (initialData, mdatOffset) = try self.mp4Restructure.restructureMoov(data: data)
-                    completion(.success((initialData, mdatOffset)))
-                } catch {
-                    completion(.failure(error))
+            case .success(.streamable):
+                completion(.success(nil))
+            case let .success(.relocateMoov(searchOffset)):
+                self.probe(request: request, offset: searchOffset, generation: generation, inspect: { [unowned self] data, _, length, atEOF in
+                    try self.mp4Restructure.restructureMoov(data: data, tailLength: length, atEOF: atEOF)
+                }) { movie in
+                    completion(movie.map { RestructuredData(initialData: $0.initialData, mdatOffset: $0.mdatOffset) })
                 }
-            case let .failure(failure):
-                completion(.failure(Mp4RestructureError.networkError(failure)))
+            case .success(.needsMoreData):
+                completion(.failure(Mp4RestructureError.missingMoovAtom))
+            case let .failure(error):
+                completion(.failure(error))
             }
         }
     }
 
-    private func urlForPartialContent(with url: URL, offset: Int) -> URLRequest {
-        var urlRequest = URLRequest(url: url)
-        urlRequest.networkServiceType = .avStreaming
-        urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
-        urlRequest.timeoutInterval = 60
+    private func probe<Value>(
+        request: URLRequest,
+        offset: Int,
+        generation: Int,
+        inspect: @escaping (Data, HTTPURLResponse, Int?, Bool) throws -> Value?,
+        completion: @escaping (Result<Value, Error>) -> Void
+    ) {
+        var request = request
+        request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        let stream = networking.stream(request: request)
+        var data = Data()
+        var httpResponse: HTTPURLResponse?
+        stream.responseStream { [weak self, weak stream] event in
+            guard let self, let stream else { return }
+            let result: Result<Value, Error>? = self.lock.withLock {
+                guard self.task === stream else { return nil }
+                do {
+                    let atEOF: Bool
+                    switch event {
+                    case let .response(response):
+                        guard let response, (response.statusCode == 200 && offset == 0)
+                                || (response.statusCode == 206 && response.contentRangeStart == offset) else {
+                            throw Mp4RestructureError.invalidOffset
+                        }
+                        httpResponse = response
+                        return nil
+                    case let .stream(.success(response)):
+                        guard let chunk = response.data else { throw Mp4RestructureError.unableToRestructureData }
+                        data.append(chunk)
+                        atEOF = false
+                    case let .stream(.failure(error)):
+                        throw Mp4RestructureError.networkError(error)
+                    case .complete:
+                        atEOF = true
+                    }
+                    guard let response = httpResponse else { throw Mp4RestructureError.unableToRestructureData }
+                    let length = Int(exactly: response.expectedContentLength).flatMap { $0 > 0 ? $0 : nil }
+                    if let value = try inspect(data, response, length, atEOF) {
+                        self.task = nil
+                        return .success(value)
+                    }
+                    if atEOF { throw Mp4RestructureError.missingMoovAtom }
+                    return nil
+                } catch {
+                    self.task = nil
+                    return .failure(error)
+                }
+            }
+            guard let result else { return }
+            self.remove(stream)
+            completion(result)
+        }
+        let installed = lock.withLock {
+            guard self.generation == generation else { return false }
+            task = stream
+            stream.resume()
+            return true
+        }
+        if !installed { remove(stream) }
+    }
 
-        urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
-        urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        urlRequest.addValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-        return urlRequest
+    private func remove(_ stream: NetworkDataStream?) {
+        guard let stream else { return }
+        stream.cancel()
+        networking.remove(task: stream)
     }
 }

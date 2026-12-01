@@ -6,14 +6,15 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         case progress(UUID, Double), waiting(UUID), completed(UUID, URL), failed(UUID, String, cancelled: Bool)
     }
     static let identifier = "com.elsterlee.NeoMusic.downloads"
-    private static var backgroundCompletion: (() -> Void)?
+    private static var backgroundCompletions: [() -> Void] = []
     static func handleEvents(identifier: String, completion: @escaping () -> Void) {
         guard identifier == Self.identifier else { completion(); return }
-        backgroundCompletion = completion
+        backgroundCompletions.append(completion)
     }
 
     var onEvent: ((Event) -> Void)?
-    var onFinishedEvents: (() async -> Void)?
+    var onFinishedEvents: ((Set<UUID>) async -> Void)?
+    private var deliveredIDs: Set<UUID> = []
     nonisolated let spool: URL
     private let configuration: URLSessionConfiguration
     private lazy var session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
@@ -35,7 +36,10 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
     }
 
     func activeIDs() async -> Set<UUID> {
-        Set(await session.allTasks.compactMap { $0.taskDescription.flatMap(UUID.init(uuidString:)) })
+        let tasks = await session.allTasks
+        return Set(tasks.lazy.filter { $0.state != .completed }.compactMap {
+            $0.taskDescription.flatMap(UUID.init(uuidString:))
+        })
     }
 
     func start(id: UUID, url: URL, allowsCellular: Bool) {
@@ -62,12 +66,12 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
                                totalBytesExpectedToWrite: Int64) {
         guard let id = downloadTask.taskDescription.flatMap(UUID.init(uuidString:)), totalBytesExpectedToWrite > 0 else { return }
         let progress = min(1, max(0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
-        Task { @MainActor [weak self] in self?.onEvent?(.progress(id, progress)) }
+        DispatchQueue.main.async { [weak self] in self?.onEvent?(.progress(id, progress)) }
     }
 
     nonisolated func urlSession(_ session: URLSession, taskIsWaitingForConnectivity task: URLSessionTask) {
         guard let id = task.taskDescription.flatMap(UUID.init(uuidString:)) else { return }
-        Task { @MainActor [weak self] in self?.onEvent?(.waiting(id)) }
+        DispatchQueue.main.async { [weak self] in self?.onEvent?(.waiting(id)) }
     }
 
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -77,13 +81,12 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
             guard let response = downloadTask.response as? HTTPURLResponse,
                   (200..<300).contains(response.statusCode) else { throw NeteaseDownloadError.invalidFile }
             try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
-            let file = spool.appendingPathComponent(id.uuidString + ".transfer")
-            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
-            try FileManager.default.moveItem(at: location, to: file)
-            Task { @MainActor [weak self] in self?.onEvent?(.completed(id, file)) }
+            let file = spool.appendingPathComponent(NeteaseDownloadStore.transferFilename(id))
+            if !NeteaseDownloadStore.isRegularFile(file) { try FileManager.default.moveItem(at: location, to: file) }
+            DispatchQueue.main.async { [weak self] in self?.deliver(.completed(id, file)) }
         } catch {
             let message = error.localizedDescription
-            Task { @MainActor [weak self] in self?.onEvent?(.failed(id, message, cancelled: false)) }
+            DispatchQueue.main.async { [weak self] in self?.deliver(.failed(id, message, cancelled: false)) }
         }
     }
 
@@ -91,9 +94,9 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         let id = task.taskDescription.flatMap(UUID.init(uuidString:)), taskID = task.taskIdentifier
         let message = error?.localizedDescription
         let cancelled = (error as? URLError)?.code == .cancelled
-        Task { @MainActor [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if let id, let message { self.onEvent?(.failed(id, message, cancelled: cancelled)) }
+            if let id, let message { self.deliver(.failed(id, message, cancelled: cancelled)) }
             for id in Array(self.cancellationBatches.keys) {
                 self.cancellationBatches[id]?.remaining.remove(taskID)
                 if self.cancellationBatches[id]?.remaining.isEmpty == true {
@@ -103,12 +106,32 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         }
     }
 
+    // Foundation's serial delegate queue submits each event to the main queue in delivery order.
+    func deliver(_ event: Event) {
+        switch event {
+        case .completed(let id, _), .failed(let id, _, _): deliveredIDs.insert(id)
+        default: break
+        }
+        onEvent?(event)
+    }
+
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        Task { @MainActor [weak self] in
-            await self?.onFinishedEvents?()
-            let completion = Self.backgroundCompletion
-            Self.backgroundCompletion = nil
-            completion?()
+        DispatchQueue.main.async { [weak self] in
+            guard let delivery = self?.takeBackgroundDelivery() else { return }
+            Task { @MainActor in await delivery() }
+        }
+    }
+
+    func takeBackgroundDelivery() -> (@MainActor () async -> Void)? {
+        let ids = deliveredIDs
+        deliveredIDs.removeAll()
+        guard !Self.backgroundCompletions.isEmpty else { return nil }
+        let completions = Self.backgroundCompletions
+        Self.backgroundCompletions.removeAll()
+        let finish = onFinishedEvents
+        return {
+            await finish?(ids)
+            for completion in completions { completion() }
         }
     }
 }

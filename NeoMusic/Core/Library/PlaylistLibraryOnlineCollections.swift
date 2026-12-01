@@ -120,7 +120,7 @@ extension PlaylistLibrary {
     }
 
     func retainOnlinePlaylist(_ item: LibraryPlaylistItem, songs: [LibrarySongItem]) {
-        guard let owner = onlineOwnerID, item.sourceOwnerID == owner else { return }
+        guard let owner = onlineOwnerID, item.sourceOwnerID == owner, canEditOnlinePreferences else { return }
         var artworkFile: URL?
         if case .file(let url) = item.artwork { artworkFile = url }
         let retained = RetainedOnlinePlaylist(title: item.title, subtitle: item.subtitle,
@@ -145,12 +145,6 @@ extension PlaylistLibrary {
                 saveOnlinePreferences()
                 onlinePreferences = [:]
                 onlineOwnerID = ownerID
-                if let ownerID, let saved = preferencesByOwner[ownerID] {
-                    onlinePreferences = saved
-                } else if let url = onlinePreferencesURL,
-                          let saved = try? AtomicJSONStore.read([String: OnlinePreference].self, from: url) {
-                    onlinePreferences = saved
-                }
                 loadedOnlinePlaylistIDs = []
                 receivedPlaylistDetails = []
                 loadingPlaylistIDs = []
@@ -158,6 +152,8 @@ extension PlaylistLibrary {
                 onlineHasMore = []
                 onlineTrackCounts = [:]
             }
+            restoreOnlinePreferencesIfNeeded()
+            let removedLocalTracks = pruneRemovedOnlineLocalTracks()
             let oldOnline = Set(playlists.filter { $0.isReadOnly && !$0.isDownloadedSnapshot }.map(\.id))
             var updatedPlacement = placement
             for id in oldOnline { updatedPlacement[id] = nil }
@@ -205,7 +201,8 @@ extension PlaylistLibrary {
             }
             publishDownloadedPlaylists(onto: updatedPlaylists)
             if placement != updatedPlacement { placement = updatedPlacement }
-            saveOnlinePreferences()
+            saveOnlinePreferences(force: removedLocalTracks)
+            updatePersistenceError()
         }
     }
 
@@ -311,20 +308,96 @@ extension PlaylistLibrary {
     }
 
     var onlinePreferencesURL: URL? {
-        guard let owner = onlineOwnerID, owner.allSatisfy(\.isNumber), let persistenceURL else { return nil }
+        guard let owner = onlineOwnerID, !owner.isEmpty, owner.allSatisfy(\.isNumber),
+              let persistenceURL = persistenceLocation else { return nil }
         return persistenceURL.deletingLastPathComponent().appendingPathComponent("online-playlist-preferences-\(owner).json", isDirectory: false)
     }
 
-    func saveOnlinePreferences(force: Bool = false) {
-        let previous = onlinePreferences
-        for item in playlists where item.sourceOwnerID == onlineOwnerID && onlineOwnerID != nil {
-            onlinePreferences[item.id] = OnlinePreference(favorite: item.isFavorite, pinned: item.isPinned, folder: placement[item.id], firstSeen: item.addedAt, lastPlayed: item.lastPlayedAt, retained: onlinePreferences[item.id]?.retained, localTracks: onlinePreferences[item.id]?.localTracks)
+    var canChangeOnlinePreferences: Bool {
+        guard let owner = onlineOwnerID, onlinePreferencesURL != nil else { return false }
+        return preferencesByOwner[owner] != nil
+    }
+
+    var canEditOnlinePreferences: Bool {
+        persistenceLocation == nil || canChangeOnlinePreferences
+    }
+
+    private enum OnlinePreferenceRead {
+        case loaded([String: OnlinePreference])
+        case missing
+        case failed(Error)
+
+        init(from url: URL) {
+            do {
+                if let saved = try AtomicJSONStore.read([String: OnlinePreference].self, from: url) { self = .loaded(saved) }
+                else { self = .missing }
+            } catch {
+                self = .failed(error)
+            }
         }
+    }
+
+    private func restoreOnlinePreferencesIfNeeded() {
         guard let owner = onlineOwnerID else { return }
+        if let saved = preferencesByOwner[owner] {
+            if onlinePreferences != saved { onlinePreferences = saved }
+            return
+        }
+        guard let url = onlinePreferencesURL else { return }
+        switch OnlinePreferenceRead(from: url) {
+        case .loaded(let saved): onlinePreferences = saved
+        case .missing: onlinePreferences = [:]
+        case .failed(let error):
+            if !(error is CancellationError) {
+                onlinePreferenceReadFailures[owner] = "无法读取播放列表整理：\(error.localizedDescription)"
+            }
+            return
+        }
+        onlinePreferenceReadFailures[owner] = nil
         preferencesByOwner[owner] = onlinePreferences
+    }
+
+    func retryOnlinePreferences() {
+        guard let owner = onlineOwnerID, onlinePreferencesURL != nil, !canChangeOnlinePreferences else { return }
+        let items = playlists.filter { $0.sourceOwnerID == owner }
+        let songs = Dictionary(uniqueKeysWithValues: items.map { ($0.id, contents[$0.id, default: []]) })
+        replaceOnlinePlaylists(items: items, songs: songs, ownerID: owner)
+    }
+
+    func saveOnlinePreferences(force: Bool = false) {
+        guard let owner = onlineOwnerID, canEditOnlinePreferences else { return }
+        let previous = onlinePreferences
+        var updated = previous
+        for item in playlists where item.sourceOwnerID == owner {
+            let saved = previous[item.id]
+            let folder = persistenceLocation != nil && persistenceURL == nil ? saved?.folder : placement[item.id]
+            updated[item.id] = OnlinePreference(favorite: item.isFavorite, pinned: item.isPinned,
+                folder: folder, firstSeen: item.addedAt, lastPlayed: item.lastPlayedAt,
+                retained: saved?.retained, localTracks: saved?.localTracks)
+        }
+        if previous != updated { onlinePreferences = updated }
+        preferencesByOwner[owner] = updated
         guard let url = onlinePreferencesURL,
-              force || previous != onlinePreferences || persistenceFailures[url] != nil else { return }
-        enqueuePersistence(onlinePreferences, to: url, failureMessage: "无法保存播放列表整理")
+              force || previous != updated || persistenceFailures[url] != nil else { return }
+        enqueuePersistence(updated, to: url, failureMessage: "无法保存播放列表整理")
+    }
+
+    func removeOnlineLocalTracks(_ songIDs: Set<String>) {
+        guard let owner = onlineOwnerID else { return }
+        removedOnlineLocalSongIDs[owner, default: []].formUnion(songIDs)
+        if pruneRemovedOnlineLocalTracks() { saveOnlinePreferences(force: true) }
+    }
+
+    private func pruneRemovedOnlineLocalTracks() -> Bool {
+        guard let owner = onlineOwnerID, canChangeOnlinePreferences,
+              let removed = removedOnlineLocalSongIDs[owner], !removed.isEmpty else { return false }
+        var changed = false
+        for (id, preference) in onlinePreferences {
+            guard let local = preference.localTracks, local.contains(where: { removed.contains($0.id) }) else { continue }
+            onlinePreferences[id]?.localTracks = local.filter { !removed.contains($0.id) }
+            changed = true
+        }
+        return changed
     }
 
     func releaseRetainedOnlinePlaylist(_ id: String) {
@@ -333,6 +406,6 @@ extension PlaylistLibrary {
             placement[id] = nil
             contents[id] = nil
         }
-        if onlinePreferences.removeValue(forKey: id) != nil { saveOnlinePreferences(force: true) }
+        if canEditOnlinePreferences, onlinePreferences.removeValue(forKey: id) != nil { saveOnlinePreferences(force: true) }
     }
 }

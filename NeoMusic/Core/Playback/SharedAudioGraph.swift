@@ -4,6 +4,8 @@
     lazy var engine = AVAudioEngine()
     nonisolated let analyzer = ThreadSafeSpectrumAnalyzer()
     private var tapInstalled = false
+    private let connectPlaybackNode: @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void
+    private let startEngine: @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void
 
     var autoMixEnabled = false
     private var mixBus: AVAudioMixerNode?
@@ -19,11 +21,14 @@
         // Keep both effects chains attached for the graph's lifetime. During a
         // handoff only the finished player disconnects from its inlet mixer.
         if slots.isEmpty {
-            guard !engine.isRunning, let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else {
+            guard !engine.isRunning else {
                 throw AutoMixAnalysisError.graphUnavailable
             }
+        }
+        if slots.count < 2, !engine.isRunning,
+           let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) {
             let destination = try autoMixDestination(format: stereo)
-            for _ in 0..<2 {
+            for _ in slots.count..<2 {
                 let inlet = AVAudioMixerNode()
                 engine.attach(inlet)
                 do {
@@ -36,7 +41,7 @@
             }
         }
         guard let index = slots.firstIndex(where: { $0.player == nil }) else { throw AutoMixAnalysisError.graphUnavailable }
-        try engine.connectNode(player, to: slots[index].inlet, format: format)
+        try connectPlaybackNode(engine, player, slots[index].inlet, format)
         slots[index].player = player
         slots[index].effects.prepareForReuse(volume: volume)
         return slots[index].effects
@@ -92,18 +97,33 @@
         return bus
     }
 
-    nonisolated init() {}
+    nonisolated init(
+        startEngine: @escaping @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void = { try $0.start() },
+        connectPlaybackNode: @escaping @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void = {
+            try $0.connectNode($1, to: $2, format: $3)
+        }
+    ) {
+        self.startEngine = startEngine
+        self.connectPlaybackNode = connectPlaybackNode
+    }
 
-    func attach(_ node: AVAudioNode, format: AVAudioFormat?) throws {
-        let needsAttachment = node.engine !== engine
-        if needsAttachment { engine.attach(node) }
+    func attachPlaybackNode(_ node: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects? {
+        engine.attach(node)
+        if autoMixEnabled {
+            do {
+                return try connectAutoMix(node, format: format, volume: volume)
+            } catch {
+                AppLogger.failure(AppLogger.playback, "automix.effects", error: error)
+            }
+        }
         do {
-            try engine.connectNode(node, to: engine.mainMixerNode, format: format)
+            try connectPlaybackNode(engine, node, engine.mainMixerNode, format)
+            engine.prepare()
+            return nil
         } catch {
-            if needsAttachment { engine.detach(node) }
+            detach(node)
             throw error
         }
-        engine.prepare()
     }
 
     func detach(_ node: AVAudioNode) {
@@ -113,10 +133,11 @@
     }
 
     func startIfNeeded() throws {
-        installTapIfNeeded()
         if !engine.isRunning {
-            try engine.start()
+            try startEngine(engine)
         }
+        // Read the output format after the engine negotiates it with the route.
+        installTapIfNeeded()
     }
 
     func pause() {
@@ -129,11 +150,15 @@
         if engine.isRunning {
             engine.stop()
         }
+        invalidateOutputTap()
+        engine.reset()
+    }
+
+    func invalidateOutputTap() {
         if tapInstalled {
             engine.mainMixerNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        engine.reset()
     }
 
     nonisolated func spectrumLevels() -> [Float] {

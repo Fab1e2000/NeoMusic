@@ -34,11 +34,8 @@ struct LyricsDocument: Equatable, Sendable {
     private typealias TimedText = (index: Int, ms: Int, text: String)
 
     static func parse(_ text: String) -> Self {
-        let parsed = parseEntries(text)
-        let lines = parsed.entries.enumerated().map { index, entry in
-            LyricsLine(id: index, time: entry.time, text: entry.text)
-        }
-        return Self(lines: lines, plainText: lines.isEmpty ? parsed.plain.joined(separator: "\n") : lines.map(\.text).joined(separator: "\n"))
+        let timeline = Timeline(text)
+        return timeline.document(in: timeline.tokens.indices)
     }
 
     static let storedTranslationMarker = "[neomusic:translation]"
@@ -80,51 +77,159 @@ struct LyricsDocument: Equatable, Sendable {
             return merge(original: original, translation: translation, source: source)
         }
 
-        if let split = splitStackedBilingualLines(rawLines) {
-            return merge(original: split.original, translation: split.translation, source: source)
+        let timeline = Timeline(normalized)
+        if let split = timeline.stackedSplit() {
+            let base = timeline.document(in: 0..<split)
+            let translation = timeline.document(in: split..<timeline.tokens.count)
+            let lines = attachTranslations(base.lines, from: translation.lines)
+            return Self(lines: lines, plainText: lines.map(\.text).joined(separator: "\n"), source: source)
         }
 
-        let parsed = parseEntries(normalized)
-        if let folded = foldInterleavedTranslations(parsed.entries) {
+        let range = timeline.tokens.indices
+        let entries = timeline.entries(in: range)
+        if let folded = foldInterleavedTranslations(entries) {
             return Self(lines: folded, plainText: folded.map(\.text).joined(separator: "\n"), source: source)
         }
-
-        let lines = parsed.entries.enumerated().map { index, entry in
-            LyricsLine(id: index, time: entry.time, text: entry.text)
-        }
-        return Self(
-            lines: lines,
-            plainText: lines.isEmpty ? parsed.plain.joined(separator: "\n") : lines.map(\.text).joined(separator: "\n"),
-            source: source
-        )
+        return timeline.document(from: entries, rows: range, source: source)
     }
 
-    private static func parseEntries(_ text: String) -> (entries: [ParsedEntry], plain: [String]) {
-        var offsetSeconds = 0.0
-        var timedLines: [(time: TimeInterval, text: String)] = []
-        var plain: [String] = []
-        for raw in text.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines) {
-            let parsed = parseLineTokens(raw)
-            if let offset = parsed.offsetSeconds { offsetSeconds = offset }
-            if !parsed.times.isEmpty {
-                timedLines.append(contentsOf: parsed.times.map { ($0, parsed.remainder) })
-            } else if !parsed.metadataOnly && !parsed.remainder.isEmpty {
-                plain.append(parsed.remainder)
+    private struct Timeline {
+        struct IndexedEntry {
+            let row: Int
+            let time: TimeInterval
+            let text: String
+        }
+
+        struct Segment {
+            var offset: Double?
+            var maximumTime: TimeInterval?
+            var nonEmptyCount = 0
+
+            mutating func include(_ token: ParsedLineTokens, latest: Bool) {
+                if let offset = token.offsetSeconds, latest || self.offset == nil { self.offset = offset }
+                if let time = token.times.max() {
+                    maximumTime = max(maximumTime ?? time, time)
+                    if !token.remainder.isEmpty { nonEmptyCount += token.times.count }
+                }
+            }
+
+            var appliedOffset: Double {
+                guard let offset, let maximumTime, milliseconds(max(0, maximumTime - offset)) != nil else { return 0 }
+                return offset
             }
         }
-        let sortedLines = timedLines.enumerated().sorted { lhs, rhs in
-            if lhs.element.time == rhs.element.time {
-                return lhs.offset < rhs.offset
+
+        let tokens: [ParsedLineTokens]
+        let indexed: [IndexedEntry]
+
+        init(_ text: String) {
+            let lines = text.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines)
+            tokens = lines.map(parseLineTokens)
+            indexed = tokens.enumerated().flatMap { row, token in
+                token.times.map { IndexedEntry(row: row, time: $0, text: token.remainder) }
+            }.sorted { $0.time < $1.time }
+        }
+
+        func entries(in rows: Range<Int>) -> [ParsedEntry] {
+            let segment = tokens[rows].reduce(into: Segment()) { $0.include($1, latest: true) }
+            let offset = segment.appliedOffset
+            return indexed.compactMap { entry in
+                guard rows.contains(entry.row) else { return nil }
+                return ParsedEntry(rawTime: entry.time, time: max(0, entry.time - offset), text: entry.text)
             }
-            return lhs.element.time < rhs.element.time
         }
-        if let last = sortedLines.last, milliseconds(max(0, last.element.time - offsetSeconds)) == nil {
-            offsetSeconds = 0
+
+        func document(in rows: Range<Int>, source: String = "") -> LyricsDocument {
+            document(from: entries(in: rows), rows: rows, source: source)
         }
-        let entries = sortedLines.map { _, entry in
-            ParsedEntry(rawTime: entry.time, time: max(0, entry.time - offsetSeconds), text: entry.text)
+
+        func document(from entries: [ParsedEntry], rows: Range<Int>, source: String = "") -> LyricsDocument {
+            let lines = entries.enumerated().map { index, entry in
+                LyricsLine(id: index, time: entry.time, text: entry.text)
+            }
+            let plain = lines.isEmpty ? tokens[rows].compactMap { token in
+                token.times.isEmpty && !token.metadataOnly && !token.remainder.isEmpty ? token.remainder : nil
+            } : lines.map(\.text)
+            return LyricsDocument(lines: lines, plainText: plain.joined(separator: "\n"), source: source)
         }
-        return (entries, plain)
+
+        func stackedSplit() -> Int? {
+            var maxSeenEarliest: TimeInterval?
+            var splitStart = 0
+            var splits: [Int] = []
+            for (row, token) in tokens.enumerated() {
+                if let earliest = token.times.min() {
+                    if let previousMax = maxSeenEarliest, earliest < previousMax - 0.001, splits.last != splitStart {
+                        splits.append(splitStart)
+                    }
+                    maxSeenEarliest = max(maxSeenEarliest ?? earliest, earliest)
+                } else if token.metadataOnly || token.remainder.isEmpty {
+                    continue
+                }
+                splitStart = row + 1
+            }
+            guard !splits.isEmpty else { return nil }
+
+            var candidateSuffixes: [Int: Segment] = [:]
+            var suffix = Segment()
+            var nextSplit = splits.last
+            var remainingSplits = splits.dropLast()
+            for row in tokens.indices.reversed() {
+                suffix.include(tokens[row], latest: false)
+                if row == nextSplit {
+                    candidateSuffixes[row] = suffix
+                    nextSplit = remainingSplits.popLast()
+                    if nextSplit == nil { break }
+                }
+            }
+
+            let timedText = indexed.filter { !$0.text.isEmpty }
+            var prefix = Segment()
+            var prefixEnd = 0
+            for split in splits {
+                for row in prefixEnd..<split { prefix.include(tokens[row], latest: true) }
+                prefixEnd = split
+                guard prefix.nonEmptyCount > 0, let suffix = candidateSuffixes[split], suffix.nonEmptyCount > 0 else { continue }
+                if qualifies(split: split, prefix: prefix, suffix: suffix, timedText: timedText) { return split }
+            }
+            return nil
+        }
+
+        private func qualifies(split: Int, prefix: Segment, suffix: Segment, timedText: [IndexedEntry]) -> Bool {
+            let baseOffset = prefix.appliedOffset
+            let translationOffset = suffix.appliedOffset
+            let tolerance = translationMatchToleranceMS
+            let maxMisses = suffix.nonEmptyCount / 4
+            let requiredMatches = suffix.nonEmptyCount - maxMisses
+            var matched = 0, missed = 0, nonzero = 0
+            for translation in timedText where translation.row >= split {
+                guard let target = milliseconds(max(0, translation.time - translationOffset)) else { continue }
+                var lower = 0, upper = timedText.count
+                let earliest = target - tolerance
+                while lower < upper {
+                    let middle = lower + (upper - lower) / 2
+                    let ms = milliseconds(max(0, timedText[middle].time - baseOffset)) ?? Int.max
+                    if ms < earliest { lower = middle + 1 }
+                    else { upper = middle }
+                }
+                let hasMatch = timedText[lower...].prefix { item in
+                    guard let ms = milliseconds(max(0, item.time - baseOffset)) else { return false }
+                    return ms - target <= tolerance
+                }.contains { $0.row < split && $0.text != translation.text }
+                if hasMatch {
+                    matched += 1
+                    if target > 0 { nonzero += 1 }
+                } else {
+                    missed += 1
+                    if missed > maxMisses { return false }
+                }
+                if matched >= requiredMatches && nonzero >= 2 { return true }
+            }
+            guard matched >= requiredMatches, nonzero == 1, suffix.nonEmptyCount == 1,
+                  let first = timedText.first(where: { $0.row < split }),
+                  let last = timedText.last(where: { $0.row < split }) else { return false }
+            return milliseconds(max(0, first.time - baseOffset)) == milliseconds(max(0, last.time - baseOffset))
+        }
     }
 
     private static func parseLineTokens(_ raw: String) -> ParsedLineTokens {
@@ -250,60 +355,6 @@ struct LyricsDocument: Equatable, Sendable {
                 translation: matchedByBaseIndex[index].joined(separator: "\n")
             )
         }
-    }
-
-    private static func splitStackedBilingualLines(_ rawLines: [String]) -> (original: String, translation: String)? {
-        let tokenized = rawLines.map(parseLineTokens)
-        var maxSeenEarliest: TimeInterval?
-        var timedLinesSeen = 0
-        var candidateSplits: [Int] = []
-
-        for (index, token) in tokenized.enumerated() {
-            guard let earliest = token.times.min() else { continue }
-            if let previousMax = maxSeenEarliest, timedLinesSeen >= 1, earliest < previousMax - 0.001 {
-                var splitStart = index
-                while splitStart > 0 {
-                    let previous = tokenized[splitStart - 1]
-                    if previous.times.isEmpty && (previous.metadataOnly || previous.remainder.isEmpty) {
-                        splitStart -= 1
-                    } else {
-                        break
-                    }
-                }
-                if candidateSplits.last != splitStart {
-                    candidateSplits.append(splitStart)
-                }
-            }
-            maxSeenEarliest = max(maxSeenEarliest ?? earliest, earliest)
-            timedLinesSeen += 1
-        }
-
-        for splitStart in candidateSplits {
-            let firstText = rawLines[..<splitStart].joined(separator: "\n")
-            let secondText = rawLines[splitStart...].joined(separator: "\n")
-            let base = parse(firstText)
-            let second = parse(secondText)
-            let baseNonEmpty = timedText(base.lines)
-            let secondNonEmpty = timedText(second.lines)
-            guard !baseNonEmpty.isEmpty, !secondNonEmpty.isEmpty else { continue }
-
-            var matched = 0
-            var nonZeroMatched = 0
-            for candidate in secondNonEmpty {
-                if nearbyText(in: baseNonEmpty, at: candidate.ms).contains(where: { $0.text != candidate.text }) {
-                    matched += 1
-                    if candidate.ms > 0 { nonZeroMatched += 1 }
-                }
-            }
-
-            let baseUniqueNonEmptyTimes = Set(baseNonEmpty.map(\.ms)).count
-            let qualifies = matched * 4 >= secondNonEmpty.count * 3
-                && (nonZeroMatched >= 2 || (nonZeroMatched == 1 && secondNonEmpty.count == 1 && baseUniqueNonEmptyTimes == 1))
-            if qualifies {
-                return (firstText, secondText)
-            }
-        }
-        return nil
     }
 
     private static func foldInterleavedTranslations(_ entries: [ParsedEntry]) -> [LyricsLine]? {

@@ -3,6 +3,248 @@ import XCTest
 @testable import AudioStreaming
 
 final class AudioSeekTests: XCTestCase {
+    func testRingCopiesAndConsumesLinearAndWrappedSamplesAndSeekReset() {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8_000, channels: 1, interleaved: true)!
+        let renderer = AudioRendererContext(configuration: .init(bufferSizeInSeconds: 8.0 / 8_000), outputAudioFormat: format)
+        var output = [Float](repeating: -1, count: 8)
+        renderer.lock.withLock {
+            [Float(1), 2, 3, 4, 5, 6].withUnsafeBytes { renderer.appendFrames(from: $0.baseAddress!, count: 6) }
+            let linear = output.withUnsafeMutableBytes { renderer.copyFrames(to: $0.baseAddress!, count: 5, muted: false) }
+            XCTAssertEqual(linear, 5)
+            XCTAssertEqual(Array(output.prefix(5)), [1, 2, 3, 4, 5])
+            [Float(7), 8, 9, 10, 11, 12, 13].withUnsafeBytes { renderer.appendFrames(from: $0.baseAddress!, count: 7) }
+            XCTAssertEqual(renderer.bufferContext.frameUsedCount, 8)
+            let wrapped = output.withUnsafeMutableBytes { renderer.copyFrames(to: $0.baseAddress!, count: 8, muted: false) }
+            XCTAssertEqual(wrapped, 8)
+            XCTAssertEqual(output, [6, 7, 8, 9, 10, 11, 12, 13])
+            XCTAssertEqual(renderer.bufferContext.frameUsedCount, 0)
+            [Float(40), 41].withUnsafeBytes { renderer.appendFrames(from: $0.baseAddress!, count: 2) }
+        }
+        renderer.resetBuffers()
+        renderer.lock.withLock {
+            [Float(21), 22].withUnsafeBytes { renderer.appendFrames(from: $0.baseAddress!, count: 2) }
+            let afterReset = output.withUnsafeMutableBytes { renderer.copyFrames(to: $0.baseAddress!, count: 8, muted: false) }
+            XCTAssertEqual(afterReset, 2)
+            XCTAssertEqual(Array(output.prefix(2)), [21, 22])
+            XCTAssertEqual(renderer.bufferContext.frameUsedCount, 0)
+        }
+    }
+
+    func testFullBufferWaiterStopsWhenCancellationRacesItsRegistration() {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8_000, channels: 1, interleaved: true)!
+        let renderer = AudioRendererContext(configuration: .init(bufferSizeInSeconds: 1.0 / 8_000), outputAudioFormat: format)
+        renderer.lock.withLock {
+            [Float(1)].withUnsafeBytes { renderer.appendFrames(from: $0.baseAddress!, count: 1) }
+        }
+        let checkedStop = DispatchSemaphore(value: 0)
+        let registerWaiter = DispatchSemaphore(value: 0)
+        let stopped = Atomic(false)
+        let exited = expectation(description: "full decoder exits after stop")
+        DispatchQueue.global().async {
+            let result = renderer.waitForFreeFrames {
+                if stopped.value { return true }
+                checkedStop.signal()
+                XCTAssertEqual(registerWaiter.wait(timeout: .now() + 3), .success)
+                return false
+            }
+            XCTAssertNil(result)
+            exited.fulfill()
+        }
+        XCTAssertEqual(checkedStop.wait(timeout: .now() + 3), .success)
+        stopped.write { $0 = true }
+        registerWaiter.signal()
+        renderer.wakeDecoder()
+        wait(for: [exited], timeout: 3)
+    }
+
+    func testStopReturnsFromFullBackupDecodeWithoutRendering() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
+        let data = try Data(contentsOf: url)
+        let player = AudioPlayer(configuration: .init(bufferSizeInSeconds: 0.025), externalRenderOutput: true)
+        let source = MemorySource(length: data.count, hint: kAudioFileMP3Type)
+        let full = expectation(description: "backup decoder filled its output capacity")
+        let closed = expectation(description: "blocked source queue exits and closes the backup")
+        let observedFull = Atomic(false)
+        player.bufferedFramesDidChange = { duration in
+            if duration >= Double(Int(44_100 * 0.025)) / 44_100, !observedFull.value {
+                observedFull.write { $0 = true }
+                full.fulfill()
+            }
+        }
+        source.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data)
+        }
+        source.onClose = { closed.fulfill() }
+        player.play(source: source, entryId: "backup", format: player.renderAudioFormat)
+        wait(for: [full], timeout: 3)
+        player.stop()
+        wait(for: [closed], timeout: 3)
+        let queueDrained = expectation(description: "backup parser and converter released")
+        player.sourceQueue.async {
+            XCTAssertFalse(player.hasActiveDecoderResources)
+            queueDrained.fulfill()
+        }
+        wait(for: [queueDrained], timeout: 3)
+    }
+
+    func testDecodedPCMNotificationOccursAfterSamplesAreCommitted() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
+        let data = try Data(contentsOf: url)
+        let decoder = try Decoder(data: data, hint: kAudioFileMP3Type)
+        let firstReady = Atomic(0.0)
+        let renderer = decoder.renderer
+        renderer.bufferedFramesDidChange = { [weak renderer] duration in
+            guard let renderer else { return }
+            let frames = renderer.lock.withLock { renderer.bufferContext.frameUsedCount }
+            XCTAssertEqual(duration, Double(frames) / 44_100)
+            firstReady.write { if $0 == 0 { $0 = duration } }
+        }
+        XCTAssertEqual(firstReady.value, 0)
+        try decoder.feed(data.prefix(8192), final: false)
+        XCTAssertGreaterThan(firstReady.value, 0)
+    }
+
+    func testPlayerReleasesParserAndConverterAfterNormalEOF() throws {
+        let (player, source, data) = try makePlayerAndSource()
+        source.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data.prefix(8192))
+            XCTAssertTrue(player.hasActiveDecoderResources)
+            source.delegate?.endOfFileOccurred(source: source)
+            XCTAssertFalse(player.hasActiveDecoderResources)
+        }
+        let opened = expectation(description: "normal input finished")
+        source.onClose = { opened.fulfill() }
+        player.play(source: source, entryId: "finite", format: player.renderAudioFormat)
+        wait(for: [opened], timeout: 3)
+        player.stop()
+    }
+
+    func testPlayerReleasesSkippedDecoderBeforeOpeningReplacement() throws {
+        let (player, source, data) = try makePlayerAndSource()
+        let decoded = expectation(description: "first converter is active")
+        source.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data.prefix(8192))
+            XCTAssertTrue(player.hasActiveDecoderResources)
+            decoded.fulfill()
+        }
+        player.play(source: source, entryId: "skipped", format: player.renderAudioFormat)
+        wait(for: [decoded], timeout: 3)
+        let next = MemorySource(length: data.count, hint: kAudioFileMP3Type)
+        let opened = expectation(description: "replacement starts after releasing old resources")
+        next.onOpen = { _ in
+            XCTAssertFalse(player.hasActiveDecoderResources)
+            opened.fulfill()
+        }
+        player.play(source: next, entryId: "replacement", format: player.renderAudioFormat)
+        wait(for: [opened], timeout: 3)
+        player.stop()
+    }
+
+    func testPlayerReleasesDecoderAfterFormatFailure() throws {
+        let (player, _, _) = try makePlayerAndSource()
+        let source = MemorySource(length: 6, hint: kAudioFileWAVEType)
+        let closed = expectation(description: "invalid source closed")
+        source.onClose = { closed.fulfill() }
+        source.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: Data("broken".utf8))
+            XCTAssertTrue(player.hasActiveDecoderResources)
+            source.delegate?.endOfFileOccurred(source: source)
+            XCTAssertFalse(player.hasActiveDecoderResources)
+        }
+        player.play(source: source, entryId: "broken", format: player.renderAudioFormat)
+        wait(for: [closed], timeout: 3)
+        player.stop()
+    }
+
+    private func makePlayerAndSource() throws -> (AudioPlayer, MemorySource, Data) {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
+        let data = try Data(contentsOf: url)
+        let player = AudioPlayer(externalRenderOutput: true)
+        return (player, MemorySource(length: data.count, hint: kAudioFileMP3Type), data)
+    }
+
+    func testM4AProbeMatchesWholeFileAtEveryHeaderByteBoundary() throws {
+        let fixture = try m4aFixture()
+        let expected: Mp4ProbeResult = .streamable
+        XCTAssertEqual(try Mp4Restructure().probe(fixture, totalLength: fixture.count), expected)
+        let decisionOffset = 36 // Fixture: 28-byte ftyp followed by the 8-byte moov header.
+        for boundary in 0...decisionOffset {
+            let parser = Mp4Restructure()
+            let outcome = try parser.probe(fixture.prefix(boundary), totalLength: fixture.count)
+            XCTAssertEqual(outcome, boundary < decisionOffset ? .needsMoreData : expected, "boundary \(boundary)")
+            XCTAssertEqual(try parser.probe(fixture, totalLength: fixture.count), expected)
+        }
+        let remoteProbe = Mp4Restructure()
+        for length in 0..<decisionOffset {
+            XCTAssertEqual(try remoteProbe.probe(fixture.prefix(length), totalLength: nil), .needsMoreData)
+        }
+        XCTAssertEqual(try remoteProbe.probe(fixture.prefix(decisionOffset), totalLength: nil), expected)
+    }
+
+    func testM4ARelocationPreservesAACAndHandlesEveryTailBoundary() throws {
+        let fixture = try m4aFixture()
+        let movieRange = 28..<1831
+        var movie = fixture.subdata(in: movieRange)
+        // Construct the corresponding legal tail-moov layout from the fast-start fixture.
+        let chunkTable = try XCTUnwrap(movie.range(of: Data("stco".utf8))).lowerBound
+        let entryCount = Int(readBE32(movie, chunkTable + 8))
+        for entry in 0..<entryCount {
+            let index = chunkTable + 12 + entry * 4
+            let shifted = readBE32(movie, index) - UInt32(movie.count)
+            movie.replaceSubrange(index..<(index + 4), with: withUnsafeBytes(of: shifted.bigEndian) { Array($0) })
+        }
+        let tailOffset = fixture.count - movie.count
+        let prefix = fixture.prefix(movieRange.lowerBound) + fixture.suffix(from: movieRange.upperBound)
+        let tailFile = prefix + movie
+        let decisionOffset = 44 // ftyp + free + mdat header
+        for boundary in 0...decisionOffset {
+            let parser = Mp4Restructure()
+            XCTAssertEqual(try parser.probe(tailFile.prefix(boundary), totalLength: tailFile.count),
+                           boundary < decisionOffset ? .needsMoreData : .relocateMoov(searchOffset: tailOffset))
+            XCTAssertEqual(try parser.probe(tailFile, totalLength: tailFile.count), .relocateMoov(searchOffset: tailOffset))
+        }
+        let parser = Mp4Restructure()
+        _ = try parser.probe(tailFile, totalLength: tailFile.count)
+        for length in 0..<movie.count {
+            XCTAssertNil(try parser.restructureMoov(data: movie.prefix(length), tailLength: movie.count))
+        }
+        let relocated = try XCTUnwrap(parser.restructureMoov(data: movie, tailLength: movie.count))
+        let stream = relocated.initialData + tailFile.suffix(from: relocated.mdatOffset)
+        let baseline = try Decoder(data: fixture, hint: kAudioFileM4AType)
+        let decoder = try Decoder(data: stream, hint: kAudioFileM4AType)
+        try baseline.feed(fixture)
+        try decoder.feed(stream)
+        XCTAssertEqual(decoder.samples, baseline.samples)
+    }
+
+    func testM4AProbeRejectsInvalidSizesAndWaitsForExtendedAndUUIDHeaders() throws {
+        let fixture = try m4aFixture()
+        let extended = Data([0, 0, 0, 1]) + Data("uuid".utf8) + Data([0, 0, 0, 0, 0, 0, 0, 32])
+            + Data(repeating: 0, count: 16)
+        let stream = extended + fixture
+        for boundary in 0..<68 {
+            XCTAssertEqual(try Mp4Restructure().probe(stream.prefix(boundary), totalLength: stream.count), .needsMoreData)
+        }
+        XCTAssertEqual(try Mp4Restructure().probe(stream.prefix(68), totalLength: stream.count), .streamable)
+        let undersized = Data([0, 0, 0, 7]) + Data("free".utf8)
+        let toEOF = Data([0, 0, 0, 0]) + Data("mdat".utf8)
+        let extendedHeader = Data([0, 0, 0, 1]) + Data("mdat".utf8)
+        let overflow = extendedHeader + Data(repeating: 0xff, count: 8)
+        let truncated = extendedHeader + Data([0, 0])
+        for malformed in [undersized, toEOF, overflow, truncated] {
+            XCTAssertThrowsError(try Mp4Restructure().probe(malformed, totalLength: malformed.count, atEOF: true))
+        }
+    }
+
+    private func m4aFixture() throws -> Data {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "audio", withExtension: "m4a", subdirectory: "Fixtures"))
+        return try Data(contentsOf: url)
+    }
+
+    private func readBE32(_ data: Data, _ offset: Int) -> UInt32 {
+        data[offset..<(offset + 4)].reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+
     func testPausedSeekReadinessDoesNotConsumeTargetSamples() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "vbr", withExtension: "mp3", subdirectory: "Fixtures"))
         let data = try Data(contentsOf: url)
@@ -158,13 +400,24 @@ private final class MemorySource: CoreAudioStreamSource {
     let canSeek: Bool
     weak var delegate: AudioStreamSourceDelegate?
     let underlyingQueue = DispatchQueue(label: "seek-test")
+    var onOpen: ((MemorySource) -> Void)?
+    var onClose: (() -> Void)?
     init(length: Int, hint: AudioFileTypeID, canSeek: Bool = true) {
         self.length = length
         self.audioFileHint = hint
         self.canSeek = canSeek
     }
-    func seek(at offset: Int) { position = offset }
-    func close() {}
+    func seek(at offset: Int) {
+        position = offset
+        let callback = onOpen
+        onOpen = nil
+        callback?(self)
+    }
+    func close() {
+        let callback = onClose
+        onClose = nil
+        callback?()
+    }
     func suspend() {}
     func resume() {}
 }
@@ -190,7 +443,6 @@ private final class Decoder {
         }
         XCTAssertEqual(processor.openFileStream(with: hint), noErr)
     }
-    deinit { processor.closeFileStreamIfNeeded(); renderer.clean() }
     func feed(_ data: Data, final: Bool = true) throws {
         let status = processor.parseFileStreamBytes(data: data)
         XCTAssertEqual(status, noErr)

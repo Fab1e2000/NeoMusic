@@ -163,6 +163,78 @@ final class OnlinePlaybackTests: XCTestCase {
         XCTAssertFalse(model.hasAudioEngine)
     }
 
+    func testSnapshotSourceTitleIsHiddenUntilMatchingOwnerAndClearedOnSwitch() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("queue.json")
+        let local = song("downloaded.flac")
+        let state = NowPlayingModel.SavedQueue(ids: [local.id], index: 0, elapsed: 10,
+            repeatMode: .off, shuffled: false, source: "Private search", sourceOwnerID: "12",
+            songs: [PlaybackSongSnapshot(local)])
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+        XCTAssertTrue(model.restoreQueue(songs: [], restoredState: .success(state)))
+        XCTAssertNil(model.playbackSourceTitle)
+        model.invalidateOnlinePlayback(ownerID: nil)
+        model.restoreOnlineIdentity(ownerID: "12")
+        XCTAssertEqual(model.playbackSourceTitle, "Private search")
+
+        model.invalidateOnlinePlayback(ownerID: "99")
+        XCTAssertNil(model.playbackSourceTitle)
+        XCTAssertEqual(model.current.id, local.id)
+        await model.flushQueuePersistence()
+        let saved = try XCTUnwrap(PlaybackQueuePersistence.load(from: url))
+        XCTAssertNil(saved.source)
+        XCTAssertNil(saved.sourceOwnerID)
+        model.restoreOnlineIdentity(ownerID: "12")
+        XCTAssertNil(model.playbackSourceTitle)
+    }
+
+    func testExplicitLocalSourceRestoresAfterTrackIdentityRemap() {
+        let online = song("netease:12:34")
+        let local = song("downloaded")
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: URL.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        model.configureOfflineSongs { $0 == online.id ? local : nil }
+        let state = NowPlayingModel.SavedQueue(ids: [online.id], index: 0, elapsed: 10,
+            repeatMode: .off, shuffled: false, source: "Downloads", sourceIsLocal: true,
+            songs: [PlaybackSongSnapshot(online)])
+        XCTAssertTrue(model.restoreQueue(songs: [local], restoredState: .success(state)))
+        XCTAssertEqual(model.playbackSourceTitle, "Downloads")
+        model.restoreOnlineIdentity(ownerID: "99")
+        XCTAssertEqual(model.playbackSourceTitle, "Downloads")
+    }
+
+    func testOwnedPendingPlayCannotStartAfterSwitchAndLocalPendingPlaySurvives() {
+        let local = song("local"), manual = song("manual"), downloaded = song("downloaded")
+        let model = NowPlayingModel(queue: [local], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.appendLater([manual])
+        var confirmations = 0
+        model.requestPlay([downloaded], from: "Private search", shuffled: false, sourceOwnerID: "12",
+                          givesFeedback: false, onStarted: { confirmations += 1 })
+        let stale = model.pendingPlay
+        XCTAssertNotNil(stale)
+
+        model.restoreOnlineIdentity(ownerID: "99")
+        XCTAssertNil(model.pendingPlay)
+        model.pendingPlay = stale
+        model.confirmPendingPlay()
+        XCTAssertEqual(confirmations, 0)
+        XCTAssertEqual(model.queue.map(\.id), [local.id, manual.id])
+
+        model.requestPlay([local], from: "Local album", shuffled: false, givesFeedback: false)
+        model.restoreOnlineIdentity(ownerID: nil)
+        XCTAssertNotNil(model.pendingPlay)
+        model.confirmPendingPlay()
+        XCTAssertEqual(model.playbackSourceTitle, "Local album")
+        XCTAssertEqual(model.queue.map(\.id), [local.id])
+    }
+
     func testLogoutInterruptingOnlinePlaybackReportsReason() {
         let model = NowPlayingModel(queue: [song("netease:12:34")], currentIndex: 0, isPlaying: true)
         model.invalidateOnlinePlayback(ownerID: nil)

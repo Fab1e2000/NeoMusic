@@ -72,7 +72,10 @@ final class PlaylistPersistenceTests: XCTestCase {
         let library = PlaylistLibrary(playlists: [])
         library.configurePersistence(url: url, songs: [])
         XCTAssertNotNil(library.persistenceError)
-        _ = library.createPlaylist(named: "new", artwork: .playlist, in: nil)
+        XCTAssertNil(library.createPlaylist(named: "new", artwork: .playlist, in: nil))
+        library.createFolder(named: "new folder", in: nil)
+        XCTAssertTrue(library.playlists.isEmpty)
+        XCTAssertTrue(library.folders.isEmpty)
         await library.flushPersistence()
         XCTAssertEqual(try Data(contentsOf: url), bytes)
     }

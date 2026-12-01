@@ -92,6 +92,78 @@ final class RemoteAudioSourceTests: XCTestCase {
         withExtendedLifetime(delegate) {}
     }
 
+    func testNoRangeReconnectSkipsVerifiedDeliveredPrefix() {
+        assertNoRangeReconnect(replayedPrefix: Data([1, 2, 3, 4]), changedETag: false, shouldResume: true)
+    }
+
+    func testNoRangeReconnectRejectsDifferentPrefixWithoutValidator() {
+        assertNoRangeReconnect(replayedPrefix: Data([1, 2, 9, 4]), changedETag: false, shouldResume: false)
+    }
+
+    func testNoRangeReconnectRejectsChangedValidatorBeforeDeliveringData() {
+        assertNoRangeReconnect(replayedPrefix: Data([1, 2, 3, 4]), changedETag: true, shouldResume: false)
+    }
+
+    private func assertNoRangeReconnect(replayedPrefix: Data, changedETag: Bool, shouldResume: Bool) {
+        let completed = expectation(description: "reconnect verified or rejected")
+        let prefix = Data([1, 2, 3, 4])
+        let suffix = Data([5, 6, 7, 8])
+        let firstRequest = Atomic<AudioURLProtocol?>(nil)
+        let transferCount = Atomic(0)
+        let (source, networking) = makeSource(onStart: { request in
+            let range = request.request.value(forHTTPHeaderField: "Range")
+            let initialETag = changedETag ? "\"initial\"" : nil
+            guard range == nil else {
+                XCTAssertEqual(range, "bytes=0-1")
+                request.respond(length: 8, eTag: initialETag)
+                return
+            }
+            transferCount.write { $0 += 1 }
+            let transfer = transferCount.value
+            if transfer == 1 {
+                firstRequest.write { $0 = request }
+                request.respond(length: 8, eTag: initialETag)
+                request.client?.urlProtocol(request, didLoad: prefix)
+            } else {
+                XCTAssertEqual(transfer, 2)
+                request.respond(length: 8, eTag: changedETag ? "\"new\"" : nil)
+                request.client?.urlProtocol(request, didLoad: replayedPrefix.prefix(2))
+                request.client?.urlProtocol(request, didLoad: replayedPrefix.dropFirst(2) + suffix)
+                request.client?.urlProtocolDidFinishLoading(request)
+            }
+        }, netStatus: ConnectedNetwork())
+        defer { source.close(); networking.session.invalidateAndCancel() }
+
+        var delivered = Data()
+        let delegate = SourceDelegate(onData: { data in
+            delivered.append(data)
+            let pendingFailure = firstRequest.value
+            firstRequest.write { $0 = nil }
+            if let request = pendingFailure {
+                request.client?.urlProtocol(request, didFailWithError: URLError(.networkConnectionLost))
+            }
+        }, onError: { error in
+            XCTAssertFalse(shouldResume)
+            guard case RemoteAudioSourceError.changedContent = error else {
+                XCTFail("Unexpected error: \(error)")
+                completed.fulfill()
+                return
+            }
+            XCTAssertEqual(delivered, prefix)
+            completed.fulfill()
+        }, onEOF: {
+            XCTAssertTrue(shouldResume)
+            XCTAssertEqual(delivered, prefix + suffix)
+            XCTAssertEqual(source.position, 8)
+            completed.fulfill()
+        })
+        source.delegate = delegate
+        source.seek(at: 0)
+        wait(for: [completed], timeout: 5)
+        XCTAssertEqual(transferCount.value, 2)
+        withExtendedLifetime(delegate) {}
+    }
+
     func testSourcePauseSuspendsUnderlyingTransferAndResumeRestartsIt() {
         let receiving = expectation(description: "stream is reading")
         let paused = expectation(description: "URLSession stream suspended")
@@ -181,15 +253,24 @@ final class RemoteAudioSourceTests: XCTestCase {
     }
 
     private func makeSource(onStart: @escaping (AudioURLProtocol) -> Void,
-                            onStop: @escaping (AudioURLProtocol) -> Void = { _ in }) -> (RemoteAudioSource, NetworkingClient) {
+                            onStop: @escaping (AudioURLProtocol) -> Void = { _ in },
+                            netStatus: NetStatusProvider? = nil) -> (RemoteAudioSource, NetworkingClient) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [AudioURLProtocol.self]
         AudioURLProtocol.onStart = onStart
         AudioURLProtocol.onStop = onStop
         let networking = NetworkingClient(configuration: configuration)
-        let source = RemoteAudioSource(networking: networking,
-                                       url: URL(string: "https://audiosource.invalid/song.mp3")!,
-                                       underlyingQueue: DispatchQueue(label: "remote-audio-source-test"))
+        let url = URL(string: "https://audiosource.invalid/song.mp3")!
+        let queue = DispatchQueue(label: "remote-audio-source-test")
+        let source: RemoteAudioSource
+        if let netStatus {
+            source = RemoteAudioSource(networking: networking,
+                metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+                icycastHeadersProcessor: IcycastHeadersProcessor(), netStatusProvider: netStatus,
+                retrier: Retrier(queue: queue), url: url, httpMethod: nil, httpBody: nil, underlyingQueue: queue, httpHeaders: [:])
+        } else {
+            source = RemoteAudioSource(networking: networking, url: url, underlyingQueue: queue)
+        }
         return (source, networking)
     }
 }
@@ -203,8 +284,9 @@ private final class AudioURLProtocol: URLProtocol {
     override func startLoading() { Self.onStart?(self) }
     override func stopLoading() { Self.onStop?(self) }
 
-    func respond(length: Int) {
-        let headers = ["Content-Type": "audio/mpeg", "Content-Length": String(length), "Accept-Ranges": "none"]
+    func respond(length: Int, eTag: String? = nil) {
+        var headers = ["Content-Type": "audio/mpeg", "Content-Length": String(length), "Accept-Ranges": "none"]
+        headers["ETag"] = eTag
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     }
@@ -227,4 +309,11 @@ private final class SourceDelegate: AudioStreamSourceDelegate {
     func errorOccurred(source: CoreAudioStreamSource, error: Error) { onError(error) }
     func endOfFileOccurred(source: CoreAudioStreamSource) { onEOF() }
     func metadataReceived(data: [String: String]) {}
+}
+
+private final class ConnectedNetwork: NetStatusProvider {
+    var isConnected: Bool { true }
+    var connectionType: NetConnectionType { .wifi(connected: true) }
+    func start(connectionChange: @escaping (NetConnectionType) -> Void) {}
+    func stop() {}
 }

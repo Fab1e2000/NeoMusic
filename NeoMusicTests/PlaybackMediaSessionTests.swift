@@ -21,15 +21,15 @@ import XCTest
     func testSystemMetadataFollowsPlayingAndPausedTrack() throws {
         let session = PlaybackMediaSession(play: {}, pause: {}, next: {}, previous: {}, seek: { _ in })
         defer { session.shutdown() }
-        session.update(.init(title: "First", artist: "Artist", album: "Album", artwork: nil), elapsed: 12, duration: 60, playing: true)
+        session.update(.init(title: "First", artist: "Artist", album: "Album", artwork: nil), elapsed: 12, duration: 60, playbackRate: 1.125)
         let playing = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
         XCTAssertEqual(playing[MPMediaItemPropertyTitle] as? String, "First")
         XCTAssertEqual(playing[MPMediaItemPropertyArtist] as? String, "Artist")
         XCTAssertEqual(playing[MPMediaItemPropertyAlbumTitle] as? String, "Album")
         XCTAssertEqual(playing[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 12)
         XCTAssertEqual(playing[MPMediaItemPropertyPlaybackDuration] as? Double, 60)
-        XCTAssertEqual(playing[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1)
-        session.update(.init(title: "Second", artist: "Other", album: "Next", artwork: nil), elapsed: 3, duration: 90, playing: false)
+        XCTAssertEqual(playing[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.125)
+        session.update(.init(title: "Second", artist: "Other", album: "Next", artwork: nil), elapsed: 3, duration: 90, playbackRate: 0.0)
         let paused = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
         XCTAssertEqual(paused[MPMediaItemPropertyTitle] as? String, "Second")
         XCTAssertEqual(paused[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 3)
@@ -48,12 +48,12 @@ import XCTest
             UIColor.blue.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
         }
-        session.update(.init(title: "Covered", artist: "Artist", album: "Album", artwork: try XCTUnwrap(image.pngData())), elapsed: 0, duration: 20, playing: true)
+        session.update(.init(title: "Covered", artist: "Artist", album: "Album", artwork: try XCTUnwrap(image.pngData())), elapsed: 0, duration: 20, playbackRate: 1.0)
         let artwork = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)
         let request = MediaSessionArtworkRequest(artwork: artwork)
         let size = await Task.detached { request.artwork.image(at: CGSize(width: 16, height: 16))?.size }.value
         XCTAssertEqual(size, CGSize(width: 16, height: 16))
-        session.update(.init(title: "No Cover", artist: "Artist", album: "Album", artwork: nil), elapsed: 0, duration: 30, playing: true)
+        session.update(.init(title: "No Cover", artist: "Artist", album: "Album", artwork: nil), elapsed: 0, duration: 30, playbackRate: 1.0)
         XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
         XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "No Cover")
     }

@@ -70,8 +70,16 @@ final class PlaylistLibrary {
         var artworkFile: URL?
         var songIDs: [String]
     }
+    struct DownloadedPreference: Codable, Sendable, Equatable {
+        var isFavorite = false
+        var isPinned = false
+    }
+    private var downloadedPreferences: [String: DownloadedPreference] = [:]
+
     var onlinePreferences: [String: OnlinePreference] = [:]
     @ObservationIgnored var preferencesByOwner: [String: [String: OnlinePreference]] = [:]
+    @ObservationIgnored var onlinePreferenceReadFailures: [String: String] = [:]
+    @ObservationIgnored var removedOnlineLocalSongIDs: [String: Set<String>] = [:]
 
     func updateArtwork(songs: [String: LibrarySongItem], playlists artwork: [String: Artwork] = [:]) {
         if !artwork.isEmpty {
@@ -138,7 +146,9 @@ final class PlaylistLibrary {
     }
 
     var persistenceURL: URL?
+    private(set) var persistenceLocation: URL?
     private var loadingPersistence = false
+    private var localPlaylistReadError: String?
     private(set) var persistenceError: String?
     @ObservationIgnored private let persistenceQueue = BackgroundTaskPersistenceQueue()
     @ObservationIgnored private var needsLocalSnapshot = false
@@ -176,6 +186,7 @@ final class PlaylistLibrary {
         let nextOrder: Int
         var onlineSongs: [String: PlaybackSongSnapshot]? = nil
         var songAddedAt: [String: Date]? = nil
+        var downloadedPreferences: [String: DownloadedPreference]? = nil
     }
 
     @discardableResult
@@ -184,6 +195,11 @@ final class PlaylistLibrary {
         transaction.disablesAnimations = true
         return withTransaction(transaction) {
             guard persistenceURL == nil else { return true }
+            if persistenceLocation == nil {
+                preferencesByOwner.removeAll()
+                if !onlinePreferences.isEmpty { onlinePreferences = [:] }
+            }
+            persistenceLocation = url
             loadingPersistence = true
             defer { loadingPersistence = false }
             do {
@@ -191,6 +207,9 @@ final class PlaylistLibrary {
                 if let restoredState { snapshot = try restoredState.get() }
                 else { snapshot = try AtomicJSONStore.read(Snapshot.self, from: url) }
                 if let saved = snapshot {
+                    let onlineItems = playlists.filter { $0.sourceOwnerID != nil }
+                    let onlineIDs = Set(onlineItems.map(\.id))
+                    let onlineContents = contents.filter { onlineIDs.contains($0.key) }
                     let lookup = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     var restoredArtwork: [String: (image: Image, data: Data)] = [:]
                     playlists = saved.playlists.map { item in
@@ -209,6 +228,8 @@ final class PlaylistLibrary {
                     placement = saved.placement
                     nextOrder = saved.nextOrder
                     songAddedAt = saved.songAddedAt ?? [:]
+                    downloadedPreferences = saved.downloadedPreferences ?? [:]
+                    downloadedSnapshotItems = downloadedSnapshotItems.map(applyingDownloadedPreference)
                     let referencedIDs = Set(saved.playlists.flatMap(\.songs))
                     savedOnlineSongs = (saved.onlineSongs ?? [:]).filter {
                         referencedIDs.contains($0.key) && $0.key == $0.value.id && $0.value.onlineOwnerID != nil
@@ -222,21 +243,33 @@ final class PlaylistLibrary {
                             return lookup[id] ?? savedOnlineSongs[id]?.song ?? song
                         })
                     }, uniquingKeysWith: { first, _ in first })
+                    playlists.append(contentsOf: onlineItems)
+                    for (id, songs) in onlineContents { contents[id] = songs }
+                    for item in onlineItems {
+                        if let folder = onlinePreferences[item.id]?.folder, folders.contains(where: { $0.id == folder }) {
+                            placement[item.id] = folder
+                        }
+                    }
                     savedArtwork = restoredArtwork
                 }
                 publishDownloadedPlaylists(onto: playlists.filter { !$0.isDownloadedSnapshot })
                 persistenceURL = url
-                persistenceError = nil
+                localPlaylistReadError = nil
+                retryOnlinePreferences()
+                updatePersistenceError()
                 return true
             } catch {
                 AppLogger.failure(AppLogger.library, "playlist.snapshot.restore", error: error)
-                persistenceError = "无法读取播放列表：\(error.localizedDescription)"
+                localPlaylistReadError = "无法读取播放列表：\(error.localizedDescription)"
+                retryOnlinePreferences()
+                updatePersistenceError()
                 return false
             }
         }
     }
 
-    func reconcileSongs(_ songs: [LibrarySongItem], failedIDs: Set<String> = [], failedDirectories: [String] = []) {
+    func reconcileSongs(_ songs: [LibrarySongItem], failedIDs: Set<String> = [], failedDirectories: [String] = [],
+                        checkingLocalIDs: Set<String>? = nil) {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -250,7 +283,8 @@ final class PlaylistLibrary {
                         guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
                         return lookup[song.id] ?? song
                     }
-                    return lookup[song.id] ?? (failedIDs.contains(song.id) || failedDirectories.contains {
+                    let outsideScan = checkingLocalIDs?.contains(song.id) == false
+                    return lookup[song.id] ?? (outsideScan || failedIDs.contains(song.id) || failedDirectories.contains {
                         $0.isEmpty || song.id.hasPrefix($0 + "/")
                     } ? song : nil)
                 }
@@ -262,8 +296,9 @@ final class PlaylistLibrary {
     }
 
     func persist() {
-        guard !loadingPersistence, persistenceURL != nil else { return }
+        guard !loadingPersistence else { return }
         saveOnlinePreferences()
+        guard persistenceURL != nil else { return }
         markRestoredMetadataChanged()
         needsLocalSnapshot = true
         startPersistence()
@@ -291,7 +326,9 @@ final class PlaylistLibrary {
         let presentSongs = Set(items.flatMap(\.songs))
         let localPlaylistIDs = Set(items.map(\.id))
         let snapshot = Snapshot(playlists: items, folders: folders, placement: placement.filter { localPlaylistIDs.contains($0.key) },
-                                nextOrder: nextOrder, onlineSongs: savedOnlineSongs, songAddedAt: songAddedAt.filter { presentSongs.contains($0.key) })
+                                nextOrder: nextOrder, onlineSongs: savedOnlineSongs,
+                                songAddedAt: songAddedAt.filter { presentSongs.contains($0.key) },
+                                downloadedPreferences: downloadedPreferences.isEmpty ? nil : downloadedPreferences)
         savedArtwork = nextArtwork
         enqueuePersistence(snapshot, to: url, failureMessage: "无法保存播放列表")
     }
@@ -322,9 +359,17 @@ final class PlaylistLibrary {
                     AppLogger.failure(AppLogger.library, "playlist.snapshot.write", error: error)
                     persistenceFailures[url] = "\(write.failureMessage)：\(error.localizedDescription)"
                 }
-                persistenceError = persistenceFailures.sorted { $0.key.path < $1.key.path }.first?.value
+                updatePersistenceError()
             }
         }
+    }
+
+    func updatePersistenceError() {
+        let localWriteError = persistenceLocation.flatMap { persistenceFailures[$0] }
+        let onlineReadError = onlineOwnerID.flatMap { onlinePreferenceReadFailures[$0] }
+        let onlineWriteError = onlinePreferencesURL.flatMap { persistenceFailures[$0] }
+        let error = localPlaylistReadError ?? localWriteError ?? onlineReadError ?? onlineWriteError
+        if persistenceError != error { persistenceError = error }
     }
 
     func flushPersistence() async {
@@ -371,7 +416,12 @@ final class PlaylistLibrary {
     func saveLocalTracks(_ tracks: [PlaylistLocalTrack], in id: String) async throws {
         guard let owner = onlineOwnerID, let item = playlist(id), item.isAccountEditable,
               item.sourceOwnerID == owner else { throw CancellationError() }
-        guard let url = onlinePreferencesURL else { throw CocoaError(.fileWriteUnknown) }
+        guard let url = onlinePreferencesURL, canChangeOnlinePreferences else {
+            throw NSError(domain: "Playlist", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: onlinePreferenceReadFailures[owner] ?? "无法保存播放列表整理"
+            ])
+        }
+        let tracks = tracks.filter { removedOnlineLocalSongIDs[owner]?.contains($0.id) != true }
         saveOnlinePreferences()
         guard var preference = onlinePreferences[id] else { throw CocoaError(.fileWriteUnknown) }
         let previous = preference.localTracks
@@ -431,8 +481,10 @@ final class PlaylistLibrary {
         return playlist.artwork
     }
 
-    func removeSongsEverywhere(_ songIDs: Set<String>) {
+    func removeSongsEverywhere(_ songIDs: Set<String>, removingLocalAnchors localIDs: Set<String> = []) {
         guard !songIDs.isEmpty else { return }
+        if !localIDs.isEmpty { removeOnlineLocalTracks(localIDs) }
+        guard localPlaylistReadError == nil else { return }
         var changed = false
         let readOnlyIDs = Set((playlists + downloadedSnapshotItems).filter(\.isReadOnly).map(\.id))
         for (id, songs) in contents where !readOnlyIDs.contains(id) {
@@ -484,20 +536,58 @@ final class PlaylistLibrary {
         markUpdated(id)
     }
 
+    func applyingDownloadedPreference(to item: LibraryPlaylistItem) -> LibraryPlaylistItem {
+        guard let preference = downloadedPreferences[item.id] else { return item }
+        var result = item
+        result.isPinned = preference.isPinned
+        result.isFavorite = preference.isFavorite
+        return result
+    }
+
+    var pinnedPlaylists: [LibraryPlaylistItem] {
+        let visible = playlists.filter(\.isPinned)
+        let ids = Set(visible.map(\.id))
+        return visible + downloadedSnapshotItems.filter { $0.isPinned && !ids.contains($0.id) }
+    }
+
+    private func toggleDownloadedPreference(_ flag: WritableKeyPath<DownloadedPreference, Bool>, for id: String) -> Bool {
+        guard case .downloaded = PlaylistRouteIdentity(id),
+              let snapshotIndex = downloadedSnapshotItems.firstIndex(where: { $0.id == id }) else { return false }
+        guard localPlaylistReadError == nil else { return true }
+        var preference = downloadedPreferences[id] ?? DownloadedPreference(
+            isFavorite: downloadedSnapshotItems[snapshotIndex].isFavorite,
+            isPinned: downloadedSnapshotItems[snapshotIndex].isPinned
+        )
+        preference[keyPath: flag].toggle()
+        downloadedPreferences[id] = preference
+        let snapshot = applyingDownloadedPreference(to: downloadedSnapshotItems[snapshotIndex])
+        downloadedSnapshotItems[snapshotIndex] = snapshot
+        if let index = playlists.firstIndex(where: { $0.id == id && $0.isDownloadedSnapshot }) {
+            playlists[index] = snapshot
+        }
+        persist()
+        return true
+    }
+
     func toggleFavorite(_ id: String) {
+        if toggleDownloadedPreference(\.isFavorite, for: id) { return }
         defer { persist() }
-        guard let index = playlists.firstIndex(where: { $0.id == id }), !playlists[index].isSystem else { return }
+        guard let index = playlists.firstIndex(where: { $0.id == id }), !playlists[index].isSystem,
+              canChangePreferences(for: playlists[index]) else { return }
         playlists[index].isFavorite.toggle()
     }
 
     func togglePin(_ id: String) {
+        if toggleDownloadedPreference(\.isPinned, for: id) { return }
         defer { persist() }
-        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = playlists.firstIndex(where: { $0.id == id }),
+              canChangePreferences(for: playlists[index]) else { return }
         playlists[index].isPinned.toggle()
     }
 
     func markPlayed(_ id: String) {
-        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = playlists.firstIndex(where: { $0.id == id }),
+              canChangePreferences(for: playlists[index]) else { return }
         playlists[index].lastPlayedAt = Date()
         nextOrder += 1
         playlists[index].lastPlayedOrder = nextOrder
@@ -523,7 +613,7 @@ final class PlaylistLibrary {
     func createPlaylist(named name: String, artwork: Artwork, in folderID: String?) -> LibraryPlaylistItem? {
         defer { persist() }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
+        guard !title.isEmpty, localPlaylistReadError == nil else { return nil }
         nextOrder += 1
         let playlist = LibraryPlaylistItem(id: UUID().uuidString, title: title, artwork: artwork,
                                           addedOrder: nextOrder, updatedOrder: nextOrder, addedAt: Date(), updatedAt: Date())
@@ -534,6 +624,9 @@ final class PlaylistLibrary {
 
     @discardableResult
     func createFolder(named name: String, in parentID: String?) -> PlaylistFolder {
+        guard localPlaylistReadError == nil else {
+            return PlaylistFolder(id: "", name: name, parentID: parentID, addedOrder: nextOrder)
+        }
         defer { persist() }
         nextOrder += 1
         let folder = PlaylistFolder(id: UUID().uuidString, name: name, parentID: parentID, addedOrder: nextOrder)
@@ -543,7 +636,8 @@ final class PlaylistLibrary {
 
     func move(playlistID: String, to folderID: String?) {
         defer { persist() }
-        guard placement[playlistID] != folderID else { return }
+        guard localPlaylistReadError == nil, let item = playlist(playlistID), canChangePreferences(for: item),
+              placement[playlistID] != folderID else { return }
         placement[playlistID] = folderID
         recentMove = folderID.map { RecentMove(folderID: $0) }
     }
@@ -555,7 +649,12 @@ final class PlaylistLibrary {
     }
 
     func canDelete(_ playlistID: String) -> Bool {
-        playlists.contains { $0.id == playlistID && !$0.isSystem && !$0.isReadOnly }
+        localPlaylistReadError == nil && playlists.contains { $0.id == playlistID && !$0.isSystem && !$0.isReadOnly }
+    }
+
+    private func canChangePreferences(for item: LibraryPlaylistItem) -> Bool {
+        if item.sourceOwnerID != nil { return item.sourceOwnerID == onlineOwnerID && canEditOnlinePreferences }
+        return localPlaylistReadError == nil
     }
 
     func canUnsubscribe(_ playlistID: String) -> Bool {
@@ -575,6 +674,7 @@ final class PlaylistLibrary {
     }
 
     func deleteFolder(_ id: String) {
+        guard localPlaylistReadError == nil else { return }
         defer { persist() }
         let removed = Set(folders.map(\.id).filter { isDescendant($0, of: id) })
         let contained = Set(placement.filter { removed.contains($0.value) }.map(\.key))
@@ -587,12 +687,14 @@ final class PlaylistLibrary {
     }
 
     func renameFolder(_ id: String, to name: String) {
+        guard localPlaylistReadError == nil else { return }
         defer { persist() }
         guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
         folders[index].name = name
     }
 
     func move(folderID: String, to parentID: String?) {
+        guard localPlaylistReadError == nil else { return }
         defer { persist() }
         guard let index = folders.firstIndex(where: { $0.id == folderID }),
               !(parentID.map { isDescendant($0, of: folderID) } ?? false) else { return }

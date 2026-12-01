@@ -500,6 +500,8 @@ final class NeteaseMusicStore {
     func setPlaylistSubscribed(id: Int64, subscribed: Bool) async throws {
         guard let userID else { throw NeteaseAccountError.authenticationRequired }
         let revision = generation
+        guard writingPlaylistIDs.insert(id).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
+        defer { if generation == revision { writingPlaylistIDs.remove(id) } }
         var failure: Error?
         do {
             try await run { [client] in try await client.setPlaylistSubscribed(id: id, subscribed: subscribed, credential: $0) }
@@ -509,12 +511,21 @@ final class NeteaseMusicStore {
             guard NeteaseAccountError.shouldReconcileWrite(after: error) else { throw error }
             failure = error
         }
+        let readVersion = listWriteRevision
         let value = try await run { [client] in try await client.playlists(userID: userID, credential: $0) }
         guard generation == revision, !Task.isCancelled else { throw CancellationError() }
-        playlists = value
+        let confirmed = value.first { $0.id == id && $0.isSubscribed == true }
+        guard (confirmed != nil) == subscribed else { throw failure ?? NeteaseAccountError.invalidResponse }
+        if listWriteRevision == readVersion {
+            playlists = value
+        } else if let confirmed {
+            if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = confirmed }
+            else { playlists.append(confirmed) }
+        } else {
+            playlists.removeAll { $0.id == id && $0.isSubscribed == true }
+        }
+        listWriteRevision = UUID()
         saveSummary(); onChange?()
-        let collected = value.contains { $0.id == id && $0.isSubscribed == true }
-        guard collected == subscribed else { throw failure ?? NeteaseAccountError.invalidResponse }
     }
 
     private struct FavoriteEdit {
@@ -832,10 +843,12 @@ extension NeteaseMusicStore {
                 apply(detail)
                 detailDates[id] = Date()
             } else {
+                let readVersion = listWriteRevision
                 let lists = try await run { [client] in try await client.playlists(userID: owner, credential: $0) }
                 guard generation == revision, !Task.isCancelled else { throw CancellationError() }
                 guard !lists.contains(where: { $0.id == id }) else { throw PlaylistWriteFailure.message("网易云尚未确认删除。") }
-                playlists = lists
+                if listWriteRevision == readVersion { playlists = lists }
+                else { playlists.removeAll { $0.id == id } }
                 details[id] = nil
                 playlistTracks[id] = nil
                 morePlaylistIDs.remove(id)

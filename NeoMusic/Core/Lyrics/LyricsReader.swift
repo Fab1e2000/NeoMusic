@@ -9,12 +9,7 @@ actor LyricsReader {
 
     func load(songID: String, audioURL: URL, root: URL) async throws -> LyricsDocument {
         try Task.checkCancellation()
-        let saved = importedURL(songID)
-        if FileManager.default.fileExists(atPath: saved.path) {
-            var result = try read(saved)
-            result.source = "已导入歌词"
-            return result
-        }
+        if let imported = try loadImported(songID: songID) { return imported }
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let canonicalAudio = audioURL.resolvingSymlinksInPath().standardizedFileURL
         guard canonicalAudio.pathComponents.starts(with: canonicalRoot), canonicalAudio.pathComponents.count > canonicalRoot.count else { throw Failure.outsideLibrary }
@@ -55,19 +50,31 @@ actor LyricsReader {
         return LyricsDocument()
     }
 
+    func loadImported(songID: String) throws -> LyricsDocument? {
+        try Task.checkCancellation()
+        let saved = importedURL(songID)
+        guard FileManager.default.fileExists(atPath: saved.path) else { return nil }
+        var document = try Self.decode(Self.readBounded(saved))
+        document.source = "已导入歌词"
+        return document
+    }
+
     func importFile(_ url: URL, songID: String) throws {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let document = try read(url)
-        guard !document.isEmpty else { throw Failure.invalidFile }
+        let data = try Self.readBounded(url)
+        guard try !Self.decode(data).isEmpty else { throw Failure.invalidFile }
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        let data = try Data(contentsOf: url)
         try data.write(to: importedURL(songID), options: .atomic)
     }
 
     @concurrent static func loadDownloadedFile(_ url: URL) async throws -> LyricsDocument {
         try Task.checkCancellation()
-        let text = try String(contentsOf: url, encoding: .utf8)
+        let data = try readBounded(url)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding,
+                             userInfo: [NSURLErrorKey: url, NSStringEncodingErrorKey: String.Encoding.utf8.rawValue])
+        }
         try Task.checkCancellation()
         let document = LyricsDocument.decodeStored(text)
         try Task.checkCancellation()
@@ -80,8 +87,19 @@ actor LyricsReader {
     }
 
     private func read(_ url: URL) throws -> LyricsDocument {
-        let data = try Data(contentsOf: url)
-        guard data.count <= 1_048_576 else { throw Failure.invalidFile }
+        try Self.decode(Self.readBounded(url))
+    }
+
+    private static func readBounded(_ url: URL) throws -> Data {
+        let limit = 1_048_576
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw Failure.invalidFile }
+        return data
+    }
+
+    private static func decode(_ data: Data) throws -> LyricsDocument {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else { throw Failure.invalidFile }
         return LyricsDocument.decodeStored(text)
     }

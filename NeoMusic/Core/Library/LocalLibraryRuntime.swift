@@ -47,11 +47,15 @@ final class LocalLibraryRuntime {
     private var refreshPending = false
     private var pendingImports: Set<String> = []
     private var cacheWarning: String?
+    private var hasRestoredTrackCache = false
+    private var hasRestoredPlaylists = false
     private let scanner = LocalMusicScanner()
     private let cache: LocalLibraryTrackCache
     let root: URL
     private let store: URL
     private let documents: URL
+    private var trackIndexURL: URL { store.appending(path: "tracks.json") }
+    private var artworkDirectory: URL { trackIndexURL.appendingPathExtension("startup") }
     private var failedIDs: Set<String> = []
     private let songLibrary: SongLibrary
     private let playlistLibrary: PlaylistLibrary
@@ -99,11 +103,12 @@ final class LocalLibraryRuntime {
     }
 
     func restoreCachedState() async {
-        guard !hasRestoredPlayback, !isScanning else { return }
+        guard !isScanning else { return }
         isScanning = true
         defer {
             isScanning = false
-            if !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
+            if refreshPending { Task { await self.refresh() } }
+            else if !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
         }
         do {
             try await cache.prepare(documents: documents, store: store)
@@ -149,7 +154,8 @@ final class LocalLibraryRuntime {
             refreshPending = false
             do {
                 try await cache.prepare(documents: documents, store: store)
-                if !hasRestoredPlayback { try await restoreSavedState() }
+                try await restoreSavedState()
+                playlistLibrary.retryOnlinePreferences()
                 try await refreshFromDisk()
             } catch is CancellationError {
             } catch {
@@ -184,36 +190,47 @@ final class LocalLibraryRuntime {
         }
         do {
             try await cache.prepare(documents: documents, store: store)
-            if !hasRestoredPlayback { try await restoreSavedState() }
+            try await restoreSavedState()
             let existing = paths.map { root.appending(path: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
-            let result = try await scanner.scan(root: root, files: existing)
+            let result = try await scanner.scan(root: root, files: existing, artworkDirectory: artworkDirectory)
             try Task.checkCancellation()
             let imported = Set(result.tracks.map(\.id))
             let absent = Set(paths.filter { !FileManager.default.fileExists(atPath: root.appending(path: $0).path) })
             let merged = cachedTracks.filter { !imported.contains($0.id) && !absent.contains($0.id) } + result.tracks
-            let tracks = try await cache.write(merged, to: store.appending(path: "tracks.json"))
-            try Task.checkCancellation()
+            let tracks = try await cache.write(merged, to: trackIndexURL)
             failedIDs.subtract(imported.union(absent))
             failedIDs.formUnion(result.failures)
             if tracks != cachedTracks { apply(tracks) }
-            playlistLibrary.reconcileSongs(localSongs, failedIDs: failedIDs)
+            playlistLibrary.reconcileSongs(localSongs, failedIDs: failedIDs, checkingLocalIDs: paths)
             player.reconcileAvailability(songs: allSongs.filter { !failedIDs.contains($0.id) })
             if !result.issues.isEmpty { status = result.issues.joined(separator: "\n") }
             succeeded = true
+        } catch is CancellationError {
+            pendingImports.formUnion(paths)
         } catch {
             AppLogger.failure(AppLogger.library, "library.import.failed", error: error)
             pendingImports.formUnion(paths)
             status = "读取下载文件失败：\(error.localizedDescription)"
-            isScanning = false
-            return
         }
     }
 
     private func restoreSavedState() async throws {
+        try Task.checkCancellation()
         let interval = PerformanceDiagnostics.begin("LocalCacheRestore")
         defer { PerformanceDiagnostics.end("LocalCacheRestore", interval) }
+        if !hasRestoredTrackCache { try await restoreTrackCache() }
+        let wasReady = isInitialLibraryReady
+        let restoredStores = try await restoreStores()
+        if !wasReady {
+            isInitialLibraryReady = true
+            PerformanceDiagnostics.event("LocalContentReady")
+        }
+        if !wasReady || restoredStores { onLibraryRestored?() }
+    }
+
+    private func restoreTrackCache() async throws {
         do {
-            if let tracks = try await cache.read(from: store.appending(path: "tracks.json")) {
+            if let tracks = try await cache.read(from: trackIndexURL) {
                 try Task.checkCancellation()
                 PerformanceDiagnostics.event("LocalCacheHit")
                 apply(tracks)
@@ -228,15 +245,12 @@ final class LocalLibraryRuntime {
             cacheWarning = "资料库缓存无法读取，已重新扫描：\(error.localizedDescription)"
             apply([])
         }
-        try Task.checkCancellation()
-        try await restoreStores()
-        isInitialLibraryReady = true
-        PerformanceDiagnostics.event("LocalContentReady")
+        hasRestoredTrackCache = true
     }
 
     private func refreshFromDisk() async throws {
-        let reusable = await cache.reusableTracks(cachedTracks, at: store.appending(path: "tracks.json"))
-        let result = try await scanner.scan(root: root, previousTracks: reusable)
+        let reusable = await cache.reusableTracks(cachedTracks, at: trackIndexURL)
+        let result = try await scanner.scan(root: root, previousTracks: reusable, artworkDirectory: artworkDirectory)
         try Task.checkCancellation()
         var failed = Set(result.failures)
         if !result.failedDirectoryPaths.isEmpty {
@@ -244,38 +258,79 @@ final class LocalLibraryRuntime {
                 failed.insert(track.id)
             }
         }
-        let tracks = try await cache.write(result.tracks, to: store.appending(path: "tracks.json"))
-        try Task.checkCancellation()
+        let previouslyPublished = cachedTracks
+        let tracks = try await cache.write(result.tracks, to: trackIndexURL)
         failedIDs = failed
         if tracks != cachedTracks { apply(tracks) }
-        if !hasRestoredPlayback { try await restoreStores() }
         playlistLibrary.reconcileSongs(localSongs, failedIDs: failed, failedDirectories: result.failedDirectoryPaths)
         player.reconcileAvailability(songs: allSongs.filter { !failed.contains($0.id) })
         var messages = result.issues
         if result.unsupportedCount > 0 { messages.insert("跳过 \(result.unsupportedCount) 个不支持的音频文件。", at: 0) }
         status = messages.isEmpty ? cacheWarning : messages.joined(separator: "\n")
         isInitialLibraryReady = true
+        if cacheWarning == nil, failed.isEmpty, result.failedDirectoryPaths.isEmpty,
+           hasRestoredPlaylists, hasRestoredPlayback {
+            let live = liveArtworkReferences()
+            try await cache.reclaimOrphanedArtwork(at: trackIndexURL, previousTracks: previouslyPublished, retaining: live)
+        }
     }
 
-    private func restoreStores() async throws {
-        async let savedPlaylists = cache.restore(PlaylistLibrary.Snapshot.self, from: store.appending(path: "playlists.json"))
-        async let savedQueue = cache.restoreQueue(from: store.appending(path: "playback.json"))
+    private func liveArtworkReferences() -> [URL] {
+        func artworkFile(_ artwork: Artwork) -> URL? {
+            if case .file(let url) = artwork { return url }
+            return nil
+        }
+        var urls = playlistLibrary.playlists.compactMap { artworkFile($0.artwork) }
+        urls += playlistLibrary.downloadedSnapshotItems.compactMap { artworkFile($0.artwork) }
+        urls += playlistLibrary.savedOnlineSongs.values.compactMap(\.artworkURL)
+        for preferences in playlistLibrary.preferencesByOwner.values {
+            urls += preferences.values.compactMap { $0.retained?.artworkFile }
+        }
+        func append(from songs: [LibrarySongItem]) {
+            for song in songs {
+                if let url = artworkFile(song.artwork) { urls.append(url) }
+                if let url = song.artworkURL { urls.append(url) }
+            }
+        }
+        append(from: songLibrary.localSongs)
+        append(from: songLibrary.onlineSongs)
+        append(from: songLibrary.externalSongs)
+        append(from: playlistLibrary.pendingAddition?.songs ?? [])
+        append(from: player.queue)
+        append(from: player.suspended.map(\.song))
+        append(from: player.playbackHistory.map(\.song))
+        for songs in playlistLibrary.contents.values { append(from: songs) }
+        for songs in playlistLibrary.downloadedContents.values { append(from: songs) }
+        return urls
+    }
+
+    private func restoreStores() async throws -> Bool {
+        guard !hasRestoredPlaylists || !hasRestoredPlayback else { return false }
+        let playlistURL = store.appending(path: "playlists.json")
+        let queueURL = store.appending(path: "playback.json")
+        let needsPlaylists = !hasRestoredPlaylists
+        let needsQueue = !hasRestoredPlayback
+        async let savedPlaylists: Result<PlaylistLibrary.Snapshot?, Error>? = needsPlaylists
+            ? await cache.restore(PlaylistLibrary.Snapshot.self, from: playlistURL) : nil
+        async let savedQueue: Result<NowPlayingModel.SavedQueue?, Error>? = needsQueue
+            ? await cache.restoreQueue(from: queueURL) : nil
         let (playlists, queue) = await (savedPlaylists, savedQueue)
         try Task.checkCancellation()
         let songs = localSongs
-        playlistLibrary.configurePersistence(url: store.appending(path: "playlists.json"), songs: songs, restoredState: playlists)
-        configurePlayer()
-        let keepsChosenQueue = player.hasCurrent
-        if !keepsChosenQueue {
-            guard player.restoreQueue(songs: songs, restoredState: queue) else {
-                PerformanceDiagnostics.restoration("queue.read.failed")
-                _ = try queue.get()
-                throw CocoaError(.fileReadCorruptFile)
+        if let playlists {
+            hasRestoredPlaylists = playlistLibrary.configurePersistence(url: playlistURL, songs: songs, restoredState: playlists)
+        }
+        if let queue {
+            configurePlayer()
+            let keepsChosenQueue = player.hasCurrent
+            hasRestoredPlayback = keepsChosenQueue || player.restoreQueue(songs: songs, restoredState: queue)
+            if hasRestoredPlayback {
+                PerformanceDiagnostics.restoration("queue.ready current=\(player.hasCurrent) count=\(player.occurrences.count) keptChosenQueue=\(keepsChosenQueue)")
+            } else if case .failure(let error) = queue {
+                AppLogger.failure(AppLogger.library, "queue.read.failed", error: error)
             }
         }
-        hasRestoredPlayback = true
-        PerformanceDiagnostics.restoration("queue.ready current=\(player.hasCurrent) count=\(player.occurrences.count) keptChosenQueue=\(keepsChosenQueue)")
-        onLibraryRestored?()
+        return (needsPlaylists && hasRestoredPlaylists) || (needsQueue && hasRestoredPlayback)
     }
 
     private func apply(_ tracks: [LocalTrack]) {
@@ -283,7 +338,6 @@ final class LocalLibraryRuntime {
         let favorites = Set(defaults.stringArray(forKey: AppDefaultsKey.favoriteSongs) ?? [])
         let pins = Set(defaults.stringArray(forKey: AppDefaultsKey.pinnedSongs) ?? [])
         let hidden = Set(defaults.stringArray(forKey: AppDefaultsKey.hiddenSongs) ?? [])
-        let artworkDirectory = store.appending(path: "tracks.json.startup", directoryHint: .isDirectory)
         songLibrary.replace(tracks.filter { !hidden.contains($0.id) }.map { track in
             let url = track.artworkKey.map { artworkDirectory.appending(path: $0 + ".image") }
             // Older indices stored the cover inline. Keep it usable until the next scan externalizes it.
@@ -354,43 +408,94 @@ actor LocalLibraryTrackCache {
         return normalized
     }
 
+    func reclaimOrphanedArtwork(at trackIndex: URL, previousTracks: [LocalTrack] = [], retaining live: [URL] = []) throws {
+        try Task.checkCancellation()
+        let directory = trackIndex.appendingPathExtension("startup")
+        let properties: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: directory.path) else { return }
+        do {
+            let directoryValues = try directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            guard directoryValues.isSymbolicLink == false, directoryValues.isDirectory == true else { return }
+            let candidates = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(properties),
+                                                               options: .skipsHiddenFiles)
+            let store = trackIndex.deletingLastPathComponent()
+            guard let tracks = try AtomicJSONStore.read([LocalTrack].self, from: trackIndex) else { return }
+            let playlist = try AtomicJSONStore.read(PlaylistLibrary.Snapshot.self, from: store.appending(path: "playlists.json"))
+            let queue = try AtomicJSONStore.read(NowPlayingModel.SavedQueue.self, from: store.appending(path: "playback.json"))
+            var references = live
+            references += (previousTracks + tracks).compactMap(\.artworkKey).map { directory.appending(path: $0 + ".image") }
+            references += playlist?.onlineSongs?.values.compactMap(\.artworkURL) ?? []
+            references += queue?.songs?.compactMap(\.artworkURL) ?? []
+            let preferenceFiles = try manager.contentsOfDirectory(at: store, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix("online-playlist-preferences-") && $0.pathExtension == "json" }
+            for file in preferenceFiles {
+                guard let values = try AtomicJSONStore.read([String: PlaylistLibrary.OnlinePreference].self, from: file) else {
+                    return
+                }
+                references += values.values.compactMap { $0.retained?.artworkFile }
+            }
+            let retained = Set(references.filter(\.isFileURL).flatMap {
+                [$0.standardizedFileURL.path, $0.resolvingSymlinksInPath().path]
+            })
+            let unreferenced = try candidates.filter { file in
+                let name = file.deletingPathExtension().lastPathComponent
+                guard file.pathExtension == "image", name.utf8.count == 64,
+                      name.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                      !retained.contains(file.standardizedFileURL.path),
+                      !retained.contains(file.resolvingSymlinksInPath().path) else { return false }
+                let values = try file.resourceValues(forKeys: properties)
+                return values.isRegularFile == true && values.isSymbolicLink == false
+            }
+            for file in unreferenced {
+                try Task.checkCancellation()
+                try manager.removeItem(at: file)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            AppLogger.failure(AppLogger.library, "library.artwork.reclaim", error: error)
+        }
+    }
+
     private func externalizeArtwork(_ tracks: [LocalTrack], at url: URL) async throws -> [LocalTrack] {
         try Task.checkCancellation()
-        var pending = Dictionary(tracks.compactMap { track in track.artworkData.map { (track.id, $0) } },
-                                 uniquingKeysWith: { first, _ in first })
-        let artworkKeys = Set(tracks.compactMap(\.artworkKey))
-        guard !pending.isEmpty || !artworkKeys.isEmpty else { return tracks }
         let directory = url.appendingPathExtension("startup")
-        let restoredColors = try await backdropPreparer.cachedColors(for: artworkKeys)
-        var restoredArtwork: [String: Data] = [:]
-        for key in artworkKeys where restoredColors.index(forKey: key) == nil {
+        var normalized = tracks
+        for index in normalized.indices {
             try Task.checkCancellation()
-            restoredArtwork[key] = try? Data(contentsOf: directory.appending(path: key + ".image"))
+            guard let data = normalized[index].artworkData else { continue }
+            normalized[index].artworkKey = try LocalMusicScanner.storeArtwork(data, in: directory)
+            normalized[index].artworkData = nil
         }
-        for track in tracks where track.artworkData == nil {
+        let artworkKeys = Set(normalized.compactMap(\.artworkKey))
+        guard !artworkKeys.isEmpty else { return normalized }
+        var colors = try await backdropPreparer.cachedColors(for: artworkKeys)
+        var batch: [String: Data] = [:]
+        var batchSize = 0
+        for key in artworkKeys where colors.index(forKey: key) == nil {
             try Task.checkCancellation()
-            if let key = track.artworkKey, let data = restoredArtwork[key] { pending[track.id] = data }
-        }
-        let prepared = try await backdropPreparer.prepareAdditionalContent(pending)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var writtenKeys: Set<String> = []
-        return try tracks.map { track in
-            try Task.checkCancellation()
-            var track = track
-            guard let data = pending[track.id], let artwork = prepared[track.id] else {
-                if let key = track.artworkKey, let restored = restoredColors[key] {
-                    track.artworkBackdrop = restored
-                }
-                return track
+            let file = directory.appending(path: key + ".image")
+            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { continue }
+            batch[key] = data
+            batchSize += data.count
+            if batch.count >= 16 || batchSize >= 16 * 1_024 * 1_024 {
+                let prepared = try await backdropPreparer.prepareAdditionalContent(batch, flushWhenReady: false)
+                colors.merge(prepared.mapValues(\.color)) { _, latest in latest }
+                batch.removeAll(keepingCapacity: true)
+                batchSize = 0
             }
-            if writtenKeys.insert(artwork.key).inserted {
-                let file = directory.appending(path: artwork.key + ".image")
-                if !FileManager.default.fileExists(atPath: file.path) { try data.write(to: file, options: .atomic) }
-            }
-            track.artworkData = nil
-            track.artworkKey = artwork.key
-            track.artworkBackdrop = artwork.color
-            return track
         }
+        if !batch.isEmpty {
+            let prepared = try await backdropPreparer.prepareAdditionalContent(batch, flushWhenReady: false)
+            colors.merge(prepared.mapValues(\.color)) { _, latest in latest }
+        }
+        await backdropPreparer.flush()
+        for index in normalized.indices {
+            try Task.checkCancellation()
+            guard let key = normalized[index].artworkKey, let color = colors[key] else { continue }
+            normalized[index].artworkBackdrop = color
+        }
+        return normalized
     }
 }

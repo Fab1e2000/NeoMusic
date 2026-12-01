@@ -28,10 +28,11 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         configuration.protocolClasses = [DownloadFixtureProtocol.self]
         return NeteaseMusicClient(transport: NeteaseAccountClient(session: URLSession(configuration: configuration)))
     }
-    @MainActor private func store(_ root: URL, responses: [String] = [], processor: NeteaseDownloadStore.Processor? = nil, writer: NeteaseDownloadStore.IndexWriter? = nil) -> NeteaseDownloadStore {
+    @MainActor private func store(_ root: URL, transport override: NeteaseDownloadTransport? = nil,
+                                  responses: [String] = [], processor: NeteaseDownloadStore.Processor? = nil, writer: NeteaseDownloadStore.IndexWriter? = nil) -> NeteaseDownloadStore {
         let defaults = UserDefaults(suiteName: "download-tests-" + UUID().uuidString)!
         let configuration = URLSessionConfiguration.ephemeral
-        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: configuration)
+        let transport = override ?? NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: configuration)
         return NeteaseDownloadStore(client: client(responses), directory: root, musicDirectory: root.appending(path: "Music"),
             defaults: defaults, transport: transport, process: processor ?? { file, _, _, staging in
                 let output = staging.appending(path: "processed.flac")
@@ -140,6 +141,250 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.resource(songID: 12), file)
         XCTAssertEqual(store.states[12], .downloaded)
     }
+    @MainActor func testDownloadsClaimOnlyNewLyricsAndRemoveOnlyIndexedSidecar() async throws {
+        for existing in [false, true] {
+            let root = try directory(), job = try stage(root)
+            try persist(Saved(jobs: [job]), root: root)
+            let lyrics = root.appending(path: "Music/网易云/Album [3]/01-02 Song [12].lrc")
+            let original = Data([0xff, 0xfe, 0x00, 0x08])
+            if existing {
+                try FileManager.default.createDirectory(at: lyrics.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try original.write(to: lyrics)
+            }
+            let store = store(root, responses: [#"{"code":200,"lrc":{"lyric":"[00:01]Text"}}"#])
+            await store.activate(try saved())
+            await store.waitForProcessing()
+            XCTAssertNotNil(store.resource(songID: 12))
+            if existing {
+                XCTAssertNil(store.records[12]?.lyricsRelativePath)
+                XCTAssertEqual(try Data(contentsOf: lyrics), original)
+            } else {
+                XCTAssertEqual(store.lyricsURL(songID: 12)?.path, lyrics.path)
+                XCTAssertTrue(try String(contentsOf: lyrics, encoding: .utf8).contains("Text"))
+            }
+            try await store.remove(songIDs: [12])
+            XCTAssertNil(store.resource(songID: 12))
+            XCTAssertNil(store.lyricsURL(songID: 12))
+            if existing { XCTAssertEqual(try Data(contentsOf: lyrics), original) }
+            else { XCTAssertFalse(FileManager.default.fileExists(atPath: lyrics.path)) }
+        }
+    }
+
+    @MainActor func testIndexFailureRollsBackOnlyClaimedAudioAndLyrics() async throws {
+        for existing in [false, true] {
+            let root = try directory(), job = try stage(root)
+            try persist(Saved(jobs: [job]), root: root)
+            let lyrics = root.appending(path: "Music/网易云/Album [3]/01-02 Song [12].lrc")
+            let audio = lyrics.deletingPathExtension().appendingPathExtension("flac")
+            let original = Data([0xff, 0x00, 0x08])
+            if existing {
+                try FileManager.default.createDirectory(at: lyrics.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try original.write(to: lyrics)
+            }
+            let store = store(root, responses: [#"{"code":200,"lrc":{"lyric":"[00:01]Text"}}"#], writer: { data, url in
+                let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                if (value?["records"] as? [Any])?.isEmpty == false { throw CocoaError(.fileWriteOutOfSpace) }
+                try await NeteaseDownloadStore.writeIndexFile(data, url)
+            })
+            await store.activate(try saved())
+            await store.waitForProcessing()
+            guard case .failed = store.states[12] else { return XCTFail("Missing index failure") }
+            XCTAssertNil(store.records[12])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+            if existing { XCTAssertEqual(try Data(contentsOf: lyrics), original) }
+            else { XCTAssertFalse(FileManager.default.fileExists(atPath: lyrics.path)) }
+        }
+    }
+
+    @MainActor func testIndexRollbackKeepsSidecarReplacedDuringFinalWrite() async throws {
+        let root = try directory(), job = try stage(root), finalWrite = DownloadProcessingGate()
+        try persist(Saved(jobs: [job]), root: root)
+        let store = store(root, responses: [#"{"code":200,"lrc":{"lyric":"[00:01]Text"}}"#], writer: { data, url in
+            let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if (value?["records"] as? [Any])?.count == 1 {
+                await finalWrite.pause()
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            try await NeteaseDownloadStore.writeIndexFile(data, url)
+        })
+        await store.activate(try saved())
+        await finalWrite.waitUntilStarted()
+        let lyrics = try XCTUnwrap(store.lyricsURL(songID: 12))
+        let replacement = Data([0x00, 0x11, 0x22])
+        try replacement.write(to: lyrics, options: .atomic)
+        await finalWrite.open()
+        await store.waitForProcessing()
+        XCTAssertNil(store.records[12])
+        XCTAssertEqual(try Data(contentsOf: lyrics), replacement)
+    }
+
+    @MainActor func testDownloadAvailabilityAndRemovalRejectDirectoriesAndSymbolicLinks() async throws {
+        let root = try directory(), files = FileManager.default
+        let music = root.appending(path: "Music")
+        let album = music.appending(path: "网易云/Album", directoryHint: .isDirectory)
+        let target = root.appending(path: "elsewhere", directoryHint: .isDirectory)
+        try files.createDirectory(at: album, withIntermediateDirectories: true)
+        try files.createDirectory(at: target, withIntermediateDirectories: true)
+        let keep = target.appending(path: "keep.flac")
+        let bytes = Data("outside".utf8)
+        try bytes.write(to: keep)
+        let parentLink = music.appending(path: "网易云/Linked")
+        try files.createSymbolicLink(at: parentLink, withDestinationURL: target)
+        let leafLink = album.appending(path: "Linked.flac")
+        try files.createSymbolicLink(at: leafLink, withDestinationURL: keep)
+        let directoryAtFile = album.appending(path: "Directory.flac")
+        try files.createDirectory(at: directoryAtFile, withIntermediateDirectories: true)
+        let child = directoryAtFile.appending(path: "local.txt")
+        try bytes.write(to: child)
+        let lyricLink = album.appending(path: "Linked.lrc")
+        try files.createSymbolicLink(at: lyricLink, withDestinationURL: keep)
+        let unrelatedLyrics = album.appending(path: "Unrelated.lrc")
+        try bytes.write(to: unrelatedLyrics)
+        let paths = ["网易云/Linked/keep.flac", "网易云/Album/Linked.flac", "网易云/Album/Directory.flac",
+                     "网易云/Album/../../elsewhere/keep.flac"]
+        let records = paths.enumerated().map { index, path in
+            NeteaseDownloadRecord(metadata: song(Int64(index + 12)), relativePath: path,
+                lyricsRelativePath: index == 1 ? "网易云/Album/Linked.lrc" : "网易云/Album/Unrelated.lrc",
+                quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        }
+        try persist(Saved(records: records), root: root)
+        let store = store(root)
+        await store.restore()
+        XCTAssertTrue(store.availableFileIDs.isEmpty)
+        for record in records {
+            XCTAssertNil(store.resource(songID: record.songID))
+            XCTAssertNil(store.lyricsURL(songID: record.songID))
+            XCTAssertTrue(store.isMissingDownloadFile(at: record.relativePath))
+        }
+        try await store.remove(songIDs: records.map(\.songID))
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: parentLink.path), target.path)
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: leafLink.path), keep.path)
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: lyricLink.path), keep.path)
+        XCTAssertEqual(try Data(contentsOf: keep), bytes)
+        XCTAssertEqual(try Data(contentsOf: child), bytes)
+        XCTAssertEqual(try Data(contentsOf: unrelatedLyrics), bytes)
+    }
+
+    @MainActor func testBackgroundCompletionWaitsForStagingAndFinalIndexOnWarmAndColdDelivery() async throws {
+        for cold in [false, true] {
+            let root = try directory(), stageWrite = DownloadProcessingGate(), finalWrite = DownloadProcessingGate()
+            var job = try stage(root)
+            let filename = try XCTUnwrap(job.stagedFilename)
+            job.stagedFilename = nil
+            let spool = root.appending(path: "Transfers")
+            let staged = spool.appending(path: filename)
+            let temporarilyHeld = root.appending(path: "system-download")
+            try FileManager.default.moveItem(at: staged, to: temporarilyHeld)
+            try persist(Saved(jobs: [job]), root: root)
+            let transport = NeteaseDownloadTransport(spool: spool, configuration: .ephemeral)
+            let held = Mutex(false)
+            let store = store(root, transport: transport, writer: { data, url in
+                let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let jobs = value?["jobs"] as? [[String: Any]]
+                if jobs?.first?["stagedFilename"] != nil, held.withLock({ seen in
+                    if seen { return false }
+                    seen = true
+                    return true
+                }) { await stageWrite.pause() }
+                if (value?["records"] as? [Any])?.count == 1 { await finalWrite.pause() }
+                try await NeteaseDownloadStore.writeIndexFile(data, url)
+            })
+            let session = try saved()
+            let account = account(downloads: store) { session }
+            let integration = DownloadMusicIntegration(account: account, container: AppContainer())
+            if !cold { await store.restore() }
+            var completions = 0
+            NeteaseDownloadTransport.handleEvents(identifier: NeteaseDownloadTransport.identifier) { completions += 1 }
+            try FileManager.default.moveItem(at: temporarilyHeld, to: staged)
+            transport.deliver(.completed(job.id, staged))
+            let delivery = try XCTUnwrap(transport.takeBackgroundDelivery())
+            let finishing = Task { await delivery() }
+            await stageWrite.waitUntilStarted()
+            XCTAssertEqual(completions, 0)
+            await stageWrite.open()
+            await finalWrite.waitUntilStarted()
+            XCTAssertEqual(completions, 0)
+            XCTAssertNil(transport.takeBackgroundDelivery())
+            await finalWrite.open()
+            await finishing.value
+            withExtendedLifetime(integration) {}
+            XCTAssertEqual(completions, 1)
+            XCTAssertEqual(store.states[12], .downloaded)
+            let data = try Data(contentsOf: root.appending(path: "index.json"))
+            let value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual((value["records"] as? [Any])?.count, 1)
+            XCTAssertEqual((value["jobs"] as? [Any])?.count, 0)
+        }
+    }
+
+    @MainActor func testInterruptedCommitRequiresProofThatExistingDestinationWasClaimed() async throws {
+        for previouslyClaimed in [false, true] {
+            let root = try directory(), files = FileManager.default
+            var job = try stage(root)
+            let relative = "网易云/Album [3]/01-02 Song [12].flac"
+            let destination = root.appending(path: "Music/" + relative)
+            job.destinationRelativePath = relative
+            try persist(Saved(jobs: [job]), root: root)
+            try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let diskBytes = Data("fLaC-fixture".utf8)
+            if previouslyClaimed {
+                let staging = root.appending(path: "Processing/" + job.id.uuidString)
+                try files.createDirectory(at: staging, withIntermediateDirectories: true)
+                let prepared = staging.appending(path: UUID().uuidString + ".flac")
+                try diskBytes.write(to: prepared)
+                try files.linkItem(at: prepared, to: destination)
+            } else {
+                try diskBytes.write(to: destination)
+            }
+            let store = store(root)
+            await store.activate(try saved())
+            await store.waitForProcessing()
+            XCTAssertEqual(try Data(contentsOf: destination), diskBytes)
+            if previouslyClaimed {
+                XCTAssertEqual(store.resource(songID: 12)?.path, destination.path)
+            } else {
+                XCTAssertNil(store.records[12])
+                guard case .failed = store.states[12] else { return XCTFail("Unowned destination must remain a collision") }
+            }
+        }
+    }
+
+    @MainActor func testRestorePrunesOnlyUnownedDownloadStagingArtifacts() async throws {
+        let root = try directory(), files = FileManager.default, job = try stage(root)
+        let liveTransfer = root.appending(path: "Transfers/" + (try XCTUnwrap(job.stagedFilename)))
+        let orphan = UUID(), local = UUID()
+        let orphanTransfer = root.appending(path: "Transfers/\(orphan.uuidString).transfer")
+        let unrelated = root.appending(path: "Transfers/keep.transfer")
+        let link = root.appending(path: "Transfers/\(local.uuidString).transfer")
+        let processing = root.appending(path: "Processing")
+        let orphanProcess = processing.appending(path: orphan.uuidString)
+        let liveProcess = processing.appending(path: job.id.uuidString)
+        let unrelatedProcess = processing.appending(path: local.uuidString)
+        let audio = root.appending(path: "Music/网易云/Album/committed.flac")
+        for directory in [orphanProcess, liveProcess, unrelatedProcess, audio.deletingLastPathComponent()] {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let bytes = Data("preserved".utf8), leaf = UUID().uuidString + ".partial"
+        for url in [orphanTransfer, unrelated, orphanProcess.appending(path: leaf),
+                    liveProcess.appending(path: leaf), unrelatedProcess.appending(path: "notes.txt"), audio] {
+            try bytes.write(to: url)
+        }
+        try files.createSymbolicLink(at: link, withDestinationURL: audio)
+        let record = NeteaseDownloadRecord(metadata: song(99), relativePath: "网易云/Album/committed.flac",
+            lyricsRelativePath: nil, quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        try persist(Saved(records: [record], jobs: [job]), root: root)
+        let store = store(root)
+        await store.restore()
+        XCTAssertFalse(files.fileExists(atPath: orphanTransfer.path))
+        XCTAssertFalse(files.fileExists(atPath: orphanProcess.path))
+        XCTAssertTrue(files.fileExists(atPath: liveTransfer.path))
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), audio.path)
+        XCTAssertEqual(store.resource(songID: 99)?.path, audio.path)
+        for url in [unrelated, liveProcess.appending(path: leaf), unrelatedProcess.appending(path: "notes.txt"), audio] {
+            XCTAssertEqual(try Data(contentsOf: url), bytes)
+        }
+    }
+
     @MainActor func testProfileRefreshKeepsDownloadSessionAndProcessing() async throws {
         let root = try directory(), job = try stage(root), gate = DownloadProcessingGate()
         try persist(Saved(jobs: [job]), root: root)
@@ -224,6 +469,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let root = try directory()
         let record = NeteaseDownloadRecord(metadata: song(), relativePath: "网易云/Album [3]/01 Song [12].flac",
             lyricsRelativePath: nil, quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        let original = root.appending(path: "Music/" + record.relativePath)
+        try FileManager.default.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("fLaC-fixture".utf8).write(to: original)
         try persist(Saved(records: [record]), root: root)
         let store = store(root, responses: [
             #"{"code":200,"songs":[{"id":12,"name":"Song","ar":[{"name":"Artist"}],"al":{"id":3,"name":"Album"},"dt":60000,"no":2}]}"#,
@@ -231,11 +479,49 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
             #"{"code":200,"data":null}"#, #"{"code":200,"data":null}"#, #"{"code":200,"data":null}"#
         ])
         await store.restore(); await store.activate(try saved())
+        try FileManager.default.removeItem(at: original)
+        XCTAssertEqual(store.availableFileIDs, [12])
         try await store.enqueue(songIDs: [12]); await store.waitForProcessing()
         XCTAssertEqual(store.records[12], record); XCTAssertNil(store.resource(songID: 12))
         guard case .failed = store.states[12] else { return XCTFail("Expected real download attempt") }
         XCTAssertEqual(DownloadFixtureProtocol.state.withLock { $0.paths.filter { $0.contains("/download/") }.count }, 3)
     }
+    @MainActor func testMissingDownloadPublicationRemovesOnlyRequestedCachePaths() async throws {
+        let root = try directory()
+        let music = try LocalMusicScanner.prepareDirectory(documents: root)
+        let localStore = root.appending(path: "Local State")
+        try FileManager.default.createDirectory(at: localStore, withIntermediateDirectories: true)
+        let downloadStore = root.appending(path: "Download State")
+        try FileManager.default.createDirectory(at: downloadStore, withIntermediateDirectories: true)
+        let missing = "网易云/Album [3]/deleted.flac", unrelated = "Imported/not-part-of-this-update.flac"
+        let tracks = [missing, unrelated].map {
+            LocalTrack(id: $0, title: $0, artist: "", album: "", albumArtist: "", trackNumber: 0,
+                       duration: 1, artworkData: nil, addedDate: Date())
+        }
+        let cache = localStore.appending(path: "tracks.json")
+        try JSONEncoder().encode(tracks).write(to: cache)
+        let record = NeteaseDownloadRecord(metadata: song(), relativePath: missing, lyricsRelativePath: nil,
+            quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        try persist(Saved(records: [record]), root: downloadStore)
+        let transport = NeteaseDownloadTransport(spool: downloadStore.appending(path: "Transfers"), configuration: .ephemeral)
+        let store = NeteaseDownloadStore(directory: downloadStore, musicDirectory: music, transport: transport)
+        let account = account(downloads: store) { nil }
+        let app = AppContainer()
+        let runtime = LocalLibraryRuntime(documents: root, store: localStore, songLibrary: app.songLibrary,
+            playlistLibrary: app.playlistLibrary, player: app.player, favoriteAlbums: app.favoriteAlbums,
+            pinnedAlbums: app.pinnedAlbums, deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs)
+        let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
+        await runtime.restoreCachedState()
+        XCTAssertEqual(Set(app.songLibrary.localSongs.map(\.id)), [missing, unrelated])
+        integration.connect()
+        integration.scheduleMetadataPublication(removeMissingFiles: true)
+        integration.scheduleMetadataPublication(revalidateFiles: true)
+        await integration.restore()
+        XCTAssertEqual(app.songLibrary.localSongs.map(\.id), [unrelated])
+        let updated = try JSONDecoder().decode([LocalTrack].self, from: Data(contentsOf: cache))
+        XCTAssertEqual(updated.map(\.id), [unrelated])
+    }
+
     @MainActor func testStopCollectionCancelsMetadataPlanningBeforeJobsPublish() async throws {
         let root = try directory(), store = store(root)
         await store.restore(); await store.activate(try saved())

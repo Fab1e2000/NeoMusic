@@ -56,6 +56,53 @@ final class AutoMixPlaybackTests: XCTestCase {
         } catch AutoMixAnalysisError.unsupportedFile {}
     }
 
+    func testOnlineAnalysisQuotaEvictsOnlyItsAccountAndPreservesLeasedAudio() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("audio.caf")
+        try Data([1]).write(to: input)
+        let accountA = root.appendingPathComponent("account-a")
+        let accountB = root.appendingPathComponent("account-b")
+        let access = AutoMixFileAccess()
+        let a = AutoMixFileLease(url: input, version: "v1", analysisDirectory: accountA, access: access) {}
+        let b = AutoMixFileLease(url: input, version: "v1", analysisDirectory: accountB, access: AutoMixFileAccess()) {}
+        let generated = AnalyzedSong(duration: 20, track: AutoMixTrackAnalysis(
+            bpm: 120, confidence: 1, beats: [0, 0.5, 1], downbeats: [0],
+            regionStart: 0, normalizedEnergy: [], loudnessDecibels: [], lowFrequencyRatios: [],
+            midFrequencyRatios: [], highFrequencyRatios: [], spectralNovelty: [],
+            modelBeatActivations: [], modelDownbeatActivations: []))
+        let analyzed = Atomic<Int>(0)
+        let cache = AutoMixAnalysisCache(onlineEntryLimit: 1) { _ in
+            analyzed.wrappingAdd(1, ordering: .relaxed)
+            return generated
+        }
+        _ = try await cache.song(id: "one", url: input, lease: a)
+        _ = try await cache.song(id: "one", url: input, lease: b)
+        let old = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: accountA, includingPropertiesForKeys: nil).first)
+        _ = try await cache.song(id: "two", url: input, lease: a)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: accountA.path).count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+        _ = try await cache.song(id: "one", url: input, lease: b)
+        XCTAssertEqual(analyzed.load(ordering: .relaxed), 3)
+        _ = try await cache.song(id: "one", url: input, lease: a)
+        XCTAssertEqual(analyzed.load(ordering: .relaxed), 4)
+
+        let temporary = root.appendingPathComponent("cannot-cache")
+        let oversized = AutoMixFileLease(url: input, version: "v1", analysisDirectory: temporary, access: access) {}
+        let noDisk = AutoMixAnalysisCache(onlineByteLimit: 1) { _ in generated }
+        let uncached = try await noDisk.song(id: "large", url: input, lease: oversized)
+        XCTAssertEqual(uncached.track.beats, generated.track.beats)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
+        access.invalidate()
+        do {
+            _ = try await cache.song(id: "revoked", url: input, lease: a)
+            XCTFail("A revoked account cannot access or repopulate analysis")
+        } catch is CancellationError {}
+        XCTAssertEqual(analyzed.load(ordering: .relaxed), 4)
+    }
+
     func testThresholdChoosesDifferentPlansForTheSameGrid() throws {
         let beats = (0..<200).map { Double($0) / 2 }
         func song(bpm: Double) -> AnalyzedSong {
@@ -192,6 +239,12 @@ final class AutoMixPlaybackTests: XCTestCase {
         await fulfillment(of: [completed], timeout: 1)
         XCTAssertEqual(backend.debugState().deckID, incoming)
         XCTAssertEqual(try XCTUnwrap(backend.debugState().currentPlaybackTime), 2.75, accuracy: 0.35)
+        // The main actor can still issue a pause for the outgoing generation.
+        backend.pause(generation: 1, sequence: 4)
+        XCTAssertEqual(backend.debugState().deckID, incoming)
+        XCTAssertEqual(backend.debugState().rate, 0)
+        backend.play(generation: 1, sequence: 3)
+        XCTAssertEqual(backend.debugState().rate, 0, "Older play cannot undo the new pause")
 
         backend.load(url: url, nextURL: url, songID: "a", nextSongID: "b", position: 0, generation: 3, sequence: 4)
         let first = backend.debugState().deckID

@@ -6,10 +6,13 @@ import SwiftUI
 @MainActor
 final class PlayerVisibilityTests: XCTestCase {
     func testPausingDuringQueueArtworkTransitionRendersIntermediateCoverSizes() async throws {
-        let song = PlayerTrack(id: "push", title: "Push", artists: "Artist", albumTitle: "Album",
-                               coverURL: URL(fileURLWithPath: "/cover.png"), duration: 180)
-        let owner = PlayerTestFixtures.owner(tracks: [song])
-        owner.isPlaying = true
+        let coverURL = URL(fileURLWithPath: "/cover.png")
+        let item = LibrarySongItem(id: "push", title: "Push", artist: "Artist", album: "Album", albumArtist: "Artist",
+                                   trackNumber: 1, artwork: .file(coverURL), artworkURL: coverURL, duration: 180)
+        let owner = NowPlayingModel(queue: [item], currentIndex: 0, isPlaying: true, elapsed: 0)
+        let player = PlayerState(model: owner)
+        let song = try XCTUnwrap(player.currentTrack)
+        XCTAssertEqual(song.coverURL, coverURL)
         let cover = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { context in
             UIColor.magenta.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
@@ -25,7 +28,7 @@ final class PlayerVisibilityTests: XCTestCase {
             screenTop: -84,
             reducesMotion: false, artworkTransition: EmptyModifier()
         )
-        .environment(PlayerState(model: owner))
+        .environment(player)
         .environment(services)
         .environment(\.nowPlayingLayout, ReferenceNowPlayingLayout(contentSize: CGSize(width: 320, height: 420)))
         .background(.black)

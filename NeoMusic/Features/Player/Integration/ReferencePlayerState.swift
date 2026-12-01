@@ -16,7 +16,7 @@ import FrontAMPlayer
     var canAutomaticallyContinue: Bool { model.canAutomaticallyContinue }
     var isAutomaticContinuationEnabled: Bool { model.isAutomaticContinuationEnabled }
     var automaticContinuationDescription: String {
-        model.sourceTitle.flatMap { $0.isEmpty ? nil : "来自\($0)" } ?? "接下来播放的歌曲"
+        model.playbackSourceTitle.flatMap { $0.isEmpty ? nil : "来自\($0)" } ?? "接下来播放的歌曲"
     }
     var currentQueueIndex: Int { model.currentIndex }
     var playbackGeneration: UInt64 { model.playbackGeneration }

@@ -28,6 +28,67 @@ final class StreamingAudioGraphTests: XCTestCase {
         XCTAssertEqual(samples, [0, 0, 0, 0, 0.125, -0.125, 0.25, -0.25, 0, 0])
     }
 
+    func testLongFileSchedulesConsecutiveSegmentsAndOnlyLastCompletes() {
+        let cap = Int64(UInt32.max)
+        var starts: [Int64] = []
+        var lengths: [UInt32] = []
+        var ends: [Bool] = []
+        LocalFilePlaybackNode.forEachSegment(from: 100, to: 2 * cap + 103) { start, count, last in
+            starts.append(start)
+            lengths.append(count)
+            ends.append(last)
+        }
+        XCTAssertEqual(starts, [100, cap + 100, 2 * cap + 100])
+        XCTAssertEqual(lengths, [UInt32.max, UInt32.max, 3])
+        XCTAssertEqual(ends, [false, false, true])
+        LocalFilePlaybackNode.forEachSegment(from: 42, to: 42) { _, _, _ in XCTFail("EOF cannot schedule a segment") }
+    }
+
+    @PlaybackAudioActor
+    func testAutoMixConnectionFailureFallsBackAndDoubleFailureDetaches() async throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let attempts = Atomic<Int>(0)
+        let graph = SharedAudioGraph(connectPlaybackNode: { engine, node, destination, format in
+            attempts.wrappingAdd(1, ordering: .relaxed)
+            guard destination === engine.mainMixerNode, attempts.load(ordering: .relaxed) == 2 else {
+                throw CocoaError(.featureUnsupported)
+            }
+            try engine.connectNode(node, to: destination, format: format)
+        })
+        defer { graph.stop() }
+        graph.autoMixEnabled = true
+        let fallback = AVAudioPlayerNode()
+        XCTAssertNil(try graph.attachPlaybackNode(fallback, format: format, volume: 1))
+        XCTAssertTrue(fallback.engine === graph.engine)
+        XCTAssertEqual(attempts.load(ordering: .relaxed), 2)
+        graph.detach(fallback)
+
+        let failed = AVAudioPlayerNode()
+        XCTAssertThrowsError(try graph.attachPlaybackNode(failed, format: format, volume: 1))
+        XCTAssertNil(failed.engine)
+        XCTAssertEqual(attempts.load(ordering: .relaxed), 4)
+    }
+
+    @PlaybackAudioActor
+    func testWaitingDeckGetsStartupErrorAndDoesNotReportPlaying() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let graph = SharedAudioGraph(startEngine: { _ in throw CocoaError(.featureUnsupported) })
+        let deck = StreamingPlaybackDeck(graph: graph)
+        defer { deck.clear(); graph.stop() }
+        deck.load(url: file)
+        deck.play()
+        do {
+            try await deck.waitUntilReady()
+            XCTFail("A failing engine cannot mark the deck ready")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .featureUnsupported)
+        }
+        XCTAssertEqual(deck.rate, 0)
+        XCTAssertFalse(deck.isLoading)
+        XCTAssertNotNil(deck.error)
+    }
+
     @PlaybackAudioActor
     func testPromotedFileKeepsTheSameActiveRackAndReleasesItsSlot() async throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))

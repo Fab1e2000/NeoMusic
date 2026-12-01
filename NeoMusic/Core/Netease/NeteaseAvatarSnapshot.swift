@@ -31,6 +31,13 @@ struct NeteaseAvatarSnapshotStore: Sendable {
     }
 
     @concurrent
+    func loadInBackground() async -> NeteaseAvatarSnapshot? {
+        guard !Task.isCancelled else { return nil }
+        let snapshot = load()
+        return Task.isCancelled ? nil : snapshot
+    }
+
+    @concurrent
     func save(_ data: Data, for profile: NeteaseProfile) async {
         guard !Task.isCancelled, let url = profile.avatarURL else { return }
         let encoded: Data? = autoreleasepool {

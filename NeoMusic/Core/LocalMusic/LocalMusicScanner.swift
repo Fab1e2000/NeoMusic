@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import UniformTypeIdentifiers
 
@@ -70,7 +71,23 @@ actor LocalMusicScanner {
         return 1
     }
 
-    func scan(root: URL, previousTracks: [LocalTrack] = [], files selectedFiles: [URL]? = nil) async throws -> LocalScanResult {
+    static func storeArtwork(_ data: Data, in directory: URL) throws -> String {
+        try Task.checkCancellation()
+        let key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let file = directory.appending(path: key + ".image")
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory) {
+            guard !isDirectory.boolValue else { throw CocoaError(.fileWriteFileExists) }
+        } else {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Task.checkCancellation()
+            try data.write(to: file, options: .atomic)
+        }
+        return key
+    }
+
+    func scan(root: URL, previousTracks: [LocalTrack] = [], files selectedFiles: [URL]? = nil,
+              artworkDirectory: URL? = nil) async throws -> LocalScanResult {
         generation += 1
         let scanGeneration = generation
         let previous = Dictionary(previousTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -125,7 +142,7 @@ actor LocalMusicScanner {
                 }
                 else if values.isRegularFile == true { listed.append(url) }
             }
-            coverFilesByDirectory[directory.path] = coverFiles
+            if !coverFiles.isEmpty { coverFilesByDirectory[directory.path] = coverFiles }
         }
         if let selectedFiles { listed = selectedFiles }
         else { try appendFiles(in: root) }
@@ -133,8 +150,21 @@ actor LocalMusicScanner {
         result.failedDirectoryPaths = unreadableDirectories.map { $0.pathComponents.dropFirst(rootComponents.count).joined(separator: "/") }
         result.issues = directoryIssues
         result.failures = listingFailures
-        var directoryCovers: [String: (candidates: [URL], signature: [String])] = [:]
-        var checkedCoverArtwork: [String: Data?] = [:]
+        var directoryCover: (id: String, candidates: [URL], signature: [String])?
+        var checkedCoverArtwork: (id: String, data: Data?, key: String?)?
+        func storeArtwork(_ data: Data) throws -> String? {
+            guard let artworkDirectory else { return nil }
+            do { return try Self.storeArtwork(data, in: artworkDirectory) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw ArtworkWriteFailure(underlying: error) }
+        }
+        func externalizingArtwork(_ original: LocalTrack) throws -> LocalTrack {
+            guard let data = original.artworkData, let key = try storeArtwork(data) else { return original }
+            var track = original
+            track.artworkData = nil
+            track.artworkKey = key
+            return track
+        }
         for url in listed {
             try Task.checkCancellation()
             let components = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
@@ -155,13 +185,13 @@ actor LocalMusicScanner {
                 let directory = url.deletingLastPathComponent()
                 let directoryID = components.dropFirst(rootComponents.count).dropLast().joined(separator: "/")
                 let cover: (candidates: [URL], signature: [String])
-                if let cached = directoryCovers[directoryID] { cover = cached }
+                if let cached = directoryCover, cached.id == directoryID { cover = (cached.candidates, cached.signature) }
                 else {
                     let coverFiles: [URL]
                     var coverLookupFailed = false
                     do {
-                        if let listed = coverFilesByDirectory[directory.path] {
-                            coverFiles = listed
+                        if selectedFiles == nil {
+                            coverFiles = coverFilesByDirectory[directory.path, default: []]
                         } else {
                             coverFiles = try manager.contentsOfDirectory(at: directory,
                                 includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isSymbolicLinkKey, .isRegularFileKey])
@@ -178,23 +208,30 @@ actor LocalMusicScanner {
                         return "\(url.lastPathComponent)|\(attributes.fileSize ?? 0)|\(attributes.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(attributes.isSymbolicLink == true)"
                     }
                     cover = (coverFiles, signature)
-                    directoryCovers[directoryID] = cover
+                    directoryCover = (directoryID, coverFiles, signature)
                 }
                 let fingerprint = LocalFileFingerprint(version: 2, size: values.fileSize ?? 0, modified: values.contentModificationDate, covers: cover.signature)
                 if let old = previous[relative], old.fingerprint == fingerprint {
-                    result.tracks.append(old)
+                    result.tracks.append(try externalizingArtwork(old))
                     result.reusedCount += 1
                     continue
                 }
                 var metadata = try await LocalAudioMetadataReader.read(url)
                 try Task.checkCancellation()
                 guard generation == scanGeneration else { throw CancellationError() }
-                if metadata.artworkData == nil {
-                    if let checked = checkedCoverArtwork[directoryID] {
-                        metadata.artworkData = checked
+                var artworkKey: String?
+                if let embedded = metadata.artworkData {
+                    artworkKey = try storeArtwork(embedded)
+                    if artworkKey != nil { metadata.artworkData = nil }
+                } else {
+                    if let checked = checkedCoverArtwork, checked.id == directoryID {
+                        metadata.artworkData = checked.data
+                        artworkKey = checked.key
                     } else {
-                        metadata.artworkData = LocalAudioMetadataReader.coverArtwork(from: cover.candidates)
-                        checkedCoverArtwork.updateValue(metadata.artworkData, forKey: directoryID)
+                        let data = LocalAudioMetadataReader.coverArtwork(from: cover.candidates)
+                        artworkKey = try data.flatMap { try storeArtwork($0) }
+                        metadata.artworkData = artworkKey == nil ? data : nil
+                        checkedCoverArtwork = (directoryID, metadata.artworkData, artworkKey)
                     }
                 }
                 result.tracks.append(LocalTrack(id: relative, title: metadata.title.isEmpty ? url.deletingPathExtension().lastPathComponent : metadata.title,
@@ -203,15 +240,18 @@ actor LocalMusicScanner {
                     trackNumber: metadata.trackNumber, duration: metadata.duration, artworkData: metadata.artworkData,
                     addedDate: previous[relative]?.addedDate ?? values.creationDate ?? .distantPast,
                     albumDirectory: directoryID, discNumber: metadata.discNumber > 0 ? metadata.discNumber : Self.folderDisc(directory.lastPathComponent),
-                    fingerprint: fingerprint, year: metadata.year))
+                    fingerprint: fingerprint, artworkKey: artworkKey, year: metadata.year))
             } catch is CancellationError { throw CancellationError() }
+            catch let error as ArtworkWriteFailure { throw error.underlying }
             catch { result.failures.append(relative); result.issues.append("\(relative)：\(error.localizedDescription)") }
         }
         let emitted = Set(result.tracks.map(\.id))
         let failures = Set(result.failures)
-        result.tracks += previousTracks.filter { old in
+        let retained = previousTracks.filter { old in
             !emitted.contains(old.id) && (failures.contains(old.id) || result.failedDirectoryPaths.contains { old.id.hasPrefix($0 + "/") })
         }
+        do { result.tracks += try retained.map(externalizingArtwork) }
+        catch let error as ArtworkWriteFailure { throw error.underlying }
         try Task.checkCancellation()
         guard generation == scanGeneration else { throw CancellationError() }
         if !result.failures.isEmpty || !result.failedDirectoryPaths.isEmpty {
@@ -223,6 +263,10 @@ actor LocalMusicScanner {
 
 private struct DirectoryReadFailure: Error {
     let url: URL
+    let underlying: Error
+}
+
+private struct ArtworkWriteFailure: Error {
     let underlying: Error
 }
 

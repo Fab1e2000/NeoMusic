@@ -116,6 +116,7 @@ final class AppRuntime {
         if phase == .background {
             container.player.saveQueueForBackground()
             container.playlistLibrary.saveForBackground()
+            Task { await AlbumArtworkBackdropPreparer.shared.flush() }
         }
         if previous == .background, phase != .background, container.runtime.isInitialPresentationReady {
             Task { await container.runtime.refresh() }

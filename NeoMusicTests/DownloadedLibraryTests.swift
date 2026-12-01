@@ -8,6 +8,137 @@ final class DownloadedLibraryTests: XCTestCase {
                         trackNumber: 1, artwork: .missing)
     }
 
+    func testSignedOutSongMenuAddsDownloadedFileIdentityToLocalPlaylist() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection] = []
+            let jobs: [NeteaseDownloadJob] = []
+        }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+        let path = "网易云/Album [3]/Song [12].flac"
+        let file = music.appending(path: path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: file)
+        let record = NeteaseDownloadRecord(metadata: .init(song: .init(id: 12, title: "Song", artist: "Artist",
+            album: "Album", artworkURL: nil, duration: 45, albumID: 3), albumArtist: "Artist", trackNumber: 1,
+            discNumber: 1), relativePath: path, lyricsRelativePath: nil, quality: .lossless, downloadedAt: Date(), ownerID: 7)
+        try AtomicJSONStore.write(DownloadIndex(records: [record]), to: root.appending(path: "index.json"))
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, downloads: store)
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        integration.requestLogin = { XCTFail("Adding a downloaded file to a local playlist requires no account") }
+        integration.connect()
+        await integration.restore()
+        let library = app.playlistLibrary
+        let playlistURL = root.appending(path: "playlists.json")
+        XCTAssertTrue(library.configurePersistence(url: playlistURL, songs: [song(path)]))
+        let playlist = try XCTUnwrap(library.createPlaylist(named: "Local", artwork: .playlist, in: nil))
+        let actions = app.songActions(for: .downloadedCategory(.songs))
+        for id in [path, OnlineSongIdentity.format(owner: 7, song: 12)] {
+            let item = try XCTUnwrap(actions.sections(for: song(id), goToAlbum: {}).flatMap { $0 }
+                .first { $0.systemImage == "text.badge.plus" })
+            item.perform()
+            let pending = try XCTUnwrap(library.pendingAddition)
+            XCTAssertEqual(pending.songs.map(\.id), [path])
+            XCTAssertFalse(try XCTUnwrap(pending.songs.first).isOnline)
+            _ = library.addSongs(pending.songs, to: playlist.id)
+        }
+        XCTAssertEqual(library.songs(in: playlist.id).map(\.id), [path])
+        await library.flushPersistence()
+        let reopened = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(reopened.configurePersistence(url: playlistURL, songs: [song(path)]))
+        XCTAssertEqual(reopened.songs(in: playlist.id).map(\.id), [path])
+        library.pendingAddition = nil
+        try FileManager.default.removeItem(at: file)
+        actions.addToPlaylist(song(path))
+        XCTAssertNil(library.pendingAddition)
+        XCTAssertNil(account.profile)
+        withExtendedLifetime(integration) {}
+    }
+
+    func testDownloadedPlaylistMenuPreferencesSurviveRepublishAccountAliasAndRestart() async throws {
+        let store = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: store) }
+        let url = store.appending(path: "playlists.json")
+        let app = AppContainer()
+        let library = app.playlistLibrary
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        let id = PlaylistRouteIdentity.downloadedID(42)
+        let snapshot = LibraryPlaylistItem(id: id, title: "Download", artwork: .playlist)
+        let alias = LibraryPlaylistItem(id: PlaylistRouteIdentity.accountID(owner: 2, playlistID: 42),
+            title: "Account alias", artwork: .playlist, sourceOwnerID: "2")
+        let track = song("Downloads/track.flac")
+        func republish(_ library: PlaylistLibrary, item: LibraryPlaylistItem) {
+            library.replaceDownloadedPlaylists(items: [library.applyingDownloadedPreference(to: item)],
+                songs: [id: [track]], onlineAliases: [id: alias.id])
+        }
+        republish(library, item: snapshot)
+        library.replaceOnlinePlaylists(items: [alias], songs: [:], ownerID: "2")
+        XCTAssertFalse(library.playlists.contains { $0.id == id })
+        app.menuActions.togglePin(.playlist(id))
+        app.menuActions.toggleFavorite(.playlist(id))
+        XCTAssertEqual(library.pinnedPlaylists.filter { $0.id == id }.count, 1)
+        XCTAssertEqual(library.playlist(id)?.isFavorite, true)
+        XCTAssertEqual(library.playlist(alias.id)?.isFavorite, false)
+        await library.flushPersistence()
+
+        var renamed = snapshot
+        renamed.title = "Updated metadata"
+        republish(library, item: renamed)
+        library.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "3")
+        XCTAssertEqual(library.playlist(id)?.title, renamed.title)
+        XCTAssertEqual(library.playlist(id)?.isPinned, true)
+        XCTAssertEqual(library.playlist(id)?.isFavorite, true)
+
+        let restarted = PlaylistLibrary(playlists: [])
+        republish(restarted, item: renamed)
+        XCTAssertTrue(restarted.configurePersistence(url: url, songs: [track]))
+        XCTAssertEqual(restarted.playlist(id)?.isPinned, true)
+        XCTAssertEqual(restarted.playlist(id)?.isFavorite, true)
+        XCTAssertEqual(restarted.songs(in: id).map(\.id), [track.id])
+        XCTAssertFalse(try XCTUnwrap(AtomicJSONStore.read(PlaylistLibrary.Snapshot.self, from: url))
+            .playlists.contains { $0.id == id })
+    }
+
+    func testProgressDeltasUpdateEveryOverlappingCollectionIncludingDuplicates() {
+        let album = LibraryRoute.album("album"), playlist = LibraryRoute.playlist("list")
+        let unrelated = LibraryRoute.playlist("other")
+        var mixed = DownloadMusicIntegration.ProgressIndex.Collection(members: [12: 1, 99: 1], totalCount: 3, isResolving: true)
+        mixed.adjust(from: nil, to: .downloaded, count: 1)
+        var index = DownloadMusicIntegration.ProgressIndex(states: [12: .downloading(0.25), 99: .failed("network")],
+            collections: [
+                album: .init(members: [12: 2], totalCount: 2, isResolving: false),
+                playlist: mixed,
+                unrelated: .init(members: [99: 1], totalCount: 1, isResolving: false),
+            ])
+
+        let first = index.update(12, to: .downloading(0.5))
+        XCTAssertEqual(Set(first.keys), [album, playlist])
+        XCTAssertEqual(first[album]?.progress, 0.5)
+        XCTAssertEqual(first[album]?.activeCount, 2)
+        XCTAssertEqual(first[playlist]?.progress, 0.5)
+        XCTAssertEqual(first[playlist]?.completedCount, 1)
+        XCTAssertEqual(first[playlist]?.failedCount, 1)
+        XCTAssertEqual(first[playlist]?.isResolving, true)
+        XCTAssertTrue(index.update(12, to: .downloading(0.5)).isEmpty)
+
+        let complete = index.update(12, to: .downloaded)
+        XCTAssertEqual(complete[album]?.completedCount, 2)
+        XCTAssertEqual(complete[album]?.activeCount, 0)
+        XCTAssertEqual(complete[album]?.progress, 1)
+        let retry = index.update(99, to: .waiting)
+        XCTAssertEqual(Set(retry.keys), [playlist, unrelated])
+        XCTAssertEqual(retry[playlist]?.failedCount, 0)
+        XCTAssertEqual(retry[playlist]?.activeCount, 1)
+        XCTAssertEqual(retry[unrelated]?.failedCount, 0)
+    }
+
     func testDownloadedSongDeduplicatesCatalogWithoutLosingOnlineLookup() {
         let local = song("Downloads/one.flac")
         let online = song("netease:1:10", title: "Online title")

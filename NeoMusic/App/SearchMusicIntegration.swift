@@ -14,6 +14,8 @@ final class SearchMusicIntegration {
     @ObservationIgnored private var queryTask: Task<Void, Never>?
     @ObservationIgnored private var queryID = UUID()
     @ObservationIgnored private var sessionID: UUID?
+    @ObservationIgnored private var sessionOwner: String?
+    @ObservationIgnored private var sessionRevision: UUID?
     @ObservationIgnored private var resources: [String: NeteaseSearchResource] = [:]
     @ObservationIgnored private var artworkURLs: [String: URL] = [:]
     @ObservationIgnored private var publishedSongs: [String: LibrarySongItem] = [:]
@@ -36,12 +38,15 @@ final class SearchMusicIntegration {
         self.playlistLibrary = playlistLibrary ?? container.playlistLibrary
     }
     private var store: NeteaseSearchStore? { account.search }
+    private var isCurrentSession: Bool {
+        sessionID == store?.sessionID && sessionRevision == store?.sessionScope.revision
+    }
 
     func connect() {
         guard !connected else { return }; connected = true
         model.onQuery = { [weak self] in self?.runQuery() }
         model.onSubmit = { [weak self] in
-            guard let self else { return }
+            guard let self, isCurrentSession else { return }
             store?.record(model.query); runQuery()
         }
         model.onKind = { [weak self] in self?.runQuery() }
@@ -49,13 +54,16 @@ final class SearchMusicIntegration {
         model.onRefresh = { [weak self] in await self?.refresh() }
         model.onMore = { [weak self] in Task { await self?.store?.loadMore() } }
         model.onCategory = { [weak self] name in
-            guard let self else { return }
+            guard let self, let store, isCurrentSession else { return }
             model.category = name; model.categoryItems = []; model.categoryLoading = true
-            Task { await self.store?.openCategory(name) }
+            Task { [weak self] in
+                guard let self, self.isCurrentSession, self.model.category == name else { return }
+                await store.openCategory(name)
+            }
         }
         model.onCategoryRefresh = { [weak self] in
-            guard let self, let name = model.category else { return }
-            await store?.openCategory(name, force: true)
+            guard let self, let store, isCurrentSession, let name = model.category else { return }
+            await store.openCategory(name, force: true)
         }
         model.onCategoryMore = { [weak self] in Task { await self?.store?.loadMoreCategory() } }
         model.onPrepareNavigation = { [weak self] in self?.prepareNavigation?($0) }
@@ -67,7 +75,6 @@ final class SearchMusicIntegration {
         store?.onArtworkChange = { [weak self] in self?.publishArtwork($0) }
         observeSearch()
         observeSongState()
-        Task { await store?.loadCategories() }
     }
 
     private func observeSearch() {
@@ -79,18 +86,37 @@ final class SearchMusicIntegration {
             _ = store?.categoryError; _ = store?.categoryMoreError
         } onChange: { [weak self] in Task { @MainActor in self?.observeSearch() } }
         if sessionID != store?.sessionID {
+            let owner = store?.sessionOwnerID
+            let changedOwner = sessionID != nil && sessionOwner != owner
             sessionID = store?.sessionID
+            sessionOwner = owner
+            sessionRevision = store?.sessionScope.revision
             queryTask?.cancel(); queryID = UUID()
+            if changedOwner { clearSearchSelection() }
             resources = [:]; artworkURLs = [:]; publishedSongs = [:]
             lastPublished = [:]
             container.songLibrary.replaceExternalSongs([], source: "search")
             model.cachedGroups = [:]; model.groups = []; model.suggestions = []; model.categoryItems = []
             showsLogin = false
             Task { await store?.loadCategories() }
-            if let category = model.category { Task { await store?.openCategory(category) } }
-            if !model.query.isEmpty { runQuery() }
+            if !changedOwner {
+                if let category = model.category { model.onCategory?(category) }
+                if !model.query.isEmpty { runQuery() }
+            }
         }
         publish()
+    }
+
+    private func clearSearchSelection() {
+        displayedQuery = ""
+        model.query = ""; model.kind = .combined
+        model.submitted = false
+        model.keywords = []
+        model.error = nil; model.moreError = nil; model.hasMore = false
+        model.isLoading = false; model.isLoadingMore = false
+        model.category = nil
+        model.categoryLoading = false; model.categoryMoreLoading = false; model.categoryHasMore = false
+        model.categoryError = nil; model.categoryMoreError = nil
     }
 
     private func observeSongState() {
@@ -106,6 +132,7 @@ final class SearchMusicIntegration {
     }
 
     private func runQuery(force: Bool = false) {
+        guard let store, isCurrentSession else { return }
         queryTask?.cancel()
         let id = UUID(); queryID = id
         let query = model.query, kind = model.kind, submitted = model.submitted
@@ -115,26 +142,27 @@ final class SearchMusicIntegration {
             if !publishedSongs.isEmpty || !resources.isEmpty {
                 let referenced = ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
                 let ids = Set(referenced.map(\.id))
-                let owner = store?.sessionOwnerID ?? "search-guest"
+                let owner = store.sessionOwnerID ?? "search-guest"
                 let onlineIDs = Set(referenced.filter { $0.onlineOwnerID == owner }.compactMap(\.onlineSongID))
                 publishedSongs = publishedSongs.filter { ids.contains($0.key) }
                 resources = resources.filter { $0.value.song.map { onlineIDs.contains($0.id) } == true }
             }
         }
-        model.history = store?.recent() ?? []
+        model.history = store.recent()
         model.error = nil; model.moreError = nil; model.hasMore = false
         if !submitted { model.keywords = []; model.suggestions = [] }
         model.isLoading = !query.isEmpty
         queryTask = Task {
-            await store?.cancelQuery()
-            guard !Task.isCancelled, queryID == id else { return }
+            guard !Task.isCancelled, queryID == id, isCurrentSession else { return }
+            await store.cancelQuery()
+            guard !Task.isCancelled, queryID == id, isCurrentSession else { return }
             guard !query.isEmpty else { model.isLoading = false; publish(); return }
             if submitted {
-                await store?.search(query, kind: NeteaseSearchKind(rawValue: kind.rawValue) ?? .combined, force: force)
+                await store.search(query, kind: NeteaseSearchKind(rawValue: kind.rawValue) ?? .combined, force: force)
             } else {
-                await store?.suggest(query)
+                await store.suggest(query)
             }
-            guard !Task.isCancelled, queryID == id else { return }
+            guard !Task.isCancelled, queryID == id, isCurrentSession else { return }
             model.isLoading = false; publish()
         }
     }
@@ -149,7 +177,7 @@ final class SearchMusicIntegration {
     }
 
     private func publish() {
-        guard let store else { return }
+        guard let store, isCurrentSession else { return }
         assign(\.ownerID, store.sessionOwnerID)
         assign(\.categories, Self.categoryItems(store.categories))
         assign(\.history, store.recent())
@@ -255,7 +283,7 @@ final class SearchMusicIntegration {
     }
 
     private func publishArtwork(_ urls: Set<URL>) {
-        guard sessionID == store?.sessionID else { return }
+        guard isCurrentSession else { return }
         let affected = resources.values.filter { $0.artworkURL.map(urls.contains) == true }
         let replacements = Dictionary(uniqueKeysWithValues: affected.map { ($0.id, mapItem($0, retainingPreviousArtwork: false)) })
         let songs = Dictionary(replacements.values.compactMap(\.song).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -285,16 +313,19 @@ final class SearchMusicIntegration {
     }
 
     func play(_ item: MusicSearchItem) {
-        guard let target = item.song else { return }
+        guard isCurrentSession, let target = item.song else { return }
         let candidates = model.submitted ? model.groups.flatMap(\.items) : model.suggestions
-        let songs = candidates.compactMap(\.song)
+        let songs = candidates.compactMap(\.song).filter { candidate in
+            candidate.id == target.id || !requiresLogin(for: candidate)
+        }
         guard let index = songs.firstIndex(where: { $0.id == target.id }) else { return }
         if requiresLogin(for: target), !player.canPlayOffline(target) {
             guard LibraryNetworkAccess.allowOnlineAction() else { return }
             showsLogin = true
             return
         }
-        player.requestPlay(songs, startingAt: index, from: model.query, givesFeedback: false)
+        let sourceOwnerID = sessionOwner ?? (store == nil ? nil : NowPlayingModel.guestSourceOwnerID)
+        player.requestPlay(songs, startingAt: index, from: model.query, sourceOwnerID: sourceOwnerID, givesFeedback: false)
     }
 
     private func requiresLogin(for song: LibrarySongItem) -> Bool {

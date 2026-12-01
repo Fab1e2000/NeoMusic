@@ -93,7 +93,19 @@ final class NowPlayingModel {
         }
         prepareNext(); saveQueue()
     } }
-    var sourceTitle: String?
+    static let guestSourceOwnerID = "guest"
+
+    private var savedSourceTitle: String?
+    private var sourceOwnerID: String?
+    private var sourceTitleAwaitingIdentity = false
+    var sourceTitle: String? {
+        get {
+            if sourceTitleAwaitingIdentity { return nil }
+            if hasResolvedOnlineIdentity, !Self.sourceOwner(sourceOwnerID, matches: resolvedOnlineOwnerID) { return nil }
+            return savedSourceTitle
+        }
+        set { savedSourceTitle = newValue }
+    }
     var continuation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
     var userQueuedIDs: Set<UUID> = []
     var pendingPlay: PendingPlay?
@@ -121,8 +133,16 @@ final class NowPlayingModel {
         var startingIndex: Int? = nil
         var collection: PlaybackCollectionReference? = nil
         var continuation: PlaybackQueueContinuation? = nil
+        var sourceOwnerID: String? = nil
         var onStarted: (() -> Void)? = nil
         let id = UUID()
+
+        @MainActor func belongs(to ownerID: String?, canPlayOffline: @MainActor (LibrarySongItem) -> Bool) -> Bool {
+            NowPlayingModel.sourceOwner(sourceOwnerID, matches: ownerID)
+                && NowPlayingModel.sourceOwner(collection?.ownerID, matches: ownerID)
+                && NowPlayingModel.sourceOwner(continuation?.ownerID, matches: ownerID)
+                && songs.allSatisfy { $0.onlineOwnerID == nil || $0.onlineOwnerID == ownerID || canPlayOffline($0) }
+        }
     }
 
     init(queue: [LibrarySongItem], currentIndex: Int, isPlaying: Bool = true, elapsed: Double = 1,
@@ -283,19 +303,19 @@ final class NowPlayingModel {
 
     func requestPlay(_ songs: [LibrarySongItem], from source: String, shuffled: Bool,
                      collection: PlaybackCollectionReference? = nil,
-                     continuation: PlaybackQueueContinuation? = nil, givesFeedback: Bool = true,
+                     continuation: PlaybackQueueContinuation? = nil, sourceOwnerID: String? = nil, givesFeedback: Bool = true,
                      onStarted: (() -> Void)? = nil) {
         requestPlay(PendingPlay(songs: songs, source: source, shuffled: shuffled, collection: collection,
-                                continuation: continuation, onStarted: onStarted), givesFeedback: givesFeedback)
+                                continuation: continuation, sourceOwnerID: sourceOwnerID, onStarted: onStarted), givesFeedback: givesFeedback)
     }
 
     func requestPlay(_ songs: [LibrarySongItem], startingAt index: Int, from source: String,
                      collection: PlaybackCollectionReference? = nil,
-                     continuation: PlaybackQueueContinuation? = nil, givesFeedback: Bool = true,
+                     continuation: PlaybackQueueContinuation? = nil, sourceOwnerID: String? = nil, givesFeedback: Bool = true,
                      onStarted: (() -> Void)? = nil) {
         guard songs.indices.contains(index) else { return }
         requestPlay(PendingPlay(songs: songs, source: source, shuffled: false, startingIndex: index,
-                                collection: collection, continuation: continuation, onStarted: onStarted),
+                                collection: collection, continuation: continuation, sourceOwnerID: sourceOwnerID, onStarted: onStarted),
                     givesFeedback: givesFeedback)
     }
 
@@ -311,6 +331,9 @@ final class NowPlayingModel {
             selection.startingIndex = request.startingIndex.flatMap { indices.firstIndex(of: $0) }
             selection.songs = indices.map { request.songs[$0] }
         }
+        selection.sourceOwnerID = playbackOwner(for: selection.songs, collection: selection.collection,
+                                                    continuation: selection.continuation, explicitOwner: selection.sourceOwnerID)
+        guard !hasResolvedOnlineIdentity || selection.belongs(to: resolvedOnlineOwnerID, canPlayOffline: canPlayOffline) else { return }
         if givesFeedback { LibraryHaptics.impact() }
         if hasUserQueuedUpcoming { pendingPlay = selection }
         else { start(selection) }
@@ -323,16 +346,33 @@ final class NowPlayingModel {
     }
 
     private func start(_ pending: PendingPlay) {
+        guard !hasResolvedOnlineIdentity || pending.belongs(to: resolvedOnlineOwnerID, canPlayOffline: canPlayOffline) else { return }
         if let index = pending.startingIndex {
-            play(pending.songs, startingAt: index, from: pending.source, collection: pending.collection, continuation: pending.continuation)
+            play(pending.songs, startingAt: index, from: pending.source, collection: pending.collection, continuation: pending.continuation,
+                 sourceOwnerID: pending.sourceOwnerID)
         } else {
-            play(pending.songs, from: pending.source, shuffled: pending.shuffled, collection: pending.collection, continuation: pending.continuation)
+            play(pending.songs, from: pending.source, shuffled: pending.shuffled, collection: pending.collection, continuation: pending.continuation,
+                 sourceOwnerID: pending.sourceOwnerID)
         }
         pending.onStarted?()
     }
 
+    private static func sourceOwner(_ sourceOwnerID: String?, matches ownerID: String?) -> Bool {
+        sourceOwnerID == nil || sourceOwnerID == (ownerID ?? guestSourceOwnerID)
+    }
+
+    private func playbackOwner(for songs: [LibrarySongItem], collection: PlaybackCollectionReference?,
+                               continuation: PlaybackQueueContinuation?, explicitOwner: String?) -> String? {
+        explicitOwner ?? collection?.ownerID ?? continuation?.ownerID ?? songs.lazy.compactMap { song in
+            guard let owner = song.onlineOwnerID else { return nil }
+            if self.hasResolvedOnlineIdentity, owner != self.resolvedOnlineOwnerID, self.canPlayOffline(song) { return nil }
+            return owner
+        }.first
+    }
+
     func play(_ songs: [LibrarySongItem], from source: String, shuffled: Bool,
-              collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil) {
+              collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil,
+              sourceOwnerID: String? = nil) {
         guard !songs.isEmpty else { return }
         pendingPlay = nil
         stopAutomaticContinuation()
@@ -350,13 +390,16 @@ final class NowPlayingModel {
         applyingState = false
         playbackGeneration &+= 1
         isPlaying = true
-        sourceTitle = source
+        self.sourceOwnerID = playbackOwner(for: songs, collection: collection, continuation: continuation, explicitOwner: sourceOwnerID)
+        savedSourceTitle = source
+        sourceTitleAwaitingIdentity = false
         self.continuation = continuation
         startCurrent()
     }
 
     func play(_ songs: [LibrarySongItem], startingAt index: Int, from source: String,
-              collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil) {
+              collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil,
+              sourceOwnerID: String? = nil) {
         guard songs.indices.contains(index) else { return }
         pendingPlay = nil
         stopAutomaticContinuation()
@@ -373,7 +416,9 @@ final class NowPlayingModel {
         applyingState = false
         playbackGeneration &+= 1
         isPlaying = true
-        sourceTitle = source
+        self.sourceOwnerID = playbackOwner(for: songs, collection: collection, continuation: continuation, explicitOwner: sourceOwnerID)
+        savedSourceTitle = source
+        sourceTitleAwaitingIdentity = false
         self.continuation = continuation
         startCurrent()
     }
@@ -424,6 +469,7 @@ final class NowPlayingModel {
     @ObservationIgnored private let makeAudioEngine: @MainActor () -> LocalPlaybackEngine
     var hasAudioEngine: Bool { audio != nil }
     @ObservationIgnored private var mediaSession: PlaybackMediaSession?
+    @ObservationIgnored private var lastPublishedPlaybackRate: Double?
     private var loadedEntry: UUID?
     @ObservationIgnored private var preparedEntry: UUID? { didSet { preparedQuality = nil } }
     @ObservationIgnored private var preparedQuality: String?
@@ -452,6 +498,7 @@ final class NowPlayingModel {
     @ObservationIgnored private var queuePersistenceDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var updatingTime = false
     var errorMessage: String?
+    private(set) var queuePersistenceError: String?
     private(set) var unavailableIDs: Set<String> = []
     @ObservationIgnored private var hasResolvedOnlineIdentity = false {
         didSet { cachedQueueContent = nil }
@@ -471,6 +518,9 @@ final class NowPlayingModel {
         var repeatMode: RepeatMode
         var shuffled: Bool
         var source: String?
+        var sourceOwnerID: String? = nil
+        // Earlier snapshots omitted the source identity entirely.
+        var sourceIsLocal: Bool? = nil
         var entryIDs: [UUID]? = nil
         var originalOrder: [UUID]? = nil
         var userQueuedIDs: Set<UUID>? = nil
@@ -603,9 +653,12 @@ final class NowPlayingModel {
             pendingRestoredSongs = pendingRestoredSongs.filter { $0.value.onlineOwnerID == ownerID }
         }
         let interruptedPlayback = isPlaying || resolvingResource
+        if hasResolvedOnlineIdentity || !sourceTitleAwaitingIdentity {
+            discardSourceTitle(unlessOwnedBy: ownerID)
+            sourceTitleAwaitingIdentity = false
+        }
         if let owner = pendingCollection?.ownerID, owner != ownerID { pendingCollection = nil }
-        if let owner = pendingPlay?.collection?.ownerID, owner != ownerID { pendingPlay = nil }
-        if let owner = pendingPlay?.continuation?.ownerID, owner != ownerID { pendingPlay = nil }
+        if pendingPlay?.belongs(to: ownerID, canPlayOffline: canPlayOffline) == false { pendingPlay = nil }
         if let owner = continuation?.ownerID, owner != ownerID { stopAutomaticContinuation(); continuation = nil }
         let retryOffline = hasCurrent && resolvingResource && offlineSong?(current.id) != nil
             && (ownerID == nil || current.onlineOwnerID != ownerID)
@@ -637,6 +690,13 @@ final class NowPlayingModel {
         if persist { saveQueue() }
     }
 
+    private func discardSourceTitle(unlessOwnedBy ownerID: String?) {
+        if !Self.sourceOwner(sourceOwnerID, matches: ownerID) {
+            savedSourceTitle = nil
+            self.sourceOwnerID = nil
+        }
+    }
+
     private static func blocksPlayback(_ song: LibrarySongItem) -> Bool {
         guard let reason = song.unavailabilityReason else { return false }
         return reason != "暂无完整音源"
@@ -647,7 +707,7 @@ final class NowPlayingModel {
                         artwork: .missing, unavailabilityReason: "请登录原账号后重试")
     }
 
-    private func resolveCurrent(at position: Double, replacing: Bool = false) {
+    private func resolveCurrent(at position: Double, replacing: Bool = false, requiringDownloadedFile: Bool = false) {
         guard hasCurrent, let resolveResource else { return }
         AppLogger.playback.notice("player.resource.request online=\(self.current.onlineOwnerID != nil) replacing=\(replacing) resume=\(position > 0) target=\(position)")
         clearNextPreparation()
@@ -684,7 +744,9 @@ final class NowPlayingModel {
                 try Task.checkCancellation()
                 guard let self, self.resourceRevision == revision, self.hasCurrent,
                       self.occurrences[self.currentIndex].id == entry else { return }
-                if !resource.isValid { throw URLError(.resourceUnavailable) }
+                if !resource.isValid || (requiringDownloadedFile && !resource.url.isFileURL) {
+                    throw URLError(.resourceUnavailable)
+                }
                 let autoplay = self.isPlaying
                 let resume = self.elapsed
                 if replacing {
@@ -841,14 +903,16 @@ final class NowPlayingModel {
                 saveQueue()
             }
         }
-        if audio.isPlaying, let collection = pendingCollection {
+        if audio.isPlaybackConfirmed, let collection = pendingCollection {
             pendingCollection = nil
-            onCollectionPlaybackStarted?(collection)
+            if collection.ownerID == nil || collection.ownerID == resolvedOnlineOwnerID {
+                onCollectionPlaybackStarted?(collection)
+            }
         }
         if resolveResource != nil { prepareNext() }
         if let error = audio.error { errorMessage = error }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
-        if publishNowPlaying { updateNowPlaying() }
+        if publishNowPlaying || timelineAnchor.rate != lastPublishedPlaybackRate { updateNowPlaying() }
     }
 
     private func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {
@@ -908,19 +972,20 @@ final class NowPlayingModel {
         }
         guard let content = cachedQueueContent else { return }
         let state = SavedQueue(ids: content.ids, index: currentIndex, elapsed: liveElapsed,
-                               repeatMode: repeatMode, shuffled: isShuffled, source: sourceTitle,
-                               entryIDs: content.entries, originalOrder: originalOrder, userQueuedIDs: userQueuedIDs,
+                               repeatMode: repeatMode, shuffled: isShuffled, source: savedSourceTitle, sourceOwnerID: sourceOwnerID,
+                               sourceIsLocal: savedSourceTitle != nil && sourceOwnerID == nil ? true : nil, entryIDs: content.entries, originalOrder: originalOrder, userQueuedIDs: userQueuedIDs,
                                suspendedCount: suspended.count, hasRecommendationBatch: hasRecommendationBatch,
                                recommendedEntries: recommendedEntries, crossfadeEnabled: isCrossfadeEnabled, songs: content.songs, continuation: continuation)
         let persistence = queuePersistence
         persistenceQueue.enqueue { [weak self] in
             do {
                 try await persistence.save(state, contentID: content.id, to: persistenceURL)
-                if self?.errorMessage?.hasPrefix("播放状态保存失败：") == true {
-                    self?.errorMessage = nil
-                }
+                if self?.persistenceURL == persistenceURL { self?.queuePersistenceError = nil }
             } catch {
-                AppLogger.playback.notice("queue.persist.failed")
+                AppLogger.failure(AppLogger.playback, "queue.persist.failed", error: error)
+                if self?.persistenceURL == persistenceURL {
+                    self?.queuePersistenceError = "播放状态保存失败：" + error.localizedDescription
+                }
             }
         }
     }
@@ -1008,8 +1073,16 @@ final class NowPlayingModel {
             audio?.crossfadeEnabled = isCrossfadeEnabled
             repeatMode = state.repeatMode
             isShuffled = state.shuffled
-            sourceTitle = state.source
+            savedSourceTitle = state.source
             recommendedEntries = state.recommendedEntries ?? []
+            sourceOwnerID = state.sourceOwnerID
+            if state.source != nil, sourceOwnerID == nil, state.sourceIsLocal != true {
+                sourceOwnerID = state.continuation.flatMap { $0.kind == nil ? $0.ownerID : nil } ?? restored.lazy
+                    .filter { !self.userQueuedIDs.contains($0.id) && !self.recommendedEntries.contains($0.id) }
+                    .compactMap { OnlineSongIdentity.snapshotOwnerID($0.song.id) }.first
+            }
+            sourceTitleAwaitingIdentity = !hasResolvedOnlineIdentity && sourceOwnerID != nil
+            if hasResolvedOnlineIdentity { discardSourceTitle(unlessOwnedBy: resolvedOnlineOwnerID) }
             continuation = state.continuation
             if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID { stopAutomaticContinuation(); continuation = nil }
             isPlaying = false
@@ -1093,6 +1166,8 @@ final class NowPlayingModel {
             if let resolved = offlineSong?(id) { offline[id] = resolved }
         }
         let nextOfflineIDs = Set(offline.keys)
+        let currentBecameAvailableOffline = hasCurrent && !offlineSongIDs.contains(current.id)
+            && nextOfflineIDs.contains(current.id)
         if offlineSongIDs != nextOfflineIDs {
             offlineSongIDs = nextOfflineIDs
         }
@@ -1144,6 +1219,9 @@ final class NowPlayingModel {
                 errorMessage = current.unavailabilityReason ?? (current.isOnline ? "在线歌曲当前不可用，请重试" : "当前文件已移除")
             }
         }
+        if currentBecameAvailableOffline, loadedEntry == currentEntryID, audio?.isStreamingNetwork == true {
+            resolveCurrent(at: elapsed, replacing: true, requiringDownloadedFile: true)
+        }
         if changed { updateNowPlaying() }
         if resolveResource != nil { prepareNext() }
     }
@@ -1164,13 +1242,15 @@ final class NowPlayingModel {
     }
 
     private func updateNowPlaying() {
-        guard hasCurrent else { return }
-        mediaSession?.update(
+        guard hasCurrent, let mediaSession else { return }
+        let playbackRate = timelineAnchor.rate
+        lastPublishedPlaybackRate = playbackRate
+        mediaSession.update(
             .init(title: current.title, artist: current.artist, album: current.album,
                   artwork: current.artworkData, artworkURL: current.artworkURL),
             elapsed: liveElapsed,
             duration: duration,
-            playing: isPlaying
+            playbackRate: playbackRate
         )
     }
 }

@@ -489,7 +489,8 @@ final class PlaybackTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         var first = song("first")
         first.duration = 99
-        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
         model.configurePlayback(resolveURL: { $0 == "missing" ? nil : url }, persistenceURL: root.appendingPathComponent("queue.json"))
         defer { model.shutdownPlayback() }
         model.play([first, song("second"), song("missing")], from: "test", shuffled: false)
@@ -517,6 +518,8 @@ final class PlaybackTests: XCTestCase {
         model.elapsed = 2
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 2)
         model.togglePlayback()
+        let resume = try XCTUnwrap(engine.activation)
+        await resume.value
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1)
         model.select(1)
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "second")

@@ -141,6 +141,75 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(removed.tracks.map(\.artworkData), [nil, nil])
     }
 
+    func testProductionScanExternalizesNewAndRetainedArtworkBeforeReturning() async throws {
+        let temporary = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let root = temporary.appending(path: "Music")
+        let artwork = temporary.appending(path: "tracks.json.startup")
+        let cover = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz8AAAAASUVORK5CYII=")!
+        for directory in ["Album A", "Album B"] {
+            let album = root.appending(path: directory)
+            try FileManager.default.createDirectory(at: album, withIntermediateDirectories: true)
+            try cover.write(to: album.appending(path: "FOLDER.PNG"))
+            for file in ["a.wav", "b.wav"] { try writeWave(album.appending(path: file)) }
+        }
+        let scanner = LocalMusicScanner()
+        let result = try await scanner.scan(root: root, artworkDirectory: artwork)
+        XCTAssertEqual(result.tracks.count, 4)
+        XCTAssertTrue(result.tracks.allSatisfy { $0.artworkData == nil })
+        let key = try XCTUnwrap(result.tracks.first?.artworkKey)
+        XCTAssertEqual(result.tracks.compactMap(\.artworkKey), Array(repeating: key, count: 4))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: artwork.path), [key + ".image"])
+        XCTAssertEqual(try Data(contentsOf: artwork.appending(path: key + ".image")), cover)
+
+        var legacy = try XCTUnwrap(result.tracks.first)
+        legacy.artworkData = cover
+        legacy.artworkKey = nil
+        try Data("broken audio".utf8).write(to: root.appending(path: legacy.id))
+        let retained = try await scanner.scan(root: root, previousTracks: [legacy], artworkDirectory: artwork)
+        XCTAssertEqual(retained.failures, [legacy.id])
+        XCTAssertTrue(retained.tracks.allSatisfy { $0.artworkData == nil && $0.artworkKey == key })
+        let selected = root.appending(path: "Album B/a.wav")
+        let incremental = try await scanner.scan(root: root, files: [selected], artworkDirectory: artwork)
+        XCTAssertEqual(incremental.tracks.map(\.id), ["Album B/a.wav"])
+        XCTAssertNil(incremental.tracks.first?.artworkData)
+        XCTAssertEqual(incremental.tracks.first?.artworkKey, key)
+    }
+
+    func testScanArtworkFailureAndCancelledIndexCommitPreserveCommittedBytes() async throws {
+        let temporary = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let root = temporary.appending(path: "Music")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try writeWave(root.appending(path: "song.wav"))
+        let cover = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz8AAAAASUVORK5CYII=")!
+        try cover.write(to: root.appending(path: "cover.png"))
+        let url = temporary.appending(path: "tracks.json")
+        let cache = LocalLibraryTrackCache()
+        try await cache.write([], to: url)
+        let committed = try Data(contentsOf: url)
+        let artwork = url.appendingPathExtension("startup")
+        try Data().write(to: artwork)
+        let scanner = LocalMusicScanner()
+        do {
+            _ = try await scanner.scan(root: root, artworkDirectory: artwork)
+            XCTFail("An artwork write failure must abort the scan")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: url), committed)
+
+        try FileManager.default.removeItem(at: artwork)
+        let result = try await scanner.scan(root: root, artworkDirectory: artwork)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await cache.write(result.tracks, to: url)
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancellation must stop index replacement")
+        } catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: url), committed)
+    }
+
     func testCorruptAudioReportedAndMissingRootThrows() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

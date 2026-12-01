@@ -15,6 +15,9 @@ final class NeteaseArtistStore {
     private(set) var subscribedArtists: [NeteaseArtistReference] = []
     private(set) var subscribedAlbums: [NeteaseArtistAlbum] = []
     private var albumAdditions = AlbumLibraryAdditions()
+    @ObservationIgnored private var subscriptionWriteVersion = 0
+    @ObservationIgnored private var confirmedArtistWrites: [Int64: Int] = [:]
+    @ObservationIgnored private var confirmedAlbumWrites: [Int64: Int] = [:]
     private(set) var errors: [String: String] = [:]
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onContentChange: ((Change) -> Void)?
@@ -132,6 +135,7 @@ final class NeteaseArtistStore {
         tasks.removeAll(); restoringPages.removeAll(); restoredPages.removeAll()
         resolvedSongs = [:]; songSources = [:]; songOwners = [:]; biographies = [:]; refreshedAt = [:]
         details = [:]; releases = [:]; similar = [:]; albums = [:]; subscribedArtists = []; subscribedAlbums = []; albumAdditions = AlbumLibraryAdditions(); errors = [:]
+        subscriptionWriteVersion = 0; confirmedArtistWrites = [:]; confirmedAlbumWrites = [:]
         publish(.reset)
         await sessionScope.cancelAndDrain(pending).value
         return token
@@ -190,8 +194,10 @@ final class NeteaseArtistStore {
     private func refreshArtists(_ credential: NeteaseCredential, token: UUID, force: Bool) async {
         guard force || !fresh("subscriptions:artists") else { return }
         await run("subscriptions:artists", token: token) { [self] in
-            let value = try await client.subscribedArtists(credential: credential)
+            let readVersion = subscriptionWriteVersion
+            let fetched = try await client.subscribedArtists(credential: credential)
             try check(token)
+            let value = Self.mergingSubscriptions(fetched, current: subscribedArtists, writes: confirmedArtistWrites, since: readVersion)
             let ids = Self.changedArtistIDs(subscribedArtists, value)
             let changed = subscribedArtists != value
             if changed { subscribedArtists = value }
@@ -202,8 +208,10 @@ final class NeteaseArtistStore {
     private func refreshAlbums(_ credential: NeteaseCredential, token: UUID, force: Bool) async {
         guard force || !fresh("subscriptions:albums") else { return }
         await run("subscriptions:albums", token: token) { [self] in
-            let value = try await client.subscribedAlbums(credential: credential)
+            let readVersion = subscriptionWriteVersion
+            let fetched = try await client.subscribedAlbums(credential: credential)
             try check(token)
+            let value = Self.mergingSubscriptions(fetched, current: subscribedAlbums, writes: confirmedAlbumWrites, since: readVersion)
             let ids = Self.changedAlbumIDs(subscribedAlbums, value)
             let previous = subscribedAlbums.map(\.id)
             albumAdditions.observe(previous: previous, current: value.map(\.id), now: Date())
@@ -385,30 +393,34 @@ final class NeteaseArtistStore {
                 failure = error
             }
             try check(token)
-            let change: Change
-            let confirmed: Bool
+            let readVersion = subscriptionWriteVersion
             if artist {
-                let value = try await client.subscribedArtists(credential: credential)
+                let fetched = try await client.subscribedArtists(credential: credential)
                 try check(token)
+                guard fetched.contains(where: { $0.id == id }) == subscribed else {
+                    throw failure ?? NeteaseAccountError.invalidResponse
+                }
+                let value = Self.mergingSubscriptions(fetched, current: subscribedArtists, writes: confirmedArtistWrites, since: readVersion)
                 let ids = Self.changedArtistIDs(subscribedArtists, value)
-                subscribedArtists = value; confirmed = value.contains { $0.id == id } == subscribed
-                change = .subscribedArtists(ids)
-            } else {
-                let previous = subscribedAlbums.map(\.id)
-                if subscribed { albumAdditions.stamp(id, at: Date()) }
-                let value = try await client.subscribedAlbums(credential: credential)
-                try check(token)
-                albumAdditions.observe(previous: previous, current: value.map(\.id), now: Date())
-                let ids = Self.changedAlbumIDs(subscribedAlbums, value)
-                subscribedAlbums = value; confirmed = value.contains { $0.id == id } == subscribed
-                change = .subscribedAlbums(ids)
+                subscriptionWriteVersion += 1
+                confirmedArtistWrites[id] = subscriptionWriteVersion
+                subscribedArtists = value
+                return .subscribedArtists(ids)
             }
-            save("subscriptions")
-            if !confirmed {
-                publish(change)
+            let fetched = try await client.subscribedAlbums(credential: credential)
+            try check(token)
+            guard fetched.contains(where: { $0.id == id }) == subscribed else {
                 throw failure ?? NeteaseAccountError.invalidResponse
             }
-            return change
+            let value = Self.mergingSubscriptions(fetched, current: subscribedAlbums, writes: confirmedAlbumWrites, since: readVersion)
+            let now = Date()
+            if subscribed { albumAdditions.stamp(id, at: now) }
+            albumAdditions.observe(previous: subscribedAlbums.map(\.id), current: value.map(\.id), now: now)
+            let ids = Self.changedAlbumIDs(subscribedAlbums, value)
+            subscriptionWriteVersion += 1
+            confirmedAlbumWrites[id] = subscriptionWriteVersion
+            subscribedAlbums = value
+            return .subscribedAlbums(ids)
         }
         try check(token)
         if let error = errors[key] { throw NSError(domain: "NeteaseArtist", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
@@ -606,11 +618,27 @@ final class NeteaseArtistStore {
                                refreshedAt: refreshedAt.filter { $0.key.hasPrefix("subscriptions:") }, albumAdditions: albumAdditions), key: "subscriptions")
         }
     }
+    func waitForCacheWrites() async { await cacheWriter.flush() }
+
     private func save<Value: Encodable & Sendable>(_ value: Value, key: String) {
         cacheWriter.save(value, scope: scope, key: key) { [weak self] error in
             self?.errors["cache"] = error.localizedDescription
         }
     }
+    private static func mergingSubscriptions<Item: Identifiable>(_ fetched: [Item], current: [Item],
+                                                                 writes: [Int64: Int], since readVersion: Int) -> [Item]
+    where Item.ID == Int64 {
+        let protectedIDs = Set(writes.compactMap { $0.value > readVersion ? $0.key : nil })
+        guard !protectedIDs.isEmpty else { return fetched }
+        var protectedItems = Dictionary(current.lazy.filter { protectedIDs.contains($0.id) }.map { ($0.id, $0) },
+                                        uniquingKeysWith: { first, _ in first })
+        var result = fetched.compactMap { item in
+            protectedIDs.contains(item.id) ? protectedItems.removeValue(forKey: item.id) : item
+        }
+        result.append(contentsOf: current.filter { protectedItems[$0.id] != nil })
+        return result
+    }
+
     private static func changedArtistIDs(_ old: [NeteaseArtistReference], _ new: [NeteaseArtistReference]) -> Set<Int64> {
         let previous = Dictionary(old.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let current = Dictionary(new.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

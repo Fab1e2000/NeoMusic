@@ -4,10 +4,8 @@ import SwiftUI
 final class LibraryDownloads {
     typealias SongState = FrontAMDownloadState
     typealias CollectionState = FrontAMCollectionDownloadState
-    @MainActor @Observable final class SongStatus { var value: SongState? }
-    @MainActor @Observable final class CollectionStatus { var value: CollectionState? }
-    @ObservationIgnored private var songStatuses: [String: SongStatus] = [:]
-    @ObservationIgnored private var collectionStatuses: [LibraryRoute: CollectionStatus] = [:]
+    @ObservationIgnored private var songValues: [String: SongState] = [:]
+    @ObservationIgnored private var collectionValues: [LibraryRoute: CollectionState] = [:]
     @ObservationIgnored private var localIDs: Set<String> = []
     @ObservationIgnored private var remoteStates: [String: SongState] = [:]
     private(set) var managedSongIDs: Set<String> = []
@@ -18,53 +16,64 @@ final class LibraryDownloads {
     var isDownloadable: (LibrarySongItem) -> Bool = { _ in false }
     var isRemovable: (LibrarySongItem) -> Bool = { _ in false }
 
-    var states: [String: SongState] { songStatuses.compactMapValues(\.value) }
-    func status(of id: String) -> SongStatus {
-        if let status = songStatuses[id] { return status }
-        let status = SongStatus(); songStatuses[id] = status
-        status.value = remoteStates[id] ?? (!managedSongIDs.contains(id) && localIDs.contains(id) ? .downloaded : nil)
-        return status
+    var states: [String: SongState] {
+        access(keyPath: \.states)
+        return songValues
     }
-    func state(of songID: String) -> SongState? { status(of: songID).value }
-    func collectionState(of route: LibraryRoute) -> CollectionState? {
-        if let status = collectionStatuses[route] { return status.value }
-        let status = CollectionStatus(); collectionStatuses[route] = status
-        return status.value
+
+    // Observation tracks the subscript argument as part of the key path.
+    private subscript(song id: String) -> SongState? {
+        access(keyPath: \.[song: id])
+        return songValues[id]
     }
+
+    private subscript(collection route: LibraryRoute) -> CollectionState? {
+        access(keyPath: \.[collection: route])
+        return collectionValues[route]
+    }
+
+    func state(of songID: String) -> SongState? { self[song: songID] }
+    func collectionState(of route: LibraryRoute) -> CollectionState? { self[collection: route] }
+
+    private func publishSongValue(_ id: String) {
+        let value = remoteStates[id] ?? (!managedSongIDs.contains(id) && localIDs.contains(id) ? .downloaded : nil)
+        guard songValues[id] != value else { return }
+        withMutation(keyPath: \.states) {
+            withMutation(keyPath: \.[song: id]) { songValues[id] = value }
+        }
+    }
+
+    private func publishCollectionValue(_ value: CollectionState?, for route: LibraryRoute) {
+        guard collectionValues[route] != value else { return }
+        withMutation(keyPath: \.[collection: route]) { collectionValues[route] = value }
+    }
+
     func publish(states: [String: SongState], managedSongIDs: Set<String>) {
         let changed = Set(remoteStates.keys).union(states.keys).union(self.managedSongIDs).union(managedSongIDs)
         remoteStates = states
         if self.managedSongIDs != managedSongIDs { self.managedSongIDs = managedSongIDs }
-        for id in changed {
-            let value = states[id] ?? (!managedSongIDs.contains(id) && localIDs.contains(id) ? .downloaded : nil)
-            let status = status(of: id)
-            if status.value != value { status.value = value }
-        }
+        for id in changed { publishSongValue(id) }
     }
+
     func update(states: [String: SongState], collections: [LibraryRoute: CollectionState]) {
         for (id, value) in states {
             remoteStates[id] = value
-            managedSongIDs.insert(id)
-            let status = status(of: id)
-            if status.value != value { status.value = value }
+            if !managedSongIDs.contains(id) { managedSongIDs.insert(id) }
+            publishSongValue(id)
         }
-        for (route, value) in collections {
-            let status = collectionStatuses[route] ?? CollectionStatus()
-            collectionStatuses[route] = status
-            if status.value != value { status.value = value }
-        }
+        for (route, value) in collections { publishCollectionValue(value, for: route) }
     }
+
     func publishCollections(_ values: [LibraryRoute: CollectionState]) {
-        for route in Set(collectionStatuses.keys).union(values.keys) {
-            let status = collectionStatuses[route] ?? CollectionStatus()
-            collectionStatuses[route] = status
-            if status.value != values[route] { status.value = values[route] }
+        for route in Set(collectionValues.keys).union(values.keys) {
+            publishCollectionValue(values[route], for: route)
         }
     }
+
     func setLocalSongs(_ songs: [LibrarySongItem]) {
         let updated = Set(songs.map(\.id)), changed = localIDs.symmetricDifference(updated)
         localIDs = updated
-        for id in changed { status(of: id).value = remoteStates[id] ?? (!managedSongIDs.contains(id) && updated.contains(id) ? .downloaded : nil) }
+        for id in changed { publishSongValue(id) }
     }
     func isDownloaded(_ songs: [LibrarySongItem]) -> Bool {
         !songs.isEmpty && songs.allSatisfy { state(of: $0.id) == .downloaded }

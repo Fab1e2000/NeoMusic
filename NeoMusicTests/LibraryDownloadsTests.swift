@@ -92,15 +92,14 @@ import Observation
     func testTransferProgressInvalidatesOnlyTheAffectedSongStatus() {
         let downloads = LibraryDownloads()
         downloads.publish(states: ["1": .downloading(0.2), "2": .downloaded], managedSongIDs: ["1", "2"])
-        let first = downloads.status(of: "1"), second = downloads.status(of: "2")
         let firstChanges = DownloadObservationCounter(), secondChanges = DownloadObservationCounter()
-        withObservationTracking { _ = first.value } onChange: { firstChanges.increment() }
-        withObservationTracking { _ = second.value } onChange: { secondChanges.increment() }
+        withObservationTracking { _ = downloads.state(of: "1") } onChange: { firstChanges.increment() }
+        withObservationTracking { _ = downloads.state(of: "2") } onChange: { secondChanges.increment() }
         downloads.update(states: ["1": .downloading(0.5)], collections: [:])
         XCTAssertEqual(firstChanges.value, 1)
         XCTAssertEqual(secondChanges.value, 0)
-        XCTAssertTrue(first === downloads.status(of: "1"))
-        XCTAssertTrue(second === downloads.status(of: "2"))
+        XCTAssertEqual(downloads.state(of: "1"), .downloading(0.5))
+        XCTAssertEqual(downloads.state(of: "2"), .downloaded)
     }
 
     func testIncrementalProgressPreservesUnrelatedCollectionAndManagedIdentity() {
@@ -117,6 +116,34 @@ import Observation
         downloads.publish(states: [:], managedSongIDs: ["song"])
         downloads.setLocalSongs([song("song")])
         XCTAssertNil(downloads.state(of: "song"))
+    }
+
+    func testValueQueriesObserveAVisibleMissingKeyAndReleaseRemovedValues() {
+        let downloads = LibraryDownloads(), route = LibraryRoute.playlist("visible")
+        for id in 0..<300 {
+            XCTAssertNil(downloads.state(of: "unused-\(id)"))
+            XCTAssertNil(downloads.collectionState(of: .playlist("unused-\(id)")))
+        }
+        XCTAssertTrue(downloads.states.isEmpty)
+
+        let songChanges = DownloadObservationCounter(), collectionChanges = DownloadObservationCounter()
+        withObservationTracking { _ = downloads.state(of: "visible") } onChange: { songChanges.increment() }
+        withObservationTracking { _ = downloads.collectionState(of: route) } onChange: { collectionChanges.increment() }
+        let state = LibraryDownloads.CollectionState(totalCount: 1, completedCount: 1, activeCount: 0, failedCount: 0, progress: 1)
+        downloads.update(states: ["other": .downloaded], collections: [.playlist("other"): state])
+        XCTAssertEqual(songChanges.value, 0)
+        XCTAssertEqual(collectionChanges.value, 0)
+
+        downloads.update(states: ["visible": .downloaded], collections: [route: state])
+        XCTAssertEqual(songChanges.value, 1)
+        XCTAssertEqual(collectionChanges.value, 1)
+        let removal = DownloadObservationCounter()
+        withObservationTracking { _ = downloads.collectionState(of: route) } onChange: { removal.increment() }
+        downloads.publish(states: [:], managedSongIDs: [])
+        downloads.publishCollections([:])
+        XCTAssertTrue(downloads.states.isEmpty)
+        XCTAssertNil(downloads.collectionState(of: route))
+        XCTAssertEqual(removal.value, 1)
     }
 
     func testCancelledRemovalDoesNotSubmitAFileOperation() {

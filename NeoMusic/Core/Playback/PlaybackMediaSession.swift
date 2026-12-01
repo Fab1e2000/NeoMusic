@@ -39,6 +39,10 @@ import UIKit
     }
 
     func update(_ metadata: Metadata, elapsed: Double, duration: Double, playing: Bool) {
+        update(metadata, elapsed: elapsed, duration: duration, playbackRate: playing ? 1 : 0)
+    }
+
+    func update(_ metadata: Metadata, elapsed: Double, duration: Double, playbackRate: Double) {
         if artworkData != metadata.artwork || artworkURL != metadata.artworkURL {
             artworkTask?.cancel()
             artworkURL = metadata.artworkURL
@@ -60,7 +64,7 @@ import UIKit
             MPMediaItemPropertyArtist: metadata.artist, MPMediaItemPropertyAlbumTitle: metadata.album,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed.isFinite ? elapsed : 0,
             MPMediaItemPropertyPlaybackDuration: duration.isFinite ? duration : 0,
-            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0]
+            MPNowPlayingInfoPropertyPlaybackRate: playbackRate.isFinite ? max(0, playbackRate) : 0]
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }

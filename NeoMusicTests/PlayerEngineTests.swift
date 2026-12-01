@@ -1,5 +1,7 @@
 import AVFoundation
+import MediaPlayer
 import Network
+import Synchronization
 import XCTest
 @testable import NeoMusic
 
@@ -539,7 +541,8 @@ import XCTest
         XCTAssertNil(engine.error)
     }
 
-    private func serveAudio(_ file: URL) async throws -> (NWListener, URL) {
+    private func serveAudio(_ file: URL, beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
+        async throws -> (NWListener, URL) {
         let audio = try Data(contentsOf: file)
         let queue = DispatchQueue(label: "test.delayed-audio")
         let parameters = NWParameters.tcp
@@ -551,12 +554,18 @@ import XCTest
             connection.start(queue: queue)
             connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
                 let headers = String(decoding: data ?? Data(), as: UTF8.self).lowercased()
-                let probe = headers.contains("range: bytes=0-1\r\n")
-                let body = probe ? Data(audio.prefix(2)) : audio
-                let status = probe ? "206 Partial Content" : "200 OK"
-                let range = probe ? "Content-Range: bytes 0-1/\(audio.count)\r\n" : ""
+                let rangeHeader = headers.components(separatedBy: "\r\n").first { $0.hasPrefix("range: bytes=") }
+                let bounds = rangeHeader?.dropFirst("range: bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+                let start = bounds?.first.flatMap { Int($0) } ?? 0
+                let requestedEnd = bounds.flatMap { $0.count == 2 ? Int($0[1]) : nil }
+                let end = min(requestedEnd ?? audio.count - 1, audio.count - 1)
+                let partial = rangeHeader != nil && start >= 0 && start <= end
+                let probe = partial && start == 0 && end == 1
+                let body = partial ? Data(audio[start...end]) : audio
+                let status = partial ? "206 Partial Content" : "200 OK"
+                let range = partial ? "Content-Range: bytes \(start)-\(end)/\(audio.count)\r\n" : ""
                 let header = "HTTP/1.1 \(status)\r\n\(range)Content-Type: audio/wav\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-                queue.asyncAfter(deadline: .now() + (probe ? 0 : 0.25)) {
+                let send: @Sendable () -> Void = {
                     // Hold most of the first song back to simulate a slow connection.
                     if !probe, headers.hasPrefix("get /slow.wav ") {
                         let prefix = body.count / 8
@@ -571,12 +580,256 @@ import XCTest
                         connection.cancel()
                     })
                 }
+                if !probe, let beforeAudio { beforeAudio(send) }
+                else { queue.asyncAfter(deadline: .now() + (probe ? 0 : 0.25), execute: send) }
             }
         }
         server.start(queue: queue)
         await fulfillment(of: [ready], timeout: 3)
         let port = try XCTUnwrap(server.port)
         return (server, try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)")))
+    }
+
+    func testPauseFromOutgoingGenerationStopsAutomaticallyPromotedDeck() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 8)
+        let second = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend)
+        defer { engine.shutdown() }
+        engine.load(url: first, nextURL: second, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed }
+        try await waitUntil { await engine.debugBackendState(prepared: true).isReady }
+        let expected = await engine.debugBackendState(prepared: true)
+        engine.onAdvanced = { _ in }
+        let promoted = await Task { @PlaybackAudioActor in
+            backend.player.onEnded?()
+            backend.pause(generation: 1, sequence: 4)
+            backend.play(generation: 1, sequence: 3)
+            return backend.debugState()
+        }.value
+        XCTAssertEqual(promoted.itemID, expected.itemID)
+        XCTAssertEqual(promoted.rate, 0)
+    }
+
+    func testNoBackupEOFFromOlderCommandCannotAdvanceAfterPause() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend)
+        defer { engine.shutdown() }
+        let event = Mutex<(@Sendable () -> Void)?>(nil)
+        let finished = expectation(description: "An older EOF must not advance")
+        finished.isInverted = true
+        engine.onFinished = { finished.fulfill() }
+        engine.load(url: file, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed }
+        await Task { @PlaybackAudioActor in
+            let deliver = backend.onFinished
+            backend.onFinished = { generation, snapshot in
+                event.withLock { $0 = { deliver?(generation, snapshot) } }
+            }
+            backend.player.onEnded?()
+        }.value
+        engine.pause()
+        let callback = try XCTUnwrap(event.withLock { $0 })
+        callback()
+        await fulfillment(of: [finished], timeout: 0.3)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(engine.timelineAnchor.rate, 0)
+    }
+
+    func testEngineConfigurationNotificationRestoresActiveAndPausedSchedule() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend)
+        defer { engine.shutdown() }
+        engine.load(url: file, position: 3, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed }
+        let before = await engine.debugBackendState()
+        let restored = expectation(description: "Current engine restarts")
+        let didPost = Atomic<Bool>(false)
+        let didRecover = Atomic<Bool>(false)
+        await Task { @PlaybackAudioActor in
+            let deliver = backend.onSnapshot
+            backend.onSnapshot = { snapshot in
+                deliver?(snapshot)
+                if didPost.load(ordering: .relaxed), snapshot.playbackRate > 0,
+                   !didRecover.exchange(true, ordering: .relaxed) { restored.fulfill() }
+            }
+            backend.graph.engine.stop()
+            didPost.store(true, ordering: .relaxed)
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: backend.graph.engine)
+        }.value
+        await fulfillment(of: [restored], timeout: 3)
+        let playing = await engine.debugBackendState()
+        XCTAssertEqual(playing.itemID, before.itemID)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(playing.currentPlaybackTime), 2.95)
+        engine.pause()
+        let frozen = await engine.debugBackendState()
+        let recoveredPaused = expectation(description: "Paused schedule is restored")
+        let didRecoverPaused = Atomic<Bool>(false)
+        await Task { @PlaybackAudioActor in
+            backend.onSnapshot = { snapshot in
+                if snapshot.playbackRate == 0, !didRecoverPaused.exchange(true, ordering: .relaxed) {
+                    recoveredPaused.fulfill()
+                }
+            }
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: backend.graph.engine)
+        }.value
+        await fulfillment(of: [recoveredPaused], timeout: 3)
+        let paused = await engine.debugBackendState()
+        XCTAssertEqual(paused.itemID, before.itemID)
+        XCTAssertEqual(paused.rate, 0)
+        XCTAssertEqual(try XCTUnwrap(paused.currentPlaybackTime), try XCTUnwrap(frozen.currentPlaybackTime), accuracy: 0.05)
+    }
+
+    func testLockScreenRateWaitsForResolutionAndBufferedPlayback() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let pendingResponse = Mutex<(@Sendable () -> Void)?>(nil)
+        let (server, baseURL) = try await serveAudio(file) { send in
+            pendingResponse.withLock { $0 = send }
+        }
+        defer { server.cancel() }
+        let song = LibrarySongItem(id: "netease:12:34", title: "Lock Screen", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 1, artwork: .missing)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true, makeAudioEngine: { engine })
+        let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
+        let resolverStarted = expectation(description: "Track resolution is pending")
+        var resolved: CheckedContinuation<PlaybackResource, Never>?
+        model.configurePlayback(resolveResource: { _ in
+            await withCheckedContinuation { continuation in
+                resolved = continuation
+                resolverStarted.fulfill()
+            }
+        }, persistenceURL: state)
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.repeatMode = .off
+        model.startCurrent()
+        await fulfillment(of: [resolverStarted], timeout: 3)
+        let center = MPNowPlayingInfoCenter.default()
+        func rate() -> Double? { center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double }
+        XCTAssertEqual(rate(), 0)
+        XCTAssertFalse(engine.isPlaybackConfirmed)
+        let url = baseURL.appendingPathComponent("song.wav")
+        resolved?.resume(returning: PlaybackResource(url: url))
+
+        try await waitUntil { pendingResponse.withLock { $0 != nil } && engine.isPlaying }
+        XCTAssertTrue(engine.isLoading)
+        XCTAssertFalse(engine.isPlaybackConfirmed)
+        XCTAssertEqual(rate(), 0)
+        let send = try XCTUnwrap(pendingResponse.withLock { $0 })
+        send()
+        try await waitUntil { engine.isPlaybackConfirmed && rate() == 1 }
+        engine.pause()
+        XCTAssertEqual(rate(), 0)
+    }
+
+    func testSilentNetworkLoadBecomesReadySeeksAndCancelsWithoutStartingOutput() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, baseURL) = try await serveAudio(file)
+        defer { server.cancel() }
+        let remote = baseURL.appendingPathComponent("song.wav")
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+        engine.load(url: remote)
+        try await waitUntil { !engine.isLoading }
+        let ready = await engine.debugBackendState()
+        XCTAssertTrue(ready.isReady)
+        XCTAssertEqual(ready.rate, 0)
+        XCTAssertEqual(try XCTUnwrap(ready.currentPlaybackTime), 0, accuracy: 0.03)
+        engine.seek(to: 2.5)
+        try await waitUntil { !engine.isLoading }
+        let sought = await engine.debugBackendState()
+        XCTAssertTrue(sought.isReady)
+        XCTAssertEqual(sought.rate, 0)
+        XCTAssertEqual(try XCTUnwrap(sought.currentPlaybackTime), 2.5, accuracy: 0.1)
+        engine.load(url: remote)
+        engine.stop()
+        let cancelled = await engine.debugBackendState()
+        XCTAssertNil(cancelled.itemID)
+        XCTAssertFalse(engine.isLoading)
+        XCTAssertNil(engine.error)
+    }
+
+    func testEngineStartFailureStopsTransportBeforeHistoryOrClockAdvances() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let graph = SharedAudioGraph(startEngine: { _ in throw CocoaError(.featureUnsupported) })
+        let engine = LocalPlaybackEngine(backend: PlaybackAudioBackend(graph: graph), activateSession: { true })
+        let song = LibrarySongItem(id: "failure", title: "Failure", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 1, artwork: .missing)
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true, makeAudioEngine: { engine })
+        let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
+        model.configurePlayback(resolveURL: { _ in file }, persistenceURL: state)
+        model.startCurrent(at: 2)
+        try await waitUntil { engine.error != nil }
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertFalse(engine.isPlaybackConfirmed)
+        XCTAssertEqual(engine.timelineAnchor.rate, 0)
+        XCTAssertEqual(engine.elapsed, 2, accuracy: 0.05)
+        XCTAssertNotNil(model.errorMessage)
+        model.occurrences.append(.init(song))
+        model.currentIndex = 1
+        XCTAssertTrue(model.playbackHistory.isEmpty)
+    }
+
+    func testDownloadedCurrentStreamHandsOffAtPausedPositionAndKeepsAlreadyLocalFile() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, baseURL) = try await serveAudio(file)
+        defer { server.cancel() }
+        let remote = baseURL.appendingPathComponent("song.wav")
+        let song = LibrarySongItem(id: "netease:12:34", title: "Track", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 1, artwork: .missing)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
+        var available = false
+        var requests = 0
+        model.configurePlayback(resolveResource: { _ in
+            requests += 1
+            return PlaybackResource(url: available ? file : remote, quality: available ? "local" : "remote")
+        }, persistenceURL: state)
+        model.configureOfflineSongs { _ in available ? song : nil }
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.repeatMode = .off
+        model.startCurrent(at: 2.5)
+        await model.waitForResourceResolution()
+        try await waitUntil { !engine.isLoading }
+        let before = await engine.debugBackendState()
+        XCTAssertTrue(engine.isStreamingNetwork)
+        XCTAssertEqual(try XCTUnwrap(before.currentPlaybackTime), 2.5, accuracy: 0.12)
+        let entryIDs = model.entryIDs
+
+        available = true
+        model.reconcileOfflineAvailability()
+        await model.waitForResourceResolution()
+        let after = await engine.debugBackendState()
+        XCTAssertFalse(engine.isStreamingNetwork)
+        XCTAssertNotEqual(before.itemID, after.itemID)
+        XCTAssertEqual(try XCTUnwrap(after.currentPlaybackTime), 2.5, accuracy: 0.12)
+        XCTAssertEqual(after.rate, 0)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.entryIDs, entryIDs)
+        XCTAssertEqual(model.actualQuality, "local")
+        XCTAssertEqual(requests, 2)
+
+        available = false
+        model.reconcileOfflineAvailability()
+        available = true
+        model.reconcileOfflineAvailability()
+        await model.waitForResourceResolution()
+        let retained = await engine.debugBackendState()
+        XCTAssertEqual(retained.itemID, after.itemID)
+        XCTAssertEqual(requests, 2)
     }
 
     func testDelayedRemoteAudioStartsAndRestoresItsPosition() async throws {

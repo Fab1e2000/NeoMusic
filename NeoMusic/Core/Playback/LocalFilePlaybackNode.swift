@@ -2,6 +2,7 @@
 
 @PlaybackAudioActor final class LocalFilePlaybackNode {
     var onEnded: (() -> Void)?
+    var onFailure: ((Error) -> Void)?
 
     private let file: AVAudioFile
     private let graph: SharedAudioGraph
@@ -17,6 +18,7 @@
     private var isPlayingState = false
     private var wantsPlayback = false
     private var scheduleGeneration = 0
+    private var lastRenderedFrame: AVAudioFramePosition = 0
 
     var volume: Float = 1 {
         didSet {
@@ -40,16 +42,16 @@
         guard sampleRate > 0 else { return nil }
         if finished { return duration }
         if let pausedTime { return pausedTime }
-        if isPlayingState,
+        if isPlayingState, graph.engine.isRunning,
            let nodeTime = playerNode.lastRenderTime,
            nodeTime.isSampleTimeValid,
            let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
            playerTime.sampleTime >= 0
         {
-            let frames = min(totalFrames, anchoredFrame + playerTime.sampleTime)
-            return Double(frames) / sampleRate
+            lastRenderedFrame = anchoredFrame + min(totalFrames - anchoredFrame, playerTime.sampleTime)
+            return Double(lastRenderedFrame) / sampleRate
         }
-        return Double(anchoredFrame) / sampleRate
+        return Double(lastRenderedFrame) / sampleRate
     }
 
     init(file: AVAudioFile, graph: SharedAudioGraph, volume: Float, initialPosition: Double,
@@ -64,16 +66,8 @@
         if let sharedEffects {
             try graph.connectAutoMixAlternative(playerNode, format: file.processingFormat, effects: sharedEffects)
             effects = sharedEffects
-        } else if graph.autoMixEnabled {
-            graph.engine.attach(playerNode)
-            do {
-                effects = try graph.connectAutoMix(playerNode, format: file.processingFormat, volume: volume)
-            } catch {
-                AppLogger.failure(AppLogger.playback, "automix.effects", error: error)
-                try graph.attach(playerNode, format: file.processingFormat)
-            }
         } else {
-            try graph.attach(playerNode, format: file.processingFormat)
+            effects = try graph.attachPlaybackNode(playerNode, format: file.processingFormat, volume: volume)
         }
         if effects == nil { playerNode.volume = volume }
 
@@ -123,6 +117,11 @@
         scheduleFrom(frame: targetFrame, startPlaying: wantsPlayback)
     }
 
+    func recoverAfterConfigurationChange() {
+        let frame = AVAudioFramePosition(((currentTime ?? 0) * sampleRate).rounded())
+        scheduleFrom(frame: frame, startPlaying: wantsPlayback)
+    }
+
     func takeOverAutoMixEffects(replacing source: AVAudioSourceNode) -> Bool {
         guard !ownsEffects, let effects,
               graph.promoteAutoMixAlternative(playerNode, replacing: source, effects: effects) else { return false }
@@ -146,6 +145,7 @@
         let generation = scheduleGeneration
         playerNode.stop()
         anchoredFrame = min(max(0, frame), totalFrames)
+        lastRenderedFrame = anchoredFrame
         finished = false
 
         guard totalFrames > 0, anchoredFrame < totalFrames else {
@@ -160,20 +160,33 @@
             return
         }
 
-        let remaining = AVAudioFrameCount(min(Int64(UInt32.max), totalFrames - anchoredFrame))
-        playerNode.scheduleSegment(
-            file,
-            startingFrame: anchoredFrame,
-            frameCount: remaining,
-            at: nil,
-            completionCallbackType: .dataPlayedBack,
-            completionHandler: Self.makeCompletionHandler(node: self, generation: generation)
-        )
+        Self.forEachSegment(from: anchoredFrame, to: totalFrames) { start, count, isLast in
+            playerNode.scheduleSegment(
+                file,
+                startingFrame: start,
+                frameCount: count,
+                at: nil,
+                completionCallbackType: .dataPlayedBack,
+                completionHandler: isLast ? Self.makeCompletionHandler(node: self, generation: generation) : nil
+            )
+        }
 
         if startPlaying {
             startEngineAndNodeIfNeeded(atHostTime: hostTime)
         } else {
             isPlayingState = false
+        }
+    }
+
+    nonisolated static func forEachSegment(
+        from start: AVAudioFramePosition, to end: AVAudioFramePosition,
+        _ schedule: (AVAudioFramePosition, AVAudioFrameCount, Bool) -> Void
+    ) {
+        var frame = start
+        while frame < end {
+            let count = min(Int64(AVAudioFrameCount.max), end - frame)
+            schedule(frame, AVAudioFrameCount(count), frame + count == end)
+            frame += count
         }
     }
 
@@ -183,13 +196,16 @@
             try playerNode.playAudio(at: hostTime.map { AVAudioTime(hostTime: $0) })
             isPlayingState = true
         } catch {
-            AppLogger.failure(AppLogger.playback, "local_audio.start", error: error)
+            let position = currentTime
             isPlayingState = false
+            wantsPlayback = false
+            pausedTime = position
+            onFailure?(error)
         }
     }
 
     private func handleSegmentCompleted(generation: Int) {
-        guard generation == scheduleGeneration, isPlayingState else { return }
+        guard generation == scheduleGeneration, isPlayingState, graph.engine.isRunning else { return }
         isPlayingState = false
         wantsPlayback = false
         finished = true

@@ -557,7 +557,57 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(saved.entryIDs, model.entryIDs)
     }
 
-    func testWriteFailureStaysQuietAndNextSaveCanRecover() async throws {
+    func testChangingOnlyOwnershipOrUserQueueWritesNewSnapshot() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue.json")
+        let persistence = PlaybackQueuePersistence()
+        let content = UUID()
+        let entry = UUID()
+        var state = NowPlayingModel.SavedQueue(ids: ["a"], index: 0, elapsed: 5, repeatMode: .off,
+                                                shuffled: false, source: "Playlist", sourceOwnerID: "12",
+                                                entryIDs: [entry], userQueuedIDs: [entry])
+        try await persistence.save(state, contentID: content, to: url)
+        state.userQueuedIDs = []
+        try await persistence.save(state, contentID: content, to: url)
+        XCTAssertEqual(try PlaybackQueuePersistence.load(from: url)?.userQueuedIDs, [])
+        state.sourceOwnerID = "42"
+        try await persistence.save(state, contentID: content, to: url)
+        XCTAssertEqual(try PlaybackQueuePersistence.load(from: url)?.sourceOwnerID, "42")
+        state.sourceOwnerID = nil
+        try await persistence.save(state, contentID: content, to: url)
+        state.sourceIsLocal = true
+        try await persistence.save(state, contentID: content, to: url)
+        XCTAssertEqual(try PlaybackQueuePersistence.load(from: url)?.sourceIsLocal, true)
+        XCTAssertNil(try PlaybackQueuePersistence.load(from: url)?.sourceOwnerID)
+    }
+
+    func testFailedProgressWritePreservesPreviousAtomicSnapshot() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue.json")
+        let progress = url.appendingPathExtension("progress")
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, elapsed: 5)
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+        model.saveQueue(immediate: true)
+        await model.flushQueuePersistence()
+        let base = try Data(contentsOf: url)
+
+        try FileManager.default.createDirectory(at: progress, withIntermediateDirectories: false)
+        model.elapsed = 8
+        await model.flushQueuePersistence()
+        XCTAssertNotNil(model.queuePersistenceError)
+        XCTAssertEqual(try Data(contentsOf: url), base)
+        XCTAssertEqual(try PlaybackQueuePersistence.load(from: url)?.elapsed, 5)
+        try FileManager.default.removeItem(at: progress)
+        model.saveQueue(immediate: true)
+        await model.flushQueuePersistence()
+        XCTAssertNil(model.queuePersistenceError)
+        XCTAssertEqual(try PlaybackQueuePersistence.load(from: url)?.elapsed, 8)
+    }
+
+    func testWriteFailureIsObservableAndNextSaveCanRecover() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -571,15 +621,18 @@ final class QueuePersistenceTests: XCTestCase {
 
         model.elapsed = 5
         await model.flushQueuePersistence()
+        XCTAssertNotNil(model.queuePersistenceError)
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(try Data(contentsOf: directory), sentinel)
 
         try FileManager.default.removeItem(at: directory)
+        model.errorMessage = "Existing playback error"
         model.elapsed = 19
         await model.flushQueuePersistence()
         let saved = try JSONDecoder().decode(NowPlayingModel.SavedQueue.self, from: Data(contentsOf: url))
         XCTAssertEqual(saved.ids, ["a"])
         XCTAssertEqual(saved.elapsed, 19)
-        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.queuePersistenceError)
+        XCTAssertEqual(model.errorMessage, "Existing playback error")
     }
 }

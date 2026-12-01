@@ -166,6 +166,47 @@ final class LocalLyricsTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(monolingualDecoded.lines.allSatisfy { $0.translation.isEmpty })
     }
 
+    func testStackedBilingualIndexHandlesOutOfOrderCandidatesAndIndependentOffsets() {
+        let originalOrder = Array((1...10).reversed()) + Array(11...60)
+        let translationOrder = [1] + Array((2...60).reversed())
+        let original = originalOrder.map { "[\($0):01]Original \($0)" }.joined(separator: "\n")
+        let translation = translationOrder.map { "[\($0):00.500]Translation \($0)" }.joined(separator: "\n")
+        let stacked = original + "\n[offset:-500]\n" + translation
+
+        let result = LyricsDocument.decodeStored(stacked)
+
+        XCTAssertEqual(result.lines.map(\.text), (1...60).map { "Original \($0)" })
+        XCTAssertEqual(result.lines.map(\.translation), (1...60).map { "Translation \($0)" })
+        XCTAssertEqual(result.lines.map(\.time), (1...60).map { Double($0 * 60 + 1) })
+    }
+
+    func testLyricByteLimitAcceptsExactSizeAndRejectsLargerFilesWithoutReplacingImport() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("lyrics.lrc")
+        let reader = LyricsReader(storageDirectory: root.appendingPathComponent("imports"))
+        let line = Data("[00:01]Original".utf8)
+        var bytes = line + Data(repeating: 0x20, count: 1_048_576 - line.count)
+        try bytes.write(to: file)
+        try await reader.importFile(file, songID: "track")
+        let boundary = try await LyricsReader.loadDownloadedFile(file)
+        XCTAssertEqual(boundary.lines.map(\.text), ["Original"])
+
+        bytes.append(0x20)
+        try bytes.write(to: file)
+        do {
+            try await reader.importFile(file, songID: "track")
+            XCTFail("Expected the importer to reject an oversized file")
+        } catch LyricsReader.Failure.invalidFile {}
+        do {
+            _ = try await LyricsReader.loadDownloadedFile(file)
+            XCTFail("Expected the downloaded reader to reject an oversized file")
+        } catch LyricsReader.Failure.invalidFile {}
+        let retained = try await reader.loadImported(songID: "track")
+        XCTAssertEqual(retained?.lines.map(\.text), ["Original"])
+    }
+
     func testImportOverridesSidecarAndFailedImportPreservesPrevious() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

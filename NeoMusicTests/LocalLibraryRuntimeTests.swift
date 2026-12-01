@@ -7,6 +7,45 @@ import UIKit
 
 @MainActor
 final class LocalLibraryAlbumProjectionTests: XCTestCase {
+    func testDerivedArtworkReclamationKeepsExactSnapshotReferencesAndUnreadableStores() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tracks = root.appending(path: "tracks.json")
+        let directory = tracks.appendingPathExtension("startup")
+        let queue = root.appending(path: "playback.json")
+        let playlists = root.appending(path: "playlists.json")
+        let online = root.appending(path: "online-playlist-preferences-2.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var files: [URL] = []
+        for byte in UInt8(1)...UInt8(6) {
+            let key = try LocalMusicScanner.storeArtwork(Data([byte]), in: directory)
+            files.append(directory.appending(path: key + ".image"))
+        }
+        let track = LocalTrack(id: "track.flac", title: "Track", artist: "Artist", album: "Album",
+            albumArtist: "Artist", trackNumber: 1, duration: 60, artworkData: nil, addedDate: Date(),
+            artworkKey: files[0].deletingPathExtension().lastPathComponent)
+        try AtomicJSONStore.write([track], to: tracks)
+        func song(_ file: URL) -> PlaybackSongSnapshot {
+            PlaybackSongSnapshot(LibrarySongItem(id: "netease:2:3", title: "Song", artist: "", album: "", albumArtist: "",
+                trackNumber: 1, artwork: .file(file)))
+        }
+        try AtomicJSONStore.write(NowPlayingModel.SavedQueue(ids: ["netease:2:3"], index: 0, elapsed: 0,
+            repeatMode: .off, shuffled: false, songs: [song(files[1])]), to: queue)
+        try AtomicJSONStore.write(PlaylistLibrary.Snapshot(playlists: [], folders: [], placement: [:],
+            nextOrder: 0, onlineSongs: ["netease:2:3": song(files[2])]), to: playlists)
+        try Data("invalid online preferences".utf8).write(to: online)
+        let cache = LocalLibraryTrackCache()
+        try await cache.reclaimOrphanedArtwork(at: tracks, retaining: [files[4]])
+        XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+
+        let preference = PlaylistLibrary.OnlinePreference(favorite: false, pinned: false, folder: nil, firstSeen: nil,
+            lastPlayed: nil, retained: .init(title: "Cover", subtitle: nil, artworkFile: files[3], songIDs: []))
+        try AtomicJSONStore.write(["netease-playlist:2:1": preference], to: online)
+        try await cache.reclaimOrphanedArtwork(at: tracks, retaining: [files[4]])
+        XCTAssertTrue(files.dropLast().allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[5].path))
+    }
+
     func testAlbumShelfPreservesOrderArtworkCreditsAndVisibility() throws {
         let prefix = UUID().uuidString
         func song(_ name: String, folder: String, artist: String, disc: Int = 1,
@@ -191,7 +230,7 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(LocalLibrary.songLibrary.songs, appSongs)
     }
 
-    func testUnreadablePlaybackDoesNotPublishOrOverwriteAndCanRestoreOnRetry() async throws {
+    func testUnreadablePlaybackDoesNotBlockScansOrOverwriteAndCanRestoreOnRetry() async throws {
         let documents = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let previous = LocalLibrary.songLibrary.songs
         let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
@@ -217,8 +256,23 @@ final class LocalLibraryRuntimeTests: XCTestCase {
             onLocalSongsApplied: { LocalLibrary.downloads.setLocalSongs($0) })
         await runtime.restoreCachedState()
         XCTAssertFalse(runtime.hasRestoredPlayback)
+        XCTAssertTrue(runtime.isInitialLibraryReady)
         runtime.completeInitialPlaybackRestoration(ownerID: "42", songs: [])
         XCTAssertFalse(runtime.isInitialPlaybackReady)
+        player.saveQueueForBackground()
+        await player.flushQueuePersistence()
+        XCTAssertEqual(try Data(contentsOf: url), unreadable)
+
+        try writeWave(runtime.root.appendingPathComponent("initial.wav"))
+        await runtime.refresh()
+        XCTAssertEqual(runtime.localSongs.map(\.id), ["initial.wav"])
+        try writeWave(runtime.root.appendingPathComponent("imported.wav"))
+        await runtime.importFile("imported.wav")
+        XCTAssertEqual(Set(runtime.localSongs.map(\.id)), ["initial.wav", "imported.wav"])
+        try FileManager.default.removeItem(at: runtime.root.appendingPathComponent("initial.wav"))
+        await runtime.refresh()
+        XCTAssertEqual(runtime.localSongs.map(\.id), ["imported.wav"])
+        XCTAssertFalse(runtime.hasRestoredPlayback)
         player.saveQueueForBackground()
         await player.flushQueuePersistence()
         XCTAssertEqual(try Data(contentsOf: url), unreadable)
@@ -237,6 +291,65 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertFalse(player.isPlaying)
         XCTAssertFalse(player.hasAudioEngine)
         await player.flushQueuePersistence()
+    }
+
+    func testUnreadablePlaylistsRetryAfterPlaybackRestoresAndPreservePublishedOnlineCollection() async throws {
+        let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let suite = "PlaylistRestore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = try LocalMusicScanner.prepareDirectory(documents: documents)
+        try writeWave(root.appending(path: "local.wav"))
+        let store = documents.appending(path: "state")
+        let url = store.appending(path: "playlists.json")
+        let broken = Data("invalid playlists".utf8)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        try broken.write(to: url)
+        let playlists = PlaylistLibrary(playlists: [])
+        let songLibrary = SongLibrary(songs: [], defaults: defaults)
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = LocalLibraryRuntime(documents: documents, store: store, songLibrary: songLibrary,
+            playlistLibrary: playlists, player: player, favoriteAlbums: LibrarySelectionSet(ids: []),
+            pinnedAlbums: LibrarySelectionSet(ids: []), deletedAlbums: LibrarySelectionSet(ids: []),
+            defaults: defaults, onLocalSongsApplied: { _ in })
+        await runtime.restoreCachedState()
+        XCTAssertTrue(runtime.hasRestoredPlayback)
+        XCTAssertNotNil(playlists.persistenceError)
+        XCTAssertNil(playlists.createPlaylist(named: "Unavailable", artwork: .playlist, in: nil))
+        await runtime.refresh()
+        let track = try XCTUnwrap(runtime.localSongs.first)
+        XCTAssertEqual(track.id, "local.wav")
+        XCTAssertEqual(try Data(contentsOf: url), broken)
+
+        let repaired = PlaylistLibrary(playlists: [])
+        let otherURL = store.appending(path: "repair.json")
+        XCTAssertTrue(repaired.configurePersistence(url: otherURL, songs: [track]))
+        let folder = repaired.createFolder(named: "Recovered folder", in: nil)
+        let local = try XCTUnwrap(repaired.createPlaylist(named: "Recovered", artwork: .playlist, in: folder.id))
+        XCTAssertEqual(repaired.addSongs([track], to: local.id), 1)
+        await repaired.flushPersistence()
+        let online = LibraryPlaylistItem(id: "online", title: "Online", artwork: .playlist, sourceOwnerID: "42")
+        let preferences = store.appending(path: "online-playlist-preferences-42.json")
+        try AtomicJSONStore.write([online.id: PlaylistLibrary.OnlinePreference(favorite: false, pinned: false,
+            folder: folder.id, firstSeen: .distantPast, lastPlayed: nil)], to: preferences)
+        let savedPreferences = try Data(contentsOf: preferences)
+        playlists.replaceOnlinePlaylists(items: [online], songs: [online.id: [track]], ownerID: "42")
+        await playlists.flushPersistence()
+        XCTAssertNotNil(playlists.persistenceError)
+        XCTAssertEqual(try Data(contentsOf: preferences), savedPreferences)
+
+        try Data(contentsOf: otherURL).write(to: url, options: .atomic)
+        await runtime.refresh()
+        XCTAssertTrue(runtime.hasRestoredPlayback)
+        XCTAssertNil(playlists.persistenceError)
+        XCTAssertEqual(playlists.playlist(local.id)?.title, "Recovered")
+        XCTAssertEqual(playlists.folderID(of: online.id), folder.id)
+        XCTAssertEqual(playlists.songs(in: local.id).map(\.id), [track.id])
+        XCTAssertEqual(playlists.songs(in: online.id).map(\.id), [track.id])
+        XCTAssertNotNil(playlists.createPlaylist(named: "New after repair", artwork: .playlist, in: nil))
+        await playlists.flushPersistence()
     }
 
     func testLocalPlaybackRemainsUsableAfterUnreadableQueueAndRetryKeepsChosenSong() async throws {

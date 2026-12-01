@@ -4,6 +4,7 @@ import Nuke
 
 enum NeteaseArtworkURL {
     static let pixelSize = 1_024
+    static let legacyUnversionedPixelSize = 1_024
     private static let nonSquareAvatar = "5639395138885805.jpg"
     private static let squareAvatar = "https://p1.music.126.net/VnZiScyynLG7atLIZ2YPkw==/18686200114669622.jpg"
 
@@ -83,10 +84,8 @@ final class NeteaseArtworkCache {
         cache.countLimit = 4_096
         return cache
     }()
-    private var files: [String: URL] = [:]
-    private var keyRevisions: [String: Int] = [:]
+    private var index = FileIndex()
     private var resources: [String: Resource] = [:]
-    private var revision = -1
     private var restored = false
     private var loading: [String: LoadingScope] = [:]
     private var prefetches: [String: Int] = [:]
@@ -113,21 +112,26 @@ final class NeteaseArtworkCache {
     }
 
     func cachedURL(for remote: URL, scope: String) -> URL? {
-        guard !files.isEmpty else { return nil }
+        guard !index.files.isEmpty else { return nil }
         let key = key(remote, scope: scope)
-        guard let file = files[key] else { return nil }
-        resources[key] = Resource(scope: scope, remote: remote)
-        return file
+        for candidate in compatibleKeys(for: key) {
+            guard let file = index.files[candidate] else { continue }
+            resources[candidate] = Resource(scope: scope, remote: remote)
+            return file
+        }
+        return nil
     }
 
     func cachedFileURL(for remote: URL, scope: String) async -> URL? {
         guard !Task.isCancelled, remote.scheme == "https" else { return nil }
         if let file = cachedURL(for: remote, scope: scope) { return file }
         guard !restored else { return nil }
-        let key = key(remote, scope: scope)
-        guard let snapshot = try? await storage.cachedFile(key: key), !Task.isCancelled else { return nil }
-        apply(snapshot)
-        return cachedURL(for: remote, scope: scope)
+        for key in compatibleKeys(for: key(remote, scope: scope)) {
+            if let snapshot = try? await storage.cachedFile(key: key), !Task.isCancelled { apply(snapshot) }
+            guard !Task.isCancelled else { return nil }
+            if let url = cachedURL(for: remote, scope: scope) { return url }
+        }
+        return nil
     }
 
     func imageURL(for remote: URL, scope: String, demand: Demand = .standard) async throws -> URL {
@@ -177,41 +181,55 @@ final class NeteaseArtworkCache {
         let snapshot = try await storage.store(data, key: key)
         apply(snapshot)
         try Task.checkCancellation()
-        guard let url = files[key] else { throw URLError(.cannotWriteToFile) }
+        guard let url = index.files[key] else { throw URLError(.cannotWriteToFile) }
         resources[key] = Resource(scope: scope, remote: remote)
         return url
     }
 
-    private func apply(_ snapshot: NeteaseArtworkFiles.Snapshot) {
+    struct FileIndex {
+        enum Snapshot: Sendable {
+            case full(revision: Int, files: [String: URL])
+            case delta(revision: Int, added: (String, URL)?, removed: [String])
+        }
+
+        private(set) var files: [String: URL] = [:]
+        private var keyRevisions: [String: Int] = [:]
+        private var fullRevision = -1
+
+        mutating func apply(_ snapshot: Snapshot) -> Set<String> {
+            var evicted = Set<String>()
+            switch snapshot {
+            case .full(let revision, let complete):
+                guard revision > fullRevision else { return [] }
+                for key in files.keys where complete[key] == nil && (keyRevisions[key] ?? -1) <= revision {
+                    evicted.insert(key)
+                }
+                for key in evicted { files[key] = nil }
+                for (key, url) in complete where (keyRevisions[key] ?? -1) <= revision {
+                    files[key] = url
+                }
+                keyRevisions = keyRevisions.filter { $0.value > revision }
+                fullRevision = revision
+            case .delta(let revision, let added, let removed):
+                guard revision > fullRevision else { return [] }
+                if let (key, url) = added, revision > (keyRevisions[key] ?? -1) {
+                    files[key] = url
+                    keyRevisions[key] = revision
+                }
+                for key in removed where revision >= (keyRevisions[key] ?? -1) {
+                    keyRevisions[key] = revision
+                    if files.removeValue(forKey: key) != nil { evicted.insert(key) }
+                }
+            }
+            return evicted
+        }
+    }
+
+    private func apply(_ snapshot: FileIndex.Snapshot) {
         var evicted: [String: Set<URL>] = [:]
-        switch snapshot {
-        case .full(let nextRevision, let nextFiles):
-            guard nextRevision >= revision else { return }
-            let removed = files.keys.filter { nextFiles[$0] == nil && nextRevision >= (keyRevisions[$0] ?? -1) }
-            revision = nextRevision
-            for key in removed {
-                files.removeValue(forKey: key)
-                keyRevisions[key] = nextRevision
-                if let resource = resources.removeValue(forKey: key) {
-                    evicted[resource.scope, default: []].insert(resource.remote)
-                }
-            }
-            for (key, url) in nextFiles where nextRevision >= (keyRevisions[key] ?? -1) {
-                files[key] = url
-                keyRevisions[key] = nextRevision
-            }
-        case .delta(let nextRevision, let added, let removed):
-            if nextRevision > revision { revision = nextRevision }
-            if let (key, url) = added, nextRevision >= (keyRevisions[key] ?? -1) {
-                files[key] = url
-                keyRevisions[key] = nextRevision
-            }
-            for key in removed where nextRevision >= (keyRevisions[key] ?? -1) {
-                keyRevisions[key] = nextRevision
-                files.removeValue(forKey: key)
-                if let resource = resources.removeValue(forKey: key) {
-                    evicted[resource.scope, default: []].insert(resource.remote)
-                }
+        for key in index.apply(snapshot) {
+            if let resource = resources.removeValue(forKey: key) {
+                evicted[resource.scope, default: []].insert(resource.remote)
             }
         }
         for (scope, urls) in evicted {
@@ -259,6 +277,13 @@ final class NeteaseArtworkCache {
         ImageRequest.ThumbnailOptions(maxPixelSize: 64).makeThumbnail(with: data) != nil
     }
 
+    private func compatibleKeys(for key: String) -> [String] {
+        let suffix = ".v\(NeteaseArtworkURL.legacyUnversionedPixelSize).image"
+        guard NeteaseArtworkURL.pixelSize == NeteaseArtworkURL.legacyUnversionedPixelSize,
+              key.hasSuffix(suffix) else { return [key] }
+        return [key, String(key.dropLast(suffix.count)) + ".image"]
+    }
+
     private func key(_ remote: URL, scope: String) -> String {
         let variant = NeteaseArtworkURL.storesSizedVariant(remote) ? ":\(NeteaseArtworkURL.pixelSize)" : ""
         let identity = "\(scope):\(remote.absoluteString)\(variant)" as NSString
@@ -273,17 +298,16 @@ final class NeteaseArtworkCache {
             }
             return String(decoding: bytes, as: UTF8.self)
         }
-        let filename = digest(scope) + "-" + digest(remote.absoluteString) + ".image"
+        let suffix = variant.isEmpty ? ".image" : ".v\(NeteaseArtworkURL.pixelSize).image"
+        let filename = digest(scope) + "-" + digest(remote.absoluteString) + suffix
         keys.setObject(filename as NSString, forKey: identity)
         return filename
     }
 }
 
 private actor NeteaseArtworkFiles {
-    enum Snapshot: Sendable {
-        case full(revision: Int, files: [String: URL])
-        case delta(revision: Int, added: (String, URL)?, removed: [String])
-    }
+    typealias Snapshot = NeteaseArtworkCache.FileIndex.Snapshot
+
     private struct File {
         let url: URL
         let bytes: Int
@@ -296,6 +320,7 @@ private actor NeteaseArtworkFiles {
     private var totalBytes = 0
     private var loaded = false
     private var revision = 0
+    private var lastFullRevision = -1
 
     init(directory: URL, byteLimit: Int, countLimit: Int) {
         self.directory = directory
@@ -305,16 +330,23 @@ private actor NeteaseArtworkFiles {
 
     func snapshot() throws -> Snapshot {
         try load()
+        return fullSnapshot()
+    }
+
+    private func fullSnapshot() -> Snapshot {
+        lastFullRevision = revision
         return .full(revision: revision, files: files.mapValues(\.url))
     }
 
     func cachedFile(key: String) throws -> Snapshot? {
         try Task.checkCancellation()
-        guard files[key] == nil, !loaded else { return nil }
+        guard !loaded else { return nil }
+        if let existing = files[key] { return .delta(revision: revision, added: (key, existing.url), removed: []) }
         let url = directory.appendingPathComponent(key)
-        let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
         try Task.checkCancellation()
-        guard let bytes = attributes.fileSize, bytes > 0 else { return nil }
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+              let bytes = attributes.fileSize, bytes > 0 else { return nil }
         files[key] = File(url: url, bytes: bytes, updated: attributes.contentModificationDate ?? .distantPast)
         totalBytes += bytes
         revision += 1
@@ -328,7 +360,7 @@ private actor NeteaseArtworkFiles {
         if let existing = files[key] {
             return wasLoaded
                 ? .delta(revision: revision, added: (key, existing.url), removed: [])
-                : .full(revision: revision, files: files.mapValues(\.url))
+                : fullSnapshot()
         }
         guard data.count <= byteLimit else { throw URLError(.dataLengthExceedsMaximum) }
         let url = directory.appendingPathComponent(key)
@@ -342,10 +374,9 @@ private actor NeteaseArtworkFiles {
         files[key] = File(url: url, bytes: data.count, updated: Date())
         totalBytes += data.count
         revision += 1
-        let removed = try trim(keeping: key)
-        return wasLoaded
-            ? .delta(revision: revision, added: (key, url), removed: removed)
-            : .full(revision: revision, files: files.mapValues(\.url))
+        let removed = trim(keeping: key)
+        if !wasLoaded || revision - lastFullRevision >= 512 { return fullSnapshot() }
+        return .delta(revision: revision, added: (key, url), removed: removed)
     }
 
     private func load() throws {
@@ -354,33 +385,61 @@ private actor NeteaseArtworkFiles {
         let manager = FileManager.default
         if manager.fileExists(atPath: directory.path) {
             AppStoragePaths.excludeFromBackup(directory)
+            let properties: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
             let urls = try manager.contentsOfDirectory(at: directory,
-                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles])
-            for url in urls where url.pathExtension == "image" {
+                includingPropertiesForKeys: Array(properties), options: [.skipsHiddenFiles])
+            var verified: [String: File] = [:]
+            var obsolete: [URL] = []
+            for url in urls {
                 try Task.checkCancellation()
-                let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                if let bytes = attributes.fileSize, bytes > 0 {
-                    let key = url.lastPathComponent
-                    if let previous = files[key] { totalBytes -= previous.bytes }
-                    files[key] = File(url: url, bytes: bytes, updated: attributes.contentModificationDate ?? .distantPast)
-                    totalBytes += bytes
+                guard let identity = Self.fileIdentity(url) else { continue }
+                let attributes = try url.resourceValues(forKeys: properties)
+                guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+                      let bytes = attributes.fileSize, bytes > 0 else { continue }
+                if let version = identity.version, version != NeteaseArtworkURL.pixelSize {
+                    // A downgraded app should leave newer files for the next upgrade.
+                    if version < NeteaseArtworkURL.pixelSize { obsolete.append(url) }
+                    continue
                 }
+                verified[identity.key] = File(url: url, bytes: bytes, updated: attributes.contentModificationDate ?? .distantPast)
             }
-            _ = try trim()
+            try Task.checkCancellation()
+            files = verified
+            totalBytes = verified.values.reduce(0) { $0 + $1.bytes }
+            for url in obsolete { try? manager.removeItem(at: url) }
+            _ = trim()
         }
         revision += 1
         loaded = true
     }
 
+    private static func fileIdentity(_ url: URL) -> (key: String, version: Int?)? {
+        guard url.pathExtension == "image" else { return nil }
+        let parts = url.deletingPathExtension().lastPathComponent.split(separator: ".", omittingEmptySubsequences: false)
+        guard let base = parts.first, parts.count <= 2 else { return nil }
+        let digests = base.split(separator: "-", omittingEmptySubsequences: false)
+        guard digests.count == 2, digests.allSatisfy({ digest in
+            digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }) else { return nil }
+        if parts.count == 1 { return (url.lastPathComponent, nil) }
+        guard parts[1].hasPrefix("v"), let version = Int(parts[1].dropFirst()), version > 0 else { return nil }
+        return (url.lastPathComponent, version)
+    }
+
     @discardableResult
-    private func trim(keeping key: String? = nil) throws -> [String] {
+    private func trim(keeping key: String? = nil) -> [String] {
         guard files.count > countLimit || totalBytes > byteLimit else { return [] }
         let oldest = files.filter { $0.key != key }.sorted {
             $0.value.updated == $1.value.updated ? $0.key < $1.key : $0.value.updated < $1.value.updated
         }
         var removed: [String] = []
         for (name, file) in oldest where files.count > countLimit || totalBytes > byteLimit {
-            try FileManager.default.removeItem(at: file.url)
+            do {
+                try FileManager.default.removeItem(at: file.url)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            } catch {
+                continue
+            }
             files[name] = nil
             totalBytes -= file.bytes
             revision += 1

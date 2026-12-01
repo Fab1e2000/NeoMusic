@@ -110,7 +110,7 @@ enum LocalAudioMetadataReader {
         for url in ordered {
             guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                   values.isRegularFile == true, values.isSymbolicLink != true,
-                  let data = try? Data(contentsOf: url), validArtwork(data) else { continue }
+                  let data = try? Data(contentsOf: url, options: .mappedIfSafe), validArtwork(data) else { continue }
             return data
         }
         return nil

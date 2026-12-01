@@ -54,6 +54,7 @@ import Observation
     @ObservationIgnored private var publishedLikedIDs: Set<Int64> = []
     @ObservationIgnored private var publishedLikedAt: [Int64: Date] = [:]
     private var owner: String?
+    private var effectiveOwnerID: Int64? { account.isLoggingOut ? nil : account.sessionOwnerID }
     private var pendingFeedPlayback: FeedPlaybackSelection?
     private(set) var pendingQuickAction: HomeQuickAction?
     @ObservationIgnored private var queueArtworkBindings: (revision: UInt64, songs: [String: [LibrarySongItem]])?
@@ -112,21 +113,21 @@ import Observation
         connected = true
         model.login = { [weak self] in self?.showsLogin = true }
         model.refresh = { [weak self] in
-            guard let self else { return }
+            guard let self, let home = self.account.home, home.userID == self.effectiveOwnerID else { return }
             self.model.isLoading = true
-            await self.account.home?.refresh()
+            await home.refresh()
             self.model.isLoading = false
         }
         model.retryIssue = { [weak self] id in
             guard let self, let source = NeteaseHomeStore.RetrySource(rawValue: id),
-                  let home = self.account.home, home.userID == self.account.profile?.userID else { return }
+                  let home = self.account.home, home.userID == self.effectiveOwnerID else { return }
             await home.retry(source)
         }
         model.play = { [weak self] section, item in self?.playFeed(section: section, item: item) }
         model.performQuickAction = { [weak self] action in self?.requestQuickAction(action) }
         model.prepareNavigation = { [weak self] in self?.prepareNavigation($0) }
         player.recommendationOwner = { [weak self] song in
-            guard let self, let home = account.home, let user = account.profile?.userID,
+            guard let self, let home = account.home, let user = effectiveOwnerID,
                   self.owner == String(user), !account.isLoggingOut, home.userID == user, home.canRequestHeartRecommendations,
                   Self.currentOnlineSongID(song, owner: String(user)) != nil else { return nil }
             return String(user)
@@ -179,9 +180,9 @@ import Observation
 
     private func observePlaybackArtwork() {
         let demands: Set<PlaybackArtworkDemand> = withObservationTracking {
-            guard !account.isLoggingOut, let userID = account.profile?.userID,
+            guard !account.isLoggingOut, let userID = effectiveOwnerID,
                   let home = account.home, home.canRequestQueueArtwork,
-                  home.userID == userID, account.sessionOwnerID == userID, player.hasCurrent else { return [] }
+                  home.userID == userID, player.hasCurrent else { return [] }
             let current = player.currentIndex
             let indices = [current] + [player.nextPlaybackIndex].compactMap { $0 }
             var seen = Set<String>()
@@ -208,7 +209,7 @@ import Observation
 
     private func observe() {
         withObservationTracking {
-            _ = account.profile
+            _ = account.home?.userID
             _ = account.isLoggingOut
             _ = account.validationState
             _ = account.music?.userID
@@ -248,7 +249,7 @@ import Observation
     @discardableResult
     private func retainReferencedSongs(adding songs: [NeteaseMusicSong] = []) -> Bool {
         guard let home = account.home, let owner, home.userID.map(String.init) == owner,
-              account.profile?.userID == home.userID else { return false }
+              effectiveOwnerID == home.userID else { return false }
         let references = ReferencedLibrarySongs.collect(player: player, playlists: container.playlistLibrary)
         let ids = Set(references.filter { $0.onlineOwnerID == owner }.compactMap(\.onlineSongID))
         return home.retainReferencedSongs(ids: ids.union(songs.map(\.id)), adding: songs)
@@ -279,7 +280,7 @@ import Observation
         return .deferred(id: DeferredArtworkKey(domain: .home, session: home.sessionRevision, url: remote).rawValue, placeholder: placeholder)
     }
     func requestArtwork(for id: String) {
-        guard let home = account.home, home.userID == account.sessionOwnerID,
+        guard let home = account.home, home.userID == effectiveOwnerID,
               let url = DeferredArtworkRoute.remote(id, session: home.sessionRevision, domain: .home) else { return }
         home.requestArtwork([url])
     }
@@ -295,7 +296,7 @@ import Observation
         guard let home = account.home else { return nil }
         let revision = home.sessionRevision, owner = home.userID
         return await DeferredArtworkRoute.cachedFile(id, session: revision,
-            isCurrent: { revision == home.sessionRevision && home.userID == owner && account.sessionOwnerID == owner }) { key in
+            isCurrent: { revision == home.sessionRevision && home.userID == owner && effectiveOwnerID == owner }) { key in
                 switch key.domain {
                 case .home:
                     guard let remote = key.remoteURL else { return nil }
@@ -314,7 +315,7 @@ import Observation
             }
     }
     private func publish() {
-        let currentOwner = account.profile.map { String($0.userID) }
+        let currentOwner = effectiveOwnerID.map(String.init)
         if owner != currentOwner {
             if player.continuation?.ownerID != currentOwner { player.stopAutomaticContinuation() }
             roamingGeneration = UUID()
@@ -327,6 +328,7 @@ import Observation
             }
             model.quickActionRoute = nil
             model.quickActionPreview = nil
+            model.isLoading = false
             queueArtworkBindings = nil
             owner = currentOwner
             for id in detailLibrary.playlists.map(\.id) where id.hasPrefix("home:") {
@@ -345,7 +347,16 @@ import Observation
             cachedSongsPublishTask?.cancel()
             cachedSongsPublishTask = nil
             cachedSongsGeneration &+= 1
-            if currentOwner == nil { cancelPendingPlayback() }
+            if currentOwner == nil {
+                cancelPendingPlayback()
+                if account.validationState == .requiresLogin, let home = account.home, home.userID == nil {
+                    let revision = home.sessionRevision
+                    Task { [weak self] in
+                        guard let self, self.effectiveOwnerID == nil, home.sessionRevision == revision else { return }
+                        await home.refresh(force: false)
+                    }
+                }
+            }
         }
         if model.navigationOwnerID != currentOwner { model.navigationOwnerID = currentOwner }
         updateLikedSongs()
@@ -358,28 +369,28 @@ import Observation
         resumePendingPlayback()
         if container.playbackAccountID != currentOwner { container.playbackAccountID = currentOwner }
         resumePendingQuickAction()
-        if let pendingFeedPlayback, let userID = account.profile?.userID,
+        if let pendingFeedPlayback, let userID = effectiveOwnerID,
            account.validationState == .valid, account.home?.userID == userID, account.music?.userID == userID {
             self.pendingFeedPlayback = nil
             completingLogin = showsLogin
             showsLogin = false
             player.requestPlay(pendingFeedPlayback.songs.map(mapSong), startingAt: pendingFeedPlayback.index,
-                               from: pendingFeedPlayback.title, givesFeedback: pendingFeedPlayback.givesFeedback)
+                               from: pendingFeedPlayback.title, sourceOwnerID: currentOwner, givesFeedback: pendingFeedPlayback.givesFeedback)
         }
 
         if model.isGuest != (currentOwner == nil) { model.isGuest = currentOwner == nil }
         for (id, value) in loaded { updateDetail(id, item: value.0, songs: value.1) }
         retainReferencedSongs()
-        let values = account.home?.userID == account.profile?.userID ? account.home?.cachedSongs ?? [] : []
+        let values = account.home?.userID == effectiveOwnerID ? account.home?.cachedSongs ?? [] : []
         let allowAsync = hasConnectedPublish && account.home?.userID != nil
         hasConnectedPublish = true
-        syncCachedSongs(values, home: account.home?.userID == account.profile?.userID ? account.home : nil, preferAsync: allowAsync)
+        syncCachedSongs(values, home: account.home?.userID == effectiveOwnerID ? account.home : nil, preferAsync: allowAsync)
         refreshRetainedArtwork(contentChanged: true)
     }
 
     private func publishDetail(_ number: Int64) {
-        guard let home = account.home, home.userID == account.profile?.userID,
-              owner == account.profile.map({ String($0.userID) }),
+        guard let home = account.home, home.userID == effectiveOwnerID,
+              owner == effectiveOwnerID.map(String.init),
               let detail = home.cachedDetail(id: number) else { return }
         feedPlaylistCovers.update(playlist: number, remote: detail.displayArtworkURL(ownerID: home.userID),
                                   session: home.sessionRevision, cover: feedPlaylistArtwork(id: number, home: home))
@@ -405,7 +416,7 @@ import Observation
             return
         }
         projectedCatalog = version
-        if values.count > 120, preferAsync, let home, home.userID == account.profile?.userID {
+        if values.count > 120, preferAsync, let home, home.userID == effectiveOwnerID {
             cachedSongsPublishTask?.cancel()
             cachedSongsGeneration &+= 1
             let generation = cachedSongsGeneration
@@ -413,7 +424,7 @@ import Observation
                 guard let prepared = try? await OnlineSongProjector.groupArtworkInBackground(values) else { return }
                 guard let self, !Task.isCancelled, self.cachedSongsGeneration == generation,
                       let currentHome = self.account.home, currentHome.sessionRevision == session,
-                      currentHome.userID == self.account.profile?.userID,
+                      currentHome.userID == self.effectiveOwnerID,
                       self.owner == currentOwner else { return }
                 self.cachedSongsPublishTask = nil
                 self.commitCachedSongs(values, artworkByURL: prepared.byURL,
@@ -481,7 +492,7 @@ import Observation
     }
 
     private func refreshRetainedArtwork(contentChanged: Bool = false) {
-        guard let home = account.home, let owner, home.userID == account.profile?.userID else {
+        guard let home = account.home, let owner, home.userID == effectiveOwnerID else {
             retainedArtworkIDs = []; retainedArtworkSession = nil
             return
         }
@@ -493,7 +504,7 @@ import Observation
     }
 
     private func scheduleArtworkPublish(_ urls: Set<URL>) {
-        guard let home = account.home, home.userID == account.profile?.userID else { return }
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
         let session = home.sessionRevision
         artworkBatcher.enqueue(urls, session: session,
             isCurrent: { [weak self] in self?.account.home === home && home.sessionRevision == session },
@@ -501,8 +512,8 @@ import Observation
     }
 
     private func publishArtwork(_ urls: Set<URL>) {
-        guard let home = account.home, home.userID == account.profile?.userID,
-              owner == account.profile.map({ String($0.userID) }) else { return }
+        guard let home = account.home, home.userID == effectiveOwnerID,
+              owner == effectiveOwnerID.map(String.init) else { return }
         var songs: [String: LibrarySongItem] = [:]
         for remote in urls {
             for value in artworkSongs[remote] ?? [] {
@@ -609,7 +620,7 @@ import Observation
 
     private func publishFeed() {
         let home = account.home
-        let matches = home?.userID == account.profile?.userID
+        let matches = home?.userID == effectiveOwnerID
         let displayFeed = home.map { NeteaseHomeFeed(blocks: $0.displayFeedBlocks, hasMore: nil, cursor: nil) }
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(matches ? displayFeed : nil, issues: issues, artwork: { self.artwork($0) }, playlistArtwork: { self.feedPlaylistArtwork(id: $0, home: home) })
@@ -712,7 +723,8 @@ import Observation
     }
 
     private func playFeed(section: String, item: String) {
-        let feed = account.home.map { NeteaseHomeFeed(blocks: $0.displayFeedBlocks, hasMore: nil, cursor: nil) }
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
+        let feed = NeteaseHomeFeed(blocks: home.displayFeedBlocks, hasMore: nil, cursor: nil)
         guard let selection = Self.feedPlayback(feed, section: section, item: item) else { return }
         cancelPendingPlayback()
         pendingQuickAction = nil
@@ -725,24 +737,25 @@ import Observation
                 _ = LibraryNetworkAccess.allowOnlineAction()
                 return
             }
-            player.requestPlay(localSongs.map(\.1), startingAt: index, from: selection.title, givesFeedback: selection.givesFeedback)
+            player.requestPlay(localSongs.map(\.1), startingAt: index, from: selection.title,
+                               sourceOwnerID: NowPlayingModel.guestSourceOwnerID, givesFeedback: selection.givesFeedback)
             return
         }
         if LibraryNetworkAccess.isOffline {
-            player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, givesFeedback: selection.givesFeedback)
+            player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, sourceOwnerID: owner, givesFeedback: selection.givesFeedback)
             return
         }
-        guard let userID = account.profile?.userID, account.validationState == .valid,
+        guard let userID = effectiveOwnerID, account.validationState == .valid,
               account.home?.userID == userID, account.music?.userID == userID else {
             pendingFeedPlayback = selection
             showsLogin = true
             return
         }
-        player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, givesFeedback: selection.givesFeedback)
+        player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, sourceOwnerID: owner, givesFeedback: selection.givesFeedback)
     }
 
     private func updateLikedSongs() {
-        guard let userID = account.profile?.userID, let home = account.home, let music = account.music,
+        guard let userID = effectiveOwnerID, let home = account.home, let music = account.music,
               home.userID == userID, music.userID == userID else { return }
         let playlist = music.playlists.first { $0.isFavorites && $0.creatorID == userID }
         home.updateLikedSongs(playlistID: playlist?.id, songs: music.likedIDs.compactMap { music.songs[$0] },
@@ -758,7 +771,7 @@ import Observation
 
     private func publishQuickActions() {
         let home = account.home
-        let matches = home?.userID == account.profile?.userID
+        let matches = home?.userID == effectiveOwnerID
         let items = Self.featuredCards.map { card -> HomeQuickActionItem in
             let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
             let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
@@ -791,7 +804,7 @@ import Observation
         pendingQuickAction = nil
         model.quickActionRoute = nil
         model.quickActionPreview = nil
-        let ready = (account.profile?.userID).map { userID in
+        let ready = effectiveOwnerID.map { userID in
             account.validationState == .valid && account.home?.userID == userID && account.music?.userID == userID
         } ?? false
         if action != .hotSongs && !ready {
@@ -804,7 +817,7 @@ import Observation
     }
 
     private func resumePendingQuickAction() {
-        guard let action = pendingQuickAction, let userID = account.profile?.userID,
+        guard let action = pendingQuickAction, let userID = effectiveOwnerID,
               account.validationState == .valid, account.home?.userID == userID, account.music?.userID == userID else { return }
         pendingQuickAction = nil
         completingLogin = showsLogin
@@ -814,8 +827,8 @@ import Observation
     }
 
     private func runQuickAction(_ action: HomeQuickAction) {
-        guard let home = account.home, home.userID == account.profile?.userID else { return }
-        let revision = home.sessionRevision, userID = account.profile?.userID
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
+        let revision = home.sessionRevision, userID = effectiveOwnerID
         let playbackID = playbackRevision
         let currentSongID = Self.currentOnlineSongID(player.current, owner: userID.map(String.init))
         let businessAction = NeteaseHomeQuickAction(rawValue: action.rawValue)!
@@ -828,7 +841,7 @@ import Observation
                 try Task.checkCancellation()
                 let result = try await home.performQuickAction(businessAction, currentSongID: currentSongID)
                 guard let self, !Task.isCancelled, self.playbackRevision == playbackID, home.sessionRevision == revision,
-                      self.account.profile?.userID == userID, home.userID == userID else { return }
+                      self.effectiveOwnerID == userID, home.userID == userID else { return }
                 switch result {
                 case .daily(let snapshot):
                     guard let userID else { return }
@@ -855,7 +868,7 @@ import Observation
             } catch is CancellationError {
             } catch {
                 guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
-                      home.sessionRevision == revision, self.account.profile?.userID == userID else { return }
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID else { return }
                 self.container.toasts.show(.error(error.localizedDescription))
             }
         }
@@ -868,7 +881,8 @@ import Observation
     }
 
     func prepareNavigation(_ preview: LibraryNavigationPreview) {
-        guard preview.ownerID == owner, case .playlist(let id) = preview.route, id.hasPrefix("home:") else { return }
+        guard preview.ownerID == owner, owner == effectiveOwnerID.map(String.init),
+              case .playlist(let id) = preview.route, id.hasPrefix("home:") else { return }
         var item = detailLibrary.playlist(id) ?? LibraryPlaylistItem(id: id, title: preview.title, artwork: preview.artwork)
         item.title = preview.title
         if let subtitle = preview.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { item.subtitle = subtitle }
@@ -920,7 +934,7 @@ import Observation
             try Task.checkCancellation()
             guard roamingGeneration == generation else { return }
             guard player.continuation == continuation, account.home === home, home.sessionRevision == revision,
-                  account.profile?.userID == home.userID else {
+                  effectiveOwnerID == home.userID else {
                 roamingAdvance = false
                 roamingPlaybackEnded = false
                 return
@@ -1008,8 +1022,8 @@ import Observation
         updateDetail(id, item: item, songs: detail.songs, clearError: clearError)
     }
     private func restoreCachedDetail(_ id: String) {
-        guard let home = account.home, home.userID == account.profile?.userID,
-              owner == account.profile.map({ String($0.userID) }),
+        guard let home = account.home, home.userID == effectiveOwnerID,
+              owner == effectiveOwnerID.map(String.init),
               case .homePlaylist(let number) = PlaylistRouteIdentity(id),
               let detail = home.cachedDetail(id: number) else { return }
         applyDetail(detail, id: id, clearError: false)
@@ -1017,8 +1031,8 @@ import Observation
     private func load(_ id: String, complete: Bool = false, loadMore: Bool = false, force: Bool = false) async throws {
         guard let home = account.home else { throw NeteaseAccountError.invalidResponse }
         let homeOwner = home.userID
-        let profileOwner = account.profile?.userID
-        guard homeOwner == profileOwner, owner == profileOwner.map(String.init) else { throw CancellationError() }
+        let currentOwnerID = effectiveOwnerID
+        guard homeOwner == currentOwnerID, owner == currentOwnerID.map(String.init) else { throw CancellationError() }
         restoreCachedDetail(id)
         do {
             switch PlaylistRouteIdentity(id) {
@@ -1028,8 +1042,8 @@ import Observation
                 else if loadMore { detail = try await home.loadMoreDetail(id: number) }
                 else { detail = try await home.detail(id: number, force: force) }
                 try Task.checkCancellation()
-                guard home.userID == homeOwner, account.profile?.userID == profileOwner,
-                      owner == profileOwner.map(String.init) else { throw CancellationError() }
+                guard home.userID == homeOwner, effectiveOwnerID == currentOwnerID,
+                      owner == currentOwnerID.map(String.init) else { throw CancellationError() }
                 applyDetail(detail, id: id, clearError: true)
             case .daily(let dailyOwner, let date) where dailyOwner == owner:
                 guard let snapshot = try await home.loadDailySnapshot(id: date) else {
@@ -1047,8 +1061,8 @@ import Observation
             }
             syncCachedSongs(home.cachedSongs, home: home, preferAsync: false)
         } catch {
-            guard !Task.isCancelled, home.userID == homeOwner, account.profile?.userID == profileOwner,
-                  owner == profileOwner.map(String.init) else { throw CancellationError() }
+            guard !Task.isCancelled, home.userID == homeOwner, effectiveOwnerID == currentOwnerID,
+                  owner == currentOwnerID.map(String.init) else { throw CancellationError() }
             if !(error is CancellationError), let item = detailLibrary.playlist(id) {
                 detailLibrary.setExternalCollection(item: item, songs: detailLibrary.songs(in: id), error: error.localizedDescription)
             }
@@ -1139,7 +1153,7 @@ import Observation
     }
 
     func withCollectionSongs(_ id: String, action: @escaping @MainActor ([LibrarySongItem]) -> Void) {
-        guard let home = account.home, home.userID == account.profile?.userID,
+        guard let home = account.home, home.userID == effectiveOwnerID,
               owner == home.userID.map(String.init), !account.isLoggingOut else {
             if LibraryNetworkAccess.allowOnlineAction() { showsLogin = true }
             return
@@ -1165,7 +1179,7 @@ import Observation
             do {
                 try await self.load(id, complete: true)
                 guard !Task.isCancelled, home.sessionRevision == revision, self.owner == owner,
-                      self.account.profile.map({ String($0.userID) }) == owner else { return }
+                      self.effectiveOwnerID.map(String.init) == owner else { return }
                 let songs = self.detailLibrary.songs(in: id)
                 if !songs.isEmpty { action(songs) }
             } catch is CancellationError {} catch {
@@ -1205,7 +1219,7 @@ import Observation
             return
         }
         guard let home = account.home, home.userID.map(String.init) == owner,
-              account.profile.map({ String($0.userID) }) == owner, account.music?.userID.map(String.init) == owner else {
+              effectiveOwnerID.map(String.init) == owner, account.music?.userID.map(String.init) == owner else {
             if LibraryNetworkAccess.allowOnlineAction() { container.toasts.show(.error("账户资料正在恢复，请稍后重试。")) }
             return
         }
@@ -1216,7 +1230,7 @@ import Observation
             LibraryHaptics.success()
         }
         Task { [weak self] in
-            guard let self, self.owner == owner, self.account.profile.map({ String($0.userID) }) == owner,
+            guard let self, self.owner == owner, self.effectiveOwnerID.map(String.init) == owner,
                   home.userID.map(String.init) == owner, self.account.music?.userID.map(String.init) == owner else { return }
             do {
                 if checkDisk {
@@ -1226,7 +1240,7 @@ import Observation
                     LibraryHaptics.success()
                 }
                 try await self.load(id, complete: true)
-                guard self.owner == owner, self.account.profile.map({ String($0.userID) }) == owner, let detail = self.detailLibrary.playlist(id) else { return }
+                guard self.owner == owner, self.effectiveOwnerID.map(String.init) == owner, let detail = self.detailLibrary.playlist(id) else { return }
                 let stableID = PlaylistRouteIdentity.accountID(owner: owner, playlistID: number)
                 var item = container.playlistLibrary.playlist(stableID) ?? LibraryPlaylistItem(id: stableID, title: detail.title, artwork: detail.artwork, sourceOwnerID: owner, subtitle: detail.subtitle)
                 item.sourceOwnerID = owner
@@ -1292,7 +1306,7 @@ import Observation
         playbackRevision = UUID(); playbackTask?.cancel(); playbackTask = nil; pending = nil
     }
     func resumePendingPlayback() {
-        guard let request = pending, let userID = account.profile?.userID,
+        guard let request = pending, let userID = effectiveOwnerID,
               account.validationState == .valid, account.home?.userID == userID, account.music?.userID == userID,
               activeRoute == request.route else { return }
         let owner = String(userID)
@@ -1306,7 +1320,7 @@ import Observation
                 if self.loaded[request.route] == nil || self.detailLibrary.onlineHasMore.contains(request.route) {
                     try await self.load(request.route, complete: true)
                 }
-                guard !Task.isCancelled, revision == self.playbackRevision, self.account.profile.map({ String($0.userID) }) == owner, self.activeRoute == request.route,
+                guard !Task.isCancelled, revision == self.playbackRevision, self.effectiveOwnerID.map(String.init) == owner, self.activeRoute == request.route,
                       self.account.home?.userID == userID, self.account.music?.userID == userID else { return }
                 try self.playLoadedCollection(request, owner: owner, givesFeedback: false)
             } catch is CancellationError {} catch { container.toasts.show(.error(error.localizedDescription)) }

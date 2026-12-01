@@ -32,10 +32,15 @@ actor PlayerLyricsStoreAdapter {
     }
     func load(trackID: String) async throws -> LyricsDocument {
         try Task.checkCancellation()
-        if OnlineSongIdentity.parseOwnerAndSong(trackID) != nil, let remoteLyrics {
-            let result = try await remoteLyrics(trackID)
+        if OnlineSongIdentity.parseOwnerAndSong(trackID) != nil {
+            let imported = try await reader.loadImported(songID: trackID)
             try Task.checkCancellation()
-            return result
+            if let imported { return imported }
+            if let remoteLyrics {
+                let result = try await remoteLyrics(trackID)
+                try Task.checkCancellation()
+                return result
+            }
         }
         guard let audioURL = await resolve(trackID) else { return LyricsDocument() }
         return try await reader.load(songID: trackID, audioURL: audioURL, root: root)

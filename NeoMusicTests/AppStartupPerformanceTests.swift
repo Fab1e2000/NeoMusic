@@ -4,6 +4,43 @@ import SwiftUI
 
 @MainActor
 final class AppStartupPerformanceTests: XCTestCase {
+    func testPinnedShelfProjectionKeepsArtistArtworkAndUsesVisiblePinnedAlbumIDs() throws {
+        let defaults = UserDefaults.standard
+        let key = AppDefaultsKey.libraryArtistPreferences
+        let original = defaults.object(forKey: key)
+        defer { defaults.set(original, forKey: key) }
+        let suite = "AppStartupPerformanceTests.\(UUID())"
+        let albumDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { albumDefaults.removePersistentDomain(forName: suite) }
+        let app = AppContainer(albumDefaults: albumDefaults)
+        let prefix = UUID().uuidString
+        func song(_ suffix: String, artist: String, artwork: Artwork) -> LibrarySongItem {
+            LibrarySongItem(id: "\(prefix)/\(suffix).flac", title: suffix, artist: artist, album: suffix,
+                albumArtist: artist, trackNumber: 1, artwork: artwork, albumDirectory: "\(prefix)/\(suffix)")
+        }
+        let target = song("A", artist: "Pinned \(prefix)", artwork: .favorites)
+        let hidden = song("B", artist: "Hidden \(prefix)", artwork: .playlist)
+        let unrelated = (0..<100).map { song("Other \($0)", artist: "Unrelated \($0)", artwork: .missing) }
+        app.songLibrary.replace([target, hidden] + unrelated)
+        app.artistPreferences.registerLocalCredits(in: [target, hidden])
+        let identity = try XCTUnwrap(app.artistPreferences.localIdentity(for: target.artist))
+        app.artistPreferences.togglePin(identity, name: target.artist, owner: nil)
+        app.pinnedAlbums.insert(target.albumID)
+        app.pinnedAlbums.insert(hidden.albumID)
+        app.deletedAlbums.insert(hidden.albumID)
+
+        let pinned = app.pinned
+        XCTAssertEqual(pinned.compactMap { item -> String? in
+            if case .album(let id) = item.route { return id }
+            return nil
+        }, [target.albumID])
+        let item = try XCTUnwrap(pinned.first { $0.route == .libraryArtist(identity) })
+        let full = try XCTUnwrap(app.libraryArtists.first { $0.id == identity })
+        XCTAssertEqual(item.title, full.name)
+        guard case .album(let artwork, _) = item.artistAvatar else { return XCTFail("Pinned artist lost its album cover") }
+        XCTAssertEqual(artwork, target.artwork)
+    }
+
     func testArtistShelfKeepsCardHeightAndRequestsOnlyVisibleCovers() async throws {
         let scene = try await applicationWindowScene()
         let window = UIWindow(windowScene: scene)

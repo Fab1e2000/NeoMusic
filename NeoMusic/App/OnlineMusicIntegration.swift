@@ -342,7 +342,7 @@ final class OnlineLibraryIntegration {
     }
 
     private func runOffMainPublish(generation: Int, music: NeteaseMusicStore?) async {
-        guard container.runtime.hasRestoredPlayback else { return }
+        guard container.runtime.isInitialLibraryReady else { return }
         guard let music else { return }
         if container.playlistLibrary.onlineStatus != music.error { container.playlistLibrary.onlineStatus = music.error }
         if container.playlistLibrary.isRefreshingOnline != music.isLoading { container.playlistLibrary.isRefreshingOnline = music.isLoading }
@@ -369,7 +369,7 @@ final class OnlineLibraryIntegration {
         guard !Task.isCancelled, publishGeneration == generation,
               let currentMusic = account.music, currentMusic.sessionRevision == revision,
               currentMusic.userID == owner, account.profile?.userID == owner,
-              container.runtime.hasRestoredPlayback else { return }
+              container.runtime.isInitialLibraryReady else { return }
         applyPublicationPlan(plan, owner: owner, music: currentMusic)
     }
 
@@ -377,7 +377,7 @@ final class OnlineLibraryIntegration {
         publishTask?.cancel()
         publishTask = nil
         publishGeneration &+= 1
-        guard container.runtime.hasRestoredPlayback else { return }
+        guard container.runtime.isInitialLibraryReady else { return }
         guard let music = account.music else { return }
         if container.playlistLibrary.onlineStatus != music.error { container.playlistLibrary.onlineStatus = music.error }
         if container.playlistLibrary.isRefreshingOnline != music.isLoading { container.playlistLibrary.isRefreshingOnline = music.isLoading }
@@ -650,7 +650,7 @@ final class OnlineLibraryIntegration {
     }
 
     private func publishArtwork(_ urls: Set<URL>) {
-        guard container.runtime.hasRestoredPlayback, let music = account.music, let owner = music.userID,
+        guard container.runtime.isInitialLibraryReady, let music = account.music, let owner = music.userID,
               owner == account.profile?.userID, published?.owner == owner else { return }
         var songs: [String: LibrarySongItem] = [:]
         for url in urls {
@@ -809,6 +809,13 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         case let .order(original, tracks): request = .order(original: original, desired: tracks.map(\.id))
         }
 
+        func checkLocalTrackBaseline() throws {
+            try checkSession()
+            guard library.onlineOwnerID == String(owner), library.canChangeOnlinePreferences else {
+                throw PlaylistWriteFailure.message("无法读取播放列表整理，请重新加载资料库后再试。")
+            }
+        }
+        try checkLocalTrackBaseline()
         let conflict = PlaylistWriteFailure.message("歌单内容已变化，请重新打开编辑页后再排序。")
         let history: TrackEditHistory
         if let existing = trackEditsByDraft.object(forKey: draft) {
@@ -822,7 +829,7 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         if let edit = history.edits[route], edit.request == request {
             try checkSession()
             let remoteMatches = try await music.confirmEditingOrder(id, expected: edit.remoteOrder)
-            try checkSession()
+            try checkLocalTrackBaseline()
             guard remoteMatches, (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else {
                 history.edits[route]?.conflicted = true
                 throw conflict
@@ -835,7 +842,7 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         }
 
         let current = try await accountTracks(in: route, loadMetadata: false).map(\.id)
-        try checkSession()
+        try checkLocalTrackBaseline()
         func canonicalID(_ songID: String) throws -> String {
             if let identity = OnlineSongIdentity.parse(songID) {
                 guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }

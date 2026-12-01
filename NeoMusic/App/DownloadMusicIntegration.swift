@@ -5,6 +5,8 @@ import Observation
 final class DownloadMusicIntegration {
     private let account: NeteaseAccount
     private let container: AppContainer
+    private let runtimeOverride: LocalLibraryRuntime?
+    private var runtime: LocalLibraryRuntime { runtimeOverride ?? container.runtime }
     private var byPath: [String: Int64] = [:]
     private struct Preparation {
         let id: UUID
@@ -21,39 +23,43 @@ final class DownloadMusicIntegration {
     private var availablePaths: [Int64: String] = [:]
     private var stateAliases: [Int64: Set<String>] = [:]
     private var progressAliases: [Int64: Set<String>] = [:]
-    private var progressCollections: [Int64: Set<String>] = [:]
-    private var progressPlaylists: [Int64: Set<String>] = [:]
+    private var progressIndex = ProgressIndex()
     var requestLogin: (() -> Void)?
 
     convenience init(account: NeteaseAccount) {
         self.init(account: account, container: .shared)
     }
 
-    init(account: NeteaseAccount, container: AppContainer) {
+    init(account: NeteaseAccount, container: AppContainer, runtime: LocalLibraryRuntime? = nil) {
         self.account = account
         self.container = container
+        runtimeOverride = runtime
+        account.downloads?.resumeBackgroundSession = { [weak account] in
+            await account?.restoreCachedContent()
+            await account?.resumeRestoredDownloads()
+        }
     }
 
     func connect() {
         guard let store = account.downloads else { return }
-        let container = container
+        let container = container, runtime = runtime
         observeLocalPlaylists()
         store.onProgressChanged = { [weak self] in self?.publishProgress($0) }
         store.onFileCommitted = { [weak self] path in
             self?.scheduleMetadataPublication(revalidateFiles: true)
-            Task { await container.runtime.importFile(path) }
+            Task { await runtime.importFile(path) }
         }
         store.onChange = { [weak self] in self?.publishStates() }
         store.onRecordsChanged = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
         }
-        container.runtime.configureOfflineResolver { [weak self] id in
+        runtime.configureOfflineResolver { [weak self] id in
             guard let self, let songID = self.songID(id), let url = store.resource(songID: songID) else { return nil }
             return PlaybackResource(url: url, quality: store.records[songID]?.quality.rawValue)
         }
         container.player.configureOfflineSongs { [weak self] in self?.offlineSong($0) }
         container.playlistLibrary.configureOfflineSongs { [weak self] in self?.offlineSong($0) }
-        container.runtime.onLibraryPublished = { [weak self] in
+        runtime.onLibraryPublished = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
         }
         container.songLibrary.downloadedFileID = { [weak self] id in
@@ -100,9 +106,16 @@ final class DownloadMusicIntegration {
             return nil
         }
         container.prepareSongForLibraryAction = { [weak self] song in
-            guard let self, let id = self.songID(song.id), store.records[id] != nil else { return song }
-            guard let owner = self.account.music?.userID, let record = store.records[id] else { self.requestLogin?(); return nil }
-            return self.song(record, id: OnlineSongIdentity.format(owner: owner, song: id))
+            guard let self else { return song }
+            guard let id = self.songID(song.id) ?? Self.guestDownloadSongID(song.id),
+                  let record = store.records[id] else {
+                return store.isMissingDownloadFile(at: song.id) ? nil : song
+            }
+            if store.resource(songID: id) != nil {
+                return self.song(record, id: record.relativePath, isAvailable: true)
+            }
+            // A stale local row must not become a remote-only playlist entry.
+            return song.id == record.relativePath ? nil : song
         }
         container.collectionDownloads = CollectionDownloadHandling(
             download: { [weak self] route in self?.download(route) ?? false },
@@ -179,7 +192,7 @@ final class DownloadMusicIntegration {
     func scheduleMetadataPublication(revalidateFiles: Bool = false, removeMissingFiles: Bool = false) {
         if revalidateFiles || removeMissingFiles {
             needsAvailabilityRefresh = true
-            removesMissingFiles = removesMissingFiles || self.removesMissingFiles
+            removesMissingFiles = removeMissingFiles || removesMissingFiles
         } else if metadataTask != nil {
             return
         }
@@ -212,12 +225,14 @@ final class DownloadMusicIntegration {
             store.reconcileFileAvailability(plan.availableSongIDs)
         }
         guard let plan = metadataPlan else { return }
-        if removesMissingFiles, !plan.missingPaths.isEmpty {
-            let paths = plan.missingPaths
-            Task { await container.runtime.removeMissingFiles(paths) }
-        }
+        let shouldRemoveMissingFiles = removesMissingFiles
         removesMissingFiles = false
         applyMetadataPlan(plan, store: store)
+        if shouldRemoveMissingFiles, !plan.missingPaths.isEmpty {
+            let runtime = runtime, paths = plan.missingPaths
+            let removal = Task { await runtime.removeMissingFiles(paths) }
+            await removal.value
+        }
     }
 
     @concurrent private static func prepareMetadataPlanInBackground(records: [Int64: NeteaseDownloadRecord],
@@ -229,7 +244,7 @@ final class DownloadMusicIntegration {
     nonisolated static func prepareMetadataPlan(records: [Int64: NeteaseDownloadRecord],
                                                 collections: [String: NeteaseDownloadCollection],
                                                 musicDirectory: URL) -> MetadataPlan {
-        let root = musicDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let root = musicDirectory.standardizedFileURL
         var byPath: [String: Int64] = [:]
         byPath.reserveCapacity(records.count)
         var availableSongIDs = Set<Int64>()
@@ -242,17 +257,17 @@ final class DownloadMusicIntegration {
             if Task.isCancelled { break }
             byPath[record.relativePath] = record.songID
             let path = record.relativePath
-            guard let url = try? NeteaseDownloadStore.ownedFile(path, resolvedRoot: root) else {
+            guard let url = try? NeteaseDownloadStore.ownedFile(path, root: root) else {
                 unavailableRecordIDs.append(record.songID)
                 continue
             }
-            if FileManager.default.fileExists(atPath: url.path) {
+            if NeteaseDownloadStore.isRegularFile(url) {
                 availableSongIDs.insert(record.songID)
                 if let albumID = record.song.albumID, albumsByID[albumID] == nil {
                     albumsByID[albumID] = record
                 }
             } else {
-                missingPaths.append(path)
+                if !FileManager.default.fileExists(atPath: url.path) { missingPaths.append(path) }
                 unavailableRecordIDs.append(record.songID)
             }
         }
@@ -262,7 +277,7 @@ final class DownloadMusicIntegration {
         let collectionPlaylists = collections.values
             .filter { $0.kind == .playlist }
             .sorted { $0.key < $1.key }
-            .map { (id: "downloaded:playlist:\($0.id)", collection: $0) }
+            .map { (id: PlaylistRouteIdentity.downloadedID($0.id), collection: $0) }
 
         return MetadataPlan(
             byPath: byPath,
@@ -336,7 +351,7 @@ final class DownloadMusicIntegration {
             }
             var item = LibraryPlaylistItem(id: id, title: collection.title, artwork: songs.first?.artwork ?? .playlist, subtitle: collection.artist)
             item.isDownloadedSnapshot = true
-            items.append(item); contents[id] = songs
+            items.append(container.playlistLibrary.applyingDownloadedPreference(to: item)); contents[id] = songs
             if let owner = account.music?.userID, owner == collection.ownerID { aliases[id] = "netease-playlist:\(owner):\(collection.id)" }
         }
         container.playlistLibrary.replaceDownloadedPlaylists(items: items, songs: contents, onlineAliases: aliases)
@@ -516,132 +531,149 @@ final class DownloadMusicIntegration {
         }
     }
 
+    struct ProgressIndex {
+        struct Collection {
+            let members: [Int64: Int]
+            var summary: LibraryDownloads.CollectionState
+            var progressSum = 0.0
+
+            init(members: [Int64: Int], totalCount: Int, isResolving: Bool) {
+                self.members = members
+                summary = .init(totalCount: totalCount, completedCount: 0, activeCount: 0,
+                                failedCount: 0, progress: 0, isResolving: isResolving)
+            }
+
+            mutating func adjust(from old: LibraryDownloads.SongState?, to new: LibraryDownloads.SongState?, count: Int) {
+                let previous = Self.contribution(old), next = Self.contribution(new)
+                summary.completedCount += count * (next.completed - previous.completed)
+                summary.activeCount += count * (next.active - previous.active)
+                summary.failedCount += count * (next.failed - previous.failed)
+                progressSum += Double(count) * (next.progress - previous.progress)
+                summary.progress = min(1, max(0, progressSum / Double(max(1, summary.totalCount))))
+            }
+
+            private static func contribution(_ state: LibraryDownloads.SongState?)
+                -> (completed: Int, active: Int, failed: Int, progress: Double) {
+                switch state {
+                case .downloaded: (1, 0, 0, 1)
+                case .finishing: (0, 1, 0, 1)
+                case .downloading(let value): (0, 1, 0, min(1, max(0, value)))
+                case .waiting, .queued: (0, 1, 0, 0)
+                case .failed: (0, 0, 1, 0)
+                case nil: (0, 0, 0, 0)
+                }
+            }
+        }
+
+        private var states: [Int64: LibraryDownloads.SongState] = [:]
+        private var collections: [LibraryRoute: Collection] = [:]
+        private var routesBySong: [Int64: [LibraryRoute: Int]] = [:]
+
+        init(states: [Int64: LibraryDownloads.SongState] = [:], collections: [LibraryRoute: Collection] = [:]) {
+            self.states = states
+            self.collections = collections
+            for (route, collection) in collections {
+                for (songID, count) in collection.members {
+                    routesBySong[songID, default: [:]][route] = count
+                    self.collections[route]?.adjust(from: nil, to: states[songID], count: count)
+                }
+            }
+        }
+
+        var values: [LibraryRoute: LibraryDownloads.CollectionState] { collections.mapValues(\.summary) }
+
+        mutating func update(_ id: Int64, to new: LibraryDownloads.SongState) -> [LibraryRoute: LibraryDownloads.CollectionState] {
+            let old = states.updateValue(new, forKey: id)
+            guard old != new, let routes = routesBySong[id] else { return [:] }
+            var values: [LibraryRoute: LibraryDownloads.CollectionState] = [:]
+            for (route, count) in routes {
+                collections[route]?.adjust(from: old, to: new, count: count)
+                values[route] = collections[route]?.summary
+            }
+            return values
+        }
+    }
+
+    private static func projectedState(_ state: NeteaseDownloadState) -> LibraryDownloads.SongState {
+        switch state {
+        case .queued: .queued
+        case .waiting: .waiting
+        case .downloading(let progress): .downloading(progress)
+        case .processing: .finishing
+        case .downloaded: .downloaded
+        case .failed(let message): .failed(message)
+        }
+    }
+
     private func publishProgress(_ id: Int64) {
         guard let store = account.downloads, let state = store.states[id] else { return }
-        let shown: LibraryDownloads.SongState
-        switch state {
-        case .downloading(let value): shown = .downloading(value)
-        case .waiting: shown = .waiting
-        default: publishStates(); return
-        }
+        let shown = Self.projectedState(state)
         var aliases = progressAliases[id, default: []]
         if let owner = store.userID { aliases.insert("netease:\(owner):\(id)") }
         if let record = store.records[id] { aliases.insert(record.relativePath) }
-        container.downloads.update(states: Dictionary(uniqueKeysWithValues: aliases.map { ($0, shown) }), collections: [:])
-        var values: [LibraryRoute: LibraryDownloads.CollectionState] = [:]
-        for key in progressCollections[id, default: []] {
-            guard let collection = store.collections[key] else { continue }
-            var complete = 0, active = 0, failed = 0
-            var progress = 0.0
-            for songID in collection.orderedSongIDs {
-                let state = store.states[songID]
-                if state == .downloaded { complete += 1 }
-                if state?.isActive == true { active += 1 }
-                switch state {
-                case .downloaded, .processing: progress += 1
-                case .downloading(let value): progress += value
-                case .failed: failed += 1
-                default: break
-                }
-            }
-            let summary = LibraryDownloads.CollectionState(totalCount: collection.orderedSongIDs.count,
-                completedCount: complete, activeCount: active, failedCount: failed,
-                progress: progress / Double(max(1, collection.orderedSongIDs.count)))
-            if collection.kind == .album { values[.album("catalog:album:\(collection.id)")] = summary }
-            else {
-                for route in ["netease-playlist:\(collection.ownerID):\(collection.id)", "downloaded:playlist:\(collection.id)", "home:playlist:\(collection.id)"] { values[.playlist(route)] = summary }
-            }
-        }
-        for playlist in progressPlaylists[id, default: []] {
-            values[.playlist(playlist)] = progressSummary(container.playlistLibrary.songs(in: playlist))
-        }
-        for route in resolving.keys where values[route] != nil { values[route]?.isResolving = true }
-        container.downloads.update(states: [:], collections: values)
-    }
-
-    private func progressSummary(_ songs: [LibrarySongItem]) -> LibraryDownloads.CollectionState {
-        let states = songs.map { container.downloads.state(of: $0.id) }
-        return .init(totalCount: songs.count, completedCount: states.filter { $0 == .downloaded }.count,
-            activeCount: states.filter { $0?.isActive == true }.count,
-            failedCount: states.filter { if case .failed = $0 { true } else { false } }.count,
-            progress: container.downloads.progress(of: songs))
+        container.downloads.update(states: Dictionary(uniqueKeysWithValues: aliases.map { ($0, shown) }),
+                                   collections: progressIndex.update(id, to: shown))
     }
 
     private func publishStates() {
         guard let store = account.downloads else { return }
+        let states = store.states.mapValues(Self.projectedState)
         var values: [String: LibraryDownloads.SongState] = [:]
         var managed: Set<String> = []
         var aliases = stateAliases
+        var collections: [LibraryRoute: ProgressIndex.Collection] = [:]
+        for collection in store.collections.values {
+            var members: [Int64: Int] = [:]
+            for id in collection.orderedSongIDs { members[id, default: 0] += 1 }
+            let routes: [LibraryRoute]
+            if collection.kind == .album {
+                routes = [.album("catalog:album:\(collection.id)")]
+            } else {
+                routes = ["netease-playlist:\(collection.ownerID):\(collection.id)",
+                          "downloaded:playlist:\(collection.id)", "home:playlist:\(collection.id)"].map(LibraryRoute.playlist)
+            }
+            for route in routes {
+                collections[route] = .init(members: members, totalCount: collection.orderedSongIDs.count,
+                                           isResolving: resolving[route] != nil)
+            }
+        }
+        for playlist in container.playlistLibrary.playlists where !playlist.isReadOnly {
+            let songs = container.playlistLibrary.songs(in: playlist.id)
+            var members: [Int64: Int] = [:]
+            var localSongIDs: [String] = []
+            for song in songs {
+                if let id = songID(song.id) {
+                    members[id, default: 0] += 1
+                    aliases[id, default: []].insert(song.id)
+                } else { localSongIDs.append(song.id) }
+            }
+            guard !members.isEmpty else { continue }
+            let route = LibraryRoute.playlist(playlist.id)
+            var collection = ProgressIndex.Collection(members: members, totalCount: songs.count,
+                                                       isResolving: resolving[route] != nil)
+            for id in localSongIDs {
+                collection.adjust(from: nil, to: container.downloads.state(of: id), count: 1)
+            }
+            collections[route] = collection
+        }
+        for route in resolving.keys where collections[route] == nil {
+            collections[route] = .init(members: [:], totalCount: 0, isResolving: true)
+        }
+
         for record in store.records.values {
             aliases[record.songID, default: []].insert(record.relativePath)
             if let owner = record.ownerID { aliases[record.songID, default: []].insert("netease:\(owner):\(record.songID)") }
             if let owner = store.userID { aliases[record.songID, default: []].insert("netease:\(owner):\(record.songID)") }
             managed.formUnion(aliases[record.songID, default: []])
         }
-        for (id, state) in store.states {
+        for (id, state) in states {
             if let owner = store.userID { aliases[id, default: []].insert("netease:\(owner):\(id)") }
-            if let record = store.records[id] { aliases[id, default: []].insert(record.relativePath) }
-            let shown: LibraryDownloads.SongState
-            switch state {
-            case .queued: shown = .queued
-            case .waiting: shown = .waiting
-            case .downloading(let progress): shown = .downloading(progress)
-            case .processing: shown = .finishing
-            case .downloaded: shown = .downloaded
-            case .failed(let message): shown = .failed(message)
-            }
-            for alias in aliases[id, default: []] { values[alias] = shown; managed.insert(alias) }
+            for alias in aliases[id, default: []] { values[alias] = state; managed.insert(alias) }
         }
         progressAliases = aliases
-        progressCollections = [:]; progressPlaylists = [:]
+        progressIndex = ProgressIndex(states: states, collections: collections)
         container.downloads.publish(states: values, managedSongIDs: managed)
-        var collections: [LibraryRoute: LibraryDownloads.CollectionState] = [:]
-        for collection in store.collections.values {
-            for id in collection.orderedSongIDs { progressCollections[id, default: []].insert(collection.key) }
-            var complete = 0, active = 0, failed = 0
-            var progress = 0.0
-            for songID in collection.orderedSongIDs {
-                switch store.states[songID] {
-                case .downloaded:
-                    complete += 1; progress += 1
-                case .processing:
-                    active += 1; progress += 1
-                case .downloading(let value):
-                    active += 1; progress += value
-                case .queued, .waiting:
-                    active += 1
-                case .failed:
-                    failed += 1
-                case nil:
-                    break
-                }
-            }
-            let summary = LibraryDownloads.CollectionState(totalCount: collection.orderedSongIDs.count, completedCount: complete,
-                activeCount: active, failedCount: failed, progress: progress / Double(max(1, collection.orderedSongIDs.count)))
-            if collection.kind == .album { collections[.album("catalog:album:\(collection.id)")] = summary }
-            else {
-                collections[.playlist("netease-playlist:\(collection.ownerID):\(collection.id)")] = summary
-                collections[.playlist("downloaded:playlist:\(collection.id)")] = summary
-                collections[.playlist("home:playlist:\(collection.id)")] = summary
-            }
-        }
-        for playlist in container.playlistLibrary.playlists where !playlist.isReadOnly {
-            let songs = container.playlistLibrary.songs(in: playlist.id)
-            guard songs.contains(where: { songID($0.id) != nil }) else { continue }
-            for song in songs { if let id = songID(song.id) { progressPlaylists[id, default: []].insert(playlist.id) } }
-            let states = songs.map { container.downloads.state(of: $0.id) }
-            let completed = states.filter { $0 == .downloaded }.count
-            let active = states.filter { $0?.isActive == true }.count
-            let failed = states.filter { if case .failed = $0 { true } else { false } }.count
-            let progress = container.downloads.progress(of: songs)
-            collections[.playlist(playlist.id)] = .init(totalCount: songs.count, completedCount: completed,
-                activeCount: active, failedCount: failed, progress: progress)
-        }
-        for route in resolving.keys {
-            var value = collections[route] ?? .init(totalCount: 0, completedCount: 0, activeCount: 0, failedCount: 0, progress: 0)
-            value.isResolving = true; collections[route] = value
-        }
-        container.downloads.publishCollections(collections)
+        container.downloads.publishCollections(progressIndex.values)
     }
 }
 

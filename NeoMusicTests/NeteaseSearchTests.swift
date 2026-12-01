@@ -516,6 +516,68 @@ import XCTest
         XCTAssertEqual(store.categories.map(\.name), ["热门"])
     }
 
+    func testOwnerChangesClearSearchDraftSubmissionCategoryAndDoNotReplayRequests() async throws {
+        let list = Data(#"{"code":200,"more":false,"playlists":[{"id":7,"name":"Old list"}]}"#.utf8)
+        let result = Data(#"{"code":200,"result":{"artists":[{"id":1,"name":"Artist"}],"artistCount":1}}"#.utf8)
+        let catalog = Data(#"{"code":200,"sub":[{"name":"热门","category":3,"hot":true}]}"#.utf8)
+        let (client, network) = client(responses: [
+            "/eapi/search/get": [result],
+            "/eapi/playlist/list": [list],
+            "/eapi/playlist/catalogue": [catalog]
+        ])
+        defer { network.invalidateAndCancel() }
+        let suite = "search-owner-selection-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = NeteaseSearchStore(client: client, defaults: defaults)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, search: store)
+        await store.setSession(owner: 1, credential: try .init(musicU: "first"))
+        let integration = SearchMusicIntegration(account: account, container: AppContainer())
+        integration.connect()
+        let model = integration.model
+        model.kind = .artist
+        model.submit("Private keyword")
+        model.onCategory?("流行")
+        try await waitForPublication { !model.groups.isEmpty && !model.categoryItems.isEmpty }
+
+        await store.setSession(owner: 1, credential: try .init(musicU: "first-refreshed"))
+        try await waitForPublication { !model.categoryItems.isEmpty && !model.groups.isEmpty
+            && SearchFixtureProtocol.state.withLock { $0.counts["/eapi/search/get"] == 2 } }
+        XCTAssertEqual(model.query, "Private keyword")
+        XCTAssertEqual(model.kind, .artist)
+        XCTAssertTrue(model.submitted)
+        XCTAssertEqual(model.category, "流行")
+        let searchesAndCategories = SearchFixtureProtocol.state.withLock {
+            [$0.counts["/eapi/search/get", default: 0], $0.counts["/eapi/playlist/list", default: 0]]
+        }
+
+        await store.setSession(owner: 2, credential: try .init(musicU: "second"))
+        try await waitForPublication { model.ownerID == "2" && !model.categories.isEmpty }
+        XCTAssertEqual(model.query, "")
+        XCTAssertEqual(model.kind, .combined)
+        XCTAssertFalse(model.submitted)
+        XCTAssertTrue(model.groups.isEmpty)
+        XCTAssertTrue(model.cachedGroups.isEmpty)
+        XCTAssertNil(model.category)
+        XCTAssertTrue(model.categoryItems.isEmpty)
+        XCTAssertNil(store.request)
+        XCTAssertNil(store.category)
+
+        model.isSearching = true
+        model.query = "Private draft"
+        await store.setSession(owner: nil, credential: nil)
+        try await waitForPublication { model.ownerID == nil && !model.categories.isEmpty }
+        XCTAssertEqual(model.query, "")
+        XCTAssertTrue(model.keywords.isEmpty)
+        XCTAssertTrue(model.suggestions.isEmpty)
+        XCTAssertNil(store.request)
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock {
+            [$0.counts["/eapi/search/get", default: 0], $0.counts["/eapi/playlist/list", default: 0]]
+        }, searchesAndCategories)
+    }
+
     private func waitForPublication(_ condition: @MainActor () -> Bool) async throws {
         for _ in 0..<150 {
             if condition() { return }

@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
+import Synchronization
 import XCTest
 @testable import NeoMusic
 
@@ -115,6 +117,64 @@ final class NeteaseAvatarSnapshotTests: XCTestCase, @unchecked Sendable {
         await store.save(try makeImage(width: 64, height: 64), for: profile)
 
         XCTAssertNil(store.load())
+    }
+
+    @MainActor
+    func testStartupAvatarLoadsAfterInitializationAndPublishesMatchingOwner() async throws {
+        let file = try makeFileURL()
+        let store = NeteaseAvatarSnapshotStore(fileURL: file)
+        await store.save(try makeImage(width: 192, height: 96), for: profile)
+        let expected = try XCTUnwrap(store.load())
+        let persisted = try NeteaseSavedSession(profile: profile, credential: .init(musicU: "startup-avatar-test"))
+        let calls = Mutex(0)
+        let account = NeteaseAccount(readSession: { persisted }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in persisted.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+            clearAvatarCache: { XCTFail("A matching avatar must not be cleared") },
+            loadStartupAvatar: {
+                calls.withLock { $0 += 1 }
+                return await store.loadInBackground()
+            })
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+        XCTAssertNil(account.avatarData)
+        await account.restoreCachedContent()
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        XCTAssertEqual(account.profile, persisted.profile)
+        XCTAssertEqual(account.avatarData, expected.data)
+    }
+
+    @MainActor
+    func testLateStartupAvatarCannotPublishAfterLogoutBegins() async throws {
+        let snapshot = NeteaseAvatarSnapshot(userID: profile.userID, avatarURL: try XCTUnwrap(profile.avatarURL),
+                                              data: try makeImage(width: 64, height: 64))
+        let persisted = try NeteaseSavedSession(profile: profile, credential: .init(musicU: "startup-avatar-test"))
+        let (started, startSignal) = AsyncStream<Void>.makeStream()
+        let (release, releaseSignal) = AsyncStream<Void>.makeStream()
+        let account = NeteaseAccount(readSession: { persisted }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in persisted.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+            clearAvatarCache: {}, loadStartupAvatar: {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    Task.detached {
+                        startSignal.finish()
+                        for await _ in release {}
+                        continuation.resume()
+                    }
+                }
+                return snapshot
+            })
+        let restore = Task { await account.restoreCachedContent() }
+        for await _ in started {}
+        let (loggingOut, logoutSignal) = AsyncStream<Void>.makeStream()
+        withObservationTracking { _ = account.isLoggingOut } onChange: { logoutSignal.finish() }
+        let logout = Task { try await account.logout() }
+        for await _ in loggingOut {}
+        XCTAssertTrue(account.isLoggingOut)
+        XCTAssertNil(account.avatarData)
+        releaseSignal.finish()
+        await restore.value
+        try await logout.value
+        XCTAssertNil(account.startupAvatarData)
+        XCTAssertNil(account.avatarData)
+        XCTAssertNil(account.profile)
     }
 
     private func makeFileURL() throws -> URL {
