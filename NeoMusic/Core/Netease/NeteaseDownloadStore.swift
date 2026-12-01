@@ -322,6 +322,13 @@ final class NeteaseDownloadStore {
         try await persist()
     }
 
+    /// A retained song menu can outlive its file and download index entry.
+    func isMissingDownloadFile(at path: String) -> Bool {
+        guard path.hasPrefix(Self.downloadPathPrefix) else { return false }
+        guard let url = try? ownedFile(path) else { return true }
+        return !FileManager.default.fileExists(atPath: url.path)
+    }
+
     func resource(songID: Int64) -> URL? {
         guard let record = records[songID], let url = try? ownedFile(record.relativePath),
               FileManager.default.fileExists(atPath: url.path) else { return nil }
@@ -587,9 +594,11 @@ final class NeteaseDownloadStore {
         let root = musicDirectory.standardizedFileURL.resolvingSymlinksInPath()
         return try Self.ownedFile(path, resolvedRoot: root)
     }
+    nonisolated private static let downloadPathPrefix = "网易云/"
+
     nonisolated static func ownedFile(_ path: String, resolvedRoot root: URL) throws -> URL {
         let url = root.appending(path: path).standardizedFileURL.resolvingSymlinksInPath()
-        guard path.hasPrefix("网易云/"), url.path.hasPrefix(root.path + "/"), !path.split(separator: "/").contains("..") else {
+        guard path.hasPrefix(downloadPathPrefix), url.path.hasPrefix(root.path + "/"), !path.split(separator: "/").contains("..") else {
             throw CocoaError(.fileReadInvalidFileName)
         }
         return url

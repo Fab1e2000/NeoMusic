@@ -1,5 +1,27 @@
 import Foundation
 
+struct OnlineSongFavorite: Equatable {
+    let isFavorite: Bool
+    let addedAt: Date?
+    static let unliked = Self(isFavorite: false, addedAt: nil)
+
+    func applying(to song: LibrarySongItem) -> LibrarySongItem {
+        var result = song
+        result.isFavorite = isFavorite
+        result.favoriteAddedAt = addedAt
+        return result
+    }
+}
+
+extension NeteaseAccount {
+    /// A matching account may still be loading membership. Its saved queue can supply that interim value.
+    func songFavorite(_ songID: Int64, owner: Int64?) -> OnlineSongFavorite? {
+        guard let owner, !isLoggingOut, owner == profile?.userID else { return .unliked }
+        guard let music, music.userID == owner, let liked = music.knownFavorite(songID: songID) else { return nil }
+        return .init(isFavorite: liked, addedAt: liked ? music.likedAt[songID] : nil)
+    }
+}
+
 enum OnlineSongProjector {
     struct DownloadedFields {
         let record: NeteaseDownloadRecord
@@ -11,8 +33,7 @@ enum OnlineSongProjector {
                          id: String,
                          artwork: Artwork,
                          artworkURL: URL?,
-                         isFavorite: Bool,
-                         favoriteAddedAt: Date?,
+                         favorite: OnlineSongFavorite,
                          downloaded: DownloadedFields? = nil) -> LibrarySongItem {
         let metadata = downloaded?.record.metadata
         let local = downloaded?.localSong
@@ -32,8 +53,8 @@ enum OnlineSongProjector {
             duration: Int(value.duration),
             isPinned: local?.isPinned ?? false,
             addedOrder: local?.addedOrder ?? 0,
-            isFavorite: isFavorite,
-            favoriteAddedAt: favoriteAddedAt,
+            isFavorite: favorite.isFavorite,
+            favoriteAddedAt: favorite.addedAt,
             unavailabilityReason: downloaded == nil ? (value.unavailable ? "暂无完整音源" : nil) : downloaded?.unavailabilityReason,
             onlineAlbumID: value.albumID,
             artistReferences: (value.artists ?? []).map {

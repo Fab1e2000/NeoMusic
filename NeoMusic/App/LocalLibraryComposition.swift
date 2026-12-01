@@ -298,20 +298,13 @@ extension AppContainer {
 
     private func libraryArtistAlbum(_ id: LibraryArtistIdentity, albumID: String) -> CollectionDetail? {
         guard let artist = libraryArtist(id), let item = artist.albums.first(where: { $0.id == albumID }) else { return nil }
-        let likedIDs = Set(songLibrary.onlineSongs.filter {
-            $0.onlineOwnerID == libraryArtistOwner && $0.isFavorite
-        }.compactMap(\.onlineSongID))
-        let tracks = songs.filter { $0.albumID == albumID }.map { track in
-            var song = track
-            if let id = catalog.downloadedOnlineSongID?(track.id) { song.isFavorite = likedIDs.contains(id) }
-            return song
-        }.sorted(by: LibrarySongItem.albumOrder)
+        let tracks = songs.filter { $0.albumID == albumID }.map(resolvingFavorite).sorted(by: LibrarySongItem.albumOrder)
         guard !tracks.isEmpty else { return nil }
         return .init(kind: .album, title: item.title, subtitle: item.subtitle,
                      caption: CollectionDetail.releaseYearCaption(item.year),
                      artwork: item.artwork, tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop,
                      songs: tracks, route: .libraryArtistAlbum(id, albumID),
-                     albumArtistRoute: albumArtistRoute(subtitle: item.subtitle, tracks: tracks))
+                     albumArtistRoute: albumArtistRoute(albumCredits: item.artistReferences, tracks: tracks))
     }
     func albumDetail(_ id: String) -> CollectionDetail? {
         let orderedSongs = albumSongs(id)
@@ -320,22 +313,12 @@ extension AppContainer {
             caption: CollectionDetail.releaseYearCaption(album.year),
             artwork: album.artwork, tint: Color(.systemBackground), albumBackdrop: album.albumBackdrop, isFavorite: favoriteAlbums.ids.contains(id),
             isPinned: pinnedAlbums.ids.contains(id), songs: orderedSongs, route: .album(id),
-            albumArtistRoute: albumArtistRoute(subtitle: album.subtitle, tracks: orderedSongs))
+            albumArtistRoute: albumArtistRoute(albumCredits: album.artistReferences, tracks: orderedSongs))
     }
 
-    func albumArtistRoute(subtitle: String?, tracks: [LibrarySongItem]) -> LibraryRoute? {
-        guard let credit = subtitle?.components(separatedBy: " / ").first?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !credit.isEmpty else { return nil }
-        let catalogIDs = Set(tracks.flatMap(\.artistReferences).filter { $0.name == credit }.map(\.id))
-        if !catalogIDs.isEmpty {
-            guard catalogIDs.count == 1, let itemID = catalogIDs.first else { return nil }
-            let identity = LibraryArtistIdentity.catalog(id: itemID, ownerID: libraryArtistOwner)
-            return identity.onlineRoute.map { _ in .libraryArtist(identity) }
-        }
-        guard tracks.contains(where: {
-            $0.artistReferences.isEmpty && LibraryArtistPreferences.localCredits(for: $0).contains(credit)
-        }) else { return nil }
-        return artistPreferences.localIdentity(for: credit).map(LibraryRoute.libraryArtist)
+    func albumArtistRoute(albumCredits: [LibraryArtistReference] = [], tracks: [LibrarySongItem]) -> LibraryRoute? {
+        artistPreferences.primaryAlbumArtist(albumCredits: albumCredits, tracks: tracks, owner: libraryArtistOwner)
+            .map(LibraryRoute.libraryArtist)
     }
     func playlistDetail(_ id: String) -> CollectionDetail? {
         guard let playlist = playlistLibrary.playlist(id) else { return nil }
@@ -368,6 +351,13 @@ extension AppContainer {
         return preview
     }
 
+    func resolvingFavorite(_ song: LibrarySongItem) -> LibrarySongItem {
+        if let favorite = favoriteForAccountSong?(song) { return favorite.applying(to: song) }
+        guard let owner = song.onlineOwnerID, owner == playbackAccountID, player.hasCurrent,
+              player.current.id == song.id, player.current.unavailabilityReason == nil else { return song }
+        return OnlineSongFavorite(isFavorite: player.current.isFavorite, addedAt: player.current.favoriteAddedAt).applying(to: song)
+    }
+
     private func playerNavigationSong(id: String) -> LibrarySongItem? {
         if let indexed = song(id: id) { return indexed }
         // An authenticated queue snapshot can restore the current song before any catalog source publishes it.
@@ -381,7 +371,7 @@ extension AppContainer {
                        openAudioQualitySettings: (() -> Void)?) -> PlayerActions {
         let openRoute: (LibraryRoute) -> Void = { navigate($0, nil) }
         return PlayerActions(
-            isFavorite: { id in self.playerNavigationSong(id: id)?.isFavorite == true },
+            isFavorite: { id in self.playerNavigationSong(id: id).map(self.resolvingFavorite)?.isFavorite == true },
             toggleFavorite: { id in
                 guard let song = self.playerNavigationSong(id: id) else {
                     if OnlineSongIdentity.hasReservedPrefix(id), LibraryNetworkAccess.allowOnlineAction() {
@@ -389,7 +379,7 @@ extension AppContainer {
                     }
                     return
                 }
-                self.songLibrary.setFavorite(id, !song.isFavorite)
+                self.songLibrary.setFavorite(id, !self.resolvingFavorite(song).isFavorite)
             },
             addToPlaylist: { id in
                 guard let song = self.song(id: id) else { return }
@@ -642,7 +632,7 @@ extension AppContainer {
             downloads: downloads,
             play: { songs, index, source in self.player.requestPlay(songs, startingAt: index, from: source, givesFeedback: false) },
             playNext: { self.player.insertNext([$0]) },
-            toggleFavorite: { self.songLibrary.toggleFavorite($0.id) },
+            toggleFavorite: { self.songLibrary.setFavorite($0.id, !self.resolvingFavorite($0).isFavorite) },
             removeFromFavorites: { self.songLibrary.setFavorite($0.id, false) },
             togglePin: { self.songLibrary.togglePin($0.id) },
             addToPlaylist: { song in

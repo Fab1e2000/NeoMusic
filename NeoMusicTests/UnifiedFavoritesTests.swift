@@ -72,6 +72,61 @@ final class UnifiedFavoritesTests: XCTestCase {
         await container.player.flushQueuePersistence()
     }
 
+    func testPlayerUsesQueueFavoriteUntilTheMatchingAccountsMembershipIsKnown() async throws {
+        struct EmptyMembership: Encodable {
+            let hasCompleteLikes = true
+            let playlists: [NeteaseMusicPlaylist] = []
+            let liked: Set<Int64> = []
+            let times: [Int64: Date] = [:]
+        }
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let saved = NeteaseSavedSession(profile: .init(userID: 12, nickname: "Owner", avatarURL: nil),
+                                        credential: try .init(musicU: "fixture"))
+        let music = NeteaseMusicStore(directory: directory)
+        let account = NeteaseAccount(readSession: { saved }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in saved.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+            clearAvatarCache: {}, music: music)
+        let container = AppContainer()
+        let integration = OnlineLibraryIntegration(account: account, container: container)
+        integration.connect()
+        container.player.configurePlayback(resolveURL: { _ in nil }, persistenceURL: directory.appendingPathComponent("queue.json"))
+        defer { container.player.shutdownPlayback() }
+        let track = song("netease:12:34")
+        let snapshot = NowPlayingModel.SavedQueue(ids: [track.id], index: 0, elapsed: 0, repeatMode: .all,
+                                                  shuffled: false, songs: [PlaybackSongSnapshot(track)])
+        var metadata = track
+        metadata.isFavorite = false
+        container.player.configureOfflineSongs { $0 == track.id ? metadata : nil }
+        XCTAssertTrue(container.player.restoreQueue(songs: [], restoredState: .success(snapshot)))
+        container.player.reconcileAvailability(songs: [])
+        XCTAssertNil(container.player.current.unavailabilityReason)
+        XCTAssertFalse(container.player.current.isFavorite)
+        await account.restoreCachedContent()
+        container.player.restoreOnlineIdentity(ownerID: "12")
+        XCTAssertTrue(container.player.current.isFavorite)
+        container.playbackAccountID = "12"
+        let actions = container.playerActions(navigate: { _, _ in }, openAudioQualitySettings: nil)
+        let projected = PlayerTrack(id: track.id, title: track.title, artists: track.artist, albumTitle: track.album,
+                                    coverURL: nil, duration: 100)
+        XCTAssertTrue(actions.isFavorite(projected))
+        container.player.configureOfflineSongs { _ in nil }
+        container.songLibrary.replaceOnline([metadata])
+        container.player.reconcileAvailability(songs: [metadata])
+        XCTAssertTrue(container.player.current.isFavorite)
+        XCTAssertTrue(actions.isFavorite(projected))
+        container.songLibrary.replaceOnline([])
+        let cache = NeteasePageCache(directory: directory)
+        try await cache.save(EmptyMembership(), scope: "12", key: "library")
+        await music.invalidate()
+        await music.activate(saved, refresh: false)
+        container.player.restoreOnlineIdentity(ownerID: "12")
+        XCTAssertTrue(container.player.restoreQueue(songs: [], restoredState: .success(snapshot)))
+        XCTAssertTrue(container.player.current.isFavorite)
+        XCTAssertFalse(actions.isFavorite(projected))
+        XCTAssertNil(container.songLibrary.song(id: track.id))
+    }
+
     func testPlayerActionsDefersFavoriteFeedbackForAsynchronousTracks() {
         var feedbackCount = 0
         var notices: [PlayerNotice] = []

@@ -474,6 +474,164 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    @MainActor func testFailedOrConfirmedLikeDoesNotReplaceAnotherSongCommittedMeanwhile() async throws {
+        for confirmed in [false, true] {
+            let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let ids = confirmed ? #"{"code":200,"ids":[8]}"# : #"{"code":200,"ids":[]}"#
+            let store = NeteaseMusicStore(client: makeClient(["pending", #"{"code":200}"#, ids]), directory: root)
+            await store.activate(try .init(profile: .init(userID: 1, nickname: "One", avatarURL: nil),
+                                           credential: credential()), refresh: false)
+            let started = expectation(description: "First write started")
+            MusicFixtureProtocol.started.withLock { $0 = { started.fulfill() } }
+            let first = Task { try await store.setLiked(songID: 8, liked: true) }
+            await fulfillment(of: [started], timeout: 3)
+            try await store.setLiked(songID: 9, liked: true)
+            let committedDate = try XCTUnwrap(store.likedAt[9])
+            let finish = try XCTUnwrap(MusicFixtureProtocol.pending.withLock { $0.popLast() })
+            finish(#"{"code":500}"#)
+            switch await first.result {
+            case .success: XCTAssertTrue(confirmed)
+            case .failure: XCTAssertFalse(confirmed)
+            }
+            XCTAssertEqual(store.likedIDs, confirmed ? [8, 9] : [9])
+            XCTAssertEqual(store.likedAt[9], committedDate)
+            await store.waitForCacheWrites()
+            await store.invalidate()
+            await store.activate(try .init(profile: .init(userID: 1, nickname: "One", avatarURL: nil),
+                                           credential: credential()), refresh: false)
+            XCTAssertEqual(store.likedIDs, confirmed ? [8, 9] : [9])
+            await store.invalidate()
+        }
+    }
+
+    @MainActor func testOppositeWritesForOneSongKeepLastIntentAndRecoverLastConfirmedValue() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseMusicStore(client: makeClient(["pending", "offline"]), directory: root)
+        await store.activate(try .init(profile: .init(userID: 1, nickname: "One", avatarURL: nil),
+                                       credential: credential()), refresh: false)
+        let started = expectation(description: "Like started")
+        MusicFixtureProtocol.started.withLock { $0 = { started.fulfill() } }
+        let first = Task { try await store.setLiked(songID: 8, liked: true) }
+        await fulfillment(of: [started], timeout: 3)
+        let firstDate = try XCTUnwrap(store.likedAt[8])
+        let removed = expectation(description: "Unlike visible while first write is pending")
+        store.onChange = { if !store.likedIDs.contains(8) { removed.fulfill() } }
+        let second = Task { try await store.setLiked(songID: 8, liked: false) }
+        await fulfillment(of: [removed], timeout: 3)
+        store.onChange = nil
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, ["/eapi/radio/like"])
+        let finish = try XCTUnwrap(MusicFixtureProtocol.pending.withLock { $0.popLast() })
+        finish(#"{"code":200}"#)
+        _ = await first.result
+        do { try await second.value; XCTFail("Failed unlike was accepted") } catch {}
+        XCTAssertEqual(store.likedIDs, [8])
+        XCTAssertEqual(store.likedAt[8], firstDate)
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, ["/eapi/radio/like", "/eapi/radio/like"])
+        await store.invalidate()
+    }
+
+    @MainActor func testLegacyLibrarySummaryOnlyConfirmsTheFavoriteIDsItContains() async throws {
+        // Previous releases also saved this format when playlists arrived before the membership response.
+        struct LegacySummary: Encodable, Sendable {
+            let playlists: [NeteaseMusicPlaylist]
+            let liked: Set<Int64>
+            let times: [Int64: Date]
+            let favoritesPreview: NeteasePlaylistDetail?
+        }
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 3600)
+        let cache = NeteasePageCache(directory: root)
+        let owner = try NeteaseSavedSession(profile: .init(userID: 1, nickname: "One", avatarURL: nil), credential: credential())
+        for stored: Set<Int64> in [[], [8]] {
+            let legacy = LegacySummary(playlists: [], liked: stored, times: stored.isEmpty ? [:] : [8: date], favoritesPreview: nil)
+            try await cache.save(legacy, scope: "1", key: "library")
+            let store = NeteaseMusicStore(client: makeClient([#"{"code":200,"playlist":[],"more":false}"#,
+                                                             #"{"code":200,"ids":[]}"#]), directory: root)
+            await store.activate(owner, refresh: false)
+            XCTAssertNil(store.knownFavorite(songID: 9))
+            XCTAssertEqual(store.knownFavorite(songID: 8), stored.isEmpty ? nil : true)
+            XCTAssertEqual(store.likedAt[8], stored.isEmpty ? nil : date)
+            await store.refresh(force: true)
+            XCTAssertEqual(store.knownFavorite(songID: 8), false)
+            XCTAssertEqual(store.knownFavorite(songID: 9), false)
+            await store.waitForCacheWrites()
+            await store.invalidate()
+        }
+    }
+
+    @MainActor func testPartialFavoriteKnowledgeSurvivesRestartAndClearsOnAccountChange() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseMusicStore(client: makeClient([#"{"code":200}"#, "offline"]), directory: root)
+        let owner = try NeteaseSavedSession(profile: .init(userID: 1, nickname: "One", avatarURL: nil), credential: credential())
+        await store.activate(owner, refresh: false)
+        XCTAssertNil(store.knownFavorite(songID: 8))
+        try await store.setLiked(songID: 8, liked: false)
+        do { try await store.setLiked(songID: 9, liked: true); XCTFail("Failed write accepted") } catch {}
+        XCTAssertEqual(store.knownFavorite(songID: 8), false)
+        XCTAssertNil(store.knownFavorite(songID: 9))
+        await store.waitForCacheWrites()
+        await store.invalidate()
+        await store.activate(owner, refresh: false)
+        XCTAssertEqual(store.knownFavorite(songID: 8), false)
+        XCTAssertNil(store.knownFavorite(songID: 9))
+        await store.activate(try .init(profile: .init(userID: 2, nickname: "Two", avatarURL: nil), credential: credential()),
+                             refresh: false)
+        XCTAssertNil(store.knownFavorite(songID: 8))
+        await store.invalidate()
+    }
+
+    @MainActor func testLogoutDrainsQueuedOppositeFavoriteBeforeTheNextAccount() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseMusicStore(client: makeClient(["pending"]), directory: root)
+        await store.activate(try .init(profile: .init(userID: 1, nickname: "One", avatarURL: nil),
+                                       credential: credential()), refresh: false)
+        let started = expectation(description: "First write is pending")
+        MusicFixtureProtocol.started.withLock { $0 = { started.fulfill() } }
+        let like = Task { try await store.setLiked(songID: 8, liked: true) }
+        await fulfillment(of: [started], timeout: 3)
+        let removed = expectation(description: "Opposite intent is visible")
+        store.onChange = {
+            if store.knownFavorite(songID: 8) == false { removed.fulfill() }
+        }
+        let unlike = Task { try await store.setLiked(songID: 8, liked: false) }
+        await fulfillment(of: [removed], timeout: 3)
+        store.onChange = nil
+        await store.invalidate()
+        for task in [like, unlike] {
+            do { try await task.value; XCTFail("Old write succeeded") }
+            catch { XCTAssertTrue(error is CancellationError) }
+        }
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 }, ["/eapi/radio/like"])
+        await store.activate(try .init(profile: .init(userID: 2, nickname: "Two", avatarURL: nil),
+                                       credential: credential()), refresh: false)
+        XCTAssertNil(store.knownFavorite(songID: 8))
+        await store.invalidate()
+    }
+
+    @MainActor func testRefreshKeepsNewerWriteWhileImportingOtherServerLikes() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseMusicStore(client: makeClient([#"{"code":200,"playlist":[],"more":false}"#, "pending",
+                                                         #"{"code":200}"#]), directory: root)
+        await store.activate(try .init(profile: .init(userID: 1, nickname: "One", avatarURL: nil),
+                                       credential: credential()), refresh: false)
+        let started = expectation(description: "Refresh read is pending")
+        MusicFixtureProtocol.started.withLock { $0 = { started.fulfill() } }
+        let refresh = Task { await store.refresh(force: true) }
+        await fulfillment(of: [started], timeout: 3)
+        try await store.setLiked(songID: 8, liked: true)
+        let finish = try XCTUnwrap(MusicFixtureProtocol.pending.withLock { $0.popLast() })
+        finish(#"{"code":200,"ids":[9]}"#)
+        await refresh.value
+        XCTAssertEqual(store.likedIDs, [8, 9])
+        await store.invalidate()
+    }
+
     @MainActor func testOldLikeWriteCannotPublishToNewSession() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -890,6 +1048,120 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(upload.value(forHTTPHeaderField: "Cookie"))
             XCTAssertEqual(upload.value(forHTTPHeaderField: "x-nos-token"), "test-upload-token")
         }
+    }
+
+    @MainActor func testMixedPlaylistAdditionRetriesOnlyLocalPositionsAfterWriteFailure() async throws {
+        try await exercisePartialMixedEdit(reordering: false)
+    }
+
+    @MainActor func testMixedPlaylistReorderRetriesOnlyLocalPositionsAfterWriteFailure() async throws {
+        try await exercisePartialMixedEdit(reordering: true)
+    }
+
+    @MainActor func testConflictedAdditionStaysBlockedUntilOpenedAsNewDraft() async throws {
+        try await exercisePartialMixedEdit(reordering: false, retry: .remoteConflict)
+    }
+
+    @MainActor func testPartialMixedEditRejectsConcurrentRemoteChange() async throws {
+        try await exercisePartialMixedEdit(reordering: true, retry: .remoteConflict)
+    }
+
+    @MainActor func testPartialMixedEditCannotResumeAfterAccountChange() async throws {
+        try await exercisePartialMixedEdit(reordering: false, retry: .accountSwitch)
+    }
+
+    @MainActor func testPartialMixedEditPreservesNewLocalPositions() async throws {
+        try await exercisePartialMixedEdit(reordering: true, retry: .localConflict)
+    }
+
+    private enum MixedEditRetry { case unchanged, remoteConflict, localConflict, accountSwitch }
+
+    @MainActor private func exercisePartialMixedEdit(reordering: Bool, retry: MixedEditRetry = .unchanged) async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try NeteaseSavedSession(profile: .init(userID: 1, nickname: "Test", avatarURL: nil), credential: credential())
+        let initial: [Int64] = reordering ? [11, 22] : [11]
+        func detail(_ ids: [Int64]) throws -> String {
+            try playlistResponse(ids: ids, embedded: ids)
+                .replacingOccurrences(of: "\"trackCount\":", with: "\"specialType\":0,\"trackCount\":")
+        }
+        let before = try detail(initial), after = try detail([22, 11])
+        var responses = [#"{"code":200,"id":2}"#, before, before, #"{"code":200}"#]
+        if !reordering { responses.append(after) } // Membership read after adding B.
+        responses.append(after) // Server write confirmation.
+        responses.append(retry == .remoteConflict ? try detail([33, 22, 11]) : after)
+        let store = NeteaseMusicStore(client: makeClient(responses), directory: root)
+        let account = NeteaseAccount(readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+            clearAvatarCache: {}, music: store)
+        await account.restoreCachedContent()
+        let container = AppContainer()
+        let library = container.playlistLibrary
+        let writer = OnlineLibraryIntegration(account: account, container: container)
+        writer.connect()
+        XCTAssertTrue(library.configurePersistence(url: root.appendingPathComponent("playlists.json"), songs: []))
+        let route = try await writer.createAccountPlaylist(title: "Test", isPublic: false, folderID: nil)
+        await store.loadPlaylist(id: 2, force: true)
+        XCTAssertEqual(store.fullTrackIDs(2), initial)
+        var item = LibraryPlaylistItem(id: route, title: "Test", artwork: .playlist, sourceOwnerID: "1")
+        item.isAccountEditable = true
+        let a = LibrarySongItem.unavailable("netease:1:11"), b = LibrarySongItem.unavailable("netease:1:22")
+        let local = LibrarySongItem.unavailable("L.m4a")
+        container.songLibrary.replace([local])
+        library.replaceOnlinePlaylists(items: [item], songs: [route: reordering ? [a, b] : [a]], ownerID: "1")
+        let baseline = reordering ? [PlaylistLocalTrack(id: local.id, before: nil)] : []
+        try await library.saveLocalTracks(baseline, in: route)
+        let prefs = try XCTUnwrap(library.onlinePreferencesURL)
+        try FileManager.default.removeItem(at: prefs)
+        try FileManager.default.createDirectory(at: prefs, withIntermediateDirectories: false)
+
+        let draft = AccountPlaylistDraft()
+        let change: AccountPlaylistEdit = reordering
+            ? .order(original: [a.id, b.id, local.id], tracks: [b, local, a]) : .add([b, local])
+        do {
+            try await writer.apply(change, to: route, draft: draft)
+            XCTFail("The local positions could not be written")
+        } catch { XCTAssertNotNil(library.persistenceFailures[prefs]) }
+        XCTAssertEqual(store.fullTrackIDs(2), [22, 11])
+        XCTAssertEqual(library.onlinePreferences[route]?.localTracks ?? [], baseline)
+        try FileManager.default.removeItem(at: prefs)
+        var positionsAfterConflict = baseline
+        if retry == .localConflict {
+            positionsAfterConflict = [PlaylistLocalTrack(id: local.id, before: b.id)]
+            try await library.saveLocalTracks(positionsAfterConflict, in: route)
+        }
+        if retry == .accountSwitch {
+            positionsAfterConflict = []
+            await store.activate(try .init(profile: .init(userID: 2, nickname: "Other", avatarURL: nil),
+                                           credential: credential()), refresh: false)
+        }
+        if retry != .unchanged {
+            do { try await writer.apply(change, to: route, draft: draft); XCTFail("Conflicting retry succeeded") }
+            catch { XCTAssertTrue(error is PlaylistWriteFailure || error is CancellationError) }
+            XCTAssertEqual(library.onlinePreferences[route]?.localTracks ?? [], positionsAfterConflict)
+            if retry == .remoteConflict && !reordering {
+                do { try await writer.apply(change, to: route, draft: draft); XCTFail("Stale draft bypassed the conflict") }
+                catch { XCTAssertTrue(error is PlaylistWriteFailure) }
+                XCTAssertEqual(library.onlinePreferences[route]?.localTracks ?? [], positionsAfterConflict)
+                let added = try await writer.apply(change, to: route, draft: AccountPlaylistDraft())
+                XCTAssertEqual(added, 1) // B was already confirmed by the server.
+                let reopened = try await writer.editingTracks(in: route)
+                XCTAssertEqual(reopened.map(\.id), [local.id, "netease:1:33", b.id, a.id])
+                do { try await writer.apply(change, to: route, draft: draft); XCTFail("Another edit revived the stale draft") }
+                catch { XCTAssertTrue(error is PlaylistWriteFailure) }
+            }
+        } else {
+            let count = try await writer.apply(change, to: route, draft: draft)
+            XCTAssertEqual(count, reordering ? 0 : 2)
+            let saved = try await writer.editingTracks(in: route)
+            XCTAssertEqual(saved.map(\.id), [b.id, local.id, a.id])
+        }
+        let requests = MusicFixtureProtocol.paths.withLock { $0 }
+        XCTAssertEqual(requests.filter { $0.hasSuffix("/playlist/manipulate/tracks") }.count, 1)
+        XCTAssertEqual(requests.filter { $0.hasSuffix("/v6/playlist/detail") }.count,
+                       (reordering ? 3 : 4) + (retry == .accountSwitch ? 0 : 1))
+        await store.invalidate()
+        await library.flushPersistence()
     }
 
     @MainActor func testDeviceOnlyPlaylistEditsNeedNoNetworkAndRejectEndedSession() async throws {

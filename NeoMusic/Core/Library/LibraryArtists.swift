@@ -58,6 +58,31 @@ final class LibraryArtistPreferences {
         snapshot.localIDs[Self.creditKey(credit)].map(LibraryArtistIdentity.local)
     }
 
+    func primaryAlbumArtist(albumCredits: [LibraryArtistReference], tracks: [LibrarySongItem],
+                            owner: String?) -> LibraryArtistIdentity? {
+        func catalogArtist(_ id: String) -> LibraryArtistIdentity? {
+            let identity = LibraryArtistIdentity.catalog(id: id, ownerID: owner)
+            return identity.onlineRoute == nil ? nil : identity
+        }
+        if let first = albumCredits.first { return catalogArtist(first.id) }
+        guard let albumArtist = tracks.first?.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+              !albumArtist.isEmpty else { return nil }
+        let references = tracks.flatMap(\.artistReferences)
+        // An artist's actual name can contain the separator used in multi-artist metadata.
+        let credit: String
+        if references.contains(where: { $0.name == albumArtist }) {
+            credit = albumArtist
+        } else {
+            credit = albumArtist.components(separatedBy: " / ")[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let catalogIDs = Set(references.filter { $0.name == credit }.map(\.id))
+        if let id = catalogIDs.first { return catalogIDs.count == 1 ? catalogArtist(id) : nil }
+        guard tracks.contains(where: {
+            $0.artistReferences.isEmpty && Self.localCredits(for: $0).contains(credit)
+        }) else { return nil }
+        return localIdentity(for: credit)
+    }
+
     func pins(for owner: String?) -> [LibraryArtistIdentity: String] {
         snapshot.pins.filter { $0.key.belongs(to: owner) }
     }

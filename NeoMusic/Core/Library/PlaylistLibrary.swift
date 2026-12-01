@@ -369,20 +369,22 @@ final class PlaylistLibrary {
     }
 
     func saveLocalTracks(_ tracks: [PlaylistLocalTrack], in id: String) async throws {
-        guard playlist(id)?.isAccountEditable == true, onlineOwnerID != nil else { throw CancellationError() }
+        guard let owner = onlineOwnerID, let item = playlist(id), item.isAccountEditable,
+              item.sourceOwnerID == owner else { throw CancellationError() }
+        guard let url = onlinePreferencesURL else { throw CocoaError(.fileWriteUnknown) }
         saveOnlinePreferences()
         guard var preference = onlinePreferences[id] else { throw CocoaError(.fileWriteUnknown) }
         let previous = preference.localTracks
-        let owner = onlineOwnerID
         preference.localTracks = tracks
         onlinePreferences[id] = preference
         saveOnlinePreferences(force: true)
-        let url = onlinePreferencesURL
         await persistenceQueue.flush()
-        if let url, let message = persistenceFailures[url] {
+        if let message = persistenceFailures[url] {
+            if preferencesByOwner[owner]?[id]?.localTracks == tracks {
+                preferencesByOwner[owner]?[id]?.localTracks = previous
+            }
             if owner == onlineOwnerID, onlinePreferences[id]?.localTracks == tracks {
                 onlinePreferences[id]?.localTracks = previous
-                if let owner { preferencesByOwner[owner] = onlinePreferences }
             }
             throw NSError(domain: "Playlist", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }

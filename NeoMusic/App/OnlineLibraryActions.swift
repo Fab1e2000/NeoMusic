@@ -41,6 +41,34 @@ enum ReferencedLibrarySongs {
     }
 }
 
+extension AppContainer {
+    func onlineSongActions(for route: LibraryRoute, account: NeteaseAccount, player: NowPlayingModel,
+                           requestLogin: @escaping () -> Void) -> SongMenuActions {
+        var actions = songActions(for: route)
+        actions.defersQueueNotice = true
+        func enqueue(_ song: LibrarySongItem, next: Bool) {
+            guard let selected = resolveQueueDownload(song) else {
+                if LibraryNetworkAccess.allowOnlineAction() { toasts.show(.error("文件不可用")) }
+                return
+            }
+            if OnlineSongIdentity.hasReservedPrefix(selected.id) || DownloadMusicIntegration.guestDownloadSongID(selected.id) != nil {
+                guard LibraryNetworkAccess.allowOnlineAction() else { return }
+                guard let owner = selected.onlineOwnerID,
+                      account.restoredPlaybackIdentity == .signedIn(owner) else { requestLogin(); return }
+            }
+            if let reason = selected.unavailabilityReason {
+                toasts.show(.error(reason))
+                return
+            }
+            if next { player.insertNext([selected]) } else { player.appendLater([selected]) }
+            toasts.show(next ? .playingNext : .addedToQueue)
+        }
+        actions.playNext = { enqueue($0, next: true) }
+        actions.playLater = { enqueue($0, next: false) }
+        return actions
+    }
+}
+
 @MainActor
 enum OnlineFavoriteAction {
     @discardableResult static func perform(music: NeteaseMusicStore, revision: UUID, songID: Int64, liked: Bool,
@@ -53,7 +81,7 @@ enum OnlineFavoriteAction {
             do {
                 try await music.setLiked(songID: songID, liked: liked)
                 await beforeConfirmation?()
-                guard revision == music.sessionRevision, isCurrent() else { return }
+                guard revision == music.sessionRevision, isCurrent(), music.knownFavorite(songID: songID) == liked else { return }
                 toasts.show(liked ? .favorited : .unfavorited)
             } catch is CancellationError {
             } catch {

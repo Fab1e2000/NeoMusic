@@ -214,7 +214,9 @@ final class AlbumArtworkBackdropTests: XCTestCase {
         container.artistPreferences.registerLocalCredits(in: [track])
         let identity = try XCTUnwrap(container.artistPreferences.localIdentity(for: "Album Artist"))
         XCTAssertEqual(container.albumDetail(track.albumID)?.albumArtistRoute, .libraryArtist(identity))
-        XCTAssertNil(container.albumArtistRoute(subtitle: "Unavailable Artist", tracks: [track]))
+        let unknown = LibrarySongItem(id: "unknown", title: "Other", artist: "Other", album: "Other",
+                                      albumArtist: UUID().uuidString, trackNumber: 1, artwork: .missing)
+        XCTAssertNil(container.albumArtistRoute(tracks: [unknown]))
     }
 
     func testDownloadedAlbumArtistUsesOnlyUnambiguousMatchingCredit() {
@@ -225,10 +227,22 @@ final class AlbumArtworkBackdropTests: XCTestCase {
                                         .init(id: "catalog:artist:21", name: "Performer"),
                                         .init(id: "catalog:artist:34", name: "Guest"),
                                     ])
-        XCTAssertEqual(container.albumArtistRoute(subtitle: track.albumArtist, tracks: [track]),
+        XCTAssertEqual(container.albumArtistRoute(tracks: [track]),
                        .libraryArtist(.catalog(id: "catalog:artist:34", ownerID: nil)))
         track.artistReferences.append(.init(id: "catalog:artist:55", name: "Guest"))
-        XCTAssertNil(container.albumArtistRoute(subtitle: track.albumArtist, tracks: [track]))
+        XCTAssertNil(container.albumArtistRoute(tracks: [track]))
+        let albumCredits = [LibraryArtistReference(id: "catalog:artist:55", name: "Guest")]
+        XCTAssertEqual(container.albumArtistRoute(albumCredits: albumCredits, tracks: [track]),
+                       .libraryArtist(.catalog(id: "catalog:artist:55", ownerID: nil)))
+    }
+
+    func testAlbumArtistWithSeparatorInCatalogNameUsesTheWholeCredit() {
+        let track = LibrarySongItem(id: "track", title: "Track", artist: "A / B", album: "Album",
+                                    albumArtist: "A / B", trackNumber: 1, artwork: .missing,
+                                    artistReferences: [.init(id: "catalog:artist:23", name: "A / B"),
+                                                       .init(id: "catalog:artist:88", name: "A")])
+        XCTAssertEqual(AppContainer().albumArtistRoute(tracks: [track]),
+                       .libraryArtist(.catalog(id: "catalog:artist:23", ownerID: nil)))
     }
 
     func testPreparerReusesEqualArtworkAndReplacesChangedSources() async throws {

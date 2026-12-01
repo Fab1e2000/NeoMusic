@@ -70,16 +70,34 @@ final class DownloadMusicIntegration {
             return store.records.values.first { $0.relativePath == id }?.songID
         }
         container.songLibrary.downloadedFavoriteAction = { [weak self, weak container, toasts = container.toasts] song, liked in
-            guard let self, let id = container?.catalog.downloadedOnlineSongID?(song.id) else { return false }
+            guard let self, let id = container?.catalog.downloadedOnlineSongID?(song.id),
+                  song.onlineOwnerID == nil || song.onlineOwnerID == self.account.music?.userID.map(String.init) else { return false }
             guard let music = self.account.music, let owner = music.userID,
-                  self.account.profile?.userID == owner, !self.account.isLoggingOut else {
+                  self.account.restoredPlaybackIdentity == .signedIn(String(owner)) else {
                 if LibraryNetworkAccess.allowOnlineAction() { self.requestLogin?() }
                 return true
             }
             let revision = music.sessionRevision
             OnlineFavoriteAction.perform(music: music, revision: revision, songID: id, liked: liked, toasts: toasts,
-                beforeConfirmation: { await self.publishMetadataAsync() }, isCurrent: { music.userID == owner })
+                beforeConfirmation: { await self.publishMetadataAsync() },
+                isCurrent: { self.account.restoredPlaybackIdentity == .signedIn(String(owner)) })
             return true
+        }
+        container.resolveQueueDownload = { [weak self] song in
+            guard let self else { return nil }
+            guard let number = self.songID(song.id) ?? Self.guestDownloadSongID(song.id),
+                  let record = store.records[number] else {
+                return store.isMissingDownloadFile(at: song.id) ? nil : song
+            }
+            if store.resource(songID: number) != nil {
+                return self.song(record, id: record.relativePath, isAvailable: true)
+            }
+            // A menu can still hold the local row after its file has been removed.
+            guard song.id == record.relativePath else { return song }
+            if let owner = record.ownerID {
+                return self.song(record, id: OnlineSongIdentity.format(owner: owner, song: number), isAvailable: false)
+            }
+            return nil
         }
         container.prepareSongForLibraryAction = { [weak self] song in
             guard let self, let id = self.songID(song.id), store.records[id] != nil else { return song }
@@ -341,9 +359,9 @@ final class DownloadMusicIntegration {
         let local = container.songLibrary.song(id: record.relativePath)
         let value = record.song
         let hasFile = isAvailable ?? (availablePaths[value.id] == record.relativePath)
+        let owner = OnlineSongIdentity.parseOwnerAndSong(id).map { Int64($0.ownerID) } ?? account.profile?.userID
         return OnlineSongProjector.makeSong(value, id: id, artwork: local?.artwork ?? .missing,
-            artworkURL: local?.artworkURL, isFavorite: account.music?.likedIDs.contains(value.id) == true,
-            favoriteAddedAt: account.music?.likedAt[value.id],
+            artworkURL: local?.artworkURL, favorite: account.songFavorite(value.id, owner: owner) ?? .unliked,
             downloaded: .init(record: record, localSong: local,
                 unavailabilityReason: !hasFile && account.music?.userID == nil ? "请登录网易云账号后重试" : nil))
     }

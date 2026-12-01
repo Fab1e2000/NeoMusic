@@ -11,6 +11,22 @@ final class NeteaseMusicStore {
     private(set) var likedSongRevision = 0
     private(set) var likedIDs: Set<Int64> = []
     private(set) var likedAt: [Int64: Date] = [:]
+    private var hasCompleteLikes = false
+    private var individuallyKnownLikes: Set<Int64> = []
+    @ObservationIgnored private var confirmedLikes: Set<Int64> = []
+    @ObservationIgnored private var confirmedLikeDates: [Int64: Date] = [:]
+    private var pendingLikes: [Int64: FavoriteEdit] = [:]
+    @ObservationIgnored private var favoriteTasks: [Int64: Task<Void, Error>] = [:]
+    @ObservationIgnored private var favoriteWriteRevision = 0
+    @ObservationIgnored private var favoriteRevisions: [Int64: Int] = [:]
+
+    func knownFavorite(songID: Int64) -> Bool? {
+        guard userID != nil else { return nil }
+        if likedIDs.contains(songID) { return true }
+        if hasCompleteLikes || pendingLikes[songID] != nil || individuallyKnownLikes.contains(songID) { return false }
+        return nil
+    }
+
     private(set) var error: String?
     private(set) var isLoading = false
     private(set) var loadingPlaylists: Set<Int64> = []
@@ -103,14 +119,23 @@ final class NeteaseMusicStore {
             guard revision == generation, !Task.isCancelled else { return }
             restored = true
             if let summary {
-                playlists = summary.playlists; likedIDs = summary.liked; likedAt = summary.times
+                playlists = summary.playlists
+                confirmedLikes = summary.liked
+                confirmedLikeDates = summary.times
+                // Older versions wrote the summary before the first complete membership response.
+                hasCompleteLikes = summary.hasCompleteLikes ?? false
+                individuallyKnownLikes = summary.individuallyKnownLikes ?? []
+                publishFavorites()
                 if let favorites = playlists.first(where: \.isFavorites) {
+                    let read = favoriteWriteRevision
                     var preview = summary.favoritesPreview
                     if preview == nil {
                         preview = try? await pages.load(NeteasePlaylistDetail.self, scope: scope, key: "playlist:\(favorites.id)")
                     }
                     guard revision == generation, !Task.isCancelled else { return }
-                    if let preview, preview.playlist.id == favorites.id { apply(firstPage(preview), persist: false) }
+                    if let preview, preview.playlist.id == favorites.id, !restoredPlaylists.contains(favorites.id) {
+                        apply(firstPage(preview), persist: false, favoriteRead: read)
+                    }
                     if summary.favoritesPreview == nil { saveSummary() }
                 }
             }
@@ -138,6 +163,10 @@ final class NeteaseMusicStore {
         var pending = SessionTaskBag()
         detailTasks.removeAll()
         writingPlaylistIDs.removeAll()
+        favoriteTasks.removeAll()
+        pendingLikes.removeAll()
+        favoriteRevisions.removeAll()
+        favoriteWriteRevision = 0
         artworkLoader.takePending(into: &pending)
         cacheWriter.takePending(into: &pending)
         if hadSession { onSessionInvalidated?() }
@@ -145,6 +174,7 @@ final class NeteaseMusicStore {
         await drain.value
         if let priorOwner { autoMixFiles.remove(owner: priorOwner) }
         guard generation == revision else { return revision }
+        confirmedLikes = []; confirmedLikeDates = [:]; hasCompleteLikes = false; individuallyKnownLikes = []
         playlists = []; songs = [:]; playlistTracks = [:]; likedIDs = []; likedAt = [:]; lyricCache = [:]
         details = [:]; restoredPlaylists = []; detailDates = [:]; failedLoads = [:]; refreshedAt = nil; morePlaylistIDs = []
         isLoading = false; loadingPlaylists = []; playlistErrors = [:]; error = nil; onChange?()
@@ -200,25 +230,40 @@ final class NeteaseMusicStore {
     }
 
     private func refreshLikes(userID: Int64, revision: UUID) async -> Bool {
+        let read = favoriteWriteRevision
         do {
-            let value = try await run { [client] in try await client.likedIDs(userID: userID, credential: $0) }
-            likedIDs = value; saveSummary(); onChange?()
+            var value = try await run { [client] in try await client.likedIDs(userID: userID, credential: $0) }
+            guard sessionScope.isCurrent(revision) else { return false }
+            for id in protectedFavorites(since: read) {
+                if confirmedLikes.contains(id) { value.insert(id) } else { value.remove(id) }
+            }
+            confirmedLikes = value
+            confirmedLikeDates = confirmedLikeDates.filter { value.contains($0.key) }
+            hasCompleteLikes = true
+            individuallyKnownLikes = []
+            publishFavorites()
+            saveSummary(); onChange?()
             return true
         } catch is CancellationError { return false }
         catch { if generation == revision { self.error = error.localizedDescription; onChange?() }; return false }
     }
 
+    private func presentedDetail(id: Int64) -> NeteasePlaylistDetail? {
+        guard let detail = details[id] else { return nil }
+        guard detail.playlist.isFavorites, detail.playlist.creatorID == userID, !pendingLikes.isEmpty else { return detail }
+        return updatingFavoriteDetail(detail, edits: Array(pendingLikes.values))
+    }
+
     func hasReceivedPlaylistPage(id: Int64) -> Bool {
-        guard let detail = details[id] else { return false }
-        return detail.hasInitialPage
+        presentedDetail(id: id)?.hasInitialPage == true
     }
 
     func hasMorePlaylist(id: Int64) -> Bool {
-        if let detail = details[id] { return !detail.isComplete }
+        if let detail = presentedDetail(id: id) { return !detail.isComplete }
         return playlists.first(where: { $0.id == id }).map { $0.trackCount > 0 } ?? false
     }
     func playlistTotalCount(id: Int64) -> Int {
-        details[id]?.orderedTrackIDs.count ?? playlists.first(where: { $0.id == id })?.trackCount ?? 0
+        presentedDetail(id: id)?.orderedTrackIDs.count ?? playlists.first(where: { $0.id == id })?.trackCount ?? 0
     }
 
     func loadFavorites(force: Bool = false) async {
@@ -350,6 +395,7 @@ final class NeteaseMusicStore {
             try await restorePlaylist(id: id)
             let existing = details[id]
             if mode != .refresh, existing?.isComplete == true { return true }
+            let read = favoriteWriteRevision
             let detail = try await run { [client] credential in
                 switch mode {
                 case .refresh:
@@ -362,7 +408,7 @@ final class NeteaseMusicStore {
                     return try await client.complete(existing, credential: credential)
                 }
             }
-            apply(detail)
+            apply(detail, favoriteRead: read)
             if mode == .refresh { detailDates[id] = Date() }
             PerformanceDiagnostics.event("NetworkContentReady"); onChange?()
             requestArtwork([detail.playlist.artworkURL].compactMap { $0 } + detail.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL))
@@ -392,12 +438,13 @@ final class NeteaseMusicStore {
         try Task.checkCancellation()
         guard !restoredPlaylists.contains(id), let userID else { return }
         let scope = String(userID)
+        let read = favoriteWriteRevision
         let cached = try await run { [pages] _ in
             try? await pages.load(NeteasePlaylistDetail.self, scope: scope, key: "playlist:\(id)")
         }
-        restoredPlaylists.insert(id)
+        guard restoredPlaylists.insert(id).inserted else { return }
         if let cached {
-            apply(cached, persist: false)
+            apply(cached, persist: false, favoriteRead: read)
             onChange?()
         }
     }
@@ -410,11 +457,19 @@ final class NeteaseMusicStore {
                      trackIDs: detail.orderedTrackIDs, loadedTrackCount: count)
     }
 
-    private func apply(_ detail: NeteasePlaylistDetail, persist: Bool = true) {
+    private func apply(_ incoming: NeteasePlaylistDetail, persist: Bool = true, favoriteRead: Int? = nil) {
+        var detail = incoming
+        if let favoriteRead, incoming.playlist.isFavorites, incoming.playlist.creatorID == userID {
+            let protected = protectedFavorites(since: favoriteRead)
+            let edits = protected.map { id in
+                FavoriteEdit(songID: id, liked: confirmedLikes.contains(id), date: confirmedLikeDates[id],
+                             revision: favoriteRevisions[id] ?? 0)
+            }
+            detail = updatingFavoriteDetail(incoming, edits: edits)
+        }
         let id = detail.playlist.id
-        let trackIDs = detail.songs.map(\.id)
         let favorites = detail.playlist.isFavorites && detail.playlist.creatorID == userID
-        let likedContentChanged = (favorites && playlistTracks[id] != trackIDs) || detail.songs.contains { song in
+        let likedContentChanged = detail.songs.contains { song in
             (favorites || likedIDs.contains(song.id)) && songs[song.id] != song
         }
         details[id] = detail
@@ -424,17 +479,16 @@ final class NeteaseMusicStore {
             playlists[index] = detail.playlist
             if persist { saveSummary() }
         }
-        playlistTracks[id] = trackIDs
+        if !favorites { playlistTracks[id] = detail.songs.map(\.id) }
         for song in detail.songs {
             if song.unavailable, songs[song.id]?.unavailable == false { continue }
             songs[song.id] = song
         }
         if likedContentChanged { likedSongRevision &+= 1 }
         if detail.isComplete { morePlaylistIDs.remove(id) } else { morePlaylistIDs.insert(id) }
-        if detail.playlist.isFavorites, detail.playlist.creatorID == userID {
-            for (id, date) in detail.addedTimes where likedAt[id] != date {
-                likedAt[id] = date
-            }
+        if favorites {
+            confirmedLikeDates.merge(detail.addedTimes) { _, date in date }
+            publishFavorites(playlistID: id)
         }
         if persist {
             restoredPlaylists.insert(id)
@@ -463,91 +517,140 @@ final class NeteaseMusicStore {
         guard collected == subscribed else { throw failure ?? NeteaseAccountError.invalidResponse }
     }
 
+    private struct FavoriteEdit {
+        let songID: Int64
+        let liked: Bool
+        let date: Date?
+        let revision: Int
+    }
+
+    private func protectedFavorites(since revision: Int) -> Set<Int64> {
+        Set(favoriteRevisions.compactMap { $0.value > revision ? $0.key : nil })
+    }
+
     func setLiked(songID: Int64, liked: Bool) async throws {
-        guard let userID else { throw NeteaseAccountError.authenticationRequired }
-        let revision = generation
-        let previous = LikedMembership(ids: likedIDs, times: likedAt, detail: playlists.first(where: \.isFavorites).flatMap { details[$0.id] })
-        reviseLiked(songID, liked: liked, persist: false)
-        onChange?()
-        do {
-            if let favorites = playlists.first(where: \.isFavorites) { try await restorePlaylist(id: favorites.id) }
-            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
-            reviseLiked(songID, liked: liked, persist: false)
-            try await run { [client] in try await client.setLiked(id: songID, liked: liked, credential: $0) }
-            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
-        } catch {
-            guard generation == revision else { throw CancellationError() }
-            if !Task.isCancelled, NeteaseAccountError.shouldReconcileWrite(after: error),
-               await confirmedLiked(songID, liked: liked, userID: userID, revision: revision) { return }
-            guard generation == revision else { throw CancellationError() }
-            restoreLiked(previous)
+        try Task.checkCancellation()
+        guard let userID, restored else { throw NeteaseAccountError.authenticationRequired }
+        let session = generation
+        let previous = favoriteTasks[songID]
+        favoriteWriteRevision += 1
+        let existingDate = likedIDs.contains(songID) ? likedAt[songID] : nil
+        let edit = FavoriteEdit(songID: songID, liked: liked,
+                                date: liked ? (existingDate ?? Date()) : nil, revision: favoriteWriteRevision)
+        pendingLikes[songID] = edit
+        let task = sessionScope.throwingTask { [self] in
+            _ = await previous?.result
+            guard generation == session else { throw CancellationError() }
+            var failure: Error?
+            do {
+                try Task.checkCancellation()
+                try await writeFavorite(edit, owner: userID)
+            } catch { failure = error }
+            guard generation == session else { throw CancellationError() }
+            let latest = pendingLikes[songID]?.revision == edit.revision
+            if latest {
+                favoriteTasks[songID] = nil
+                pendingLikes[songID] = nil
+            }
+            if failure == nil {
+                commitFavorite(edit)
+            } else {
+                publishFavorites()
+            }
             onChange?()
-            throw error
+            guard latest else { throw CancellationError() }
+            if let failure { throw failure }
         }
-        guard let favorites = playlists.first(where: \.isFavorites) else { saveSummary(); return }
-        if liked, songs[songID]?.unavailable != false {
-            let single = NeteasePlaylistDetail(playlist: favorites, songs: [], addedTimes: [:], trackIDs: [songID], loadedTrackCount: 0)
-            if let resolved = try? await run({ [client] in try await client.complete(single, credential: $0) }),
-               revision == generation {
-                var changed = false
+        favoriteTasks[songID] = task
+        publishFavorites()
+        onChange?()
+        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func writeFavorite(_ edit: FavoriteEdit, owner: Int64) async throws {
+        if let favorites = playlists.first(where: \.isFavorites) { try await restorePlaylist(id: favorites.id) }
+        do {
+            try await run { [client] in try await client.setLiked(id: edit.songID, liked: edit.liked, credential: $0) }
+        } catch {
+            let writeError = error
+            guard !Task.isCancelled, NeteaseAccountError.shouldReconcileWrite(after: error),
+                  let ids = try? await run({ [client] in try await client.likedIDs(userID: owner, credential: $0) }),
+                  ids.contains(edit.songID) == edit.liked else { throw writeError }
+        }
+        if edit.liked, songs[edit.songID]?.unavailable != false,
+           let favorites = playlists.first(where: \.isFavorites) {
+            let single = NeteasePlaylistDetail(playlist: favorites, songs: [], addedTimes: [:], trackIDs: [edit.songID], loadedTrackCount: 0)
+            if let resolved = try? await run({ [client] in try await client.complete(single, credential: $0) }) {
                 for song in resolved.songs where !song.unavailable && songs[song.id] != song {
                     songs[song.id] = song
-                    changed = true
+                    likedSongRevision &+= 1
                 }
-                if changed { likedSongRevision &+= 1 }
             }
         }
-        guard revision == generation, !Task.isCancelled else { return }
-        reviseLiked(songID, liked: liked, persist: true)
-        onChange?()
     }
 
-    private struct LikedMembership {
-        let ids: Set<Int64>
-        let times: [Int64: Date]
-        let detail: NeteasePlaylistDetail?
-    }
-
-    private func reviseLiked(_ songID: Int64, liked: Bool, persist: Bool) {
-        if liked {
-            if likedIDs.insert(songID).inserted { likedAt[songID] = Date() }
+    private func commitFavorite(_ edit: FavoriteEdit) {
+        favoriteWriteRevision += 1
+        favoriteRevisions[edit.songID] = favoriteWriteRevision
+        if edit.liked { confirmedLikes.insert(edit.songID) } else { confirmedLikes.remove(edit.songID) }
+        confirmedLikeDates[edit.songID] = edit.date
+        if !hasCompleteLikes { individuallyKnownLikes.insert(edit.songID) }
+        if let favorites = playlists.first(where: \.isFavorites), let detail = details[favorites.id] {
+            apply(updatingFavoriteDetail(detail, edits: [edit]))
         } else {
-            likedIDs.remove(songID)
-            likedAt.removeValue(forKey: songID)
+            publishFavorites()
+            saveSummary()
         }
-        guard let favorites = playlists.first(where: \.isFavorites), let existing = details[favorites.id] else {
-            if persist { saveSummary() }
-            return
-        }
-        var ids = existing.orderedTrackIDs
-        var loadedIDs = Array(ids.prefix(existing.nextOffset))
-        if let index = ids.firstIndex(of: songID) {
-            ids.remove(at: index)
-            loadedIDs.removeAll { $0 == songID }
-        }
-        if liked {
-            ids.insert(songID, at: 0)
-            if songs[songID] != nil { loadedIDs.insert(songID, at: 0) }
-        }
-        let loaded = loadedIDs.compactMap { songs[$0] }
-        apply(.init(playlist: favorites, songs: loaded, addedTimes: likedAt, trackIDs: ids, loadedTrackCount: loaded.count), persist: persist)
     }
 
-    private func restoreLiked(_ previous: LikedMembership) {
-        likedIDs = previous.ids
-        likedAt = previous.times
-        if let detail = previous.detail { apply(detail, persist: false) }
-        likedIDs = previous.ids
-        likedAt = previous.times
+    private func publishFavorites(playlistID: Int64? = nil) {
+        var ids = confirmedLikes
+        var dates = confirmedLikeDates
+        for edit in pendingLikes.values {
+            if edit.liked { ids.insert(edit.songID) } else { ids.remove(edit.songID) }
+            dates[edit.songID] = edit.date
+        }
+        if likedIDs != ids { likedIDs = ids }
+        if likedAt != dates { likedAt = dates }
+        if let id = playlistID ?? playlists.first(where: \.isFavorites)?.id, let detail = presentedDetail(id: id) {
+            let projected = detail.songs.map(\.id)
+            if playlistTracks[id] != projected {
+                playlistTracks[id] = projected
+                likedSongRevision &+= 1
+            }
+        }
     }
 
-    private func confirmedLiked(_ songID: Int64, liked: Bool, userID: Int64, revision: UUID) async -> Bool {
-        guard let ids = try? await run({ [client] in try await client.likedIDs(userID: userID, credential: $0) }),
-              revision == generation, ids.contains(songID) == liked else { return false }
-        likedIDs = ids
-        reviseLiked(songID, liked: liked, persist: true)
-        onChange?()
-        return true
+    // Fold optimistic and confirmed writes through the same ordering rules. Only confirmed data goes to disk.
+    private func updatingFavoriteDetail(_ detail: NeteasePlaylistDetail, edits: [FavoriteEdit]) -> NeteasePlaylistDetail {
+        guard !edits.isEmpty else { return detail }
+        var order = detail.orderedTrackIDs
+        var times = detail.addedTimes
+        var loaded = Set(detail.songs.map(\.id))
+        var fetched = Set(order.prefix(detail.nextOffset))
+        let existing = Dictionary(detail.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for edit in edits.sorted(by: { $0.revision < $1.revision }) {
+            let id = edit.songID
+            times[id] = edit.date
+            if edit.liked {
+                if !order.contains(id) {
+                    let date = edit.date ?? .distantPast
+                    let index = order.firstIndex { (times[$0] ?? .distantPast) <= date } ?? order.endIndex
+                    order.insert(id, at: index)
+                }
+                if songs[id] != nil {
+                    loaded.insert(id)
+                    fetched.insert(id)
+                }
+            } else {
+                order.removeAll { $0 == id }
+                loaded.remove(id)
+                fetched.remove(id)
+            }
+        }
+        let values = order.compactMap { loaded.contains($0) ? (existing[$0] ?? songs[$0]) : nil }
+        return NeteasePlaylistDetail(playlist: detail.playlist, songs: values, addedTimes: times,
+                                     trackIDs: order, loadedTrackCount: order.prefix(while: fetched.contains).count)
     }
 
     func stream(songID: Int64) async throws -> NeteaseMusicStream {
@@ -627,10 +730,13 @@ final class NeteaseMusicStore {
         let liked: Set<Int64>
         let times: [Int64: Date]
         let favoritesPreview: NeteasePlaylistDetail?
+        var hasCompleteLikes: Bool?
+        var individuallyKnownLikes: Set<Int64>?
     }
     private func summarySnapshot() -> Summary {
         let favorites = playlists.first(where: \.isFavorites).flatMap { details[$0.id] }.map(firstPage)
-        return Summary(playlists: playlists, liked: likedIDs, times: likedAt, favoritesPreview: favorites)
+        return Summary(playlists: playlists, liked: confirmedLikes, times: confirmedLikeDates, favoritesPreview: favorites,
+                       hasCompleteLikes: hasCompleteLikes, individuallyKnownLikes: individuallyKnownLikes)
     }
     private func saveSummary() {
         save(summarySnapshot(), key: "library")
@@ -654,6 +760,26 @@ extension NeteaseMusicStore {
                 throw PlaylistWriteFailure.message("请联网载入一次歌单后再编辑。")
             }
         }
+    }
+
+    /// Re-read the server order before resuming the local half of a confirmed playlist edit.
+    func confirmEditingOrder(_ id: Int64, expected: [Int64]) async throws -> Bool {
+        guard let owner = userID else { throw NeteaseAccountError.authenticationRequired }
+        let revision = generation
+        let existing = details[id]
+        let detail = try await run { [client] credential in
+            try await client.detail(id: id, credential: credential,
+                trackLimit: max(existing?.nextOffset ?? 0, NeteasePlaylistDetail.initialPageSize),
+                prefetched: existing?.songs ?? [])
+        }
+        guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+        guard detail.playlist.id == id, detail.playlist.isManageable(by: owner),
+              let ids = detail.trackIDs, ids.count == detail.playlist.trackCount else {
+            throw PlaylistWriteFailure.message("无法确认歌单的编辑权限或完整曲序，请刷新后再试。")
+        }
+        apply(detail)
+        onChange?()
+        return ids == expected
     }
 
     func fullTrackIDs(_ id: Int64) -> [Int64]? { details[id]?.trackIDs }

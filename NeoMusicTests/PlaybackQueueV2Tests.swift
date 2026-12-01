@@ -108,14 +108,17 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         XCTAssertNotNil((list as? NowPlayingQueueList.EdgeFadedCollectionView)?.queueHeader)
 
         marked = try markConfigurations(in: host.view, source: source)
+        let applications = coordinator.snapshotApplicationCount
         inputs.visualsActive = false
         try await settle(host)
-        XCTAssertEqual(reconfiguredCells(marked), [.songHeader])
-        marked = try markConfigurations(in: host.view, source: source)
-        marked = try markConfigurations(in: host.view, source: source)
+        XCTAssertTrue(reconfiguredCells(marked).isEmpty)
         inputs.actions = PlayerTestFixtures.actions()
         try await settle(host)
+        XCTAssertTrue(reconfiguredCells(marked).isEmpty)
+        inputs.visualsActive = true
+        try await settle(host)
         XCTAssertEqual(reconfiguredCells(marked), Set(inputs.entries.map { Coordinator.Item.track($0.id) } + [.songHeader]))
+        XCTAssertEqual(coordinator.snapshotApplicationCount, applications)
         XCTAssertFalse(coordinator.update(with: try XCTUnwrap(coordinator.latest)))
     }
 

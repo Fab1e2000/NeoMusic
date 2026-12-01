@@ -50,8 +50,7 @@ final class PopupItemAccessibilityTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertEqual(item.accessibilityLabel, "在线歌曲不可用，登录原账号后可用，迷你播放器")
 
-        owner.queue.removeAll()
-        owner.entryIDs.removeAll()
+        owner.occurrences.removeAll()
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertTrue(findBar(in: window) === bar)
         XCTAssertTrue(bar.popupItem === item)

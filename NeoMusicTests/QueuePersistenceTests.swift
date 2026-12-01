@@ -31,6 +31,135 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(model.entryIDs[1], manual)
     }
 
+    private func waitForPlayback(_ engine: LocalPlaybackEngine, on model: NowPlayingModel,
+                                 songID: String) async throws {
+        let deadline = ContinuousClock.now + .seconds(6)
+        while !(model.current.id == songID && engine.isPlaybackConfirmed) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.current.id, songID)
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+    }
+
+    func testClosingRecommendationsRestoresEachOriginalOccurrenceAlongsideManualDuplicates() async {
+        let original = [song("a"), song("b"), song("b"), song("a")]
+        let model = NowPlayingModel(queue: original, currentIndex: 0, isPlaying: false)
+        let originalIDs = model.entryIDs
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in [self.song("c")] }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        model.insertNext([song("b")])
+        let manual = model.entryIDs[1]
+        model.toggleAutomaticContinuation()
+        XCTAssertEqual(model.entryIDs, [originalIDs[0], manual] + originalIDs.dropFirst())
+        XCTAssertEqual(model.queue.map(\.id), ["a", "b", "b", "b", "a"])
+    }
+
+    func testConsumedRecommendationReplacesOneOriginalOccurrenceAcrossRestart() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("music.wav"), seconds: 12)
+        let url = directory.appendingPathComponent("queue.json")
+        let songs = [song("a"), song("b"), song("b")]
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let model = NowPlayingModel(queue: songs, currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let originalIDs = model.entryIDs
+        let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback(); restored.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in file }, persistenceURL: url)
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in [self.song("b"), self.song("c"), self.song("d")] }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        model.select(1)
+        model.togglePlayback()
+        try await waitForPlayback(engine, on: model, songID: "b")
+        model.togglePlayback()
+        let consumed = model.entryIDs[1]
+        model.insertNext([song("b")])
+        let manual = model.entryIDs[2]
+        await model.flushQueuePersistence()
+        restored.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+        XCTAssertTrue(restored.restoreQueue(songs: songs))
+        restored.restoreOnlineIdentity(ownerID: "42")
+        restored.toggleAutomaticContinuation()
+        XCTAssertEqual(restored.entryIDs, [originalIDs[0], consumed, manual, originalIDs[2]])
+        XCTAssertEqual(restored.queue.map(\.id), ["a", "b", "b", "b"])
+        XCTAssertEqual(restored.entryIDs[restored.currentIndex], consumed)
+    }
+
+    func testNaturalHandoffConsumesOneMatchingOriginal() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let opening = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("opening.wav"))
+        let following = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("following.wav"), seconds: 10)
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let model = NowPlayingModel(queue: [song("a"), song("b"), song("b")], currentIndex: 0,
+                                    isPlaying: false, elapsed: 0, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        let originalIDs = model.entryIDs
+        model.configurePlayback(resolveURL: { $0 == "a" ? opening : following },
+                                persistenceURL: directory.appendingPathComponent("queue.json"))
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in ["b", "c", "d"].map { self.song($0) } }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        let recommended = model.entryIDs[1]
+        model.togglePlayback()
+        try await waitForPlayback(engine, on: model, songID: "b")
+        model.togglePlayback()
+        model.toggleAutomaticContinuation()
+        XCTAssertEqual(model.entryIDs, [originalIDs[0], recommended, originalIDs[2]])
+    }
+
+    func testPausedRecommendationPreservesOriginalsWhenRestoredAndClosed() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("music.wav"), seconds: 12)
+        let url = directory.appendingPathComponent("queue.json")
+        let songs = [song("a"), song("b"), song("b")]
+        let model = NowPlayingModel(queue: songs, currentIndex: 0, isPlaying: false)
+        let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback(); restored.shutdownPlayback() }
+        let originalIDs = model.entryIDs
+        model.configurePlayback(resolveURL: { _ in file }, persistenceURL: url)
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in ["b", "c", "d"].map { self.song($0) } }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        model.select(1)
+        let selected = model.entryIDs[1]
+        XCTAssertFalse(model.isPlaying)
+        await model.flushQueuePersistence()
+        restored.configurePlayback(resolveURL: { _ in file }, persistenceURL: url)
+        XCTAssertTrue(restored.restoreQueue(songs: songs))
+        restored.restoreOnlineIdentity(ownerID: "42")
+        XCTAssertTrue(restored.recommendedEntries.contains(selected))
+        restored.toggleAutomaticContinuation()
+        XCTAssertEqual(restored.entryIDs, [originalIDs[0], selected] + originalIDs.dropFirst())
+    }
+
+    func testFailedRecommendationDoesNotConsumeMatchingOriginal() async {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = NowPlayingModel(queue: [song("a"), song("b"), song("b")], currentIndex: 0)
+        defer { model.shutdownPlayback() }
+        let originalIDs = model.entryIDs
+        model.configurePlayback(resolveResource: { _ in throw URLError(.cannotOpenFile) },
+                                persistenceURL: directory.appendingPathComponent("queue.json"))
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in ["b", "c", "d"].map { self.song($0) } }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        model.select(1)
+        await model.waitForResourceResolution()
+        let failed = model.entryIDs[1]
+        XCTAssertNotNil(model.errorMessage)
+        model.toggleAutomaticContinuation()
+        XCTAssertEqual(model.entryIDs, [originalIDs[0], failed] + originalIDs.dropFirst())
+    }
+
     func testTurningOffKeepsPlayingRecommendationAndDiscardsUnplayedOnes() async {
         let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false)
         model.recommendationOwner = { _ in "42" }
@@ -45,8 +174,15 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(model.queue.map(\.id), ["seed", "a", "manual", "original"])
     }
 
-    func testRefillSkipsHistoryAndEmptyResponseRestoresSourceOrder() async {
-        let model = NowPlayingModel(queue: ["seed", "b", "d"].map { song($0) }, currentIndex: 0, isPlaying: false)
+    func testRefillSkipsHistoryAndEmptyResponseRestoresSourceOrder() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("music.wav"), seconds: 12)
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let model = NowPlayingModel(queue: ["seed", "b", "d"].map { song($0) }, currentIndex: 0,
+                                    isPlaying: false, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in file }, persistenceURL: directory.appendingPathComponent("queue.json"))
         model.appendLater([song("manual")])
         model.recommendationOwner = { _ in "42" }
         var batches = [["manual", "b", "a"], ["seed", "b", "a", "c"], []]
@@ -55,6 +191,8 @@ final class QueuePersistenceTests: XCTestCase {
         await model.recommendationTask?.value
         XCTAssertEqual(model.queue.map(\.id), ["seed", "manual", "b", "a"])
         model.select(2)
+        model.togglePlayback()
+        try await waitForPlayback(engine, on: model, songID: "b")
         await model.recommendationTask?.value
         XCTAssertEqual(model.queue.map(\.id), ["seed", "manual", "b", "a", "c"])
         model.select(3)

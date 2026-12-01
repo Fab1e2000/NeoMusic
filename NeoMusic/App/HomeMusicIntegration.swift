@@ -186,10 +186,11 @@ import Observation
             let indices = [current] + [player.nextPlaybackIndex].compactMap { $0 }
             var seen = Set<String>()
             return Set(indices.compactMap { index in
-                let song = player.queue[index]
+                let entry = player.occurrences[index]
+                let song = entry.song
                 guard song.onlineOwnerID == String(userID), let identity = song.artwork.loadID,
                       seen.insert(identity).inserted else { return nil }
-                return PlaybackArtworkDemand(entry: player.entryIDs[index], identity: identity, isCurrent: index == current)
+                return PlaybackArtworkDemand(entry: entry.id, identity: identity, isCurrent: index == current)
             })
         } onChange: { [weak self] in
             Task { @MainActor in self?.observePlaybackArtwork() }
@@ -457,15 +458,14 @@ import Observation
         liveIDs.reserveCapacity(values.count)
         for value in values {
             liveIDs.insert(value.id)
-            let isLiked = likedIDs.contains(value.id)
-            let likedDate = likedAt[value.id]
+            let favorite = account.songFavorite(value.id, owner: owner.flatMap(Int64.init)) ?? .unliked
             let coverURL = value.artworkURL.flatMap { cachedCovers[$0] }
             let item = projectionCache.project(
                 value,
                 owner: owner,
                 revision: revision,
-                isFavorite: isLiked,
-                favoriteAddedAt: likedDate,
+                isFavorite: favorite.isFavorite,
+                favoriteAddedAt: favorite.addedAt,
                 cachedArtworkURL: coverURL
             ) {
                 mapSong(value, cachedCovers: cachedCovers)
@@ -529,8 +529,8 @@ import Observation
         // A download can finish before the asynchronous catalog index is published.
         if queueArtworkBindings?.revision != player.queueRevision {
             var bindings: [String: [LibrarySongItem]] = [:]
-            for queued in player.queue {
-                if let id = queued.artwork.loadID { bindings[id, default: []].append(queued) }
+            for entry in player.occurrences {
+                if let id = entry.song.artwork.loadID { bindings[id, default: []].append(entry.song) }
             }
             queueArtworkBindings = (player.queueRevision, bindings)
         }
@@ -892,7 +892,7 @@ import Observation
     private func replenishRoaming(continuation: PlaybackQueueContinuation, shouldAdvance: Bool, playbackEnded: Bool) {
         guard player.continuation == continuation, continuation.ownerID == owner,
               let home = account.home, home.userID.map(String.init) == continuation.ownerID else { return }
-        let remaining = max(0, player.queue.count - player.currentIndex - 1)
+        let remaining = max(0, player.occurrences.count - player.currentIndex - 1)
         guard remaining <= 1 else { return }
         if shouldAdvance && remaining == 0 {
             roamingAdvance = true
@@ -913,7 +913,7 @@ import Observation
         }
         guard let home = account.home, player.continuation == continuation,
               continuation.ownerID == owner else { roamingAdvance = false; return }
-        let known = Set(player.queue.map(\.id))
+        let known = Set(player.occurrences.map(\.song.id))
         let revision = home.sessionRevision
         do {
             let songs = try await home.nextRoamingSongs()
@@ -938,10 +938,10 @@ import Observation
             player.appendContinuing(mapped)
             retainReferencedSongs(adding: songs)
             publish()
-            if advance, player.currentIndex == index, player.queue.indices.contains(index + 1) {
+            if advance, player.currentIndex == index, player.occurrences.indices.contains(index + 1) {
                 player.select(index + 1)
             }
-            let remaining = player.queue.count - player.currentIndex - 1
+            let remaining = player.occurrences.count - player.currentIndex - 1
             scheduleNext = remaining <= 1 && player.continuation == continuation
         } catch {
             let advance = roamingAdvance && player.next == nil && roamingGeneration == generation
@@ -972,8 +972,7 @@ import Observation
             id: id,
             artwork: artwork(song.artworkURL, placeholder: .missing, cachedCovers: cachedCovers),
             artworkURL: url,
-            isFavorite: account.music?.likedIDs.contains(song.id) == true,
-            favoriteAddedAt: account.music?.likedAt[song.id]
+            favorite: account.songFavorite(song.id, owner: owner.flatMap(Int64.init)) ?? .unliked
         )
     }
     private func syncedPlaylistMetadata(for id: String, item: LibraryPlaylistItem) -> LibraryPlaylistItem {
@@ -1091,8 +1090,17 @@ import Observation
         collection.play = { [weak self] _, shuffled in self?.requestPlayback(id, songID: nil, shuffled: shuffled) }
         collection.playNext = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.insertNext($0); container.toasts.show(.playingNext) } }
         collection.playLater = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.appendLater($0); container.toasts.show(.addedToQueue) } }
-        var songs = container.songActions(for: route)
-        songs.defersQueueNotice = true
+        return AnyView(HomeCollectionDetailView(playlistID: id, library: detailLibrary, actions: actions,
+            onAppear: { [weak self] in self?.detailAppeared(id) },
+            onDisappear: { [weak self] in self?.detailDisappeared(id) })
+            .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, songActions(forPlaylist: id)))
+    }
+
+    func songActions(forPlaylist id: String) -> SongMenuActions {
+        let container = container
+        var songs = container.onlineSongActions(for: .playlist(id), account: account, player: player) { [weak self] in
+            self?.showsLogin = true
+        }
         songs.play = { [weak self] list, index, _ in
             guard list.indices.contains(index) else { return }
             let target = list[index]
@@ -1100,22 +1108,14 @@ import Observation
             self?.requestPlayback(id, songID: songID, shuffled: false, givesFeedback: false)
         }
         songs.playAfterPreparation = songs.play
-        func enqueue(_ song: LibrarySongItem, next: Bool) {
-            let local = container.downloadedSong(for: song)
-            guard owner != nil || local != nil else { showsLogin = true; return }
-            if next { player.insertNext([local ?? song]) } else { player.appendLater([local ?? song]) }
-            container.toasts.show(next ? .playingNext : .addedToQueue)
-        }
-        songs.playNext = { enqueue($0, next: true) }
-        songs.playLater = { enqueue($0, next: false) }
         songs.addToPlaylist = { [weak self] song in guard self?.owner != nil else { self?.showsLogin = true; return }; container.playlistLibrary.pendingAddition = .init(songs: [song]) }
         songs.isAsynchronousFavorite = { _ in true }
-        songs.toggleFavorite = { [weak self] song in self?.setOnlineLiked(song, liked: !song.isFavorite) }
+        songs.toggleFavorite = { [weak self] song in
+            guard let self else { return }
+            setOnlineLiked(song, liked: !container.resolvingFavorite(song).isFavorite)
+        }
         songs.removeFromFavorites = { [weak self] song in self?.setOnlineLiked(song, liked: false) }
-        return AnyView(HomeCollectionDetailView(playlistID: id, library: detailLibrary, actions: actions,
-            onAppear: { [weak self] in self?.detailAppeared(id) },
-            onDisappear: { [weak self] in self?.detailDisappeared(id) })
-            .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, songs))
+        return songs
     }
 
     private func setOnlineLiked(_ song: LibrarySongItem, liked: Bool) {
@@ -1124,13 +1124,17 @@ import Observation
             if LibraryNetworkAccess.allowOnlineAction() { showsLogin = true }
             return
         }
-        guard let music = account.music, music.userID.map(String.init) == owner else {
+        guard song.onlineOwnerID == nil || song.onlineOwnerID == owner else {
+            if LibraryNetworkAccess.allowOnlineAction() { container.toasts.show(.error("请登录原网易云账号后重试")) }
+            return
+        }
+        guard let music = account.music, account.restoredPlaybackIdentity == .signedIn(owner) else {
             if LibraryNetworkAccess.allowOnlineAction() { container.toasts.show(.error("账户资料正在恢复，请稍后重试。")) }
             return
         }
         OnlineFavoriteAction.perform(music: music, revision: music.sessionRevision, songID: number,
             liked: liked, toasts: container.toasts, isCurrent: { [self] in
-                self.owner == owner && account.profile.map { String($0.userID) } == owner
+                self.owner == owner && account.restoredPlaybackIdentity == .signedIn(owner)
             })
     }
 

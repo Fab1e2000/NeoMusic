@@ -99,7 +99,8 @@ final class SearchMusicIntegration {
             if let downloads = account.downloads, !downloads.availableFileIDs.isEmpty {
                 _ = container.songLibrary.songs
             }
-            _ = account.music?.likedIDs
+            _ = account.profile; _ = account.music?.userID; _ = account.isLoggingOut
+            _ = account.music?.likedIDs; _ = account.music?.likedAt
         } onChange: { [weak self] in Task { @MainActor in self?.observeSongState() } }
         publish()
     }
@@ -204,20 +205,20 @@ final class SearchMusicIntegration {
         var song: LibrarySongItem?
         if let value = resource.song {
             let id = OnlineSongIdentity.format(ownerID: store?.sessionOwnerID ?? "search-guest", song: value.id)
+            let favorite = account.songFavorite(value.id, owner: store?.sessionOwnerID.flatMap(Int64.init)) ?? .unliked
             song = OnlineSongProjector.makeSong(
                 value,
                 id: id,
                 artwork: cover,
                 artworkURL: value.artworkURL.flatMap { store?.cachedArtwork($0) },
-                isFavorite: account.music?.likedIDs.contains(value.id) == true,
-                favoriteAddedAt: account.music?.likedAt[value.id]
+                favorite: favorite
             )
             if retainingPreviousArtwork {
                 song = song?.retainingArtwork(from: publishedSongs[id] ?? container.songLibrary.song(id: id))
             }
             if let downloads = account.downloads, downloads.availableFileIDs.contains(value.id),
                let record = downloads.records[value.id],
-               let local = container.songLibrary.song(id: record.relativePath) { song = local }
+               let local = container.songLibrary.song(id: record.relativePath) { song = favorite.applying(to: local) }
             if let song, publishedSongs[song.id] != song { publishedSongs[song.id] = song }
         }
         let route: LibraryRoute?
@@ -302,23 +303,15 @@ final class SearchMusicIntegration {
     }
 
     var songActions: SongMenuActions {
-        var actions = container.songActions(for: .category(.songs))
-        let next = actions.playNext, later = actions.playLater, favorite = actions.toggleFavorite, add = actions.addToPlaylist
-        actions.defersQueueNotice = true
+        var actions = container.onlineSongActions(for: .category(.songs), account: account, player: player) { [weak self] in
+            self?.showsLogin = true
+        }
+        let favorite = actions.toggleFavorite, add = actions.addToPlaylist
         func authorized(_ song: LibrarySongItem, _ action: (LibrarySongItem) -> Void) {
             if requiresLogin(for: song) {
                 if LibraryNetworkAccess.allowOnlineAction() { showsLogin = true }
             } else { action(song) }
         }
-        func enqueue(_ song: LibrarySongItem, action: (LibrarySongItem) -> Void, notice: LibraryToast) {
-            let selected = container.downloadedSong(for: song) ?? song
-            authorized(selected) { track in
-                action(track)
-                container.toasts.show(notice)
-            }
-        }
-        actions.playNext = { enqueue($0, action: next, notice: .playingNext) }
-        actions.playLater = { enqueue($0, action: later, notice: .addedToQueue) }
         let removeFavorite = actions.removeFromFavorites
         actions.toggleFavorite = { authorized($0, favorite) }
         actions.removeFromFavorites = { authorized($0, removeFavorite) }

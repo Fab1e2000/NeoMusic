@@ -3,6 +3,50 @@ import XCTest
 
 @MainActor
 final class LocalAlbumIndexTests: XCTestCase {
+    func testAlbumIdentityRetainsStoredKeysWhenMetadataChangesAndWhenRestored() {
+        var track = LibrarySongItem(id: "track", title: "Track", artist: "Performer", album: "Record",
+                                    albumArtist: "Album Artist", trackNumber: 1, artwork: .missing)
+        XCTAssertEqual(track.albumID, "Album Artist\u{001F}Record")
+        track.albumDirectory = "Discography/Record"
+        XCTAssertEqual(track.albumID, "folder:Discography/Record")
+        track.onlineAlbumID = 42
+        XCTAssertEqual(track.albumID, "catalog:album:42")
+        XCTAssertEqual(PlaybackSongSnapshot(track).song.albumID, track.albumID)
+    }
+
+    func testColdStartResolvesLegacyAlbumPreferencesAndQueuedSongToSameAlbum() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let legacyID = "folder:Records/Live"
+        defaults.set([legacyID], forKey: AppDefaultsKey.favoriteAlbums)
+        defaults.set([legacyID], forKey: AppDefaultsKey.pinnedAlbums)
+        let queueURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: queueURL) }
+        let legacyQueue = """
+        {"ids":["Records/Live/track"],"index":0,"elapsed":12,"repeatMode":"off","shuffled":false,"source":"Live",
+         "songs":[{"id":"Records/Live/track","title":"Track","artist":"Artist","album":"Live","albumArtist":"Artist",
+            "albumDirectory":"Records/Live","trackNumber":1,"discNumber":1,"duration":90,"addedOrder":0,
+            "isFavorite":false,"isPinned":false,"artistReferences":[]}]}
+        """
+        try Data(legacyQueue.utf8).write(to: queueURL)
+
+        let app = AppContainer(albumDefaults: defaults)
+        defer { app.player.shutdownPlayback() }
+        app.player.configurePlayback(resolveURL: { _ in nil }, persistenceURL: queueURL)
+        XCTAssertTrue(app.player.restoreQueue(songs: []))
+        XCTAssertEqual(app.player.sourceTitle, "Live")
+        let restored = try XCTUnwrap(app.player.queue.first)
+        app.songLibrary.replace([song("Records/Live/track", track: 1, album: "Live", directory: "Records/Live")])
+        let detail = try XCTUnwrap(app.albumDetail(restored.albumID))
+        XCTAssertEqual(detail.songs.map(\.id), [restored.id])
+        XCTAssertTrue(detail.isFavorite)
+        XCTAssertTrue(detail.isPinned)
+        XCTAssertTrue(app.pinned.contains { $0.id == legacyID })
+        XCTAssertEqual(app.playbackCollection(.album(restored.albumID)),
+                       PlaybackCollectionReference(kind: .localAlbum, id: legacyID, ownerID: nil, title: "Live"))
+    }
+
     func testRepeatedReadsAndFavoriteChangesReusePreparedAlbumMetadata() throws {
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let first = song("first", track: 1)

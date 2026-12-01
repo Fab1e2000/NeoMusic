@@ -11,10 +11,12 @@
 
 ## 从源码构建
 
+当前开发版使用与 NeoMusic 配套的本机 FrontAM 源码。将两者放在同级目录，目录名分别为 `NeoMusic` 和 `FrontAM`，然后在 NeoMusic 中执行下列命令。远端 FrontAM 0.2.1 缺少当前开发版使用的接口。
+
 ```sh
 brew install xcodegen
 xcodegen generate
-open NeoMusic.xcodeproj
+open NeoMusic-Development.xcworkspace
 ```
 
 `project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行。真机 Debug 使用本机开发团队。在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 并运行。Git 会忽略该本机配置。

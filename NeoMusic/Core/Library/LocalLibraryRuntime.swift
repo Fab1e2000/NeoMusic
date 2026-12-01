@@ -135,7 +135,7 @@ final class LocalLibraryRuntime {
             isInitialPlaybackReady = true
         }
         PerformanceDiagnostics.event("InitialPlaybackReady")
-        PerformanceDiagnostics.restoration("player.ready current=\(player.hasCurrent) count=\(player.queue.count) signedIn=\(ownerID != nil)")
+        PerformanceDiagnostics.restoration("player.ready current=\(player.hasCurrent) count=\(player.occurrences.count) signedIn=\(ownerID != nil)")
     }
 
     func refresh() async {
@@ -274,7 +274,7 @@ final class LocalLibraryRuntime {
             }
         }
         hasRestoredPlayback = true
-        PerformanceDiagnostics.restoration("queue.ready current=\(player.hasCurrent) count=\(player.queue.count) keptChosenQueue=\(keepsChosenQueue)")
+        PerformanceDiagnostics.restoration("queue.ready current=\(player.hasCurrent) count=\(player.occurrences.count) keptChosenQueue=\(keepsChosenQueue)")
         onLibraryRestored?()
     }
 

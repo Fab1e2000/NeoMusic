@@ -8,7 +8,7 @@ final class NowPlayingModel {
     enum RepeatMode: String, Codable, Sendable { case off, all, one }
 
     private let history = NowPlayingHistory()
-    private var currentEntryID: UUID? { hasCurrent ? entryIDs[currentIndex] : nil }
+    private var currentEntryID: UUID? { hasCurrent ? occurrences[currentIndex].id : nil }
 
     var playbackHistory: [TrackPlaybackEvent] {
         history.visible(owner: resolvedOnlineOwnerID, generation: playbackGeneration, entry: currentEntryID)
@@ -27,11 +27,22 @@ final class NowPlayingModel {
         }
     }
 
-    var queue: [LibrarySongItem] { didSet { queueRevision &+= 1; updateRemoteCommandAvailability() } }
+    struct QueueOccurrence: Identifiable, Equatable {
+        let id: UUID
+        var song: LibrarySongItem
+
+        init(_ song: LibrarySongItem, id: UUID = UUID()) {
+            self.id = id
+            self.song = song
+        }
+    }
+
+    var occurrences: [QueueOccurrence] { didSet { queueRevision &+= 1; updateRemoteCommandAvailability() } }
+    var queue: [LibrarySongItem] { occurrences.map(\.song) }
+    var entryIDs: [UUID] { occurrences.map(\.id) }
     private(set) var queueRevision: UInt64 = 0
     private(set) var playbackGeneration: UInt64 = 0
     var currentIndex: Int { didSet { updateRemoteCommandAvailability() } }
-    var entryIDs: [UUID]
     var originalOrder: [UUID] = []
     private var applyingState = false
     var isPlaying: Bool
@@ -67,15 +78,19 @@ final class NowPlayingModel {
     }
     var isShuffled = false { didSet {
         guard !applyingState, oldValue != isShuffled, hasCurrent else { return }
-        if isShuffled { originalOrder = entryIDs + suspended.map(\.0) }
+        if isShuffled { originalOrder = entryIDs + suspended.map(\.id) }
         let start = currentIndex + 1
-        let pairs = Array(zip(entryIDs.dropFirst(start), queue.dropFirst(start)))
         let order = Dictionary(originalOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
-        if isShuffled { suspended.shuffle() }
-        else { suspended.sort { order[$0.0, default: Int.max] < order[$1.0, default: Int.max] } }
-        let reordered = isShuffled ? pairs.shuffled() : pairs.sorted { order[$0.0, default: Int.max] < order[$1.0, default: Int.max] }
-        entryIDs = Array(entryIDs.prefix(start)) + reordered.map(\.0)
-        queue = Array(queue.prefix(start)) + reordered.map(\.1)
+        if isShuffled {
+            suspended.shuffle()
+            occurrences[start...].shuffle()
+        } else {
+            func precedes(_ lhs: QueueOccurrence, _ rhs: QueueOccurrence) -> Bool {
+                order[lhs.id, default: Int.max] < order[rhs.id, default: Int.max]
+            }
+            suspended.sort(by: precedes)
+            occurrences[start...].sort(by: precedes)
+        }
         prepareNext(); saveQueue()
     } }
     var sourceTitle: String?
@@ -91,7 +106,7 @@ final class NowPlayingModel {
     var canAutomaticallyContinue: Bool { hasCurrent && recommendationOwner?(current) != nil }
     var isAutomaticContinuationEnabled: Bool { continuation?.kind == .recommendations }
     var hasRecommendationBatch = false
-    var suspended: [(UUID, LibrarySongItem)] = []
+    var suspended: [QueueOccurrence] = [] { didSet { cachedQueueContent = nil } }
     var recommendedEntries = Set<UUID>()
     @ObservationIgnored var recommendationTask: Task<Void, Never>?
     var advanceAfterRecommendations: UUID?
@@ -112,22 +127,21 @@ final class NowPlayingModel {
 
     init(queue: [LibrarySongItem], currentIndex: Int, isPlaying: Bool = true, elapsed: Double = 1,
          makeAudioEngine: @escaping @MainActor () -> LocalPlaybackEngine = { LocalPlaybackEngine() }) {
-        self.queue = queue
-        self.entryIDs = queue.map { _ in UUID() }
+        self.occurrences = queue.map { QueueOccurrence($0) }
         self.currentIndex = min(max(0, currentIndex), max(0, queue.count - 1))
         self.isPlaying = isPlaying
         self.storedElapsed = elapsed
         self.makeAudioEngine = makeAudioEngine
     }
 
-    var hasCurrent: Bool { queue.indices.contains(currentIndex) }
-    var current: LibrarySongItem { hasCurrent ? queue[currentIndex] : LibrarySongItem(id: "", title: "未在播放", artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing) }
+    var hasCurrent: Bool { occurrences.indices.contains(currentIndex) }
+    var current: LibrarySongItem { hasCurrent ? occurrences[currentIndex].song : LibrarySongItem(id: "", title: "未在播放", artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing) }
     var duration: Double {
         if let duration = audio?.duration, duration > 0 { return duration }
         return Double(max(current.duration, 1))
     }
     var timelineAnchor: PlaybackTimelineAnchor {
-        if let audio, hasCurrent, loadedEntry == entryIDs[currentIndex] {
+        if let audio, hasCurrent, loadedEntry == occurrences[currentIndex].id {
             let anchor = audio.timelineAnchor
             let effectiveRate = (isPlaying && !audio.isLoading && audio.error == nil) ? anchor.rate : 0
             return PlaybackTimelineAnchor(
@@ -164,7 +178,7 @@ final class NowPlayingModel {
     private var lastAutoMixHandoff: (outgoing: LibrarySongItem, timing: AutoMixHandoff, generation: UInt64)?
     var activeAutoMixDestination: (index: Int, timing: AutoMixHandoff)? {
         guard isPlaying, isAutoMixEnabled, let handoff = audio?.autoMixHandoff,
-              let index = nextPlaybackIndex, index != currentIndex, preparedEntry == entryIDs[index] else { return nil }
+              let index = nextPlaybackIndex, index != currentIndex, preparedEntry == occurrences[index].id else { return nil }
         return (index, handoff)
     }
     var presentedAutoMix: (LibrarySongItem, AutoMixHandoff)? {
@@ -178,17 +192,17 @@ final class NowPlayingModel {
     private(set) var isCrossfadeEnabled = false
     func toggleCrossfade() { isCrossfadeEnabled.toggle(); audio?.crossfadeEnabled = isCrossfadeEnabled; saveQueue() }
 
-    var previous: LibrarySongItem? { queue.indices.contains(currentIndex - 1) ? queue[currentIndex - 1] : nil }
-    var next: LibrarySongItem? { queue.indices.contains(currentIndex + 1) ? queue[currentIndex + 1] : nil }
+    var previous: LibrarySongItem? { occurrences.indices.contains(currentIndex - 1) ? occurrences[currentIndex - 1].song : nil }
+    var next: LibrarySongItem? { occurrences.indices.contains(currentIndex + 1) ? occurrences[currentIndex + 1].song : nil }
     var canSkipForward: Bool { hasCurrent && (next != nil || queueContinues || repeatMode == .all) }
-    var upcoming: ArraySlice<LibrarySongItem> { queue[min(currentIndex + 1, queue.count)...] }
-    var hasUserQueuedUpcoming: Bool { entryIDs.dropFirst(min(currentIndex + 1, entryIDs.count)).contains { userQueuedIDs.contains($0) } }
+    var upcoming: [LibrarySongItem] { occurrences.dropFirst(currentIndex + 1).map(\.song) }
+    var hasUserQueuedUpcoming: Bool { occurrences.dropFirst(currentIndex + 1).contains { userQueuedIDs.contains($0.id) } }
 
     func togglePlayback() {
         guard hasCurrent else { return }
         isPlaying.toggle()
         if isPlaying {
-            if loadedEntry == entryIDs[currentIndex], audio?.error == nil { audio?.play() }
+            if loadedEntry == occurrences[currentIndex].id, audio?.error == nil { audio?.play() }
             else { startCurrent(at: elapsed) }
         } else {
             lastAutoMixHandoff = nil
@@ -216,24 +230,23 @@ final class NowPlayingModel {
             seek(to: 0, source: .previous)
         } else {
             let targetIndex = currentIndex - 1
-            if queue.indices.contains(targetIndex) {
+            if occurrences.indices.contains(targetIndex) {
                 history.returnToPrevious(generation: playbackGeneration, entry: currentEntryID,
-                    targetEntry: entryIDs[targetIndex], targetSongID: queue[targetIndex].id, owner: resolvedOnlineOwnerID)
+                    targetEntry: occurrences[targetIndex].id, targetSongID: occurrences[targetIndex].song.id, owner: resolvedOnlineOwnerID)
             }
             select(targetIndex)
         }
     }
 
     func select(_ index: Int, at position: Double = 0) {
-        guard queue.indices.contains(index) else { return }
+        guard occurrences.indices.contains(index) else { return }
         if position == 0, index != currentIndex, hasCurrent,
-           loadedEntry == entryIDs[currentIndex], preparedEntry == entryIDs[index],
+           loadedEntry == occurrences[currentIndex].id, preparedEntry == occurrences[index].id,
            audio?.advancePrepared() == true {
             return
         }
-        let selectedEntry = entryIDs[index]
+        let selectedEntry = occurrences[index].id
         currentIndex = index
-        recommendedEntries.remove(selectedEntry)
         userQueuedIDs.remove(selectedEntry)
         playbackGeneration &+= 1
         history.carryRecording(for: selectedEntry, to: playbackGeneration)
@@ -244,27 +257,20 @@ final class NowPlayingModel {
     }
 
     func reorderUpcoming(indices: [Int], fromOffsets: IndexSet, toOffset: Int) {
-        guard indices.allSatisfy({ queue.indices.contains($0) && $0 != currentIndex }),
+        guard indices.allSatisfy({ occurrences.indices.contains($0) && $0 != currentIndex }),
               Set(indices).count == indices.count, fromOffsets.allSatisfy({ indices.indices.contains($0) }),
               toOffset >= 0, toOffset <= indices.count else { return }
-        var entries = indices.map { entryIDs[$0] }
-        entries.move(fromOffsets: fromOffsets, toOffset: toOffset)
-        let songs = Dictionary(uniqueKeysWithValues: zip(entryIDs, queue))
-        var reorderedIDs = entryIDs
-        var reorderedQueue = queue
-        for (slot, entry) in zip(indices, entries) {
-            reorderedIDs[slot] = entry
-            reorderedQueue[slot] = songs[entry]!
-        }
-        entryIDs = reorderedIDs
-        queue = reorderedQueue
+        var moved = indices.map { occurrences[$0] }
+        moved.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        var reordered = occurrences
+        for (slot, entry) in zip(indices, moved) { reordered[slot] = entry }
+        occurrences = reordered
         prepareNext(); saveQueue()
     }
     func removeQueueEntry(at index: Int) {
-        guard queue.indices.contains(index), index != currentIndex else { return }
-        let entry = entryIDs.remove(at: index)
+        guard occurrences.indices.contains(index), index != currentIndex else { return }
+        let entry = occurrences.remove(at: index).id
         recommendedEntries.remove(entry)
-        queue.remove(at: index)
         if index < currentIndex { currentIndex -= 1 }
         originalOrder.removeAll { $0 == entry }; userQueuedIDs.remove(entry)
         prepareNext(); saveQueue()
@@ -335,11 +341,9 @@ final class NowPlayingModel {
         pendingRestoredSongs = [:]
         userQueuedIDs = []
         applyingState = true
-        let original = songs.map { (UUID(), $0) }
-        let arranged = shuffled ? original.shuffled() : original
-        queue = arranged.map(\.1)
-        entryIDs = arranged.map(\.0)
-        originalOrder = original.map(\.0)
+        let original = songs.map { QueueOccurrence($0) }
+        occurrences = shuffled ? original.shuffled() : original
+        originalOrder = original.map(\.id)
         currentIndex = 0
         elapsed = 0
         isShuffled = shuffled
@@ -361,8 +365,7 @@ final class NowPlayingModel {
         pendingRestoredSongs = [:]
         userQueuedIDs = []
         applyingState = true
-        queue = songs
-        entryIDs = songs.map { _ in UUID() }
+        occurrences = songs.map { QueueOccurrence($0) }
         originalOrder = entryIDs
         isShuffled = false
         currentIndex = index
@@ -378,10 +381,10 @@ final class NowPlayingModel {
     func insertNext(_ songs: [LibrarySongItem], userQueued: Bool = true) {
         guard !songs.isEmpty else { return }
         queueRestorationFailed = false
-        let ids = songs.map { _ in UUID() }
-        let position = min(currentIndex + 1, queue.count)
-        queue.insert(contentsOf: songs, at: position)
-        entryIDs.insert(contentsOf: ids, at: position)
+        let additions = songs.map { QueueOccurrence($0) }
+        let ids = additions.map(\.id)
+        let position = min(currentIndex + 1, occurrences.count)
+        occurrences.insert(contentsOf: additions, at: position)
         originalOrder.append(contentsOf: ids)
         if userQueued { userQueuedIDs.formUnion(ids) }
         prepareNext()
@@ -398,15 +401,15 @@ final class NowPlayingModel {
 
     func appendToEnd(_ songs: [LibrarySongItem], userQueued: Bool, recommended: Bool = false) {
         guard !songs.isEmpty else { return }
-        let previousNextEntry = nextPlaybackIndex.map { entryIDs[$0] }
+        let previousNextEntry = nextPlaybackIndex.map { occurrences[$0].id }
         queueRestorationFailed = false
-        let ids = songs.map { _ in UUID() }
-        queue.append(contentsOf: songs)
-        entryIDs.append(contentsOf: ids)
+        let additions = songs.map { QueueOccurrence($0) }
+        let ids = additions.map(\.id)
+        occurrences.append(contentsOf: additions)
         originalOrder.append(contentsOf: ids)
         if recommended { recommendedEntries.formUnion(ids) }
         if userQueued { userQueuedIDs.formUnion(ids) }
-        if recommended || nextPlaybackIndex.map({ entryIDs[$0] }) != previousNextEntry { prepareNext() }
+        if recommended || nextPlaybackIndex.map({ occurrences[$0].id }) != previousNextEntry { prepareNext() }
         saveQueue()
     }
 
@@ -427,6 +430,7 @@ final class NowPlayingModel {
     @ObservationIgnored private var configuringAudio = false
     @ObservationIgnored private var lastSavedPlaybackTime = Date.distantPast
     @ObservationIgnored private var resolveResource: (@MainActor (String) async throws -> PlaybackResource)?
+    @ObservationIgnored var shouldRetainSavedFavorite: ((LibrarySongItem) -> Bool)?
     @ObservationIgnored private var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
     private var offlineSongIDs: Set<String> = []
     @ObservationIgnored private var resourceTask: Task<Void, Never>?
@@ -515,7 +519,13 @@ final class NowPlayingModel {
     func remapSongReferences(_ replacements: [String: LibrarySongItem]) {
         let replacements = replacements.filter { $0.key != $0.value.id }
         guard !replacements.isEmpty else { return }
-        let updated = queue.map { replacements[$0.id] ?? $0 }
+        func remapped(_ entry: QueueOccurrence) -> QueueOccurrence {
+            guard let replacement = replacements[entry.song.id] else { return entry }
+            return QueueOccurrence(replacement, id: entry.id)
+        }
+        let updated = occurrences.map(remapped)
+        let parked = suspended.map(remapped)
+        if parked != suspended { suspended = parked; saveQueue() }
         if var pending = pendingPlay {
             let songs = pending.songs.map { replacements[$0.id] ?? $0 }
             if songs != pending.songs {
@@ -527,7 +537,7 @@ final class NowPlayingModel {
             pendingRestoredSongs.removeValue(forKey: id)
             pendingRestoredSongs[replacement.id] = PlaybackSongSnapshot(replacement)
         }
-        guard updated != queue else { return }
+        guard updated != occurrences else { return }
         for song in queue {
             guard let replacement = replacements[song.id] else { continue }
             unavailableIDs.remove(song.id)
@@ -536,7 +546,7 @@ final class NowPlayingModel {
             offlineSongIDs.remove(song.id)
             if offlineSong?(replacement.id) != nil { offlineSongIDs.insert(replacement.id) }
         }
-        queue = updated
+        occurrences = updated
         prepareNext()
         updateNowPlaying()
         saveQueue()
@@ -559,28 +569,30 @@ final class NowPlayingModel {
         hasResolvedOnlineIdentity = true
         resolvedOnlineOwnerID = ownerID
         invalidateOnlinePlayback(ownerID: ownerID, persist: false)
-        var updated = queue
+        var updated = occurrences
         for index in updated.indices {
-            let item = updated[index]
+            let item = updated[index].song
             if let offline = offlineSong?(item.id) {
-                updated[index] = offline
+                updated[index].song = mergingFavorite(into: offline, from: pendingRestoredSongs[item.id]?.song ?? item)
                 unavailableIDs.remove(item.id)
                 continue
             }
             guard let owner = item.onlineOwnerID, owner == ownerID,
                   let snapshot = pendingRestoredSongs[item.id] else { continue }
-            updated[index] = snapshot.song
-            if updated[index].unavailabilityReason == nil { unavailableIDs.remove(item.id) }
+            updated[index].song = snapshot.song
+            if updated[index].song.unavailabilityReason == nil { unavailableIDs.remove(item.id) }
         }
         for index in suspended.indices {
-            let song = suspended[index].1
-            if let offline = offlineSong?(song.id) { suspended[index].1 = offline }
+            let song = suspended[index].song
+            if let offline = offlineSong?(song.id) {
+                suspended[index].song = mergingFavorite(into: offline, from: pendingRestoredSongs[song.id]?.song ?? song)
+            }
             else if song.onlineOwnerID == ownerID, let snapshot = pendingRestoredSongs[song.id] {
-                suspended[index].1 = snapshot.song
+                suspended[index].song = snapshot.song
             }
         }
         pendingRestoredSongs = [:]
-        if updated != queue { queue = updated }
+        if updated != occurrences { occurrences = updated }
         updateNowPlaying()
         saveQueue()
     }
@@ -603,16 +615,16 @@ final class NowPlayingModel {
             resourceTask?.cancel(); resourceTask = nil; resolvingResource = false
         }
         clearNextPreparation()
-        for index in queue.indices where queue[index].id.hasPrefix("netease:") {
-            let id = queue[index].id
+        for index in occurrences.indices where occurrences[index].song.id.hasPrefix("netease:") {
+            let id = occurrences[index].song.id
             if let offline = offlineSong?(id) {
-                queue[index] = offline
+                occurrences[index].song = mergingFavorite(into: offline, from: occurrences[index].song)
                 unavailableIDs.remove(id)
                 offlineSongIDs.insert(id)
                 continue
             }
             guard ownerID == nil || !id.hasPrefix("netease:\(ownerID!):") else { continue }
-            queue[index] = Self.unavailableOnlineSong(id)
+            occurrences[index].song = Self.unavailableOnlineSong(id)
             unavailableIDs.insert(id)
         }
         if hasCurrent, unavailableIDs.contains(current.id), current.id.hasPrefix("netease:") {
@@ -652,7 +664,7 @@ final class NowPlayingModel {
             return
         }
         resourceTask?.cancel()
-        let revision = UUID(), entry = entryIDs[currentIndex], songID = current.id
+        let revision = UUID(), entry = occurrences[currentIndex].id, songID = current.id
         resourceRevision = revision
         let intent = isPlaying
         if !replacing {
@@ -671,7 +683,7 @@ final class NowPlayingModel {
                 resource.songID = songID
                 try Task.checkCancellation()
                 guard let self, self.resourceRevision == revision, self.hasCurrent,
-                      self.entryIDs[self.currentIndex] == entry else { return }
+                      self.occurrences[self.currentIndex].id == entry else { return }
                 if !resource.isValid { throw URLError(.resourceUnavailable) }
                 let autoplay = self.isPlaying
                 let resume = self.elapsed
@@ -714,13 +726,12 @@ final class NowPlayingModel {
         engine.onStateChange = { [weak self] in self?.syncTransport() }
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
         engine.onAdvanced = { [weak self] handoff in
-            guard let self, let entry = self.preparedEntry, let index = self.entryIDs.firstIndex(of: entry) else { return }
+            guard let self, let entry = self.preparedEntry, let index = self.occurrences.firstIndex(where: { $0.id == entry }) else { return }
             let outgoing = self.current
             let quality = self.preparedQuality
             self.preparedEntry = nil
             self.requestedNext = nil
             self.currentIndex = index
-            self.recommendedEntries.remove(entry)
             self.userQueuedIDs.remove(entry)
             self.playbackGeneration &+= 1
             self.lastAutoMixHandoff = handoff.map { (outgoing, $0, self.playbackGeneration) }
@@ -740,7 +751,7 @@ final class NowPlayingModel {
                 self.isPlaying = true
                 self.startCurrent()
             }
-            else if self.queue.indices.contains(self.currentIndex + 1) {
+            else if self.occurrences.indices.contains(self.currentIndex + 1) {
                 self.isPlaying = true
                 self.select(self.currentIndex + 1)
                 if let continuation = self.continuation { self.replenish(continuation, false, false) }
@@ -756,7 +767,7 @@ final class NowPlayingModel {
     var nextPlaybackIndex: Int? {
         guard hasCurrent else { return nil }
         if repeatMode == .one { return currentIndex }
-        if queue.indices.contains(currentIndex + 1) { return currentIndex + 1 }
+        if occurrences.indices.contains(currentIndex + 1) { return currentIndex + 1 }
         if queueContinues { return nil }
         return repeatMode == .all ? 0 : nil
     }
@@ -774,16 +785,16 @@ final class NowPlayingModel {
         guard !applyingState, !configuringAudio, let audio else { return }
         let next = nextPlaybackIndex
         guard let resolveResource else {
-            preparedEntry = next.map { entryIDs[$0] }
-            audio.prepareNext(url: next.flatMap { resolveURL?(queue[$0].id) }, songID: next.map { queue[$0].id })
+            preparedEntry = next.map { occurrences[$0].id }
+            audio.prepareNext(url: next.flatMap { resolveURL?(occurrences[$0].song.id) }, songID: next.map { occurrences[$0].song.id })
             return
         }
         guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
-              !unavailableIDs.contains(queue[next].id), !Self.blocksPlayback(queue[next]) else {
+              !unavailableIDs.contains(occurrences[next].song.id), !Self.blocksPlayback(occurrences[next].song) else {
             clearNextPreparation()
             return
         }
-        let song = queue[next]
+        let song = occurrences[next].song
         let needsNetwork = song.isOnline && offlineSong?(song.id) == nil
         if needsNetwork {
             guard hasResolvedOnlineIdentity, let owner = song.onlineOwnerID, owner == resolvedOnlineOwnerID,
@@ -793,7 +804,7 @@ final class NowPlayingModel {
                 return
             }
         }
-        let target = PreloadTarget(entry: entryIDs[next], songID: song.id, needsNetwork: needsNetwork)
+        let target = PreloadTarget(entry: occurrences[next].id, songID: song.id, needsNetwork: needsNetwork)
         guard requestedNext != target else { return }
         clearNextPreparation()
         guard !needsNetwork || (audio.isPlaybackConfirmed && audio.canPreloadNetwork) else { return }
@@ -813,7 +824,7 @@ final class NowPlayingModel {
 
     private func syncTransport(publishNowPlaying: Bool = true) {
         guard !configuringAudio, let audio else { return }
-        if resolvingResource, !hasCurrent || loadedEntry != entryIDs[currentIndex] { return }
+        if resolvingResource, !hasCurrent || loadedEntry != occurrences[currentIndex].id { return }
         let stopped = isPlaying && !audio.isPlaying && !audio.isActivating
         if abs(elapsed - audio.elapsed) > 0.0001 {
             updatingTime = true
@@ -824,6 +835,11 @@ final class NowPlayingModel {
         if audio.isPlaybackConfirmed, !audio.isLoading, !resolvingResource, hasCurrent,
            let loadedEntry, loadedEntry == currentEntryID {
             history.record(current, generation: playbackGeneration, entry: loadedEntry, owner: resolvedOnlineOwnerID)
+            if recommendedEntries.contains(loadedEntry) {
+                recommendedEntries.remove(loadedEntry)
+                consumeMatchingOriginal(for: current.id)
+                saveQueue()
+            }
         }
         if audio.isPlaying, let collection = pendingCollection {
             pendingCollection = nil
@@ -854,11 +870,11 @@ final class NowPlayingModel {
             errorMessage = "文件已移除或不可用"; updateNowPlaying(); return
         }
         errorMessage = nil
-        loadedEntry = entryIDs[currentIndex]
+        loadedEntry = occurrences[currentIndex].id
         let next = nextPlaybackIndex
-        preparedEntry = next.map { entryIDs[$0] }
-        ensureAudioEngine().load(url: url, nextURL: next.flatMap { resolveURL(queue[$0].id) }, songID: current.id,
-                                 nextSongID: next.map { queue[$0].id }, position: position, autoplay: autoplay)
+        preparedEntry = next.map { occurrences[$0].id }
+        ensureAudioEngine().load(url: url, nextURL: next.flatMap { resolveURL(occurrences[$0].song.id) }, songID: current.id,
+                                 nextSongID: next.map { occurrences[$0].song.id }, position: position, autoplay: autoplay)
     }
 
     func saveQueue(immediate: Bool = false) {
@@ -882,11 +898,13 @@ final class NowPlayingModel {
         guard !applyingState, !queueRestorationFailed else { return }
         if cachedQueueContent?.revision != queueRevision {
             var seen = Set<String>()
-            let allSongs = queue + suspended.map(\.1)
-            let metadata = allSongs.filter { seen.insert($0.id).inserted }.map { song in
-                !hasResolvedOnlineIdentity ? pendingRestoredSongs[song.id] ?? PlaybackSongSnapshot(song) : PlaybackSongSnapshot(song)
+            let allEntries = occurrences + suspended
+            let metadata = allEntries.compactMap { entry -> PlaybackSongSnapshot? in
+                let song = entry.song
+                guard seen.insert(song.id).inserted else { return nil }
+                return !hasResolvedOnlineIdentity ? pendingRestoredSongs[song.id] ?? PlaybackSongSnapshot(song) : PlaybackSongSnapshot(song)
             }
-            cachedQueueContent = (queueRevision, UUID(), entryIDs + suspended.map(\.0), allSongs.map(\.id), metadata)
+            cachedQueueContent = (queueRevision, UUID(), allEntries.map(\.id), allEntries.map(\.song.id), metadata)
         }
         guard let content = cachedQueueContent else { return }
         let state = SavedQueue(ids: content.ids, index: currentIndex, elapsed: liveElapsed,
@@ -952,9 +970,12 @@ final class NowPlayingModel {
             let restoredSongs = state.ids.map { id -> LibrarySongItem in
                 if let offline = offlineSong?(id) {
                     offlineSongIDs.insert(id)
-                    return offline
+                    if !hasResolvedOnlineIdentity, snapshots[id]?.onlineOwnerID != nil {
+                        pendingRestoredSongs[id] = snapshots[id]
+                    }
+                    return mergingFavorite(into: offline, from: snapshots[id]?.song)
                 }
-                let metadata = map[id] ?? snapshots[id]?.song
+                let metadata = map[id].map { mergingFavorite(into: $0, from: snapshots[id]?.song) } ?? snapshots[id]?.song
                 guard let owner = metadata?.onlineOwnerID ?? snapshots[id]?.onlineOwnerID else {
                     return metadata ?? .unavailable(id)
                 }
@@ -970,22 +991,23 @@ final class NowPlayingModel {
             configuringAudio = true
             audio?.stop()
             configuringAudio = false
-            queue = restoredSongs
-            entryIDs = state.entryIDs?.count == queue.count && Set(state.entryIDs ?? []).count == queue.count ? state.entryIDs! : queue.map { _ in UUID() }
-            let count = min(max(0, state.suspendedCount ?? 0), max(0, queue.count - 1))
-            suspended = Array(zip(entryIDs.suffix(count), queue.suffix(count)))
-            entryIDs.removeLast(count)
-            queue.removeLast(count)
+            let restored: [QueueOccurrence]
+            if let ids = state.entryIDs, ids.count == restoredSongs.count, Set(ids).count == ids.count {
+                restored = zip(restoredSongs, ids).map { QueueOccurrence($0.0, id: $0.1) }
+            } else {
+                restored = restoredSongs.map { QueueOccurrence($0) }
+            }
+            let count = min(max(0, state.suspendedCount ?? 0), max(0, restored.count - 1))
+            occurrences = Array(restored.dropLast(count))
+            suspended = Array(restored.suffix(count))
             hasRecommendationBatch = state.hasRecommendationBatch ?? false
             originalOrder = state.originalOrder ?? entryIDs
             userQueuedIDs = state.userQueuedIDs ?? []
-            currentIndex = min(max(0, state.index), max(0, queue.count - 1))
+            currentIndex = min(max(0, state.index), max(0, occurrences.count - 1))
             isCrossfadeEnabled = state.crossfadeEnabled ?? false
             audio?.crossfadeEnabled = isCrossfadeEnabled
             repeatMode = state.repeatMode
-            let savedOrder = queue
             isShuffled = state.shuffled
-            queue = savedOrder
             sourceTitle = state.source
             recommendedEntries = state.recommendedEntries ?? []
             continuation = state.continuation
@@ -998,7 +1020,7 @@ final class NowPlayingModel {
             updateNowPlaying()
             loadedEntry = nil
             preparedEntry = nil
-            PerformanceDiagnostics.restoration("queue.restore.success count=\(queue.count) snapshots=\(snapshots.count) current=\(hasCurrent) resume=\(elapsed > 0)")
+            PerformanceDiagnostics.restoration("queue.restore.success count=\(occurrences.count) snapshots=\(snapshots.count) current=\(hasCurrent) resume=\(elapsed > 0)")
             return true
         } catch {
             queueRestorationFailed = true
@@ -1012,7 +1034,7 @@ final class NowPlayingModel {
     func updateArtwork(_ replacements: [String: LibrarySongItem]) {
         guard !replacements.isEmpty else { return }
         if artworkQueueIndex?.revision != queueRevision {
-            artworkQueueIndex = (queueRevision, Dictionary(grouping: queue.indices, by: { queue[$0].id }))
+            artworkQueueIndex = (queueRevision, Dictionary(grouping: occurrences.indices, by: { occurrences[$0].song.id }))
         }
         var changed = false
         var currentChanged = false
@@ -1029,14 +1051,14 @@ final class NowPlayingModel {
                 }
             }
             if let indices = artworkQueueIndex?.indices[id], let first = indices.first {
-                if offline != nil || queue[first].onlineOwnerID == nil
-                    || (hasResolvedOnlineIdentity && queue[first].onlineOwnerID == resolvedOnlineOwnerID) {
+                if offline != nil || occurrences[first].song.onlineOwnerID == nil
+                    || (hasResolvedOnlineIdentity && occurrences[first].song.onlineOwnerID == resolvedOnlineOwnerID) {
                     // Occurrences can share their artwork state. Check the playing occurrence first.
                     if hasCurrent, current.id == id {
                         currentChanged = current.publishArtwork(from: replacement) || currentChanged
                     }
                     for index in indices where index != currentIndex {
-                        changed = queue[index].publishArtwork(from: replacement) || changed
+                        changed = occurrences[index].song.publishArtwork(from: replacement) || changed
                     }
                 }
             }
@@ -1047,13 +1069,24 @@ final class NowPlayingModel {
         if currentChanged { updateNowPlaying() }
     }
 
+    private func mergingFavorite(into item: LibrarySongItem, from previous: LibrarySongItem?) -> LibrarySongItem {
+        guard let previous, previous.id == item.id, previous.unavailabilityReason == nil,
+              item.unavailabilityReason == nil,
+              previous.isFavorite != item.isFavorite || previous.favoriteAddedAt != item.favoriteAddedAt,
+              shouldRetainSavedFavorite?(item) == true else { return item }
+        var updated = item
+        updated.isFavorite = previous.isFavorite
+        updated.favoriteAddedAt = previous.favoriteAddedAt
+        return updated
+    }
+
     func reconcileAvailability(songs: [LibrarySongItem]) {
-        guard !queue.isEmpty else {
+        guard !occurrences.isEmpty else {
             if !offlineSongIDs.isEmpty { offlineSongIDs = [] }
             if !unavailableIDs.isEmpty { unavailableIDs = [] }
             return
         }
-        let queueIDs = Set(queue.map(\.id))
+        let queueIDs = Set(occurrences.map(\.song.id))
         var offline: [String: LibrarySongItem] = [:]
         offline.reserveCapacity(queueIDs.count)
         for id in queueIDs {
@@ -1063,7 +1096,6 @@ final class NowPlayingModel {
         if offlineSongIDs != nextOfflineIDs {
             offlineSongIDs = nextOfflineIDs
         }
-        for id in offline.keys { pendingRestoredSongs.removeValue(forKey: id) }
 
         var refreshed: [String: LibrarySongItem] = [:]
         refreshed.reserveCapacity(queueIDs.count)
@@ -1074,23 +1106,23 @@ final class NowPlayingModel {
             if refreshed[song.id] == nil { refreshed[song.id] = song }
         }
 
-        var updated: [LibrarySongItem]?
+        var updated: [QueueOccurrence]?
         var ids = Set(refreshed.keys)
         ids.formUnion(offline.keys)
         var unavailable: Set<String> = []
-        for index in queue.indices {
-            let song = queue[index]
+        for index in occurrences.indices {
+            let song = occurrences[index].song
             let next: LibrarySongItem
             if let downloaded = offline[song.id] {
-                next = downloaded
+                next = mergingFavorite(into: downloaded, from: song)
             } else if let owner = song.onlineOwnerID, !hasResolvedOnlineIdentity || owner != resolvedOnlineOwnerID {
                 next = Self.unavailableOnlineSong(song.id)
             } else {
-                next = refreshed[song.id]?.retainingArtwork(from: song) ?? song
+                next = refreshed[song.id].map { mergingFavorite(into: $0.retainingArtwork(from: song), from: song) } ?? song
             }
             if next != song {
-                if updated == nil { updated = queue }
-                updated?[index] = next
+                if updated == nil { updated = occurrences }
+                updated?[index].song = next
             }
             if next.onlineOwnerID != nil && hasResolvedOnlineIdentity && next.onlineOwnerID == resolvedOnlineOwnerID && !Self.blocksPlayback(next) {
                 ids.insert(next.id)
@@ -1100,7 +1132,7 @@ final class NowPlayingModel {
         }
         let queueChanged = updated != nil
         let changed = queueChanged || unavailable != unavailableIDs
-        if let updated { queue = updated }
+        if let updated { occurrences = updated }
         if hasCurrent, unavailableIDs.contains(current.id), !unavailable.contains(current.id) { errorMessage = nil }
         if unavailable != unavailableIDs { unavailableIDs = unavailable }
         if hasCurrent && unavailableIDs.contains(current.id) {

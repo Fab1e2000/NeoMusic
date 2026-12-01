@@ -390,6 +390,59 @@ import XCTest
         XCTAssertNil(stale)
     }
 
+    func testSearchAndDownloadedAlbumReadUnpagedFavoriteAndDateOnlyChanges() async throws {
+        struct Summary: Encodable {
+            let playlists: [NeteaseMusicPlaylist] = []
+            let liked: Set<Int64> = [1]
+            let times: [Int64: Date] = [:]
+        }
+        let root = directory()
+        let cache = NeteasePageCache(directory: root)
+        try await cache.save(Summary(), scope: "1", key: "library")
+        let music = NeteaseMusicStore(directory: root)
+        let (client, network) = client(responses: [
+            "/eapi/search/get": [Data(#"{"code":200,"result":{"songs":[{"id":1,"name":"Song"}],"songCount":1}}"#.utf8)],
+            "/eapi/v3/song/detail": [songs([1])],
+            "/eapi/playlist/catalogue": [Data(#"{"code":200,"sub":[]}"#.utf8)]
+        ])
+        defer { network.invalidateAndCancel() }
+        let suite = "search-favorite-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let search = NeteaseSearchStore(client: client, defaults: defaults)
+        let saved = NeteaseSavedSession(profile: .init(userID: 1, nickname: "One", avatarURL: nil),
+                                        credential: try .init(musicU: "fixture"))
+        let account = NeteaseAccount(readSession: { saved }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in saved.profile }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() },
+            clearAvatarCache: {}, music: music, search: search)
+        await account.restoreCachedContent()
+        XCTAssertTrue(music.songs.isEmpty)
+        let container = AppContainer()
+        let online = OnlineLibraryIntegration(account: account, container: container)
+        online.connect()
+        let track = LibrarySongItem(id: "download/1.flac", title: "Song", artist: "Artist", album: "Release",
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing,
+            artistReferences: [.init(id: "catalog:artist:7", name: "Artist")])
+        container.catalog.activeArtistOwner = { "1" }
+        container.catalog.downloadedOnlineSongID = { $0 == track.id ? 1 : nil }
+        container.songLibrary.replace([track])
+        let identity = LibraryArtistIdentity.catalog(id: "catalog:artist:7", ownerID: "1")
+        container.menuActions.playNext(.libraryArtistAlbum(identity, track.albumID))
+        XCTAssertEqual(container.player.queue.first?.isFavorite, true)
+        let integration = SearchMusicIntegration(account: account, container: container)
+        integration.connect()
+        integration.model.kind = .song
+        integration.model.submit("Song")
+        try await waitForPublication { integration.model.groups.first?.items.first?.song?.isFavorite == true }
+        let date = Date(timeIntervalSince1970: 1000)
+        let favorites = NeteaseMusicPlaylist(id: 98, title: "Likes", creator: "One", creatorID: 1,
+                                             artworkURL: nil, trackCount: 1, isFavorites: true)
+        music.adoptCachedPlaylist(.init(playlist: favorites, songs: [], addedTimes: [1: date], trackIDs: [1],
+                                        loadedTrackCount: 0), ownerID: 1, revision: music.sessionRevision)
+        try await waitForPublication { integration.model.groups.first?.items.first?.song?.favoriteAddedAt == date }
+        XCTAssertTrue(music.songs.isEmpty)
+    }
+
     func testClosedSearchPublishesLateArtworkToQueueAndRetainedPlaylistThenEvictsIt() async throws {
         let remote = URL(string: "https://example.com/a.jpg")!
         let replacement = URL(string: "https://example.com/next.jpg")!

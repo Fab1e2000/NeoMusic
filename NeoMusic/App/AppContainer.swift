@@ -15,15 +15,23 @@ final class AppContainer {
     let downloadedPlaylistView = PlaylistLibrary(playlists: [])
     let downloads = LibraryDownloads()
     let toasts = LibraryToastCenter()
-    let pinnedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.pinnedAlbums)
+    let pinnedAlbums: LibrarySelectionSet
     let pinnedOrder = PinnedOrderStore()
-    let favoriteAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteAlbums)
+    let favoriteAlbums: LibrarySelectionSet
     let favoriteArtists = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteArtists)
     let artistPreferences = LibraryArtistPreferences()
-    let deletedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.deletedAlbums)
+    let deletedAlbums: LibrarySelectionSet
     var collectionDownloads = CollectionDownloadHandling()
+    var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? = { $0 }
     var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)?
+    var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)?
     var playbackAccountID: String?
+
+    init(albumDefaults: UserDefaults = .standard) {
+        pinnedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.pinnedAlbums, defaults: albumDefaults)
+        favoriteAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteAlbums, defaults: albumDefaults)
+        deletedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.deletedAlbums, defaults: albumDefaults)
+    }
 
     private(set) lazy var runtime = LocalLibraryRuntime(
         songLibrary: songLibrary, playlistLibrary: playlistLibrary, player: player,

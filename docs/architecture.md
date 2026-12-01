@@ -38,7 +38,7 @@
 | `LNSwiftUIUtils` | SPM `1.1.5`（由 `FrontAM` 传递引入） | 远程包 |
 | `LNSystemMarqueeLabel` | SPM `0.1.2`（由 `FrontAM` 传递引入） | 远程包 |
 
-工程的 `Package.resolved` 锁定 FrontAM `0.2.1`。直接构建 `NeoMusic.xcodeproj` 即可复现发布版的播放器与菜单外观。
+独立工程的 `Package.resolved` 锁定 FrontAM `0.2.1`。当前开发版通过 `NeoMusic-Development.xcworkspace` 使用相邻的 FrontAM 源码，依赖其中的播放器画面交接和宿主专辑身份接口。
 
 ---
 
@@ -178,17 +178,20 @@ flowchart TD
 - `LocalMusicScanner` 扫描应用 Documents 下的音乐目录；`LocalAudioMetadataReader` 读取音频元数据与封面；`LocalArtworkImages` 负责首屏封面预热并接入 Core 的内存缓存，`AlbumArtworkBackdropPreparer` 管理磁盘派生缓存；`DownloadedAudioTags` 通过 `AudioTagBridge`（TagLib）为下载音频写入标签。
 - 资料库艺人由本机曲目、当前账号的喜爱歌曲与已载入的歌单曲目、收藏专辑及艺人订阅投影。`LibraryArtistPreferences` 保存本地艺人的 UUID、离线喜爱和按账号区分的艺人置顶，在线喜爱沿用账号的艺人订阅。`PinnedOrderStore` 保存艺人、专辑与播放列表的混合顺序。
 - `LibraryRoute.libraryArtist` 打开资料库艺人详情，`LibraryRoute.artist` 打开在线艺人主页。已下载专辑可以从资料库艺人详情进入基于本机曲目的专辑页。本地专辑沿用目录分组和文件中的年份标签。
+- 宿主为 FrontAM 提供相同的专辑键用于分组、收藏、置顶和播放来源。专辑页根据专辑署名与曲目元数据确定艺人跳转目标。
 - 资料库艺人头像由列表、详情和置顶卡片按需读取。`NeteaseArtistStore` 按账号缓存头像元数据，复用订阅、艺人详情和图片缓存，并限制同时进行的资料库头像请求数。头像文件就绪后通过 Observation 更新对应视图。
 - `AppStoragePaths` 声明音乐目录、应用状态与缓存路径。`AtomicJSONStore` 统一原子 JSON 读写，`AppDefaultsKey` 集中管理偏好键。封面取色共用 `Caches/ArtworkBackdrops.json`。
 - `ImageSourceThumbnail` 负责封面、头像与选图的 ImageIO 缩略图解码。普通缩略图加载与详情页的背景取色分别触发。歌曲列表以封面显示宽度和屏幕倍率请求缩略图。同一首歌更换封面文件时保留现图直至新图就绪，已有图片直接替换，占位图加载出封面时可淡入。
 - 全部歌曲、专辑、歌单与喜爱歌曲共用 `NativePlaylistTrackList`。按名称或艺人排序的全部歌曲使用 UIKit diffable data source 提供 Section 和原生索引。专辑与歌单的列表使用 `GenericCollectionList`，其网格与资料库艺人专辑共用 `LibraryCollectionGrid`。
 - `AccountPlaylistWriting` 连接资料库表单和当前登录账号。网易云业务层按创建者及歌单类型校验写权限，以服务端歌单 ID 写入并重新读取变更。普通本地歌单继续使用原有快照。
 - 自建在线歌单中的本地音频以曲目标识和下一首在线歌曲的位置保存在该账号的歌单整理文件中。展示与播放共用合并后的曲序。发送到网易云的曲目操作只包含在线歌曲 ID。
+- 混合歌单的云端曲序确认后，宿主为当前账号会话的编辑草稿保留待保存的本地位置。写盘失败后重试时会核对云端曲序和原本地位置。发现冲突后，该草稿提示重新打开编辑页。
 - 歌单移到文件夹时，由 `LibraryToastCenter` 显示可打开目标文件夹的提示。
 
 ### 播放与音频管线（`Core/Playback`、`Features/Player`）
 
 - `NowPlayingModel` 持有队列与播放状态，`PlaybackQueuePersistence` 负责队列持久化。播放队列与歌单各自通过 `BackgroundTaskPersistenceQueue` 串行写入，进入后台时使用 UIKit 后台任务完成待保存工作。
+- 每次入队有独立的 UUID。推荐接管期间暂存原待播条目，播放一条推荐最多抵扣一次同曲的原待播。手动添加的条目独立保留。
 - 宿主通过适配层为迷你播放器和全屏播放器提供本地封面。专辑详情与全屏播放器共用 `FrontAMCore.ArtworkColorSpace`，各自计算所需的调色板。
 - `LocalPlaybackEngine` 协调音频播放，`PlaybackAudioActor` 与 `SharedAudioGraph` 管理音频图：
   - 本地文件由 `LocalFilePlaybackNode` 解码输出。
@@ -204,6 +207,7 @@ flowchart TD
 
 ### 网易云业务（`Core/Netease`）
 
+- `NeteaseMusicStore` 按账号维护歌曲的喜爱状态和日期。同一曲目的写入按操作顺序发送，页面可先显示最新意图，缓存保存已确认的结果。下载副本通过在线曲目标识读取当前账号的喜爱状态。
 - **账户与凭据**：`NeteaseAccount` 协调登录、恢复、重验与退出；`NeteaseCredentialStore` 读写 Keychain；`NeteaseAvatarClient` 与 `NeteaseAvatarSnapshot` 管理头像缓存与本地缩略快照。
 - **在线数据与缓存**：`NeteaseMusicClient` / `NeteaseMusicStore`、`NeteaseHomeStore`、`NeteaseArtistClient` / `NeteaseArtistStore`、`NeteaseSearchClient` / `NeteaseSearchStore` 负责对应领域请求与状态；`NeteasePageCache` 使用 SQLite 按账号与键持久化页面缓存；`NeteaseArtworkCache` 通过 Nuke 管理在线封面缓存。
 - 五个在线 Store 共用 \`NeteaseSessionScope\` 管理会话版本和任务取消。Music、Home、Artist 共用 \`KeyedPageCacheWriter\`，Music、Home、Artist、Search 共用 \`ScopedArtworkLoader\`。

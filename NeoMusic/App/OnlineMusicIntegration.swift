@@ -23,6 +23,8 @@ final class OnlineLibraryIntegration {
     private var publishTask: Task<Void, Never>?
     private let artworkBatcher = ArtworkUpdateBatcher()
     private var editingPlaylistRoutes: Set<String> = []
+    private var defaultDraft = AccountPlaylistDraft()
+    private let trackEditsByDraft = NSMapTable<AccountPlaylistDraft, TrackEditHistory>.weakToStrongObjects()
     private var publishGeneration = 0
     convenience init(account: NeteaseAccount) {
         self.init(account: account, container: .shared)
@@ -37,6 +39,19 @@ final class OnlineLibraryIntegration {
     func connect() {
         guard let music = account.music else { return }
         let container = container
+        container.favoriteForAccountSong = { [weak account, weak container] song in
+            guard let account else { return nil }
+            if let identity = OnlineSongIdentity.parseOwnerAndSong(song.id) {
+                return account.songFavorite(identity.songID, owner: Int64(identity.ownerID))
+            }
+            guard let id = container?.catalog.downloadedOnlineSongID?(song.id) else { return nil }
+            return account.songFavorite(id, owner: account.profile?.userID)
+        }
+        container.player.shouldRetainSavedFavorite = { [weak account] song in
+            guard let account, let identity = OnlineSongIdentity.parse(song.id),
+                  account.profile?.userID == identity.owner else { return false }
+            return account.songFavorite(identity.song, owner: identity.owner) == nil
+        }
         container.playlistLibrary.localTrackForPlaylist = { [weak container] id in container?.songLibrary.song(id: id) }
         container.playlistLibrary.showsOfflineTracks = { [weak music] in music?.isOffline == true }
         container.playlistLibrary.completeAccountOrder = { [weak music] route in
@@ -57,6 +72,7 @@ final class OnlineLibraryIntegration {
             self?.artworkSongs = [:]
             self?.retainedArtworkByID = [:]
             self?.projectionCache.removeAll()
+            self?.defaultDraft = AccountPlaylistDraft()
             container.player.invalidateOnlinePlayback(ownerID: nil)
             container.songLibrary.replaceOnline([])
             container.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
@@ -74,14 +90,15 @@ final class OnlineLibraryIntegration {
             return PlaybackResource(url: stream.url, expiresAt: stream.expiresAt, quality: stream.quality.rawValue,
                                     autoMixSource: music.autoMixSource(owner: parts.owner, songID: parts.song, stream: stream))
         }
-        container.songLibrary.onlineFavoriteAction = { [weak music, toasts = container.toasts] id, liked in
-            guard let music, let parts = OnlineSongIdentity.parse(id), music.userID == parts.owner else {
+        container.songLibrary.onlineFavoriteAction = { [weak account, weak music, toasts = container.toasts] id, liked in
+            guard let account, let music, let parts = OnlineSongIdentity.parse(id),
+                  account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) else {
                 if LibraryNetworkAccess.allowOnlineAction() { toasts.show(.error("请登录原网易云账号后重试")) }
                 return
             }
             let revision = music.sessionRevision
             OnlineFavoriteAction.perform(music: music, revision: revision, songID: parts.song,
-                liked: liked, toasts: toasts, isCurrent: { music.userID == parts.owner })
+                liked: liked, toasts: toasts, isCurrent: { account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) })
         }
         container.playlistLibrary.loadOnlinePlaylist = { [weak self, weak music] id in
             guard let self, let music, let playlistID = Self.playlistID(id, music: music) else { return }
@@ -554,15 +571,14 @@ final class OnlineLibraryIntegration {
 
     private func projectedSong(_ value: NeteaseMusicSong, owner: Int64, music: NeteaseMusicStore,
                                cachedCovers: [URL: URL]? = nil) -> LibrarySongItem {
-        let liked = music.likedIDs.contains(value.id)
-        let likedAt = music.likedAt[value.id]
+        let favorite = account.songFavorite(value.id, owner: owner) ?? .unliked
         let cachedCover = value.artworkURL.flatMap { cachedCovers?[$0] ?? music.cachedArtworkURL($0) }
         return projectionCache.project(
             value,
             owner: String(owner),
             revision: music.sessionRevision,
-            isFavorite: liked,
-            favoriteAddedAt: likedAt,
+            isFavorite: favorite.isFavorite,
+            favoriteAddedAt: favorite.addedAt,
             cachedArtworkURL: cachedCover
         ) {
             song(value, owner: owner, music: music, cachedCovers: cachedCovers)
@@ -583,8 +599,7 @@ final class OnlineLibraryIntegration {
             id: OnlineSongIdentity.format(owner: owner, song: value.id),
             artwork: artwork(value.artworkURL, music: music, placeholder: .missing, cachedCovers: cachedCovers),
             artworkURL: artworkURL,
-            isFavorite: music.likedIDs.contains(value.id),
-            favoriteAddedAt: music.likedAt[value.id]
+            favorite: account.songFavorite(value.id, owner: owner) ?? .unliked
         )
     }
 
@@ -725,7 +740,34 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         return library.mergedSongs(remote, local: library.onlinePreferences[route]?.localTracks ?? [], complete: true)
     }
 
+    private enum TrackEdit: Equatable {
+        case add([String]), remove(String), order(original: [String], desired: [String])
+    }
+
+    /// A confirmed remote edit whose device-only positions still need to be saved.
+    private struct UnfinishedTrackEdit {
+        let request: TrackEdit
+        let remoteOrder: [Int64]
+        let previousLocal: [PlaylistLocalTrack]
+        let desiredLocal: [PlaylistLocalTrack]
+        let addedCount: Int
+        var conflicted = false
+    }
+
+    private final class TrackEditHistory {
+        let revision: UUID
+        var edits: [String: UnfinishedTrackEdit] = [:]
+
+        init(revision: UUID) { self.revision = revision }
+    }
+
+    @discardableResult
     func apply(_ change: AccountPlaylistEdit, to route: String) async throws -> Int {
+        try await apply(change, to: route, draft: defaultDraft)
+    }
+
+    @discardableResult
+    func apply(_ change: AccountPlaylistEdit, to route: String, draft: AccountPlaylistDraft) async throws -> Int {
         let (music, id, owner) = try editablePlaylist(route)
         let revision = music.sessionRevision
         guard editingPlaylistRoutes.insert(route).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
@@ -741,65 +783,119 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
             try checkSession()
             publish()
         }
+        let request: TrackEdit
         switch change {
-        case .confirmCreation(let isPublic): try await write(.confirmCreation(isPublic: isPublic))
-        case .title(let value): try await write(.name(value))
-        case .description(let value): try await write(.description(value))
-        case .coverJPEG(let data): try await write(.cover(data))
-        case .publish: try await write(.publish)
+        case .confirmCreation(let isPublic):
+            try await write(.confirmCreation(isPublic: isPublic))
+            return 0
+        case .title(let value):
+            try await write(.name(value))
+            return 0
+        case .description(let value):
+            try await write(.description(value))
+            return 0
+        case .coverJPEG(let data):
+            try await write(.cover(data))
+            return 0
+        case .publish:
+            try await write(.publish)
+            return 0
         case .delete:
             try await write(.delete)
             library.releaseRetainedOnlinePlaylist(route)
-        case .add, .remove, .order:
-            let current = try await accountTracks(in: route, loadMetadata: false).map(\.id)
-            try checkSession()
-            func canonicalID(_ song: LibrarySongItem) throws -> String {
-                if let identity = OnlineSongIdentity.parse(song.id) {
-                    guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
-                    return song.id
-                }
-                if let number = container.catalog.downloadedOnlineSongID?(song.id) {
-                    return OnlineSongIdentity.format(owner: owner, song: number)
-                }
-                guard container.songLibrary.song(id: song.id)?.isOnline == false || current.contains(song.id) else {
-                    throw PlaylistWriteFailure.message("所选歌曲当前不可用。")
-                }
-                return song.id
-            }
-            let desired: [String]
-            var count = 0
-            switch change {
-            case .add(let songs):
-                var known = Set(current)
-                let additions = try songs.map(canonicalID).filter { known.insert($0).inserted }
-                desired = additions + current
-                count = additions.count
-                let remote = additions.compactMap { OnlineSongIdentity.parse($0)?.song }
-                if !remote.isEmpty { try await write(.tracks(.prepend(remote))) }
-            case .remove(let song):
-                desired = current.filter { $0 != song }
-                if let number = OnlineSongIdentity.parse(song)?.song { try await write(.tracks(.remove([number]))) }
-            case let .order(original, tracks):
-                var seen = Set<String>()
-                desired = try tracks.map(canonicalID).filter { seen.insert($0).inserted }
-                guard original == current || current == desired else {
-                    throw PlaylistWriteFailure.message("歌单内容已变化，请重新打开编辑页后再排序。")
-                }
-                let old = original.compactMap { OnlineSongIdentity.parse($0)?.song }
-                let new = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
-                if old != new { try await write(.tracks(.edit(original: old, desired: new))) }
-            default: preconditionFailure()
-            }
-            try checkSession()
-            let localIDs = Set(desired.filter { OnlineSongIdentity.parse($0) == nil })
-            let anchors = PlaylistLocalTrack.capture(desired, localIDs: localIDs)
-            if anchors != library.onlinePreferences[route]?.localTracks ?? [] {
-                try await library.saveLocalTracks(anchors, in: route)
-                try checkSession()
-                publish()
-            }
-            return count
+            return 0
+        case .add(let songs): request = .add(songs.map(\.id))
+        case .remove(let song): request = .remove(song)
+        case let .order(original, tracks): request = .order(original: original, desired: tracks.map(\.id))
         }
-        return 0
+
+        let conflict = PlaylistWriteFailure.message("歌单内容已变化，请重新打开编辑页后再排序。")
+        let history: TrackEditHistory
+        if let existing = trackEditsByDraft.object(forKey: draft) {
+            guard existing.revision == revision else { throw CancellationError() }
+            history = existing
+        } else {
+            history = TrackEditHistory(revision: revision)
+            trackEditsByDraft.setObject(history, forKey: draft)
+        }
+        if history.edits[route]?.conflicted == true { throw conflict }
+        if let edit = history.edits[route], edit.request == request {
+            try checkSession()
+            let remoteMatches = try await music.confirmEditingOrder(id, expected: edit.remoteOrder)
+            try checkSession()
+            guard remoteMatches, (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else {
+                history.edits[route]?.conflicted = true
+                throw conflict
+            }
+            try await library.saveLocalTracks(edit.desiredLocal, in: route)
+            try checkSession()
+            history.edits.removeValue(forKey: route)
+            publish()
+            return edit.addedCount
+        }
+
+        let current = try await accountTracks(in: route, loadMetadata: false).map(\.id)
+        try checkSession()
+        func canonicalID(_ songID: String) throws -> String {
+            if let identity = OnlineSongIdentity.parse(songID) {
+                guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
+                return songID
+            }
+            if let number = container.catalog.downloadedOnlineSongID?(songID) {
+                return OnlineSongIdentity.format(owner: owner, song: number)
+            }
+            guard container.songLibrary.song(id: songID)?.isOnline == false || current.contains(songID) else {
+                throw PlaylistWriteFailure.message("所选歌曲当前不可用。")
+            }
+            return songID
+        }
+        let desired: [String]
+        var count = 0
+        var remoteChange: NeteaseTrackChange?
+        switch request {
+        case .add(let songs):
+            var known = Set(current)
+            let additions = try songs.map(canonicalID).filter { known.insert($0).inserted }
+            desired = additions + current
+            count = additions.count
+            let remote = additions.compactMap { OnlineSongIdentity.parse($0)?.song }
+            if !remote.isEmpty { remoteChange = .prepend(remote) }
+        case .remove(let song):
+            desired = current.filter { $0 != song }
+            if let identity = OnlineSongIdentity.parse(song) {
+                guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
+                remoteChange = .remove([identity.song])
+            }
+        case let .order(original, tracks):
+            var seen = Set<String>()
+            desired = try tracks.map(canonicalID).filter { seen.insert($0).inserted }
+            guard original == current || current == desired else { throw conflict }
+            let old = original.compactMap { OnlineSongIdentity.parse($0)?.song }
+            let new = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
+            if old != new { remoteChange = .edit(original: old, desired: new) }
+        }
+
+        let previous = library.onlinePreferences[route]?.localTracks ?? []
+        let localIDs = Set(desired.filter { OnlineSongIdentity.parse($0) == nil })
+        let anchors = PlaylistLocalTrack.capture(desired, localIDs: localIDs)
+        if let remoteChange {
+            if anchors == previous {
+                try await write(.tracks(remoteChange))
+            } else {
+                let before = current.compactMap { OnlineSongIdentity.parse($0)?.song }
+                let after = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
+                try await write(.tracks(.edit(original: before, desired: after)))
+                history.edits[route] = UnfinishedTrackEdit(request: request,
+                    remoteOrder: after, previousLocal: previous, desiredLocal: anchors, addedCount: count)
+            }
+        }
+        if anchors != previous {
+            guard (library.onlinePreferences[route]?.localTracks ?? []) == previous else { throw conflict }
+            try await library.saveLocalTracks(anchors, in: route)
+            try checkSession()
+            publish()
+        }
+        history.edits.removeValue(forKey: route)
+        return count
     }
 }

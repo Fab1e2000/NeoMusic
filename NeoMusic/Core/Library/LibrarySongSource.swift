@@ -16,9 +16,12 @@ extension LibrarySongItem {
                   duration: duration, isPinned: isPinned, addedOrder: addedOrder, isFavorite: isFavorite,
                   favoriteAddedAt: favoriteAddedAt, unavailabilityReason: unavailabilityReason, onlineAlbumID: onlineAlbumID, artistReferences: artistReferences,
                   year: year,
-                  displaySource: .init(catalogAlbumIDPrefix: CatalogRouteIdentity.albumID(""),
-                    isOnline: isOnline,
-                    isCatalogGuest: id.hasPrefix("catalog-guest:")))
+                  displaySource: .init(isOnline: isOnline, isCatalogGuest: id.hasPrefix("catalog-guest:")),
+                  albumIdentity: \.neoMusicAlbumID)
+    }
+
+    private var neoMusicAlbumID: String {
+        LibraryAlbumIdentity.id(catalogID: onlineAlbumID, directory: albumDirectory, artist: albumArtist, title: album)
     }
 
     var onlineOwnerID: String? {

@@ -340,7 +340,7 @@ final class SongLibrary {
     func setFavorite(_ id: String, _ value: Bool) {
         if let song = song(id: id), downloadedFavoriteAction?(song, value) == true { return }
         if OnlineSongIdentity.parse(id) != nil {
-            if song(id: id)?.isFavorite != value { onlineFavoriteAction?(id, value) }
+            onlineFavoriteAction?(id, value)
             return
         }
         guard let index = songs.firstIndex(where: { $0.id == id }), songs[index].isFavorite != value else { return }

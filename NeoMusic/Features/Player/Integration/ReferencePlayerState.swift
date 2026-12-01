@@ -5,7 +5,7 @@ import FrontAMPlayer
 @MainActor @Observable final class NeoMusicPlaybackSource: PlayerPlaybackSource {
     private let model: NowPlayingModel
     @ObservationIgnored private var queuePresentation: (version: PlayerQueueVersion, entries: [PlayerQueueEntry])?
-    var tracks: [PlayerTrack] { model.queue.map(Self.convert) }
+    var tracks: [PlayerTrack] { model.occurrences.map { Self.convert($0.song) } }
     var isPlaying: Bool {
         get { model.isPlaying }
         set { if model.isPlaying != newValue { model.togglePlayback() } }
@@ -46,7 +46,7 @@ import FrontAMPlayer
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
     var canPlayNext: Bool { model.canSkipForward }
     var canPlayPrevious: Bool { previousInOrder != nil }
-    private var count: Int { model.queue.count }
+    private var count: Int { model.occurrences.count }
     var previousInOrder: PlayerAdjacentTrack? { item(at: currentQueueIndex > 0 ? currentQueueIndex - 1 : repeatMode == .all ? count - 1 : -1) }
     var nextInOrder: PlayerAdjacentTrack? { item(at: currentQueueIndex + 1 < count ? currentQueueIndex + 1 : repeatMode == .all && !model.queueContinues ? 0 : -1) }
     var adjacentArtworkURLs: [URL] {
@@ -71,13 +71,14 @@ import FrontAMPlayer
         }
         let interval = PerformanceDiagnostics.begin("QueueProjection")
         defer { PerformanceDiagnostics.end("QueueProjection", interval) }
-        var indices = Array(model.queue.indices.dropFirst(currentQueueIndex + 1).prefix(20))
+        var indices = Array(model.occurrences.indices.dropFirst(currentQueueIndex + 1).prefix(20))
         if repeatMode == .all && !model.queueContinues {
-            indices.append(contentsOf: model.queue.indices.prefix(currentQueueIndex).prefix(20 - indices.count))
+            indices.append(contentsOf: model.occurrences.indices.prefix(currentQueueIndex).prefix(20 - indices.count))
         }
         let entries = indices.map { index in
-            let song = model.queue[index]
-            return PlayerQueueEntry(id: model.entryIDs[index], queueIndex: index, artworkIdentity: song.artworkIdentity) {
+            let entry = model.occurrences[index]
+            let song = entry.song
+            return PlayerQueueEntry(id: entry.id, queueIndex: index, artworkIdentity: song.artworkIdentity) {
                 Self.convert(song)
             }
         }
@@ -96,8 +97,8 @@ import FrontAMPlayer
 
     init(model: NowPlayingModel) { self.model = model }
     private func item(at index: Int) -> PlayerAdjacentTrack? {
-        guard model.queue.indices.contains(index) else { return nil }
-        return .init(index: index, track: Self.convert(model.queue[index]))
+        guard model.occurrences.indices.contains(index) else { return nil }
+        return .init(index: index, track: Self.convert(model.occurrences[index].song))
     }
     func togglePlayback() { guard currentTrack != nil else { return }; isPlaying.toggle() }
     func seek(to value: Double) { guard value.isFinite else { return }; model.elapsed = min(duration, max(0, value)) }
@@ -116,7 +117,7 @@ import FrontAMPlayer
     func playFromHistory(_ eventID: UUID) { model.playFromHistory(eventID) }
     func clearPlaybackHistory() { model.clearPlaybackHistory() }
     func enqueue(_ track: PlayerTrack, next: Bool) {
-        guard let song = model.queue.first(where: { $0.id == track.id }) else { return }
+        guard let song = model.occurrences.first(where: { $0.song.id == track.id })?.song else { return }
         if next { model.insertNext([song]) } else { model.appendLater([song]) }
     }
     func toggleShuffle() { model.isShuffled.toggle() }

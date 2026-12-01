@@ -40,6 +40,14 @@ enum OnlineSongIdentity: Equatable, Hashable, Sendable {
     }
 }
 
+enum LibraryAlbumIdentity {
+    static func id(catalogID: Int64?, directory: String?, artist: String, title: String) -> String {
+        if let catalogID { return CatalogRouteIdentity.albumID(catalogID) }
+        if let directory { return "folder:" + directory }
+        return artist + "\u{001F}" + title
+    }
+}
+
 enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
     case favorites
     case account(ownerID: String, playlistID: Int64)

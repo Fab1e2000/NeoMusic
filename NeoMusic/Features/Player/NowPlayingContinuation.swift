@@ -10,33 +10,35 @@ extension NowPlayingModel {
         requestRecommendations()
     }
 
+    func consumeMatchingOriginal(for songID: String) {
+        guard let index = suspended.firstIndex(where: { $0.song.id == songID }) else { return }
+        // A played recommendation satisfies one parked occurrence. Manual selections
+        // and repeated selections of this same recommendation leave the rest intact.
+        let consumed = suspended.remove(at: index)
+        originalOrder.removeAll { $0 == consumed.id }
+    }
+
     func stopAutomaticContinuation() {
         guard isAutomaticContinuationEnabled else { return }
-        let ended = endedWaitingForRecommendations && advanceAfterRecommendations == (hasCurrent ? entryIDs[currentIndex] : nil)
+        let ended = endedWaitingForRecommendations && advanceAfterRecommendations == (hasCurrent ? occurrences[currentIndex].id : nil)
         continuation = nil
         hasRecommendationBatch = false
         recommendationTask?.cancel()
         recommendationTask = nil
         advanceAfterRecommendations = nil
         endedWaitingForRecommendations = false
-        let playingEntry = hasCurrent ? entryIDs[currentIndex] : nil
+        let playingEntry = hasCurrent ? occurrences[currentIndex].id : nil
         if let playingEntry { recommendedEntries.remove(playingEntry) }
         let remove = recommendedEntries
         recommendedEntries.removeAll()
         if !remove.isEmpty {
-            queue = zip(entryIDs, queue).compactMap { remove.contains($0.0) ? nil : $0.1 }
-            entryIDs.removeAll { remove.contains($0) }
+            occurrences.removeAll { remove.contains($0.id) }
             originalOrder.removeAll { remove.contains($0) }
-            if let playingEntry, let index = entryIDs.firstIndex(of: playingEntry) { currentIndex = index }
+            if let playingEntry, let index = occurrences.firstIndex(where: { $0.id == playingEntry }) { currentIndex = index }
         }
         if !suspended.isEmpty {
-            var known = Set(queue.map(\.id))
-            let restored = suspended.filter { known.insert($0.1.id).inserted }
-            entryIDs.append(contentsOf: restored.map(\.0))
-            queue.append(contentsOf: restored.map(\.1))
+            occurrences.append(contentsOf: suspended)
             suspended.removeAll()
-            let retained = Set(entryIDs)
-            originalOrder.removeAll { !retained.contains($0) }
         }
         prepareNext()
         if ended { isPlaying = false }
@@ -46,9 +48,9 @@ extension NowPlayingModel {
     func replenish(_ token: PlaybackQueueContinuation, _ advance: Bool, _ ended: Bool) {
         guard token.kind == .recommendations else { replenishQueue?(token, advance, ended); return }
         guard recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
-        guard upcoming.count <= 1 else { return }
+        guard occurrences.count - currentIndex - 1 <= 1 else { return }
         if advance && next == nil {
-            advanceAfterRecommendations = entryIDs[currentIndex]
+            advanceAfterRecommendations = occurrences[currentIndex].id
             endedWaitingForRecommendations = endedWaitingForRecommendations || ended
         }
         requestRecommendations()
@@ -64,23 +66,22 @@ extension NowPlayingModel {
             recommendationTask = nil
             guard recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
             // Only the first successful response takes over the source queue.
-            let ordinary = hasRecommendationBatch ? [] : entryIDs.indices.dropFirst(currentIndex + 1).filter {
-                !userQueuedIDs.contains(entryIDs[$0]) && !recommendedEntries.contains(entryIDs[$0])
+            let ordinary = hasRecommendationBatch ? [] : occurrences.dropFirst(currentIndex + 1).filter {
+                !userQueuedIDs.contains($0.id) && !recommendedEntries.contains($0.id)
             }
-            let parked = Set(ordinary.map { entryIDs[$0] })
-            var known = Set(zip(entryIDs, queue).compactMap { parked.contains($0.0) ? nil : $0.1.id })
+            let parked = Set(ordinary.map(\.id))
+            var known = Set(occurrences.lazy.filter { !parked.contains($0.id) }.map(\.song.id))
             let additions = (batch ?? []).filter { $0.unavailabilityReason == nil && known.insert($0.id).inserted }
             guard !additions.isEmpty else {
                 stopAutomaticContinuation()
                 return
             }
             if !parked.isEmpty {
-                suspended = ordinary.map { (entryIDs[$0], queue[$0]) }
-                queue = zip(entryIDs, queue).compactMap { parked.contains($0.0) ? nil : $0.1 }
-                entryIDs.removeAll { parked.contains($0) }
+                suspended = ordinary
+                occurrences.removeAll { parked.contains($0.id) }
             }
             hasRecommendationBatch = true
-            let advance = advanceAfterRecommendations == entryIDs[currentIndex]
+            let advance = advanceAfterRecommendations == occurrences[currentIndex].id
             let resume = advance && endedWaitingForRecommendations
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false

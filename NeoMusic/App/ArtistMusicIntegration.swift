@@ -138,11 +138,13 @@ import Observation
     }
     private func observe() {
         withObservationTracking {
-            _ = account.profile; _ = account.music?.likedIDs; _ = account.music?.likedAt
+            _ = account.profile; _ = account.music?.userID; _ = account.isLoggingOut
+            _ = account.music?.likedIDs; _ = account.music?.likedAt
         } onChange: { [weak self] in Task { @MainActor in self?.observe() } }
         if sessionRevision != store?.sessionRevision || displayedOwner != owner { publish(.reset) }
-        let newIDs = account.music?.likedIDs ?? []
-        let newDates = account.music?.likedAt ?? [:]
+        let music = owner == account.music?.userID && !account.isLoggingOut ? account.music : nil
+        let newIDs = music?.likedIDs ?? []
+        let newDates = music?.likedAt ?? [:]
         let changed = likedIDs.symmetricDifference(newIDs).union(Set(likedAt.keys).union(newDates.keys).filter { likedAt[$0] != newDates[$0] })
         likedIDs = newIDs; likedAt = newDates
         guard !changed.isEmpty else { return }
@@ -378,13 +380,12 @@ import Observation
     private func songItem(_ value: NeteaseMusicSong) -> LibrarySongItem {
         let url = value.artworkURL.flatMap { store?.cachedArtworkURL($0) }
         let owner = owner.map(String.init)
-        let isFavorite = account.music?.likedIDs.contains(value.id) == true
-        let favoriteAddedAt = account.music?.likedAt[value.id]
+        let favorite = account.songFavorite(value.id, owner: self.owner) ?? .unliked
         return projectionCache.project(value, owner: owner, revision: store?.sessionRevision,
-            isFavorite: isFavorite, favoriteAddedAt: favoriteAddedAt, cachedArtworkURL: url) {
+            isFavorite: favorite.isFavorite, favoriteAddedAt: favorite.addedAt, cachedArtworkURL: url) {
                 OnlineSongProjector.makeSong(value,
                     id: OnlineSongIdentity.format(ownerID: owner, guestPrefix: "catalog-guest", song: value.id),
-                    artwork: artwork(value.artworkURL), artworkURL: url, isFavorite: isFavorite, favoriteAddedAt: favoriteAddedAt)
+                    artwork: artwork(value.artworkURL), artworkURL: url, favorite: favorite)
             }
     }
     func artistDetail(_ id: Int64) -> ArtistDetail? { state("artist:\(id)").artist }
@@ -408,7 +409,7 @@ import Observation
                                 caption: CollectionDetail.releaseYearCaption(tracks.compactMap(\.year).first),
                                 artwork: first.artwork, tint: Color(.systemBackground),
                                 albumBackdrop: first.artworkBackdrop, songs: tracks, route: .album(first.albumID),
-                                albumArtistRoute: container.albumArtistRoute(subtitle: first.albumArtist, tracks: tracks))
+                                albumArtistRoute: container.albumArtistRoute(tracks: tracks))
     }
     private func makeAlbumDetail(_ id: Int64) -> CollectionDetail? {
         guard store?.userID == owner, let value = store?.albums[id] else { return nil }
@@ -637,21 +638,15 @@ import Observation
         }
     }
     func songActions(_ route: LibraryRoute) -> SongMenuActions {
-        var actions = container.songActions(for: route)
+        var actions = container.onlineSongActions(for: route, account: account, player: player) { [weak self] in
+            self?.showsLogin = true
+        }
         actions.play = { [weak self] songs, index, _ in
             guard songs.indices.contains(index) else { return }
             self?.play(route, song: songs[index], givesFeedback: false)
         }
         if owner == nil {
             let login: (LibrarySongItem) -> Void = { [weak self] _ in self?.showsLogin = true }
-            actions.defersQueueNotice = true
-            func enqueue(_ song: LibrarySongItem, next: Bool) {
-                guard let local = container.downloadedSong(for: song) else { login(song); return }
-                if next { player.insertNext([local]) } else { player.appendLater([local]) }
-                container.toasts.show(next ? .playingNext : .addedToQueue)
-            }
-            actions.playNext = { enqueue($0, next: true) }
-            actions.playLater = { enqueue($0, next: false) }
             actions.addToPlaylist = login
             actions.isAsynchronousFavorite = { _ in true }
             actions.toggleFavorite = { if LibraryNetworkAccess.allowOnlineAction() { login($0) } }
