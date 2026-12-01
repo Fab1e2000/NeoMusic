@@ -41,6 +41,7 @@ final class PlaybackAudioBackend {
     private var threshold: AutoMixThreshold = .standard
     private var currentResource: PlaybackResource?
     private var planID: UUID?
+    private var transferGate: AutoMixTransferGate?
     private var planAccess: [AutoMixFileAccess] = []
     private var mixRecovery: (hostTime: UInt64, progress: Double)?
     private var planning: Task<Void, Never>?
@@ -435,21 +436,29 @@ final class PlaybackAudioBackend {
     }
 
     private func stopMonitor() {
+        transferGate?.setAllowed(false)
         monitorTask?.cancel()
         monitorTask = nil
     }
 
     private func backgroundMonitorStep() -> Duration {
         let wasCrossfading = isCrossfading
-        if !updateAutoMix() {
-            updateFade()
-            updateGapless()
+        let monitoredDeck = player
+        var elapsed = player.currentPlaybackTime
+        var duration = player.playbackDuration
+        if !updateAutoMix(elapsed: elapsed, duration: duration) {
+            updateFade(elapsed: elapsed, duration: duration)
+            updateGapless(elapsed: elapsed, duration: duration)
+        }
+        if player !== monitoredDeck {
+            elapsed = player.currentPlaybackTime
+            duration = player.playbackDuration
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = player.currentPlaybackTime
-        let duration = player.playbackDuration
+        let networkHeadroom = canPreloadNetwork
+        publishTransferPermission(headroom: networkHeadroom)
 
-        var needsPublish = wasCrossfading != isCrossfading || canPreloadNetwork != lastCanPreloadNetwork
+        var needsPublish = wasCrossfading != isCrossfading || networkHeadroom != lastCanPreloadNetwork
         if !needsPublish, let elapsed, isPlaying, !player.isLoading {
             let predicted = lastAnchorRate > 0
                 ? lastAnchorElapsed + max(0, now - lastAnchorTimestamp) * lastAnchorRate
@@ -474,6 +483,7 @@ final class PlaybackAudioBackend {
                 return .milliseconds(40)
             }
         }
+        if transferGate != nil { return .milliseconds(150) }
         return .milliseconds(250)
     }
 
@@ -501,6 +511,8 @@ final class PlaybackAudioBackend {
     private func discardAutoMix(keepIncomingFile: Bool = false) {
         planning?.cancel()
         planning = nil
+        transferGate?.finish()
+        transferGate = nil
         planID = nil
         planAccess.removeAll()
         transition = nil
@@ -530,14 +542,19 @@ final class PlaybackAudioBackend {
         let makePlan = self.makePlan
         let threshold = self.threshold
         let existing = player?.autoMixFile
-        let headroom: @Sendable () async -> Bool = { [weak self] in
-            await self?.canFetchAutoMixAudio(for: id) ?? false
-        }
+        let gate = AutoMixTransferGate(initial: transferAllowed(headroom: canPreloadNetwork))
+        if online { transferGate = gate }
         planning = Task { [weak self] in
+            @PlaybackAudioActor func finishTransfers() {
+                gate.finish()
+                if self?.transferGate === gate { self?.transferGate = nil }
+            }
+            defer { finishTransfers() }
             do {
-                let nextFile = try await next.autoMixSource?.acquire(headroom)
+                let nextFile = try await next.autoMixSource?.acquire(gate)
                 try Task.checkCancellation()
-                let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire(headroom) }
+                let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire(gate) }
+                finishTransfers()
                 try Task.checkCancellation()
                 let plan = try await makePlan(
                     AnalysisInput(id: a, url: currentFile?.url ?? outgoing.url, lease: currentFile),
@@ -569,13 +586,17 @@ final class PlaybackAudioBackend {
         }
     }
 
-    private func canFetchAutoMixAudio(for id: UUID) -> Bool {
-        planID == id && canPreloadNetwork && !isCrossfading && !isGaplessArmed
+    private func transferAllowed(headroom: Bool) -> Bool {
+        headroom && !isCrossfading && !isGaplessArmed
+    }
+
+    private func publishTransferPermission(headroom: Bool) {
+        transferGate?.setAllowed(transferAllowed(headroom: headroom))
     }
 
     /// Schedule both the entrance and envelope progress against the same host clock.
-    private func updateAutoMix() -> Bool {
-        guard isPlaying, let plan = transition, let elapsed = player.currentPlaybackTime else { return false }
+    private func updateAutoMix(elapsed: Double?, duration: Double?) -> Bool {
+        guard isPlaying, let plan = transition, let elapsed else { return false }
         guard planAccess.allSatisfy(\.isValid) else {
             cancelFade()
             discardAutoMix()
@@ -585,7 +606,7 @@ final class PlaybackAudioBackend {
             let remaining = plan.outgoingStartTime - elapsed
             if remaining > 0.7 { return true }
             guard remaining > 0,
-                  let end = player.exactEndHostTime(), let duration = player.playbackDuration,
+                  let end = player.exactEndHostTime(), let duration,
                   (incoming.autoMixDuration ?? 0) > 0 else {
                 discardAutoMix()
                 autoMixStatus = "已错过切入点，使用常规衔接。"
@@ -674,7 +695,7 @@ final class PlaybackAudioBackend {
                                       rate: incoming.effects?.playbackRate ?? 1, duration: duration)
     }
 
-    private func updateGapless() {
+    private func updateGapless(elapsed: Double?, duration: Double?) {
         // Effect tails can delay dataPlayedBack beyond the scheduled start.
         // Promote the already-rendering deck on the same clock that started it.
         if let gaplessStart, player.localNode?.effects != nil,
@@ -686,8 +707,7 @@ final class PlaybackAudioBackend {
             return
         }
         guard !crossfadeEnabled, !isGaplessArmed, isPlaying, !player.isLoading,
-              let elapsed = player.currentPlaybackTime,
-              let duration = player.playbackDuration,
+              let elapsed, let duration,
               duration > 0, duration - elapsed <= 1.5,
               preparedResource?.isValid == true, incoming.isReadyForHandoff(),
               let endHostTime = player.exactEndHostTime() else { return }
@@ -696,10 +716,9 @@ final class PlaybackAudioBackend {
         incoming.play(atHostTime: endHostTime)
     }
 
-    private func updateFade() {
+    private func updateFade(elapsed: Double?, duration: Double?) {
         guard crossfadeEnabled, isPlaying, !player.isLoading,
-              let elapsed = player.currentPlaybackTime,
-              let duration = player.playbackDuration,
+              let elapsed, let duration,
               duration > 3,
               (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
               let nextDuration = incoming.playbackDuration else { return }
@@ -731,6 +750,7 @@ final class PlaybackAudioBackend {
             lastAnchorRate = advancing ? 1.0 : 0.0
         }
         lastCanPreloadNetwork = canPreloadNetwork
+        publishTransferPermission(headroom: lastCanPreloadNetwork)
         var activeHandoff = mixHandoff
         if activeHandoff != nil, let timeline = incomingAutoMixTimeline(at: now) {
             activeHandoff?.incomingTimeline = timeline

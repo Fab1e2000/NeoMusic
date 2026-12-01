@@ -41,66 +41,62 @@ nonisolated enum AutoMixTransitionScorer {
         }
         guard !outgoingCandidates.isEmpty, !incomingCandidates.isEmpty else { return nil }
 
+        // A beat's single-deck measurements are identical across all pairings.
+        let overlap = AutoMixTransitionOverlapScorer(
+            duration: transitionDuration, outgoingEndRate: outgoingEndRate, incomingStartRate: incomingStartRate)
+        let incomingProfiles = incomingCandidates.map { beat in
+            let quietPenalty = skipsQuietOpening ? max(
+                0.2 - Double(AutoMixTransitionSignalMetrics.meanEnergy(
+                    from: beat.time, duration: 1.5, analysis: incoming)), 0) / 0.2 : 0
+            return CandidateProfile(
+                beat: beat, analysis: incoming,
+                contourPenalty: AutoMixTransitionSignalMetrics.incomingContourPenalty(at: beat.time, analysis: incoming),
+                quietPenalty: quietPenalty,
+                overlap: overlap.profile(for: incoming, start: beat.time, deck: .incoming))
+        }
+        let tempoPenalty = min(abs(incomingStartRate - 1) / 0.08, 1)
+
         var bestCandidate: AutoMixTransitionCandidate?
-        for outgoingCandidate in outgoingCandidates {
-            for incomingCandidate in incomingCandidates {
-                let score = score(
-                    outgoingCandidate: outgoingCandidate, incomingCandidate: incomingCandidate,
-                    targetOutgoingStart: targetOutgoingStart, transitionDuration: transitionDuration,
-                    outgoingEndRate: outgoingEndRate, incomingStartRate: incomingStartRate, outgoing: outgoing,
-                    incoming: incoming, skipsQuietOpening: skipsQuietOpening)
+        for beat in outgoingCandidates {
+            let timingPenalty = min(abs(beat.time - targetOutgoingStart) / max(transitionDuration * 1.75, 12), 1)
+            let profile = CandidateProfile(
+                beat: beat, analysis: outgoing,
+                contourPenalty: AutoMixTransitionSignalMetrics.outgoingContourPenalty(at: beat.time, analysis: outgoing),
+                quietPenalty: max(0.12 - Double(AutoMixTransitionSignalMetrics.meanEnergy(
+                    from: beat.time, duration: 1.5, analysis: outgoing)), 0) / 0.12,
+                overlap: overlap.profile(for: outgoing, start: beat.time, deck: .outgoing))
+            for incoming in incomingProfiles {
+                let phrasePenalty = (profile.phrasePenalty + incoming.phrasePenalty) / 2
+                let boundaryPenalty = 1 - (profile.boundaryStrength + incoming.boundaryStrength) / 2
+                let contourPenalty = (profile.contourPenalty + incoming.contourPenalty) / 2
+                let overlapPenalty = overlap.penalty(outgoing: profile.overlap, incoming: incoming.overlap)
+                let score = timingPenalty * 0.25 + phrasePenalty * 0.08 + boundaryPenalty * 0.19 + contourPenalty * 0.13
+                    + incoming.quietPenalty * 0.09 + profile.quietPenalty * 0.05 + overlapPenalty * 0.17
+                    + tempoPenalty * 0.04
                 if let bestCandidate, score >= bestCandidate.score { continue }
                 bestCandidate = AutoMixTransitionCandidate(
-                    outgoingStartTime: outgoingCandidate.time, incomingStartTime: incomingCandidate.time, score: score
-                )
+                    outgoingStartTime: beat.time, incomingStartTime: incoming.time, score: score)
             }
         }
         return bestCandidate
     }
 
-    private static func score(
-        outgoingCandidate: AutoMixBeatCandidate, incomingCandidate: AutoMixBeatCandidate,
-        targetOutgoingStart: TimeInterval, transitionDuration: TimeInterval, outgoingEndRate: Double,
-        incomingStartRate: Double, outgoing: AutoMixTrackAnalysis, incoming: AutoMixTrackAnalysis,
-        skipsQuietOpening: Bool
-    ) -> Double {
-        let timingPenalty = min(
-            abs(outgoingCandidate.time - targetOutgoingStart) / max(transitionDuration * 1.75, 12), 1)
-        let phrasePenalty =
-            (AutoMixTransitionSignalMetrics.phrasePenalty(beatIndex: outgoingCandidate.index)
-                + AutoMixTransitionSignalMetrics.phrasePenalty(beatIndex: incomingCandidate.index)) / 2
-        let boundaryPenalty =
-            1
-            - (AutoMixTransitionSignalMetrics.boundaryStrength(at: outgoingCandidate.time, analysis: outgoing)
-                + AutoMixTransitionSignalMetrics.boundaryStrength(at: incomingCandidate.time, analysis: incoming)) / 2
-        let contourPenalty =
-            (AutoMixTransitionSignalMetrics.outgoingContourPenalty(at: outgoingCandidate.time, analysis: outgoing)
-                + AutoMixTransitionSignalMetrics.incomingContourPenalty(
-                    at: incomingCandidate.time, analysis: incoming)) / 2
-        let quietIncomingPenalty: Double
-        if skipsQuietOpening {
-            quietIncomingPenalty =
-                max(
-                    0.2
-                        - Double(
-                            AutoMixTransitionSignalMetrics.meanEnergy(
-                                from: incomingCandidate.time, duration: 1.5, analysis: incoming)), 0) / 0.2
-        } else {
-            quietIncomingPenalty = 0
-        }
-        let quietOutgoingPenalty =
-            max(
-                0.12
-                    - Double(
-                        AutoMixTransitionSignalMetrics.meanEnergy(
-                            from: outgoingCandidate.time, duration: 1.5, analysis: outgoing)), 0) / 0.12
-        let overlapPenalty = AutoMixTransitionOverlapScorer.penalty(
-            outgoingStart: outgoingCandidate.time, incomingStart: incomingCandidate.time,
-            transitionDuration: transitionDuration, outgoingEndRate: outgoingEndRate,
-            incomingStartRate: incomingStartRate, outgoing: outgoing, incoming: incoming)
-        let tempoPenalty = min(abs(incomingStartRate - 1) / 0.08, 1)
+    private struct CandidateProfile {
+        let time: TimeInterval
+        let phrasePenalty: Double
+        let boundaryStrength: Double
+        let contourPenalty: Double
+        let quietPenalty: Double
+        let overlap: AutoMixTransitionOverlapScorer.Profile
 
-        return timingPenalty * 0.25 + phrasePenalty * 0.08 + boundaryPenalty * 0.19 + contourPenalty * 0.13
-            + quietIncomingPenalty * 0.09 + quietOutgoingPenalty * 0.05 + overlapPenalty * 0.17 + tempoPenalty * 0.04
+        init(beat: AutoMixBeatCandidate, analysis: AutoMixTrackAnalysis, contourPenalty: Double,
+             quietPenalty: Double, overlap: AutoMixTransitionOverlapScorer.Profile) {
+            time = beat.time
+            phrasePenalty = AutoMixTransitionSignalMetrics.phrasePenalty(beatIndex: beat.index)
+            boundaryStrength = AutoMixTransitionSignalMetrics.boundaryStrength(at: beat.time, analysis: analysis)
+            self.contourPenalty = contourPenalty
+            self.quietPenalty = quietPenalty
+            self.overlap = overlap
+        }
     }
 }

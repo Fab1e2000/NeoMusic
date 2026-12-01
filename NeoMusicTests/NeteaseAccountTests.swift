@@ -39,6 +39,26 @@ final class NeteaseAccountTests: XCTestCase {
         XCTAssertEqual(account.validationState, .valid)
     }
 
+    func testRevalidationPersistsOnlyChangedProfile() async throws {
+        let storage = AccountTestStorage()
+        let saved = NeteaseSavedSession(profile: first, credential: try credential("saved"))
+        storage.saved = saved
+        let updated = NeteaseProfile(userID: first.userID, nickname: "Updated", avatarURL: nil)
+        var profile = first
+        let account = makeAccount(storage) { _ in profile }
+
+        await account.restore()
+        await account.revalidate()
+        XCTAssertEqual(account.validationState, .valid)
+        XCTAssertEqual(storage.saved, saved)
+        XCTAssertTrue(storage.writes.isEmpty)
+
+        profile = updated
+        await account.revalidate()
+        XCTAssertEqual(account.profile, updated)
+        XCTAssertEqual(storage.writes.map(\.profile), [updated])
+    }
+
     func testEmptyOrUnreadableCredentialFinishesCachePhaseWithoutNetwork() async {
         for fails in [false, true] {
             let storage = AccountTestStorage()

@@ -6,7 +6,7 @@
     private let file: AVAudioFile
     private let graph: SharedAudioGraph
     private let playerNode = AVAudioPlayerNode()
-    private let ownsEffects: Bool
+    private var ownsEffects: Bool
     private(set) var effects: AutoMixEffects?
     private let sampleRate: Double
     private let totalFrames: AVAudioFramePosition
@@ -121,6 +121,13 @@
         let targetFrame = AVAudioFramePosition((clamped * sampleRate).rounded())
         pausedTime = wantsPlayback ? nil : clamped
         scheduleFrom(frame: targetFrame, startPlaying: wantsPlayback)
+    }
+
+    func takeOverAutoMixEffects(replacing source: AVAudioSourceNode) -> Bool {
+        guard !ownsEffects, let effects,
+              graph.promoteAutoMixAlternative(playerNode, replacing: source, effects: effects) else { return false }
+        ownsEffects = true
+        return true
     }
 
     func stopAndClean() {

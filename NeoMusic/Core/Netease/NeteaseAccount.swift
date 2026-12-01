@@ -221,11 +221,13 @@ final class NeteaseAccount {
                 try Task.checkCancellation()
                 guard validationID == id, generation == revision else { return }
                 let updated = NeteaseSavedSession(profile: refreshed, credential: saved.credential)
-                try await persist(updated, replacing: saved) {
-                    self.validationID == id && self.generation == revision
+                if updated != saved {
+                    try await persist(updated, replacing: saved) {
+                        self.validationID == id && self.generation == revision
+                    }
+                    session = updated
+                    profile = refreshed
                 }
-                session = updated
-                profile = refreshed
                 validationState = .valid
                 refreshAvatar()
                 guard refreshContent else { return }

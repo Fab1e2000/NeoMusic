@@ -554,29 +554,31 @@ final class NeteaseMusicStore {
         let quality = playbackQuality
         return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }
     }
-    func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource {
+    func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {
+        guard NeteaseAutoMixFiles.supports(stream) else { return nil }
         let revision = generation
         let access = autoMixFiles.sessionAccess
-        return AutoMixRemoteSource(version: stream.contentVersion) { [weak self] hasHeadroom in
+        return AutoMixRemoteSource(version: stream.contentVersion) { [weak self] gate in
             guard let self else { throw CancellationError() }
             return try await self.acquireAutoMixFile(owner: owner, songID: songID, stream: stream,
-                                                    revision: revision, access: access, hasHeadroom: hasHeadroom)
+                                                    revision: revision, access: access, gate: gate)
         }
     }
 
     private func acquireAutoMixFile(owner: Int64, songID: Int64, stream: NeteaseMusicStream, revision: UUID,
-                                    access: AutoMixFileAccess, hasHeadroom: @escaping @Sendable () async -> Bool) async throws -> AutoMixFileLease {
+                                    access: AutoMixFileAccess, gate: AutoMixTransferGate) async throws -> AutoMixFileLease {
         guard userID == owner, sessionScope.isCurrent(revision) else { throw CancellationError() }
         return try await run { [self] credential in
             do {
                 return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: stream,
-                                                      access: access, hasHeadroom: hasHeadroom)
+                                                      access: access, gate: gate)
             } catch let error where Self.isExpiredAutoMixURL(error) {
-                guard let version = stream.contentVersion, sessionScope.isCurrent(revision), await hasHeadroom() else { throw error }
+                guard let version = stream.contentVersion, await gate.isAllowed,
+                      sessionScope.isCurrent(revision), !Task.isCancelled else { throw error }
                 let renewed = try await client.stream(id: songID, quality: stream.quality, credential: credential)
                 guard renewed.contentVersion == version, sessionScope.isCurrent(revision) else { throw error }
                 return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: renewed,
-                                                      access: access, hasHeadroom: hasHeadroom)
+                                                      access: access, gate: gate)
             }
         }
     }

@@ -5,6 +5,24 @@ import XCTest
 @testable import NeoMusic
 
 final class AutoMixPlaybackTests: XCTestCase {
+    func testBeatNetPartialWindowMatchesExplicitZeroPadding() throws {
+        let extractor = try BeatNetFeatureExtractor()
+        let windowSize = BeatNetFeatureExtractor.sampleRate * Int(BeatNetFeatureExtractor.windowDuration)
+        for count in [0, 1, 441, 706, BeatNetFeatureExtractor.sampleRate + 23, windowSize - 1] {
+            let samples = (0..<count).map { Float($0 % 59 - 29) / 64 }
+            let fullWindow = samples + Array(repeating: Float.zero, count: windowSize - count)
+            let expected = extractor.extract(from: fullWindow)
+            let partial = extractor.extract(from: samples)
+            XCTAssertTrue(partial.values == expected.values, "\(count) PCM samples")
+            XCTAssertTrue(partial.normalizedEnergy == expected.normalizedEnergy, "\(count) PCM samples")
+            XCTAssertTrue(partial.loudnessDecibels == expected.loudnessDecibels, "\(count) PCM samples")
+            XCTAssertTrue(partial.lowFrequencyRatios == expected.lowFrequencyRatios, "\(count) PCM samples")
+            XCTAssertTrue(partial.midFrequencyRatios == expected.midFrequencyRatios, "\(count) PCM samples")
+            XCTAssertTrue(partial.highFrequencyRatios == expected.highFrequencyRatios, "\(count) PCM samples")
+            XCTAssertTrue(partial.spectralNovelty == expected.spectralNovelty, "\(count) PCM samples")
+        }
+    }
+
     func testModelAnalyzesLocalPCMAndInvalidatesPersistedAnalysisWhenFileChanges() async throws {
         let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -24,6 +42,9 @@ final class AutoMixPlaybackTests: XCTestCase {
         XCTAssertFalse(saved.track.beats.isEmpty)
         let plan = try AutoMixTransitionPlanner.plan(from: saved, to: b, threshold: .relaxed)
         XCTAssertGreaterThan(plan.duration, 0)
+        try FileManager.default.removeItem(at: store)
+        let warm = try await reopened.song(id: "local/file-a", url: first)
+        XCTAssertEqual(warm.track.beats, saved.track.beats)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: first.path)
         do {
             _ = try await reopened.song(id: "local/file-a", url: first)
@@ -53,6 +74,30 @@ final class AutoMixPlaybackTests: XCTestCase {
         XCTAssertEqual(relaxed.kind, .smart)
         XCTAssertEqual(relaxed.outgoingEndPlaybackRate, 123.0 / 120, accuracy: 0.0001)
         XCTAssertEqual(relaxed.incomingStartPlaybackRate, 120.0 / 123, accuracy: 0.0001)
+    }
+
+    func testScoringKeepsCutAndScoreWithDifferentTemposAndSignals() throws {
+        let duration = 121.0
+        func track(bpm: Double, phase: Double) -> AutoMixTrackAnalysis {
+            let interval = 60 / bpm
+            let beats = (0..<Int(duration / interval)).map { Double($0) * interval + phase }
+            let energy = (0..<Int(duration * 50)).map { Float(0.3 + 0.25 * sin(Double($0) * 0.037 + phase)) }
+            return AutoMixTrackAnalysis(
+                bpm: bpm, confidence: 0.8, beats: beats,
+                downbeats: stride(from: 0, to: beats.count, by: 4).map { beats[$0] },
+                regionStart: 0, normalizedEnergy: energy, loudnessDecibels: energy.map { -35 + $0 * 25 },
+                lowFrequencyRatios: energy.map { 0.4 * $0 }, midFrequencyRatios: energy.map { 0.4 + 0.2 * $0 },
+                highFrequencyRatios: energy.map { 0.6 - 0.6 * $0 }, spectralNovelty: energy,
+                modelBeatActivations: energy, modelDownbeatActivations: energy)
+        }
+        let candidate = try XCTUnwrap(AutoMixTransitionScorer.bestCandidate(
+            outgoing: track(bpm: 124, phase: 0), incoming: track(bpm: 124 / 1.04, phase: 0.1),
+            outgoingDuration: duration, incomingDuration: duration, desiredOutgoingEnd: duration - 10,
+            transitionDuration: 22, outgoingEndRate: 1.04, incomingStartRate: 1 / 1.04, skipsQuietOpening: true))
+        // Reference from the same input before grouping the single-deck calculations.
+        XCTAssertEqual(candidate.outgoingStartTime, 86.12903225806451, accuracy: 0.000_001)
+        XCTAssertEqual(candidate.incomingStartTime, 24.758064516129036, accuracy: 0.000_001)
+        XCTAssertEqual(candidate.score, 0.16931210192276408, accuracy: 0.000_001)
     }
 
     @MainActor

@@ -38,5 +38,50 @@ final class AutoMixFileLease: Sendable {
 
 struct AutoMixRemoteSource: Sendable {
     let version: String?
-    let acquire: @Sendable (@escaping @Sendable () async -> Bool) async throws -> AutoMixFileLease
+    let acquire: @Sendable (AutoMixTransferGate) async throws -> AutoMixFileLease
+}
+
+/// The audio backend publishes permission when its existing playback monitor
+/// detects a change. Each plan owns one gate for both of its audio sources.
+@PlaybackAudioActor
+final class AutoMixTransferGate {
+    private(set) var isAllowed: Bool
+    private var finished = false
+    private var observers: [UUID: AsyncStream<Bool>.Continuation] = [:]
+
+    nonisolated init(initial: Bool = false) {
+        isAllowed = initial
+    }
+
+    func states() -> AsyncStream<Bool> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
+        guard !finished else {
+            continuation.finish()
+            return stream
+        }
+        continuation.onTermination = { [weak self] _ in
+            Task { @PlaybackAudioActor in self?.observers.removeValue(forKey: id) }
+        }
+        observers[id] = continuation
+        continuation.yield(isAllowed)
+        return stream
+    }
+
+    func setAllowed(_ allowed: Bool) {
+        guard !finished, isAllowed != allowed else { return }
+        isAllowed = allowed
+        for observer in observers.values { observer.yield(allowed) }
+    }
+
+    func finish() {
+        guard !finished else { return }
+        finished = true
+        isAllowed = false
+        for observer in observers.values {
+            observer.yield(false)
+            observer.finish()
+        }
+        observers.removeAll()
+    }
 }

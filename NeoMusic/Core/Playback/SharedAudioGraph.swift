@@ -55,6 +55,16 @@
         }
     }
 
+    func promoteAutoMixAlternative(_ player: AVAudioPlayerNode, replacing source: AVAudioSourceNode,
+                                   effects: AutoMixEffects) -> Bool {
+        guard player.engine === engine,
+              let index = slots.firstIndex(where: { $0.player === source && $0.effects === effects }) else { return false }
+        // The playing node already feeds this inlet. Keep its effects and gain live.
+        slots[index].player = player
+        detach(source)
+        return true
+    }
+
     func releaseAutoMix(_ player: AVAudioNode) {
         guard let index = slots.firstIndex(where: { $0.player === player }) else { return }
         slots[index].effects.silence()

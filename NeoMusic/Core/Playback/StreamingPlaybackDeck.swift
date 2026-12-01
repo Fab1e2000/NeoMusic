@@ -132,7 +132,8 @@
                 channels: renderFormat.channelCount
             ) ?? renderFormat
             let gate = StreamRenderGate(player: player, sourceFormat: renderFormat)
-            let node = Self.makeSourceNode(gate: gate, format: nodeFormat)
+            // AVAudioSourceNode converts packed decoder PCM to the graph's planar format.
+            let node = Self.makeSourceNode(gate: gate, format: renderFormat)
             node.volume = self.volume
             do {
                 if self.graph.autoMixEnabled {
@@ -276,9 +277,12 @@
 
     func commitStagedAutoMixFile() {
         guard usesAutoMixFile else { return }
-        // Keep the DSP connection stable through the handoff. The obsolete source
-        // is silent and can be disconnected along with this deck at its next stop.
         renderGate?.detach()
+        if let sourceNode, localNode?.takeOverAutoMixEffects(replacing: sourceNode) == true {
+            self.sourceNode = nil
+            streamEffects = nil
+            renderGate = nil
+        }
         audio?.delegate = nil
         audio?.stop()
         audio = nil
@@ -417,24 +421,18 @@ private struct UncheckedSendableBox<Value>: @unchecked Sendable {
     let value: Value
 }
 
-private final class StreamRenderGate: @unchecked Sendable {
+final class StreamRenderGate: @unchecked Sendable {
     private let lock = NSLock()
     private var player: AudioStreaming.AudioPlayer?
     private var isActive = false
     private var startHostTime: UInt64 = 0
     private let sampleRate: Double
-    private let channelCount: Int
-    private let sourceIsInterleaved: Bool
     private let bytesPerFrame: Int
-    private var scratchBuffer: [Float]
 
     init(player: AudioStreaming.AudioPlayer, sourceFormat: AVAudioFormat) {
         self.player = player
         self.sampleRate = max(1, sourceFormat.sampleRate)
-        self.channelCount = max(1, Int(sourceFormat.channelCount))
-        self.sourceIsInterleaved = sourceFormat.isInterleaved
         self.bytesPerFrame = max(1, Int(sourceFormat.streamDescription.pointee.mBytesPerFrame))
-        self.scratchBuffer = Array(repeating: 0, count: 4096 * max(1, Int(sourceFormat.channelCount)))
     }
 
     func activate(startHostTime: UInt64) {
@@ -497,40 +495,29 @@ private final class StreamRenderGate: @unchecked Sendable {
         let renderFrames = frameCount - skipFrames
         guard renderFrames > 0 else { return noErr }
 
-        if !sourceIsInterleaved {
-            if skipFrames == 0 {
-                return activePlayer.renderExternal(inNumberFrames: renderFrames, ioData: outputData)
-            }
+        if skipFrames == 0 {
             return activePlayer.renderExternal(inNumberFrames: frameCount, ioData: outputData)
         }
+        return Self.renderDelayedSlice(into: outputData, frameCount: renderFrames, skipping: skipFrames,
+                                       bytesPerFrame: bytesPerFrame, render: activePlayer.renderExternal)
+    }
 
-        let neededSamples = Int(renderFrames) * channelCount
-        if scratchBuffer.count < neededSamples {
-            scratchBuffer = Array(repeating: 0, count: neededSamples)
-        }
-        let status: OSStatus = scratchBuffer.withUnsafeMutableBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return noErr }
-            memset(baseAddress, 0, neededSamples * MemoryLayout<Float>.size)
-            var interleavedList = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: UInt32(channelCount),
-                    mDataByteSize: UInt32(Int(renderFrames) * bytesPerFrame),
-                    mData: baseAddress
-                )
-            )
-            return activePlayer.renderExternal(inNumberFrames: renderFrames, ioData: &interleavedList)
-        }
-
-        let destOffset = Int(skipFrames)
-        let frames = Int(renderFrames)
-        let channelsToCopy = min(channelCount, buffers.count)
-        for ch in 0..<channelsToCopy {
-            guard let destData = buffers[ch].mData?.assumingMemoryBound(to: Float.self) else { continue }
-            for frame in 0..<frames {
-                destData[destOffset + frame] = scratchBuffer[frame * channelCount + ch]
-            }
-        }
+    // Only the first host-scheduled slice can include both silence and decoder frames.
+    static func renderDelayedSlice(into outputData: UnsafeMutablePointer<AudioBufferList>,
+                                   frameCount: AVAudioFrameCount, skipping skipFrames: AVAudioFrameCount,
+                                   bytesPerFrame: Int,
+                                   render: (AVAudioFrameCount, UnsafeMutablePointer<AudioBufferList>) -> OSStatus) -> OSStatus {
+        let byteCount = Int(frameCount) * bytesPerFrame
+        let prefixBytes = Int(skipFrames) * bytesPerFrame
+        let output = outputData.pointee
+        guard output.mNumberBuffers == 1, let data = output.mBuffers.mData,
+              byteCount + prefixBytes <= Int(output.mBuffers.mDataByteSize) else { return kAudio_ParamError }
+        // Keep the decoder's buffer aligned and shift the one partial slice in place.
+        var decoderBuffer = output
+        decoderBuffer.mBuffers.mDataByteSize = UInt32(byteCount)
+        let status = render(frameCount, &decoderBuffer)
+        memmove(data + prefixBytes, data, byteCount)
+        memset(data, 0, prefixBytes)
         return status
     }
 }

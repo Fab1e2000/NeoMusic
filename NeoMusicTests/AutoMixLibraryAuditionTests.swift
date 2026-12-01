@@ -164,8 +164,8 @@ final class AutoMixLibraryAuditionTests: XCTestCase {
             guard !downloaded.contains(where: { $0.contains("[\(id)].") }) else { continue }
             do {
                 let stream = try await store.stream(songID: id)
-                let source = await store.autoMixSource(owner: owner, songID: id, stream: stream)
-                let file = try await source.acquire { true }
+                guard let source = await store.autoMixSource(owner: owner, songID: id, stream: stream) else { continue }
+                let file = try await source.acquire(AutoMixTransferGate(initial: true))
                 let songID = OnlineSongIdentity.format(owner: owner, song: id)
                 let analysis = try await AutoMixAnalysisCache.shared.song(id: songID, url: file.url, lease: file)
                 let resource = PlaybackResource(url: stream.url, expiresAt: stream.expiresAt,

@@ -53,10 +53,7 @@ nonisolated final class BeatNetFeatureExtractor {
 
     func extract(from inputSamples: [Float]) -> BeatNetFeatures {
         let requiredSamples = Self.sampleRate * Int(Self.windowDuration)
-        var samples = Array(inputSamples.prefix(requiredSamples))
-        if samples.count < requiredSamples {
-            samples.append(contentsOf: repeatElement(0, count: requiredSamples - samples.count))
-        }
+        let samples = inputSamples.prefix(requiredSamples)
 
         var featureValues = [Float](repeating: 0, count: Self.frameCount * Self.featureCount)
         var rawEnergy = [Float](repeating: 0, count: Self.frameCount)
@@ -71,17 +68,19 @@ nonisolated final class BeatNetFeatureExtractor {
         var magnitudes = [Float](repeating: 0, count: Self.fftBinCount)
 
         for frameIndex in 0..<Self.frameCount {
-            fftInput.withUnsafeMutableBufferPointer { buffer in buffer.initialize(repeating: 0) }
-            let referenceSample = frameIndex * Self.hopSize
-            let startSample = referenceSample - Self.frameSize / 2
-            var energy: Float = 0
-            for windowIndex in 0..<Self.frameSize {
-                let sampleIndex = startSample + windowIndex
-                let sample = samples.indices.contains(sampleIndex) ? samples[sampleIndex] : 0
-                let windowedSample = sample * window[windowIndex]
-                fftInput[windowIndex] = windowedSample
-                energy += sample * sample
+            let startSample = frameIndex * Self.hopSize - Self.frameSize / 2
+            // Once the window has passed the audio, the remaining bands and
+            // positive spectral deltas are zero. BeatNet still receives a full window.
+            guard !samples.isEmpty, startSample < samples.count else { break }
+            let windowRange = max(0, -startSample)..<min(Self.frameSize, samples.count - startSample)
+            let sampleRange = (startSample + windowRange.lowerBound)..<(startSample + windowRange.upperBound)
+            let frameSamples = samples[sampleRange]
+            fftInput.withUnsafeMutableBufferPointer { buffer in
+                buffer.update(repeating: 0)
+                var destination = UnsafeMutableBufferPointer(rebasing: buffer[windowRange])
+                vDSP.multiply(frameSamples, window[windowRange], result: &destination)
             }
+            let energy = frameSamples.reduce(Float.zero) { $0 + $1 * $1 }
             rawEnergy[frameIndex] = sqrt(energy / Float(Self.frameSize))
 
             transform(input: &fftInput, real: &real, imaginary: &imaginary, magnitudes: &magnitudes)

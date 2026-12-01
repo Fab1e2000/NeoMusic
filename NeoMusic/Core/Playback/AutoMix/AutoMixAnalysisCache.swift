@@ -25,6 +25,9 @@ actor AutoMixAnalysisCache {
         var waiters: Set<UUID>
     }
     private var pending: [Key: Job] = [:]
+    // Keep the actively used local pair warm across seeks. Online results stay
+    // on disk so the account can revoke access and remove them as one unit.
+    private var recentLocal: [(key: Key, song: AnalyzedSong)] = []
     private let directory: URL
     private let analyze: @Sendable (URL) async throws -> AnalyzedSong
 
@@ -49,12 +52,18 @@ actor AutoMixAnalysisCache {
         if let lease, (!lease.access.isValid || lease.url != url) { throw CancellationError() }
         let key = Key(id: id, signature: lease == nil ? try signature(url) : nil,
                       version: lease?.version, directory: lease?.analysisDirectory ?? directory)
+        if lease == nil, let index = recentLocal.firstIndex(where: { $0.key == key }) {
+            let hit = recentLocal.remove(at: index)
+            recentLocal.append(hit)
+            return hit.song
+        }
         let cacheIdentity = key.version.map { id + "\u{1F}" + $0 } ?? id
         let digest = SHA256.hash(data: Data(cacheIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
         let file = key.directory.appendingPathComponent(digest + ".plist")
         if let data = try? Data(contentsOf: file), let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
            entry.signature == key.signature, entry.version == key.version {
             if let lease, !lease.access.isValid { throw CancellationError() }
+            if lease == nil { rememberLocal(entry.song, key: key) }
             return entry.song
         }
 
@@ -80,6 +89,7 @@ actor AutoMixAnalysisCache {
                     if let lease { try lease.access.whileValid(write) } else { try write() }
                 } catch is CancellationError { throw CancellationError() }
                 catch { AppLogger.failure(AppLogger.playback, "automix.cache.write", error: error) }
+                if lease == nil { rememberLocal(song, key: key) }
                 return song
             }
             job = Job(token: token, task: task, waiters: [waiter])
@@ -94,6 +104,12 @@ actor AutoMixAnalysisCache {
         } onCancel: {
             Task { await self.leave(key, token: job.token, waiter: waiter) }
         }
+    }
+
+    private func rememberLocal(_ song: AnalyzedSong, key: Key) {
+        recentLocal.removeAll { $0.key.id == key.id }
+        recentLocal.append((key, song))
+        if recentLocal.count > 3 { recentLocal.removeFirst() }
     }
 
     private func leave(_ key: Key, token: UUID, waiter: UUID) {

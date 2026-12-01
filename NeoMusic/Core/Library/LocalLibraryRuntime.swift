@@ -1,5 +1,4 @@
 import SwiftUI
-import CryptoKit
 
 @MainActor @Observable
 final class LocalLibraryRuntime {
@@ -239,9 +238,12 @@ final class LocalLibraryRuntime {
         let reusable = await cache.reusableTracks(cachedTracks, at: store.appending(path: "tracks.json"))
         let result = try await scanner.scan(root: root, previousTracks: reusable)
         try Task.checkCancellation()
-        let failed = Set(result.failures).union(result.tracks.filter { track in
-            result.failedDirectoryPaths.contains { path in path.isEmpty || track.id.hasPrefix(path + "/") }
-        }.map(\.id))
+        var failed = Set(result.failures)
+        if !result.failedDirectoryPaths.isEmpty {
+            for track in result.tracks where result.failedDirectoryPaths.contains(where: { $0.isEmpty || track.id.hasPrefix($0 + "/") }) {
+                failed.insert(track.id)
+            }
+        }
         let tracks = try await cache.write(result.tracks, to: store.appending(path: "tracks.json"))
         try Task.checkCancellation()
         failedIDs = failed
@@ -369,29 +371,25 @@ actor LocalLibraryTrackCache {
             try Task.checkCancellation()
             if let key = track.artworkKey, let data = restoredArtwork[key] { pending[track.id] = data }
         }
-        let colors = try await backdropPreparer.prepareAdditionalArtwork(pending)
+        let prepared = try await backdropPreparer.prepareAdditionalContent(pending)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var keys: [Data: String] = [:]
+        var writtenKeys: Set<String> = []
         return try tracks.map { track in
             try Task.checkCancellation()
             var track = track
-            guard let data = pending[track.id] else {
+            guard let data = pending[track.id], let artwork = prepared[track.id] else {
                 if let key = track.artworkKey, let restored = restoredColors[key] {
                     track.artworkBackdrop = restored
                 }
                 return track
             }
-            let key: String
-            if let existing = keys[data] { key = existing }
-            else {
-                key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                let file = directory.appending(path: key + ".image")
+            if writtenKeys.insert(artwork.key).inserted {
+                let file = directory.appending(path: artwork.key + ".image")
                 if !FileManager.default.fileExists(atPath: file.path) { try data.write(to: file, options: .atomic) }
-                keys[data] = key
             }
             track.artworkData = nil
-            track.artworkKey = key
-            track.artworkBackdrop = colors[track.id]
+            track.artworkKey = artwork.key
+            track.artworkBackdrop = artwork.color
             return track
         }
     }

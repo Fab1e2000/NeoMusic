@@ -23,9 +23,12 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appending(path: "new.wav")
         try writeWave(file)
+        let cover = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz8AAAAASUVORK5CYII=")!
+        try cover.write(to: root.appending(path: "cover.png"))
         try Data("invalid".utf8).write(to: root.appending(path: "unrelated.wav"))
         let result = try await LocalMusicScanner().scan(root: root, files: [file])
         XCTAssertEqual(result.tracks.map(\.id), ["new.wav"])
+        XCTAssertEqual(result.tracks.first?.artworkData, cover)
         XCTAssertTrue(result.failures.isEmpty)
     }
 

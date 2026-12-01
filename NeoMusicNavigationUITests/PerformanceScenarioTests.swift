@@ -59,10 +59,14 @@ final class FullScreenPlayerPerformanceTests: XCTestCase {
         let app = launchPlayer()
         defer { app.terminate() }
         XCTContext.runActivity(named: "Steady artwork playback 20s") { _ in Thread.sleep(forTimeInterval: 20) }
-        tapControl("歌词", in: app)
+        let lyrics = visibleButton("歌词", in: app)
+        lyrics.tap()
+        XCTAssertTrue(lyrics.isSelected)
         XCTContext.runActivity(named: "Steady lyrics playback 20s") { _ in Thread.sleep(forTimeInterval: 20) }
-        tapControl("歌词", in: app)
+        lyrics.tap()
+        XCTAssertFalse(lyrics.isSelected)
         visibleButton("暂停", in: app).tap()
+        XCTAssertTrue(app.buttons["播放"].firstMatch.waitForExistence(timeout: 5))
         XCTContext.runActivity(named: "Paused artwork 20s") { _ in Thread.sleep(forTimeInterval: 20) }
         visibleButton("播放", in: app).tap()
         tapControl("player.dismiss", in: app)
@@ -70,9 +74,36 @@ final class FullScreenPlayerPerformanceTests: XCTestCase {
         XCTContext.runActivity(named: "Collapsed playback 20s") { _ in Thread.sleep(forTimeInterval: 20) }
         XCUIDevice.shared.press(.home)
         XCTContext.runActivity(named: "Background playback 20s") { _ in Thread.sleep(forTimeInterval: 20) }
+    }
+
+    func testForegroundPlaybackReopensPlayer() throws {
+        let app = launchPlayer()
+        defer { app.terminate() }
+        let before = try playbackPosition(in: app)
+        tapControl("player.dismiss", in: app)
+        let open = app.buttons["performance.open"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        XCTContext.runActivity(named: "Background before reopening") { _ in Thread.sleep(forTimeInterval: 20) }
         app.activate()
-        app.buttons["performance.open"].tap()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+        let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: open)
+        XCTAssertEqual(XCTWaiter.wait(for: [hittable], timeout: 5), .completed)
+        open.tap()
         XCTAssertTrue(app.buttons["player.dismiss"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["1 · 窗边的光"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(visibleButton("暂停", in: app).isHittable)
+        XCTAssertGreaterThan(try playbackPosition(in: app), before + 10)
+    }
+
+    private func playbackPosition(in app: XCUIApplication) throws -> Int {
+        let progress = app.descendants(matching: .any).matching(identifier: "播放进度").firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        let value = try XCTUnwrap(progress.value as? String)
+        let elapsed = try XCTUnwrap(value.split(separator: "，").first)
+        let components = try elapsed.split(separator: ":").map { try XCTUnwrap(Int($0)) }
+        return components.reduce(0) { $0 * 60 + $1 }
     }
 
     private func launchPlayer() -> XCUIApplication {
@@ -121,10 +152,12 @@ final class FullScreenPlayerPerformanceTests: XCTestCase {
         }
         XCTContext.runActivity(named: "Track changes and transport") { _ in
             for _ in 0..<3 { tapControl("下一首", in: app) }
-            let progress = app.sliders["播放进度"]
-            XCTAssertTrue(progress.exists)
-            progress.adjust(toNormalizedSliderPosition: 0.4)
-            progress.adjust(toNormalizedSliderPosition: 0.1)
+            let progress = app.descendants(matching: .any).matching(identifier: "播放进度").firstMatch
+            XCTAssertTrue(progress.waitForExistence(timeout: 5))
+            let early = progress.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5))
+            let later = progress.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+            early.press(forDuration: 0.05, thenDragTo: later)
+            later.press(forDuration: 0.05, thenDragTo: early)
             let volume = app.sliders["系统音量"]
             if volume.exists {
                 let original = (volume.value as? String).flatMap {
@@ -159,10 +192,28 @@ final class FullScreenPlayerPerformanceTests: XCTestCase {
 
 @MainActor
 final class PerformanceScenarioTests: XCTestCase {
-    override func setUpWithError() throws {
+    private struct Fixture: Decodable {
+        let firstTrack: String
+    }
+
+    private var fixture: Fixture?
+
+    override func setUp() async throws {
         continueAfterFailure = false
-        guard ProcessInfo.processInfo.environment["NEOMUSIC_PERFORMANCE_FIXTURE"] == "1" else {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["NEOMUSIC_PERFORMANCE_FIXTURE"] == "1" else {
             throw XCTSkip("Requires the isolated performance fixture")
+        }
+        if let address = environment["NEOMUSIC_PERFORMANCE_FIXTURE_URL"] {
+            let url = try XCTUnwrap(URL(string: address))
+            let app = XCUIApplication()
+            if app.state != .notRunning { app.terminate() }
+            var request = URLRequest(url: url, timeoutInterval: 30)
+            request.httpMethod = "POST"
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            XCTAssertEqual(status, 200, String(data: data, encoding: .utf8) ?? "Fixture setup failed")
+            fixture = try JSONDecoder().decode(Fixture.self, from: data)
         }
     }
 
@@ -184,6 +235,20 @@ final class PerformanceScenarioTests: XCTestCase {
         screenshot("cold-restored-mini-player", app)
     }
 
+    func testLocalPlaybackSteadyState() throws {
+        let app = launch()
+        defer { app.terminate() }
+        _ = try miniPlayerTitle(app)
+        let play = app.buttons["mini.playPause"]
+        XCTAssertEqual(play.label, "播放")
+        play.tap()
+        XCTAssertEqual(play.label, "暂停")
+        XCTContext.runActivity(named: "Local playback warmup 5s") { _ in Thread.sleep(forTimeInterval: 5) }
+        XCTContext.runActivity(named: "Local playback steady state 60s") { _ in Thread.sleep(forTimeInterval: 60) }
+        XCTAssertEqual(play.label, "暂停")
+        _ = try miniPlayerTitle(app)
+    }
+
     private func assertRestoredMiniPlayerLayout(_ app: XCUIApplication) throws {
         let play = app.buttons["mini.playPause"]
         XCTAssertTrue(play.waitForExistence(timeout: 5))
@@ -200,9 +265,7 @@ final class PerformanceScenarioTests: XCTestCase {
 
     func testSongListScroll() {
         let app = launch()
-        app.buttons["歌曲"].firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["歌曲"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Track 001"].firstMatch.waitForExistence(timeout: 10))
+        openFixtureSongs(app)
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTClockMetric(), XCTCPUMetric(application: app),
@@ -217,8 +280,7 @@ final class PerformanceScenarioTests: XCTestCase {
 
     func testMiniPlayerRetainsMinimizationAndRestoresControls() throws {
         let app = launch()
-        app.buttons["歌曲"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["Track 001"].firstMatch.waitForExistence(timeout: 10))
+        openFixtureSongs(app)
         let next = app.buttons["mini.next"]
         let play = app.buttons["mini.playPause"]
         XCTAssertTrue(next.waitForExistence(timeout: 5))
@@ -272,7 +334,7 @@ final class PerformanceScenarioTests: XCTestCase {
             let playlist = app.staticTexts["Performance Playlist"].firstMatch
             XCTAssertTrue(playlist.waitForExistence(timeout: 10))
             playlist.tap()
-            XCTAssertTrue(app.staticTexts["Track 001"].firstMatch.waitForExistence(timeout: 10))
+            XCTAssertTrue(firstTrack(in: app).waitForExistence(timeout: 10))
             app.swipeUp(velocity: .fast)
             app.swipeUp(velocity: .fast)
             app.swipeDown(velocity: .fast)
@@ -349,28 +411,23 @@ final class PerformanceScenarioTests: XCTestCase {
     }
 
     func testFirstPlayerPageSwitches() throws {
-        let app = XCUIApplication()
+        let app = launch()
+        try miniPlayerTitle(app).tap()
+        XCTAssertTrue(app.buttons["收起播放器"].waitForExistence(timeout: 5))
+        let queue = try XCTUnwrap(app.buttons.matching(identifier: "继续播放")
+            .allElementsBoundByIndex.first { $0.isHittable })
+        let lyrics = try XCTUnwrap(app.buttons.matching(identifier: "歌词")
+            .allElementsBoundByIndex.first { $0.isHittable })
+        XCTAssertTrue(lyrics.isEnabled, "Seed Track 001.lrc alongside the fixture audio")
         let options = XCTMeasureOptions()
         options.iterationCount = 1
-        options.invocationOptions = [.manuallyStart, .manuallyStop]
         measure(metrics: playerSwitchMetrics(app), options: options) {
-            app.terminate()
-            app.launch()
-            XCTAssertTrue(app.buttons["歌曲"].firstMatch.waitForExistence(timeout: 30))
-            try? miniPlayerTitle(app).tap()
-            XCTAssertTrue(app.buttons["收起播放器"].waitForExistence(timeout: 5))
-            let queue = app.buttons.matching(identifier: "继续播放").allElementsBoundByIndex.first { $0.isHittable }
-            let lyrics = app.buttons.matching(identifier: "歌词").allElementsBoundByIndex.first { $0.isHittable }
-            XCTAssertNotNil(queue)
-            XCTAssertEqual(lyrics?.isEnabled, true)
-            startMeasuring()
-            queue?.tap()
+            queue.tap()
             Thread.sleep(forTimeInterval: 1)
-            lyrics?.tap()
+            lyrics.tap()
             Thread.sleep(forTimeInterval: 1)
-            lyrics?.tap()
+            lyrics.tap()
             Thread.sleep(forTimeInterval: 1)
-            stopMeasuring()
         }
     }
 
@@ -415,10 +472,28 @@ final class PerformanceScenarioTests: XCTestCase {
     }
 
     private func miniPlayerTitle(_ app: XCUIApplication) throws -> XCUIElement {
-        try XCTUnwrap(app.buttons.allElementsBoundByIndex.first {
-            $0.label.isEmpty && $0.frame.width > 100 && $0.frame.height > 30 && $0.frame.height < 60
-                && $0.frame.minY > app.frame.height * 0.7 && $0.isHittable
-        }, "Mini-player title button")
+        let popup = app.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH %@ AND label ENDSWITH %@", "Track 001，", "迷你播放器")).firstMatch
+        XCTAssertTrue(popup.waitForExistence(timeout: 15), "Expected the seeded track in the restored mini-player")
+        let title = app.descendants(matching: .any).matching(identifier: "mini.trackTitle").firstMatch
+        if title.exists, title.isHittable { return title }
+        return try XCTUnwrap(popup.isHittable ? popup : nil, "Expected the mini-player title to be tappable")
+    }
+
+    private func firstTrack(in app: XCUIApplication) -> XCUIElement {
+        if let fixture {
+            return app.descendants(matching: .any).matching(identifier: "library.track.\(fixture.firstTrack)").firstMatch
+        }
+        return app.staticTexts["Track 001"].firstMatch
+    }
+
+    private func openFixtureSongs(_ app: XCUIApplication) {
+        app.buttons["歌曲"].firstMatch.tap()
+        let navigation = app.navigationBars["歌曲"]
+        XCTAssertTrue(navigation.waitForExistence(timeout: 10))
+        navigation.buttons["更多"].firstMatch.tap()
+        app.buttons["名称"].firstMatch.tap()
+        XCTAssertTrue(firstTrack(in: app).waitForExistence(timeout: 15))
     }
 
     @discardableResult

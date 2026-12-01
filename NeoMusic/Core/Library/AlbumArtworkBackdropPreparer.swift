@@ -9,7 +9,11 @@ actor AlbumArtworkBackdropPreparer {
         let version: Int
         let colors: [String: AlbumArtworkBackdrop?]
     }
-    private var cached: [Data: (key: String, color: AlbumArtworkBackdrop?)] = [:]
+    struct PreparedArtwork: Sendable {
+        let key: String
+        let color: AlbumArtworkBackdrop?
+    }
+    private var cached: [String: AlbumArtworkBackdrop?] = [:]
     private var persisted: [String: AlbumArtworkBackdrop?] = [:]
     private var loaded = false
     private let cacheURL: URL?
@@ -34,37 +38,46 @@ actor AlbumArtworkBackdropPreparer {
 
     func cachedColors(for keys: Set<String>) throws -> [String: AlbumArtworkBackdrop?] {
         try loadPersistedColors()
-        return persisted.filter { keys.contains($0.key) }
+        if persisted.count < keys.count { return persisted.filter { keys.contains($0.key) } }
+        return keys.reduce(into: [:]) { result, key in
+            if let color = persisted[key] { result.updateValue(color, forKey: key) }
+        }
     }
 
     func prepare(_ artworkByID: [String: Data]) throws -> [String: AlbumArtworkBackdrop] {
         try loadPersistedColors()
-        return try prepare(artworkByID, retaining: [:])
+        return try prepare(artworkByID, retaining: [:]).compactMapValues(\.color)
     }
 
     func prepareAdditionalArtwork(_ artworkByID: [String: Data]) throws -> [String: AlbumArtworkBackdrop] {
+        try prepareAdditionalContent(artworkByID).compactMapValues(\.color)
+    }
+
+    func prepareAdditionalContent(_ artworkByID: [String: Data]) throws -> [String: PreparedArtwork] {
         try loadPersistedColors()
         return try prepare(artworkByID, retaining: persisted)
     }
 
-    private func prepare(_ artworkByID: [String: Data], retaining colors: [String: AlbumArtworkBackdrop?]) throws -> [String: AlbumArtworkBackdrop] {
-        var nextCache: [Data: (key: String, color: AlbumArtworkBackdrop?)] = [:]
+    private func prepare(_ artworkByID: [String: Data], retaining colors: [String: AlbumArtworkBackdrop?]) throws -> [String: PreparedArtwork] {
+        var preparedByData: [Data: PreparedArtwork] = [:]
+        var nextCache: [String: AlbumArtworkBackdrop?] = [:]
         var nextPersisted = colors
-        var results: [String: AlbumArtworkBackdrop] = [:]
+        var results: [String: PreparedArtwork] = [:]
         for (id, data) in artworkByID {
             try Task.checkCancellation()
-            let prepared: (key: String, color: AlbumArtworkBackdrop?)
-            if let existing = nextCache[data] ?? cached[data] {
+            let prepared: PreparedArtwork
+            if let existing = preparedByData[data] {
                 prepared = existing
             } else {
                 let key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                let color = persisted[key] ?? extract(data)
-                prepared = (key, color)
+                let color = cached[key] ?? (persisted[key] ?? extract(data))
+                prepared = PreparedArtwork(key: key, color: color)
+                preparedByData[data] = prepared
             }
             try Task.checkCancellation()
-            nextCache[data] = prepared
+            nextCache.updateValue(prepared.color, forKey: prepared.key)
             nextPersisted.updateValue(prepared.color, forKey: prepared.key)
-            if let color = prepared.color { results[id] = color }
+            results[id] = prepared
         }
         try Task.checkCancellation()
         if let cacheURL, nextPersisted != persisted {

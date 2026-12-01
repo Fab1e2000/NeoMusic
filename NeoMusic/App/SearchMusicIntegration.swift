@@ -17,7 +17,7 @@ final class SearchMusicIntegration {
     @ObservationIgnored private var resources: [String: NeteaseSearchResource] = [:]
     @ObservationIgnored private var artworkURLs: [String: URL] = [:]
     @ObservationIgnored private var publishedSongs: [String: LibrarySongItem] = [:]
-    @ObservationIgnored private var lastPublished: [LibrarySongItem] = []
+    @ObservationIgnored private var lastPublished: [String: LibrarySongItem] = [:]
     @ObservationIgnored private var displayedQuery = ""
 
     @ObservationIgnored var prepareNavigation: ((LibraryNavigationPreview) -> Void)?
@@ -82,7 +82,7 @@ final class SearchMusicIntegration {
             sessionID = store?.sessionID
             queryTask?.cancel(); queryID = UUID()
             resources = [:]; artworkURLs = [:]; publishedSongs = [:]
-            lastPublished = []
+            lastPublished = [:]
             container.songLibrary.replaceExternalSongs([], source: "search")
             model.cachedGroups = [:]; model.groups = []; model.suggestions = []; model.categoryItems = []
             showsLogin = false
@@ -218,7 +218,7 @@ final class SearchMusicIntegration {
             if let downloads = account.downloads, downloads.availableFileIDs.contains(value.id),
                let record = downloads.records[value.id],
                let local = container.songLibrary.song(id: record.relativePath) { song = local }
-            if let song { publishedSongs[song.id] = song }
+            if let song, publishedSongs[song.id] != song { publishedSongs[song.id] = song }
         }
         let route: LibraryRoute?
         switch resource.kind {
@@ -276,9 +276,9 @@ final class SearchMusicIntegration {
     }
 
     private func publishSongs() {
+        guard publishedSongs != lastPublished else { return }
+        lastPublished = publishedSongs
         let values = publishedSongs.values.sorted { $0.id < $1.id }
-        guard values != lastPublished else { return }
-        lastPublished = values
         container.songLibrary.replaceExternalSongs(values, source: "search")
         onPublication?()
     }

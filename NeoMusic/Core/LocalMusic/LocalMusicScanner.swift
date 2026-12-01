@@ -83,14 +83,17 @@ actor LocalMusicScanner {
             AppLogger.library.error("library.scan.root_unavailable")
             throw CocoaError(.fileReadNoSuchFile)
         }
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .creationDateKey, .isPackageKey]
+        let listingKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+                                               .creationDateKey, .isPackageKey, .isHiddenKey]
+        let listingProperties = Array(listingKeys)
         var unreadableDirectories: [URL] = []
         var directoryIssues: [String] = []
         var listingFailures: [String] = []
-        func files(in directory: URL) throws -> [URL] {
-            var result: [URL] = []
+        var listed: [URL] = []
+        var coverFilesByDirectory: [String: [URL]] = [:]
+        func appendFiles(in directory: URL) throws {
             let children: [URL]
-            do { children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys + [.isDirectoryKey], options: [.skipsHiddenFiles]) }
+            do { children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: listingProperties) }
             catch {
                 if directory == root {
                     AppLogger.failure(AppLogger.library, "library.scan.list_root", error: error)
@@ -98,10 +101,14 @@ actor LocalMusicScanner {
                 }
                 throw DirectoryReadFailure(url: directory, underlying: error)
             }
+            var coverFiles: [URL] = []
             for url in children {
                 try Task.checkCancellation()
+                // The separate cover lookup used to include invisible artwork candidates.
+                if LocalAudioMetadataReader.isCoverCandidate(url) { coverFiles.append(url) }
+                guard !url.lastPathComponent.hasPrefix(".") else { continue }
                 let values: URLResourceValues
-                do { values = try url.resourceValues(forKeys: Set(keys + [.isDirectoryKey])) }
+                do { values = try url.resourceValues(forKeys: listingKeys) }
                 catch {
                     let path = url.pathComponents.dropFirst(rootComponents.count).joined(separator: "/")
                     listingFailures.append(path)
@@ -109,20 +116,20 @@ actor LocalMusicScanner {
                     directoryIssues.append("\(path)：\(error.localizedDescription)")
                     continue
                 }
-                if values.isSymbolicLink == true { continue }
+                if values.isHidden == true || values.isSymbolicLink == true { continue }
                 if values.isDirectory == true {
                     if url.lastPathComponent == "__MACOSX" || values.isPackage == true { continue }
-                    do { result += try files(in: url) }
+                    do { try appendFiles(in: url) }
                     catch is CancellationError { throw CancellationError() }
                     catch { unreadableDirectories.append(url); directoryIssues.append("\(url.lastPathComponent)：\(error.localizedDescription)") }
                 }
-                else if values.isRegularFile == true { result.append(url) }
+                else if values.isRegularFile == true { listed.append(url) }
             }
-            return result
+            coverFilesByDirectory[directory.path] = coverFiles
         }
-        let listed: [URL]
-        if let selectedFiles { listed = selectedFiles.sorted { $0.path < $1.path } }
-        else { listed = try files(in: root).sorted { $0.path < $1.path } }
+        if let selectedFiles { listed = selectedFiles }
+        else { try appendFiles(in: root) }
+        listed.sort { $0.path < $1.path }
         result.failedDirectoryPaths = unreadableDirectories.map { $0.pathComponents.dropFirst(rootComponents.count).joined(separator: "/") }
         result.issues = directoryIssues
         result.failures = listingFailures
@@ -153,9 +160,13 @@ actor LocalMusicScanner {
                     let coverFiles: [URL]
                     var coverLookupFailed = false
                     do {
-                        coverFiles = try manager.contentsOfDirectory(at: directory,
-                            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isSymbolicLinkKey, .isRegularFileKey])
-                            .filter(LocalAudioMetadataReader.isCoverCandidate)
+                        if let listed = coverFilesByDirectory[directory.path] {
+                            coverFiles = listed
+                        } else {
+                            coverFiles = try manager.contentsOfDirectory(at: directory,
+                                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isSymbolicLinkKey, .isRegularFileKey])
+                                .filter(LocalAudioMetadataReader.isCoverCandidate)
+                        }
                     }
                     catch {
                         coverFiles = []

@@ -24,8 +24,8 @@ final class OnlineAutoMixTests: XCTestCase {
 
         for (currentOnline, nextOnline) in [(true, true), (false, true), (true, false)] {
             func resource(_ id: Int64, online: Bool) -> PlaybackResource {
-                let remote = AutoMixRemoteSource(version: asset.contentVersion) { headroom in
-                    try await cache.acquire(owner: 1, songID: id, stream: asset, access: access, hasHeadroom: headroom)
+                let remote = AutoMixRemoteSource(version: asset.contentVersion) { gate in
+                    try await cache.acquire(owner: 1, songID: id, stream: asset, access: access, gate: gate)
                 }
                 return PlaybackResource(url: online ? streamURL : file, songID: String(id),
                                         autoMixSource: online ? remote : nil)
@@ -107,25 +107,32 @@ final class OnlineAutoMixTests: XCTestCase {
         defer { server.listener.cancel() }
         let cache = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("cache"))
         let access = cache.sessionAccess
-        let gate = TransferGate()
+        let gate = AutoMixTransferGate()
         let stream = try Self.stream(url: server.base.appendingPathComponent("limited.wav"), file: file)
         let fetching = Task {
-            try await cache.acquire(owner: 1, songID: 5, stream: stream, access: access, hasHeadroom: { await gate.open })
+            try await cache.acquire(owner: 1, songID: 5, stream: stream, access: access, gate: gate)
         }
         defer { fetching.cancel() }
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertEqual(server.requests.count, 0)
-        await gate.set(true)
+        let rotated = try Self.stream(url: server.base.appendingPathComponent("rotated.wav"), file: file)
+        let waiting = Task {
+            try await cache.acquire(owner: 1, songID: 5, stream: rotated, access: access, gate: AutoMixTransferGate())
+        }
+        defer { waiting.cancel() }
+        await gate.setAllowed(true)
         let lease = try await fetching.value
         XCTAssertEqual(server.requests.count, 1)
         XCTAssertEqual(try Data(contentsOf: lease.url), try Data(contentsOf: file))
+        let shared = try await waiting.value
+        XCTAssertEqual(shared.url, lease.url)
 
         let expired = try Self.stream(url: server.base.appendingPathComponent("rotated.wav"), file: file, expiresAt: .distantPast)
-        let hit = try await cache.acquire(owner: 1, songID: 5, stream: expired, access: access, hasHeadroom: { false })
+        let hit = try await cache.acquire(owner: 1, songID: 5, stream: expired, access: access, gate: AutoMixTransferGate())
         XCTAssertEqual(hit.url, lease.url)
         XCTAssertEqual(server.requests.count, 1)
         do {
-            _ = try await cache.acquire(owner: 1, songID: 6, stream: expired, access: access, hasHeadroom: { true })
+            _ = try await cache.acquire(owner: 1, songID: 6, stream: expired, access: access, gate: gate)
             XCTFail("An expired link without a matching cache entry must not start a transfer")
         } catch NeteaseAutoMixFileError.expired {}
         XCTAssertEqual(server.requests.count, 1)
@@ -135,7 +142,7 @@ final class OnlineAutoMixTests: XCTestCase {
         XCTAssertFalse(lease.access.isValid)
         XCTAssertFalse(FileManager.default.fileExists(atPath: lease.url.path))
         do {
-            _ = try await cache.acquire(owner: 1, songID: 5, stream: stream, access: access, hasHeadroom: { true })
+            _ = try await cache.acquire(owner: 1, songID: 5, stream: stream, access: access, gate: gate)
             XCTFail("Revoked session reopened a file")
         } catch is CancellationError {}
     }
@@ -150,20 +157,71 @@ final class OnlineAutoMixTests: XCTestCase {
         let cache = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("cache"))
         let stream = try Self.stream(url: server.base.appendingPathComponent("partial.wav"), file: file)
         do {
-            _ = try await cache.acquire(owner: 1, songID: 2, stream: stream, access: cache.sessionAccess, hasHeadroom: { true })
+            _ = try await cache.acquire(owner: 1, songID: 2, stream: stream, access: cache.sessionAccess,
+                                        gate: AutoMixTransferGate(initial: true))
             XCTFail("A partial response must never become an analysis file")
         } catch NeteaseAutoMixFileError.invalidResponse {}
         let access = cache.sessionAccess
         let fetching = Task {
-            try await cache.acquire(owner: 1, songID: 3, stream: stream, access: access, hasHeadroom: { false })
+            try await cache.acquire(owner: 1, songID: 3, stream: stream, access: access, gate: AutoMixTransferGate())
         }
+        defer { fetching.cancel() }
         try await Task.sleep(for: .milliseconds(200))
         cache.revoke()
-        fetching.cancel()
-        _ = await fetching.result
+        do {
+            _ = try await fetching.value
+            XCTFail("Revocation must cancel the suspended transfer")
+        } catch is CancellationError {}
         cache.remove(owner: 1)
         XCTAssertFalse(access.isValid)
         XCTAssertEqual(server.requests.count, 1)
+    }
+
+    @MainActor
+    func testSuspendedAndQueuedTransfersAbandonExpiredLinks() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("song.wav"), seconds: 2)
+        let server = try await AutoMixHTTPFixture.start(file: file)
+        defer { server.listener.cancel() }
+        let cache = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("cache"))
+        let access = cache.sessionAccess
+        let url = server.base.appendingPathComponent("song.wav")
+        let suspended = try Self.stream(url: url, file: file, expiresAt: Date().addingTimeInterval(0.6))
+        let fetching = Task {
+            try await cache.acquire(owner: 1, songID: 1, stream: suspended, access: access, gate: AutoMixTransferGate())
+        }
+        defer { fetching.cancel() }
+        try await Task.sleep(for: .milliseconds(50))
+        let queued = try Self.stream(url: url, file: file, expiresAt: Date().addingTimeInterval(0.2))
+        do {
+            _ = try await cache.acquire(owner: 1, songID: 2, stream: queued, access: access, gate: AutoMixTransferGate(initial: true))
+            XCTFail("The queued URL should expire while the single transfer slot is occupied")
+        } catch NeteaseAutoMixFileError.expired {}
+        do {
+            _ = try await fetching.value
+            XCTFail("The suspended URL should expire without an open gate")
+        } catch NeteaseAutoMixFileError.expired {}
+        XCTAssertEqual(server.requests.count, 0)
+
+        let fresh = try Self.stream(url: url, file: file)
+        _ = try await cache.acquire(owner: 1, songID: 3, stream: fresh, access: access, gate: AutoMixTransferGate(initial: true))
+        XCTAssertEqual(server.requests.count, 1)
+    }
+
+    @MainActor
+    func testIneligibleSourceIsExcludedBeforePlanning() throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = NeteaseMusicStore(directory: directory)
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/audio"))
+        let expiresAt = Date().addingTimeInterval(30)
+        let supported = NeteaseMusicStream(url: url, expiresAt: expiresAt, quality: .lossless, fileExtension: "FLAC")
+        let unsupported = NeteaseMusicStream(url: url, expiresAt: expiresAt, quality: .lossless, fileExtension: "unsupported")
+        let oversized = NeteaseMusicStream(url: url, expiresAt: expiresAt, quality: .hiRes, fileExtension: "flac",
+                                          byteCount: 96 * 1024 * 1024 + 1)
+        XCTAssertNotNil(store.autoMixSource(owner: 1, songID: 1, stream: supported))
+        XCTAssertNil(store.autoMixSource(owner: 1, songID: 2, stream: unsupported))
+        XCTAssertNil(store.autoMixSource(owner: 1, songID: 3, stream: oversized))
     }
 
     @MainActor
@@ -178,12 +236,12 @@ final class OnlineAutoMixTests: XCTestCase {
         let access = cache.sessionAccess
         let broken = try Self.stream(url: server.base.appendingPathComponent("drop.wav"), file: file)
         do {
-            _ = try await cache.acquire(owner: 1, songID: 4, stream: broken, access: access, hasHeadroom: { true })
+            _ = try await cache.acquire(owner: 1, songID: 4, stream: broken, access: access, gate: AutoMixTransferGate(initial: true))
             XCTFail("A disconnected transfer returned a cache lease")
         } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("1/Audio").path))
         let retry = try Self.stream(url: server.base.appendingPathComponent("song.wav"), file: file)
-        let recovered = try await cache.acquire(owner: 1, songID: 4, stream: retry, access: access, hasHeadroom: { true })
+        let recovered = try await cache.acquire(owner: 1, songID: 4, stream: retry, access: access, gate: AutoMixTransferGate(initial: true))
         XCTAssertEqual(try Data(contentsOf: recovered.url), try Data(contentsOf: file))
         XCTAssertGreaterThanOrEqual(server.requests.count, 2)
     }
@@ -194,11 +252,6 @@ final class OnlineAutoMixTests: XCTestCase {
         return NeteaseMusicStream(url: url, expiresAt: expiresAt, quality: .lossless,
                                   fileExtension: "wav", byteCount: Int64(data.count), checksum: digest)
     }
-}
-
-private actor TransferGate {
-    var open = false
-    func set(_ open: Bool) { self.open = open }
 }
 
 private struct AutoMixHTTPFixture: Sendable {

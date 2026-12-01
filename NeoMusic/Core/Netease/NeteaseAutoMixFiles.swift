@@ -12,11 +12,13 @@ final class NeteaseAutoMixFiles {
     private var leases: [URL: Int] = [:]
     private struct SourceURL: Hashable {
         let songID: Int64
+        let quality: NeteaseMusicQuality
         let url: URL
     }
 
     private var unknownVersions: [SourceURL: (id: String, version: String)] = [:]
-    private var transferring = false
+    private var activeTransfer: NeteaseAutoMixTransfer?
+    private var transferWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
     init(directory: URL) { root = directory }
 
@@ -25,6 +27,8 @@ final class NeteaseAutoMixFiles {
     func revoke() {
         access.invalidate()
         access = AutoMixFileAccess()
+        activeTransfer?.cancel()
+        releaseTransferWaiters(.failure(CancellationError()))
         leases.removeAll()
         unknownVersions.removeAll()
     }
@@ -45,26 +49,29 @@ final class NeteaseAutoMixFiles {
     }
 
     func acquire(owner: Int64, songID: Int64, stream: NeteaseMusicStream, access: AutoMixFileAccess,
-                 hasHeadroom: @escaping @Sendable () async -> Bool) async throws -> AutoMixFileLease {
+                 gate: AutoMixTransferGate) async throws -> AutoMixFileLease {
         try checkCurrent(access)
         let directory = audioDirectory(owner)
-        let ext = try fileExtension(for: stream)
-        while transferring {
+        let ext = try Self.fileExtension(for: stream)
+        while true {
             if let lease = try cached(owner: owner, songID: songID, stream: stream, extension: ext, access: access) { return lease }
-            try await Task.sleep(for: .milliseconds(150))
-            try checkCurrent(access)
+            guard stream.expiresAt > Date() else { throw NeteaseAutoMixFileError.expired }
+            guard activeTransfer != nil else { break }
+            try await waitForTransfer(until: stream.expiresAt)
         }
-        if let lease = try cached(owner: owner, songID: songID, stream: stream, extension: ext, access: access) { return lease }
-        guard stream.expiresAt > Date() else { throw NeteaseAutoMixFileError.expired }
-        transferring = true
-        defer { transferring = false }
 
         let pending = accountDirectory(owner).appendingPathComponent("Pending", isDirectory: true)
         try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
         let scratch = pending.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let transfer = NeteaseAutoMixTransfer(destination: scratch, expectedBytes: stream.byteCount, limit: Self.fileLimit, access: access)
-        try await transfer.fetch(stream.url, expiresAt: stream.expiresAt, hasHeadroom: hasHeadroom)
+        let transfer = NeteaseAutoMixTransfer(destination: scratch, expectedBytes: stream.byteCount,
+                                              limit: Self.fileLimit, access: access, expiresAt: stream.expiresAt)
+        activeTransfer = transfer
+        defer {
+            try? FileManager.default.removeItem(at: scratch)
+            activeTransfer = nil
+            releaseTransferWaiters(.success(()))
+        }
+        try await transfer.fetch(stream.url, gate: gate)
         let digest = try await Self.digest(file: scratch, expectsMD5: stream.checksum != nil)
         try checkCurrent(access)
         if let checksum = stream.checksum, checksum != digest { throw NeteaseAutoMixFileError.incomplete }
@@ -79,15 +86,41 @@ final class NeteaseAutoMixFiles {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: scratch, to: url)
         }
-        if stream.contentVersion == nil { unknownVersions[SourceURL(songID: songID, url: stream.url)] = (key, version) }
+        if stream.contentVersion == nil {
+            unknownVersions[SourceURL(songID: songID, quality: stream.quality, url: stream.url)] = (key, version)
+        }
         return lease(for: url, version: version, owner: owner, access: access)
+    }
+
+    private func waitForTransfer(until expiry: Date) async throws {
+        let id = UUID()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(expiry.timeIntervalSinceNow))
+        let expiration = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            self?.transferWaiters.removeValue(forKey: id)?.resume(throwing: NeteaseAutoMixFileError.expired)
+        }
+        defer { expiration.cancel() }
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { transferWaiters[id] = $0 }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.transferWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    private func releaseTransferWaiters(_ result: Result<Void, Error>) {
+        let waiters = transferWaiters.values
+        transferWaiters.removeAll()
+        for waiter in waiters { waiter.resume(with: result) }
     }
 
     private func cached(owner: Int64, songID: Int64, stream: NeteaseMusicStream, extension ext: String,
                         access: AutoMixFileAccess) throws -> AutoMixFileLease? {
         try checkCurrent(access)
         let identity = stream.contentVersion.map { (Self.key(songID: songID, version: $0), $0) }
-            ?? unknownVersions[SourceURL(songID: songID, url: stream.url)].map { ($0.id, $0.version) }
+            ?? unknownVersions[SourceURL(songID: songID, quality: stream.quality, url: stream.url)].map { ($0.id, $0.version) }
         guard let (key, version) = identity else { return nil }
         let url = audioDirectory(owner).appendingPathComponent(key).appendingPathExtension(ext)
         guard let values = try? url.resourceValues(forKeys: [.creationDateKey, .fileSizeKey]),
@@ -139,7 +172,12 @@ final class NeteaseAutoMixFiles {
     private func accountDirectory(_ owner: Int64) -> URL { root.appendingPathComponent(String(owner), isDirectory: true) }
     private func audioDirectory(_ owner: Int64) -> URL { accountDirectory(owner).appendingPathComponent("Audio", isDirectory: true) }
 
-    private func fileExtension(for stream: NeteaseMusicStream) throws -> String {
+    static func supports(_ stream: NeteaseMusicStream) -> Bool {
+        (try? fileExtension(for: stream)) != nil
+    }
+
+    private static func fileExtension(for stream: NeteaseMusicStream) throws -> String {
+        if let bytes = stream.byteCount, bytes > fileLimit { throw NeteaseAutoMixFileError.oversized }
         let types = [stream.fileExtension, stream.url.pathExtension].compactMap { $0?.lowercased() }
         for type in types {
             if type == "mp4" { return "m4a" }

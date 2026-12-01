@@ -11,62 +11,78 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
     private let expectedBytes: Int64?
     private let limit: Int64
     private let access: AutoMixFileAccess
+    private let expiresAt: Date
     private var session: URLSession?
     private var request: URLSessionDownloadTask?
     private var continuation: CheckedContinuation<Void, Error>?
     private var monitor: Task<Void, Never>?
+    private var expiry: Task<Void, Never>?
     private var suspended = true
     private var cancellation: (any Error)?
 
-    init(destination: URL, expectedBytes: Int64?, limit: Int64, access: AutoMixFileAccess) {
+    init(destination: URL, expectedBytes: Int64?, limit: Int64, access: AutoMixFileAccess, expiresAt: Date) {
         self.destination = destination
         self.expectedBytes = expectedBytes
         self.limit = limit
         self.access = access
+        self.expiresAt = expiresAt
     }
 
-    func fetch(_ url: URL, expiresAt: Date, hasHeadroom: @escaping @Sendable () async -> Bool) async throws {
+    func fetch(_ url: URL, gate: AutoMixTransferGate) async throws {
         try Task.checkCancellation()
-        if let expectedBytes, expectedBytes > limit { throw NeteaseAutoMixFileError.oversized }
+        guard access.isValid else { throw CancellationError() }
+        guard expiresAt > Date() else { throw NeteaseAutoMixFileError.expired }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
-                let config = URLSessionConfiguration.ephemeral
-                config.allowsCellularAccess = true
-                config.allowsExpensiveNetworkAccess = true
-                config.allowsConstrainedNetworkAccess = false
-                config.timeoutIntervalForRequest = 12
-                config.timeoutIntervalForResource = 180
-                config.httpCookieStorage = nil
-                config.urlCache = nil
-                let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-                self.session = session
-                let task = session.downloadTask(with: url)
-                task.priority = URLSessionTask.lowPriority
-                request = task
+                let deadline = ContinuousClock.now.advanced(by: .seconds(expiresAt.timeIntervalSinceNow))
+                expiry = Task { [weak self] in
+                    do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                    self?.cancel(with: NeteaseAutoMixFileError.expired)
+                }
                 monitor = Task { [weak self] in
-                    while let self, !Task.isCancelled {
-                        if Date() >= expiresAt {
+                    for await _ in await gate.states() {
+                        let permitted = await gate.isAllowed
+                        guard let self, !Task.isCancelled else { return }
+                        guard self.access.isValid else { self.cancel(); return }
+                        if Date() >= self.expiresAt {
                             self.cancel(with: NeteaseAutoMixFileError.expired)
-                            break
+                            return
                         }
-                        let permitted = await hasHeadroom()
-                        guard !Task.isCancelled else { break }
+                        if permitted, self.request == nil { self.startRequest(url) }
                         self.setPermitted(permitted)
-                        try? await Task.sleep(for: .milliseconds(150))
                     }
+                    if !Task.isCancelled { self?.cancel() }
                 }
             }
         } onCancel: {
-            Task { @MainActor in self.cancel(with: CancellationError()) }
+            Task { @MainActor in self.cancel() }
         }
     }
 
-    private func cancel(with error: any Error) {
-        guard let request else { return }
-        if cancellation == nil { cancellation = error }
+    private func startRequest(_ url: URL) {
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = false
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 180
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        self.session = session
+        let task = session.downloadTask(with: url)
+        task.priority = URLSessionTask.lowPriority
+        request = task
+    }
+
+    func cancel(with error: any Error = CancellationError()) {
+        guard continuation != nil, cancellation == nil else { return }
+        cancellation = error
         monitor?.cancel()
-        request.cancel()
+        expiry?.cancel()
+        if let request { request.cancel() }
+        else { finish(.failure(error)) }
     }
 
     private func setPermitted(_ permitted: Bool) {
@@ -80,6 +96,8 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
         self.continuation = nil
         monitor?.cancel()
         monitor = nil
+        expiry?.cancel()
+        expiry = nil
         request = nil
         session?.invalidateAndCancel()
         session = nil
@@ -96,6 +114,7 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                                 didFinishDownloadingTo location: URL) {
         let result = Result {
+            guard Date() < expiresAt else { throw NeteaseAutoMixFileError.expired }
             guard let response = downloadTask.response as? HTTPURLResponse else { throw NeteaseAutoMixFileError.invalidResponse }
             if response.statusCode == 403 || response.statusCode == 410 { throw NeteaseAutoMixFileError.expired }
             guard response.statusCode == 200, response.value(forHTTPHeaderField: "Content-Range") == nil else {
