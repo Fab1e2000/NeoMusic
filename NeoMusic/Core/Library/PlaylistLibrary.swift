@@ -311,7 +311,7 @@ final class PlaylistLibrary {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            var removedReferences = false
+            var referencesChanged = false
             for id in contents.keys {
                 let previous = contents[id, default: []]
                 let updated = previous.compactMap { song in
@@ -325,10 +325,13 @@ final class PlaylistLibrary {
                         $0.isEmpty || song.id.hasPrefix($0 + "/")
                     } ? song : nil)
                 }
-                if previous.map(\.id) != updated.map(\.id) { removedReferences = true }
+                if !referencesChanged {
+                    referencesChanged = previous.count != updated.count
+                        || previous.indices.contains { previous[$0].id != updated[$0].id }
+                }
                 if updated != previous { contents[id] = updated }
             }
-            if removedReferences { persist() }
+            if referencesChanged { persist() }
         }
     }
 
