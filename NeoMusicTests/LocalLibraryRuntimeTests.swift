@@ -334,6 +334,69 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         await player.flushQueuePersistence()
     }
 
+    func testCancelledMissingFileBatchRetriesWithoutDiscardingUnrelatedPlaylistTracks() async throws {
+        let documents = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let store = documents.appending(path: "state", directoryHint: .isDirectory)
+        let tracksURL = store.appending(path: "tracks.json")
+        let playlistsURL = store.appending(path: "playlists.json")
+        let suite = "MissingFileBatchTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        func makeRuntime(_ playlists: PlaylistLibrary, _ player: NowPlayingModel) -> LocalLibraryRuntime {
+            LocalLibraryRuntime(documents: documents, store: store,
+                songLibrary: SongLibrary(songs: [], defaults: defaults), playlistLibrary: playlists, player: player,
+                favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
+                deletedAlbums: LibrarySelectionSet(ids: []), defaults: defaults, onLocalSongsApplied: { _ in })
+        }
+
+        let playlists = PlaylistLibrary(playlists: [])
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = makeRuntime(playlists, player)
+        await runtime.restoreCachedState()
+        let originalIDs = ["still-present.wav", "missing.wav", "outside-batch.wav"]
+        for id in originalIDs { try writeWave(runtime.root.appending(path: id)) }
+        await runtime.refresh()
+        let playlist = try XCTUnwrap(playlists.createPlaylist(named: "Local mix", artwork: .playlist, in: nil))
+        let originalSongs = try originalIDs.map { try XCTUnwrap(runtime.visibleSong(id: $0)) }
+        playlists.addSongs(originalSongs, to: playlist.id)
+        await playlists.flushPersistence()
+        let savedTracks = try Data(contentsOf: tracksURL)
+        let savedPlaylists = try Data(contentsOf: playlistsURL)
+
+        // An unrelated missing file is outside the scope of this targeted refresh.
+        for id in ["missing.wav", "outside-batch.wav"] {
+            try FileManager.default.removeItem(at: runtime.root.appending(path: id))
+        }
+        await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await runtime.removeMissingFiles(["missing.wav"])
+        }.value
+        await playlists.flushPersistence()
+        XCTAssertEqual(Set(runtime.localSongs.map(\.id)), Set(originalIDs))
+        XCTAssertEqual(playlists.songs(in: playlist.id).map(\.id), originalIDs)
+        XCTAssertEqual(try Data(contentsOf: tracksURL), savedTracks)
+        XCTAssertEqual(try Data(contentsOf: playlistsURL), savedPlaylists)
+
+        // A stale missing-file notification must keep a file that exists at scan time.
+        await runtime.removeMissingFiles(["still-present.wav"])
+        await playlists.flushPersistence()
+        let retainedIDs = ["still-present.wav", "outside-batch.wav"]
+        XCTAssertEqual(Set(runtime.localSongs.map(\.id)), Set(retainedIDs))
+        XCTAssertEqual(playlists.songs(in: playlist.id).map(\.id), retainedIDs)
+
+        let restoredPlaylists = PlaylistLibrary(playlists: [])
+        let restoredPlayer = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { restoredPlayer.shutdownPlayback() }
+        let restored = makeRuntime(restoredPlaylists, restoredPlayer)
+        await restored.restoreCachedState()
+        XCTAssertEqual(Set(restored.localSongs.map(\.id)), Set(retainedIDs))
+        XCTAssertEqual(restoredPlaylists.songs(in: playlist.id).map(\.id), retainedIDs)
+        XCTAssertNil(restoredPlaylists.persistenceError)
+    }
+
     func testUnreadablePlaylistsRetryAfterPlaybackRestoresAndPreservePublishedOnlineCollection() async throws {
         let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: documents) }

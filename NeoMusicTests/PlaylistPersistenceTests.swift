@@ -64,6 +64,40 @@ final class PlaylistPersistenceTests: XCTestCase {
         XCTAssertTrue(deleted.folders.isEmpty)
     }
 
+    func testMovingFolderPreservesItsSubtreeAndRejectsMovingIntoADescendantAfterRestore() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "playlists.json")
+        let tracks = [song("b"), song("a")]
+        let library = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(library.configurePersistence(url: url, songs: tracks))
+        let source = library.createFolder(named: "Source", in: nil)
+        let child = library.createFolder(named: "Child", in: source.id)
+        let leaf = library.createFolder(named: "Leaf", in: child.id)
+        let target = library.createFolder(named: "Target", in: nil)
+        let playlist = try XCTUnwrap(library.createPlaylist(named: "Mix", artwork: .playlist, in: leaf.id))
+        library.addSongs(tracks, to: playlist.id)
+        library.move(folderID: source.id, to: target.id)
+        await library.flushPersistence()
+
+        let restored = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(restored.configurePersistence(url: url, songs: tracks))
+        XCTAssertEqual(restored.folders(in: target.id).map(\.id), [source.id])
+        XCTAssertEqual(restored.folders(in: source.id).map(\.id), [child.id])
+        XCTAssertEqual(restored.folders(in: child.id).map(\.id), [leaf.id])
+        XCTAssertEqual(restored.folderID(of: playlist.id), leaf.id)
+        XCTAssertEqual(restored.songs(in: playlist.id).map(\.id), tracks.map(\.id))
+
+        restored.move(folderID: target.id, to: leaf.id)
+        await restored.flushPersistence()
+        XCTAssertNil(restored.folder(target.id)?.parentID)
+        let reopened = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(reopened.configurePersistence(url: url, songs: tracks))
+        XCTAssertEqual(reopened.folders, restored.folders)
+        XCTAssertEqual(reopened.folderID(of: playlist.id), leaf.id)
+        XCTAssertEqual(reopened.songs(in: playlist.id).map(\.id), tracks.map(\.id))
+    }
+
     func testCorruptStoreIsReportedAndNeverOverwritten() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
