@@ -287,18 +287,9 @@ final class NeteaseArtworkCache {
         let variant = NeteaseArtworkURL.storesSizedVariant(remote) ? ":\(NeteaseArtworkURL.pixelSize)" : ""
         let identity = "\(scope):\(remote.absoluteString)\(variant)" as NSString
         if let cached = keys.object(forKey: identity) { return cached as String }
-        func digest(_ value: String) -> String {
-            let alphabet = Array("0123456789abcdef".utf8)
-            var bytes: [UInt8] = []
-            bytes.reserveCapacity(64)
-            for byte in SHA256.hash(data: Data(value.utf8)) {
-                bytes.append(alphabet[Int(byte >> 4)])
-                bytes.append(alphabet[Int(byte & 15)])
-            }
-            return String(decoding: bytes, as: UTF8.self)
-        }
         let suffix = variant.isEmpty ? ".image" : ".v\(NeteaseArtworkURL.pixelSize).image"
-        let filename = digest(scope) + "-" + digest(remote.absoluteString) + suffix
+        let filename = SHA256.hexDigest(of: Data(scope.utf8)) + "-"
+            + SHA256.hexDigest(of: Data(remote.absoluteString.utf8)) + suffix
         keys.setObject(filename as NSString, forKey: identity)
         return filename
     }

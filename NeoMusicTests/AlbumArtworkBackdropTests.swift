@@ -337,14 +337,21 @@ final class AlbumArtworkBackdropTests: XCTestCase {
     }
 
     func testDiskCacheReusesColorsAndInvalidResultsAcrossInstances() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: url) }
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("colors.json")
+        let imageDirectory = directory.appendingPathComponent("images", isDirectory: true)
         let artwork = Data("original".utf8)
+        let legacyKey = "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5"
+        XCTAssertEqual(try LocalMusicScanner.storeArtwork(artwork, in: imageDirectory), legacyKey)
+        XCTAssertEqual(try Data(contentsOf: imageDirectory.appendingPathComponent(legacyKey + ".image")), artwork)
         let invalid = Data("invalid".utf8)
         let replacement = Data("replacement".utf8)
         let color = AlbumArtworkBackdrop(red: 0.2, green: 0.3, blue: 0.4)
         let first = AlbumArtworkBackdropPreparer(cacheURL: url) { $0 == invalid ? nil : color }
         _ = try await first.prepare(["a": artwork, "invalid": invalid])
+        let cached = try await first.cachedColors(for: [legacyKey])
+        XCTAssertEqual(cached, [legacyKey: color])
         let sentinel = Date(timeIntervalSince1970: 1_000)
         try FileManager.default.setAttributes([.modificationDate: sentinel], ofItemAtPath: url.path)
         let calls = Mutex<[Data]>([])

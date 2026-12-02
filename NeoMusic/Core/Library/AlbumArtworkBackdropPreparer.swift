@@ -114,7 +114,7 @@ actor AlbumArtworkBackdropPreparer {
                 results[id] = existing
                 continue
             }
-            let key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let key = SHA256.hexDigest(of: data)
             let color = colors[key] ?? extract(data)
             let prepared = PreparedArtwork(key: key, color: color)
             preparedByData[data] = prepared

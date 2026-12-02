@@ -73,7 +73,7 @@ actor LocalMusicScanner {
 
     static func storeArtwork(_ data: Data, in directory: URL) throws -> String {
         try Task.checkCancellation()
-        let key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let key = SHA256.hexDigest(of: data)
         let file = directory.appending(path: key + ".image")
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory) {
