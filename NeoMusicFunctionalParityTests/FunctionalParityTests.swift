@@ -1192,6 +1192,9 @@ final class FunctionalParityTests: XCTestCase {
             XCTAssertTrue(search.wait(for: \.isHittable, toEqual: !collapsesSearchWhenScrolling, timeout: 5))
             try capture(app, "86-playlist-search-scrolled")
             playlists.swipeDown()
+            if collapsesSearchWhenScrolling, !(search.exists && search.isHittable) {
+                app.swipeDown()
+            }
             XCTAssertTrue(search.wait(for: \.isHittable, toEqual: true, timeout: 5))
             try capture(app, "87-playlist-search-pulled-down")
             app.navigationBars.buttons["更多"].tap(); app.buttons["网格"].tap()
@@ -1344,19 +1347,24 @@ final class FunctionalParityTests: XCTestCase {
         try exerciseSongSwipesAndLyricSeek()
     }
 
+    private static func reduceMotionSwitch(in settings: XCUIApplication) -> XCUIElement {
+        let toggle = settings.switches["REDUCE_MOTION"]
+        if toggle.exists { return toggle }
+        let accessibility = settings.buttons["com.apple.settings.accessibility"]
+        if accessibility.exists { accessibility.tap() }
+        let motion = settings.buttons["MOTION_TITLE"]
+        XCTAssertTrue(motion.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        motion.tap()
+        XCTAssertTrue(toggle.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        return toggle
+    }
+
     func testReducedMotionParity() throws {
         continueAfterFailure = false
         version = "settings"
         let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
         settings.launch()
-        if !settings.switches["REDUCE_MOTION"].exists {
-            if settings.buttons["com.apple.settings.accessibility"].exists {
-                settings.buttons["com.apple.settings.accessibility"].tap()
-            }
-            settings.buttons["MOTION_TITLE"].tap()
-        }
-        let toggle = settings.switches["REDUCE_MOTION"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        let toggle = Self.reduceMotionSwitch(in: settings)
         let original = try XCTUnwrap(toggle.value as? String)
         XCTAssertTrue(["0", "1"].contains(original))
         try capture(settings, "102-motion-original")
@@ -1365,10 +1373,11 @@ final class FunctionalParityTests: XCTestCase {
         addTeardownBlock {
             await MainActor.run {
                 settings.activate()
-                if toggle.value as? String != original {
-                    toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+                let restoredToggle = Self.reduceMotionSwitch(in: settings)
+                if restoredToggle.value as? String != original {
+                    restoredToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
                 }
-                XCTAssertEqual(toggle.value as? String, original)
+                XCTAssertEqual(restoredToggle.value as? String, original)
                 try? settings.screenshot().pngRepresentation.write(to: restored.appendingPathExtension("png"))
                 try? settings.debugDescription.write(to: restored.appendingPathExtension("txt"), atomically: true, encoding: .utf8)
                 print("PARITY_ARTIFACT \(restored.path)")
