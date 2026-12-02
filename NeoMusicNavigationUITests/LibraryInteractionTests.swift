@@ -623,10 +623,14 @@ final class LibraryInteractionTests: XCTestCase {
         XCTAssertTrue(app.buttons["专辑"].firstMatch.waitForExistence(timeout: 10))
         app.buttons["专辑"].firstMatch.tap()
         XCTAssertTrue(app.navigationBars["专辑"].waitForExistence(timeout: 5))
-        guard let card = app.scrollViews.buttons.allElementsBoundByIndex.first(where: {
-            $0.label.isEmpty && $0.frame.width > 100 && $0.frame.height > 100 && $0.isHittable
-        }) else { throw XCTSkip("Requires local album files in the simulator library") }
-        card.tap()
+        let albumFrames = app.scrollViews.buttons.allElementsBoundByIndex.map(\.frame)
+            .filter { $0.width > 100 && $0.height > 100 }
+        guard !albumFrames.isEmpty else { throw XCTSkip("Requires local album files in the simulator library") }
+        let title = try XCTUnwrap(app.scrollViews.staticTexts.allElementsBoundByIndex.first { element in
+            let frame = element.frame
+            return albumFrames.contains { $0.contains(frame) } && element.isHittable
+        }, "An album card should have a visible title to tap")
+        title.tap()
         let back = app.navigationBars.buttons["BackButton"]
         let returnedToAlbum = NSPredicate(format: "label == %@", "专辑")
         expectation(for: returnedToAlbum, evaluatedWith: back)
