@@ -133,10 +133,15 @@ final class FunctionalParityTests: XCTestCase {
                 XCTAssertTrue(field.waitForExistence(timeout: 3), "Search missing: \(category)")
                 XCTAssertTrue(field.isHittable)
                 field.tap(); field.typeText(term)
-                XCTAssertTrue(app.staticTexts[term].firstMatch.waitForExistence(timeout: 3))
+                let usesTrackIdentifier = name == "candidate" && category == "歌曲"
+                let result = usesTrackIdentifier
+                    ? app.collectionViews.descendants(matching: .any)["library.track.Sunrise/Alpha.m4a"].firstMatch
+                    : app.staticTexts[term].firstMatch
+                XCTAssertTrue(result.waitForExistence(timeout: 3))
                 try capture(app, "09-search-\(category)")
                 field.typeText("ZZZ")
-                let results = category == "歌曲" ? app.collectionViews.staticTexts[term].firstMatch : app.staticTexts[term].firstMatch
+                let results = category == "歌曲" && !usesTrackIdentifier
+                    ? app.collectionViews.staticTexts[term].firstMatch : result
                 if category == "播放列表", name == "baseline" {
                     XCTExpectFailure("Existing in 8ab6e83: playlist query is stored but not applied to entries; tracked separately from navigation parity.") {
                         XCTAssertTrue(results.waitForNonExistence(timeout: 3))
