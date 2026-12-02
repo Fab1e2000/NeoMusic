@@ -1,4 +1,5 @@
 import Synchronization
+import UIKit
 import XCTest
 @testable import NeoMusic
 
@@ -263,6 +264,53 @@ import XCTest
         await restored.restore(scope: "42")
         XCTAssertNil(restored.cachedURL(for: remote, scope: "42"))
         XCTAssertEqual(restored.cachedURL(for: next, scope: "42"), second)
+    }
+
+    func testCapacityPreservesEvictionOrderForSingleAndMultipleVictims() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = network()
+        defer { session.invalidateAndCancel() }
+        let original = NeteaseArtworkCache(directory: directory, session: session)
+        var seeded: [(remote: URL, file: URL)] = []
+        for index in 0..<3 {
+            let address = remote.appendingPathComponent("seed-\(index)")
+            let file = try await original.imageURL(for: address, scope: "42")
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: file.path)
+            seeded.append((address, file))
+        }
+        seeded.sort { $0.file.lastPathComponent < $1.file.lastPathComponent }
+
+        let small = NeteaseArtworkTestFixture.png
+        let bounds = CGRect(x: 0, y: 0, width: 128, height: 128)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let large = UIGraphicsImageRenderer(bounds: bounds, format: format).pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(bounds)
+        }
+        XCTAssertGreaterThanOrEqual(large.count, 2 * small.count)
+        let cache = NeteaseArtworkCache(directory: directory, session: session, byteLimit: large.count + small.count, countLimit: 3)
+
+        let recentAddress = remote.appendingPathComponent("recent")
+        let recent = try await cache.imageURL(for: recentAddress, scope: "42")
+        XCTAssertNil(cache.cachedURL(for: seeded[0].remote, scope: "42"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: seeded[0].file.path))
+        for entry in seeded.dropFirst() {
+            XCTAssertEqual(cache.cachedURL(for: entry.remote, scope: "42"), entry.file)
+        }
+
+        ArtworkCacheProtocol.state.withLock { $0.data = large }
+        let newAddress = remote.appendingPathComponent("large")
+        let newFile = try await cache.imageURL(for: newAddress, scope: "42")
+        for entry in seeded.dropFirst() {
+            XCTAssertNil(cache.cachedURL(for: entry.remote, scope: "42"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: entry.file.path))
+        }
+        XCTAssertEqual(cache.cachedURL(for: recentAddress, scope: "42"), recent)
+        XCTAssertEqual(try Data(contentsOf: recent), small)
+        XCTAssertEqual(cache.cachedURL(for: newAddress, scope: "42"), newFile)
+        XCTAssertEqual(try Data(contentsOf: newFile), large)
     }
 
     func testRestoredResourceEvictionNotifiesItsOwnerAndCanReload() async throws {

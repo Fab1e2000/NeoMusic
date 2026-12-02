@@ -424,25 +424,42 @@ private actor NeteaseArtworkFiles {
         return (url.lastPathComponent, version)
     }
 
+    private var exceedsLimits: Bool { files.count > countLimit || totalBytes > byteLimit }
+
     @discardableResult
     private func trim(keeping key: String? = nil) -> [String] {
-        guard files.count > countLimit || totalBytes > byteLimit else { return [] }
-        let oldest = files.filter { $0.key != key }.sorted {
-            $0.value.updated == $1.value.updated ? $0.key < $1.key : $0.value.updated < $1.value.updated
+        guard exceedsLimits else { return [] }
+        var failedKey: String?
+        if let key, files.count - countLimit <= 1,
+           let oldest = files.lazy.filter({ $0.key != key }).min(by: Self.isOlder),
+           totalBytes - oldest.value.bytes <= byteLimit {
+            if removeFile(oldest) { return [oldest.key] }
+            failedKey = oldest.key
         }
+
+        let candidates = files.lazy.filter { $0.key != key && $0.key != failedKey }.sorted(by: Self.isOlder)
         var removed: [String] = []
-        for (name, file) in oldest where files.count > countLimit || totalBytes > byteLimit {
-            do {
-                try FileManager.default.removeItem(at: file.url)
-            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-            } catch {
-                continue
-            }
-            files[name] = nil
-            totalBytes -= file.bytes
-            revision += 1
-            removed.append(name)
+        for candidate in candidates {
+            guard exceedsLimits else { break }
+            if removeFile(candidate) { removed.append(candidate.key) }
         }
         return removed
+    }
+
+    private static func isOlder(_ lhs: (key: String, value: File), _ rhs: (key: String, value: File)) -> Bool {
+        lhs.value.updated == rhs.value.updated ? lhs.key < rhs.key : lhs.value.updated < rhs.value.updated
+    }
+
+    private func removeFile(_ entry: (key: String, value: File)) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: entry.value.url)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+        } catch {
+            return false
+        }
+        files[entry.key] = nil
+        totalBytes -= entry.value.bytes
+        revision += 1
+        return true
     }
 }
