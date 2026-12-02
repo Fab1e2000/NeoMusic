@@ -303,12 +303,15 @@ final class NeteaseDownloadStore {
             }
             let newJobIDs = addedJobs.values.map(\.id)
             self.unpersistedJobIDs.formUnion(newJobIDs)
+            let write = self.enqueuePersistence()
             do {
                 defer { self.unpersistedJobIDs.subtract(newJobIDs) }
-                try await self.persist()
+                try await write.value
             } catch {
+                var restoredCollection = false
                 if let collection, self.collections[collection.key] == collection {
                     self.collections[collection.key] = oldCollection
+                    restoredCollection = oldCollection != collection
                 }
                 let rolledBackSongs = Set(addedJobs.compactMap { songID, job -> Int64? in
                     guard self.jobs[job.id] == job else { return nil }
@@ -326,8 +329,8 @@ final class NeteaseDownloadStore {
                         self.states[id] = oldStates[id]
                     }
                 }
-                if !songsWithStoppingJobs.isDisjoint(with: rolledBackSongs) {
-                    // A stop may have queued its snapshot while these jobs were still present.
+                if self.persistenceTask != write, restoredCollection || !rolledBackSongs.isEmpty {
+                    // A newer write may still contain changes from this failed plan.
                     try? await self.persist()
                 }
                 throw error

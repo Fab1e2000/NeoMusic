@@ -1051,6 +1051,46 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(index.jobs.isEmpty)
         XCTAssertFalse(NeteaseReplySequenceProtocol.state.withLock { $0.paths.contains { $0.contains("/download/") } })
     }
+
+    @MainActor func testFailedPlanIsRemovedFromAnUnrelatedPendingIndexWrite() async throws {
+        let root = try directory(), indexWrite = DownloadProcessingGate()
+        var stoppedJob = NeteaseDownloadJob(id: UUID(), ownerID: 1, metadata: song(99), requestedQuality: .lossless)
+        stoppedJob.error = "Previous transfer failed"
+        try persist(Saved(jobs: [stoppedJob]), root: root)
+        let store = store(root, responses: [
+            #"{"code":200,"songs":[{"id":12,"name":"Song","ar":[{"name":"Artist"}],"al":{"id":3,"name":"Album"},"dt":60000}]}"#,
+            #"{"code":200,"album":{"id":3,"name":"Album","size":0},"songs":[]}"#
+        ], writer: { data, url in
+            let index = try JSONDecoder().decode(Saved.self, from: data)
+            let ids = Set(index.jobs.map { $0.metadata.song.id })
+            if ids == [12, 99] {
+                await indexWrite.pause()
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try await NeteaseDownloadStore.writeIndexFile(data, url)
+        })
+        await store.activate(try saved())
+
+        let plan = Task { try await store.enqueue(songIDs: [12]) }
+        await indexWrite.waitUntilStarted()
+        XCTAssertEqual(store.states[12], .queued)
+
+        let stop = Task { await store.stop(songIDs: [99]) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.states[99] != nil, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertNil(store.states[99])
+        await indexWrite.open()
+        guard case let .failure(error) = await plan.result else {
+            XCTFail("Expected the initial plan index write to fail")
+            return
+        }
+        XCTAssertEqual((error as? CocoaError)?.code, .fileWriteUnknown)
+        await stop.value
+
+        XCTAssertNil(store.states[12])
+        let index = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: root.appending(path: "index.json")))
+        XCTAssertTrue(index.jobs.isEmpty)
+    }
 }
 
 private final class PendingDownloadProtocol: URLProtocol, @unchecked Sendable {
