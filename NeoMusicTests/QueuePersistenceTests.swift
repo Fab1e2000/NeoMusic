@@ -426,6 +426,39 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertFalse(restored.hasAudioEngine)
     }
 
+    func testTurningOffRestoredShuffleRecoversOriginalOrderOfDuplicateEntries() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue.json")
+        let songs = [song("past"), song("current"), song("duplicate"), song("next"), song("duplicate")]
+        let original = songs.map { _ in UUID() }
+        let shuffled = [original[0], original[1], original[4], original[2], original[3]]
+        let saved = NowPlayingModel.SavedQueue(ids: ["past", "current", "duplicate", "duplicate", "next"],
+            index: 1, elapsed: 23, repeatMode: .off, shuffled: true, source: nil,
+            entryIDs: shuffled, originalOrder: original, userQueuedIDs: [original[4]])
+        try AtomicJSONStore.write(saved, to: url)
+
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+        XCTAssertTrue(model.restoreQueue(songs: songs))
+        XCTAssertTrue(model.isShuffled)
+        XCTAssertEqual(model.entryIDs, shuffled)
+
+        model.isShuffled = false
+        await model.flushQueuePersistence()
+
+        XCTAssertEqual(model.entryIDs, original)
+        XCTAssertEqual(model.queue.map(\.id), songs.map(\.id))
+        XCTAssertEqual(model.currentIndex, 1)
+        XCTAssertEqual(model.elapsed, 23)
+        XCTAssertFalse(model.isPlaying)
+        let updated = try XCTUnwrap(PlaybackQueuePersistence.load(from: url))
+        XCTAssertFalse(updated.shuffled)
+        XCTAssertEqual(updated.entryIDs, original)
+        XCTAssertEqual(updated.userQueuedIDs, [original[4]])
+    }
+
     func testSnapshotRestoresLocalDisplayBeforeCatalogWithoutStartingPlayback() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -613,6 +646,32 @@ final class QueuePersistenceTests: XCTestCase {
         await model.flushQueuePersistence()
         XCTAssertNil(model.queuePersistenceError)
         XCTAssertEqual(try PlaybackQueuePersistence.load(from: url)?.elapsed, 8)
+    }
+
+    func testUnreadableQueueIsPreservedUntilAnExplicitQueueEdit() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue.json")
+        let corrupt = Data(#"{"ids":["track-a"],"index":"#.utf8)
+        try AtomicJSONStore.writeData(corrupt, to: url)
+        let replacement = song("replacement")
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+
+        XCTAssertFalse(model.restoreQueue(songs: [replacement]))
+        model.repeatMode = .one
+        model.saveQueue(immediate: true)
+        await model.flushQueuePersistence()
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
+
+        model.appendLater([replacement])
+        await model.flushQueuePersistence()
+        let saved = try XCTUnwrap(PlaybackQueuePersistence.load(from: url))
+        XCTAssertEqual(saved.ids, [replacement.id])
+        XCTAssertEqual(saved.entryIDs, model.entryIDs)
+        XCTAssertEqual(saved.repeatMode, .one)
+        XCTAssertNil(model.queuePersistenceError)
     }
 
     func testWriteFailureIsObservableAndNextSaveCanRecover() async throws {
