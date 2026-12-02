@@ -42,6 +42,20 @@ final class FunctionalParityTests: XCTestCase {
         let target = try XCTUnwrap(query.allElementsBoundByIndex.last(where: { $0.isHittable }), "Visible control in the frontmost presentation")
         target.tap()
     }
+    private func miniPlayerTitle(in app: XCUIApplication) throws -> XCUIElement {
+        if version == "candidate" {
+            let title = app.descendants(matching: .any).matching(identifier: "mini.trackTitle").firstMatch
+            if title.exists, title.isHittable { return title }
+            let button = app.buttons.matching(NSPredicate(
+                format: "label ENDSWITH %@ AND identifier != %@", "，迷你播放器", "mini.empty")).firstMatch
+            return try XCTUnwrap(button.wait(for: \.isHittable, toEqual: true, timeout: 8) ? button : nil,
+                                 "Mini-player title button")
+        }
+        return try XCTUnwrap(app.buttons.allElementsBoundByIndex.first {
+            $0.label.isEmpty && $0.frame.width > 100 && $0.frame.height > 30 && $0.frame.height < 60
+                && $0.frame.minY > app.frame.height * 0.7 && $0.isHittable
+        }, "Historical mini-player title button")
+    }
     private func back(_ app: XCUIApplication) {
         app.navigationBars.buttons["BackButton"].tap()
     }
@@ -201,17 +215,32 @@ final class FunctionalParityTests: XCTestCase {
             }
             XCTAssertTrue(app.buttons["暂停"].firstMatch.waitForExistence(timeout: 8))
             try capture(app, "18-mini-playing")
-            let mini = try XCTUnwrap(app.buttons.allElementsBoundByIndex.first {
-                $0.label.isEmpty && $0.frame.width > 100 && $0.frame.height > 30 && $0.frame.height < 60
-                    && $0.frame.minY > app.frame.height * 0.7 && $0.isHittable
-            }, "Mini-player title button")
+            let mini = try miniPlayerTitle(in: app)
             mini.tap()
             XCTAssertTrue(app.buttons["收起播放器"].waitForExistence(timeout: 5))
             try capture(app, "19-player-artwork")
-            try tapVisible(app.buttons.matching(identifier: "歌词"))
+            let lyricsButtons = app.buttons.matching(identifier: "歌词")
+            let revealLyricsControls: XCUICoordinate?
+            if name == "candidate" {
+                let button = try XCTUnwrap(lyricsButtons.allElementsBoundByIndex.last { $0.isHittable })
+                let buttonFrame = button.frame
+                let appFrame = app.frame
+                revealLyricsControls = app.coordinate(withNormalizedOffset: CGVector(
+                    dx: (buttonFrame.midX - appFrame.minX) / appFrame.width,
+                    dy: (buttonFrame.midY - appFrame.minY) / appFrame.height
+                ))
+            } else {
+                revealLyricsControls = nil
+            }
+            try tapVisible(lyricsButtons)
             try capture(app, "20-player-lyrics")
             let lyric = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["First line", "Repeated line", "Last line", "Imported parity line", "Second imported line"])).firstMatch
             XCTAssertTrue(lyric.waitForExistence(timeout: 5))
+            let queue = app.buttons["继续播放"].firstMatch
+            if let revealLyricsControls, !queue.isHittable {
+                revealLyricsControls.tap()
+                XCTAssertTrue(queue.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            }
             try tapVisible(app.buttons.matching(identifier: "继续播放"))
             try capture(app, "21-player-queue")
             try tapVisible(app.buttons.matching(identifier: "三秒交叉淡化")); try tapVisible(app.buttons.matching(identifier: "三秒交叉淡化"))
