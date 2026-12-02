@@ -136,7 +136,7 @@ final class PlaybackAudioBackend {
             if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
                 return
             }
-            if self.preparedResource?.isValid == true, self.incoming.error == nil {
+            if self.preparedResource?.isValid == true, self.incoming.itemID != nil, self.incoming.error == nil {
                 if !self.isCrossfading { self.incoming.play() }
                 self.finishAutomaticHandoff()
             } else {
@@ -300,6 +300,7 @@ final class PlaybackAudioBackend {
 
     func advancePrepared(expectedGeneration: Int, nextGeneration: Int, shouldContinuePlaying: Bool, sequence: UInt64) -> Bool {
         guard expectedGeneration == self.generation,
+              incoming.itemID != nil, incoming.error == nil,
               let url = preparedResource?.url,
               !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
             return false

@@ -613,6 +613,51 @@ import XCTest
         XCTAssertEqual(promoted.rate, 0)
     }
 
+    func testMissingPreparedFileFallsBackToPlaybackCompletion() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 8)
+        let missing = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: first) }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend)
+        defer { engine.shutdown() }
+        engine.load(url: first, nextURL: missing, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed }
+
+        let callbacks = Mutex((finished: 0, advanced: 0))
+        let (before, after) = await Task { @PlaybackAudioActor in
+            backend.onFinished = { _, _ in callbacks.withLock { $0.finished += 1 } }
+            backend.onAdvanced = { _, _, _ in callbacks.withLock { $0.advanced += 1 } }
+            let before = backend.debugState()
+            backend.player.onEnded?()
+            return (before, backend.debugState())
+        }.value
+
+        XCTAssertEqual(callbacks.withLock { $0.finished }, 1)
+        XCTAssertEqual(callbacks.withLock { $0.advanced }, 0)
+        XCTAssertEqual(after.itemID, before.itemID)
+        XCTAssertEqual(after.rate, 0)
+    }
+
+    func testManualAdvanceReloadsFileThatAppearedAfterPreloadWasSkipped() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 8)
+        let next = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: next) }
+        let engine = LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.load(url: first, nextURL: next)
+        let skipped = await engine.debugBackendState(prepared: true)
+        XCTAssertNil(skipped.itemID)
+
+        try PlayerTestFixtures.silentAudio(at: next, seconds: 3)
+        XCTAssertTrue(engine.advancePrepared())
+        let current = await engine.debugBackendState()
+        XCTAssertNotEqual(current.deckID, skipped.deckID)
+        _ = try XCTUnwrap(current.itemID)
+        try await waitUntil { !engine.isLoading }
+        XCTAssertNil(engine.error)
+        XCTAssertEqual(engine.duration, 3, accuracy: 0.1)
+    }
+
     func testNoBackupEOFFromOlderCommandCannotAdvanceAfterPause() async throws {
         let file = try PlayerTestFixtures.silentAudio(seconds: 8)
         defer { try? FileManager.default.removeItem(at: file) }
