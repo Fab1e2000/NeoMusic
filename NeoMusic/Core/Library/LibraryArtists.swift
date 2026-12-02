@@ -203,18 +203,22 @@ enum LibraryArtistCatalog {
             let groups = Dictionary(grouping: entry.songs, by: \.albumID)
             var seenAlbums = Set<String>()
             let trackAlbums: [LibraryShelfItem] = groups.keys.sorted().compactMap { id in
+                let known = albumsByID[id]
+                guard known != nil || CatalogRouteIdentity.parseAlbumID(id) != nil else { return nil }
                 let tracks = groups[id, default: []]
-                let ordered = tracks.sorted(by: LibrarySongItem.albumOrder)
-                let addedOrder = ordered.map { max($0.addedOrder, Int($0.favoriteAddedAt?.timeIntervalSince1970 ?? 0)) }.max() ?? 0
-                if var known = albumsByID[id] {
+                let addedOrder = tracks.lazy.map { max($0.addedOrder, Int($0.favoriteAddedAt?.timeIntervalSince1970 ?? 0)) }
+                    .max() ?? 0
+                if var known {
                     known.addedOrder = max(known.addedOrder, addedOrder)
-                    if known.artwork == .missing, let track = ordered.first(where: { $0.artwork != .missing }) {
+                    if known.artwork == .missing,
+                       let track = tracks.sorted(by: LibrarySongItem.albumOrder).first(where: { $0.artwork != .missing }) {
                         known.artwork = track.artwork
                         known.albumBackdrop = track.artworkBackdrop
                     }
                     return known
                 }
-                guard let first = ordered.first, CatalogRouteIdentity.parseAlbumID(id) != nil else { return nil }
+                let ordered = tracks.sorted(by: LibrarySongItem.albumOrder)
+                guard let first = ordered.first else { return nil }
                 let cover = ordered.first { $0.artwork != .missing } ?? first
                 return LibraryShelfItem(id: id, title: first.album, subtitle: first.albumArtist,
                     artwork: cover.artwork, route: .album(id),

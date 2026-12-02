@@ -158,6 +158,56 @@ final class LibraryArtistTests: XCTestCase {
         }
     }
 
+    func testAlbumProjectionPreservesCoverPriorityAndTrackOrder() throws {
+        try withPreferences { _, preferences in
+            let artistID = "catalog:artist:7"
+            let albumCover = Artwork.file(URL(fileURLWithPath: "/album.jpg"))
+            let trackCover = Artwork.file(URL(fileURLWithPath: "/track.jpg"))
+            let laterCover = Artwork.file(URL(fileURLWithPath: "/later.jpg"))
+            let backdrop = AlbumArtworkBackdrop(red: 0.2, green: 0.3, blue: 0.4)
+            func song(_ id: String, album: Int64, disc: Int, number: Int, cover: Artwork = .missing,
+                      addedOrder: Int = 0, favoriteAddedAt: Date? = nil, year: Int? = nil) -> LibrarySongItem {
+                LibrarySongItem(id: id, title: id, artist: "Artist", album: "Album \(album)", albumArtist: "Artist",
+                                trackNumber: number, artwork: cover, discNumber: disc, artworkBackdrop: backdrop,
+                                addedOrder: addedOrder, favoriteAddedAt: favoriteAddedAt, onlineAlbumID: album,
+                                artistReferences: [.init(id: artistID, name: "Artist")], year: year)
+            }
+            let first = song("first", album: 9, disc: 1, number: 1)
+            let second = song("second", album: 9, disc: 1, number: 2, cover: trackCover,
+                              favoriteAddedAt: Date(timeIntervalSince1970: 80))
+            let last = song("last", album: 9, disc: 2, number: 1, cover: laterCover, addedOrder: 60)
+            let unknownFirst = song("other-first", album: 10, disc: 1, number: 1, year: 2021)
+            let unknownLast = song("other-last", album: 10, disc: 2, number: 1, cover: laterCover,
+                                   addedOrder: 65, year: 2025)
+            var known = LibraryShelfItem(id: first.albumID, title: "Saved album", artwork: albumCover,
+                                         addedOrder: 40, year: 2019, sourceOwnerID: "42")
+            @MainActor func project(_ known: LibraryShelfItem) throws -> LibraryArtistEntry {
+                try XCTUnwrap(LibraryArtistCatalog.make(local: [unknownLast, last, second, first, unknownFirst],
+                    online: [], subscribed: [], albums: [known], owner: "42", preferences: preferences,
+                    downloadedID: { _ in nil }).first { $0.id.itemID == artistID })
+            }
+
+            let result = try project(known)
+            let saved = try XCTUnwrap(result.albums.first { $0.id == first.albumID })
+            let synthesized = try XCTUnwrap(result.albums.first { $0.id == unknownFirst.albumID })
+            XCTAssertEqual(saved.title, "Saved album")
+            XCTAssertEqual(saved.year, 2019)
+            XCTAssertEqual(saved.artwork, albumCover)
+            XCTAssertEqual(saved.addedOrder, 80)
+            XCTAssertEqual(synthesized.year, 2021)
+            XCTAssertEqual(synthesized.artwork, laterCover)
+            XCTAssertEqual(synthesized.albumBackdrop, backdrop)
+            XCTAssertEqual(synthesized.addedOrder, 65)
+            XCTAssertEqual(result.songs.map(\.id), [first.id, second.id, last.id, unknownFirst.id, unknownLast.id])
+
+            known.artwork = .missing
+            let withoutCover = try project(known)
+            let fallback = try XCTUnwrap(withoutCover.albums.first { $0.id == first.albumID })
+            XCTAssertEqual(fallback.artwork, trackCover)
+            XCTAssertEqual(fallback.albumBackdrop, backdrop)
+        }
+    }
+
     func testLocalArtistRetainsTracksWithoutDisplayingAnUnnamedAlbum() throws {
         try withPreferences { _, preferences in
             let track = track("loose.mp3", artist: "Solo", album: "")
