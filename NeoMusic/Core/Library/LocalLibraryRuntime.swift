@@ -157,7 +157,11 @@ final class LocalLibraryRuntime {
         isScanning = true
         defer {
             isScanning = false
-            if !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
+            if refreshPending {
+                Task {
+                    if refreshPending { await refresh() }
+                }
+            } else if !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
         }
         repeat {
             refreshPending = false

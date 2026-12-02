@@ -718,6 +718,76 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(LocalLibrary.songs.map(\.id), ["new.wav"])
     }
 
+    func testCancelledScanHandsOffQueuedRefresh() async throws {
+        let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let root = try LocalMusicScanner.prepareDirectory(documents: documents)
+        let store = documents.appending(path: "state")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        let cacheURL = store.appending(path: "tracks.json")
+        let cached = LocalTrack(id: "removed.wav", title: "Cached", artist: "A", album: "B", albumArtist: "A",
+                               trackNumber: 1, duration: 1, artworkData: nil, addedDate: .distantPast)
+        let cacheData = try JSONEncoder().encode([cached])
+        try cacheData.write(to: cacheURL)
+        try writeWave(root.appending(path: "new.wav"))
+        let cover = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { context in
+            UIColor.black.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        try XCTUnwrap(cover.pngData()).write(to: root.appending(path: "cover.png"))
+
+        let extracting = expectation(description: "First scan reached the artwork extractor")
+        let published = expectation(description: "Queued scan published the new track")
+        let release = DispatchSemaphore(value: 0)
+        let pauseOnce = Mutex(true)
+        let preparer = AlbumArtworkBackdropPreparer { _ in
+            if pauseOnce.withLock({ pending in
+                defer { pending = false }
+                return pending
+            }) {
+                extracting.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+            }
+            return nil
+        }
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = LocalLibraryRuntime(documents: documents, store: store,
+            songLibrary: SongLibrary(songs: []), playlistLibrary: PlaylistLibrary(playlists: []), player: player,
+            favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
+            deletedAlbums: LibrarySelectionSet(ids: []), backdropPreparer: preparer, onLocalSongsApplied: { songs in
+                if songs.map(\.id) == ["new.wav"] {
+                    XCTAssertFalse(Task.isCancelled)
+                    published.fulfill()
+                }
+            })
+        // Keep the test's synchronous extraction gate off the cooperative executor.
+        let scannerExecutor = DispatchQueue(label: "LocalLibraryRuntimeTests.scan")
+        let first = Task(executorPreference: scannerExecutor) { await runtime.refresh() }
+        guard await XCTWaiter.fulfillment(of: [extracting], timeout: 5) == .completed else {
+            first.cancel()
+            release.signal()
+            await first.value
+            return XCTFail("The initial scan did not reach the extraction gate")
+        }
+        XCTAssertTrue(runtime.isScanning)
+        XCTAssertEqual(runtime.localSongs.map(\.id), [cached.id])
+        XCTAssertEqual(try Data(contentsOf: cacheURL), cacheData)
+        await runtime.refresh()
+        first.cancel()
+        release.signal()
+        await first.value
+
+        await fulfillment(of: [published], timeout: 5)
+        if runtime.isScanning {
+            let idle = expectation(description: "Queued scan finished")
+            withObservationTracking { _ = runtime.isScanning } onChange: { idle.fulfill() }
+            await fulfillment(of: [idle], timeout: 5)
+        }
+        XCTAssertEqual(runtime.localSongs.map(\.id), ["new.wav"])
+        XCTAssertEqual(try AtomicJSONStore.read([LocalTrack].self, from: cacheURL)?.map(\.id), ["new.wav"])
+    }
+
     func testIncompleteQueueRestoresReferencesWithoutPreparingAudioOrRewritingState() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
