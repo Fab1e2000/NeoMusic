@@ -6,7 +6,7 @@
 import AVFoundation
 import CoreAudio
 
-var maxFramesPerSlice: AVAudioFrameCount = 8192
+let maxFramesPerSlice: AVAudioFrameCount = 8192
 
 final class AudioRendererContext {
     let lock = UnfairLock()

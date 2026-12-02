@@ -13,9 +13,6 @@ enum Logger {
     private static let networking = OSLog(subsystem: loggingSubsystem, category: "audio.networking")
     private static let generic = OSLog(subsystem: loggingSubsystem, category: "audio.streaming.generic")
 
-    /// Defines is the the logger displays any logs
-    static var isEnabled = true
-
     enum Category: CaseIterable {
         case audioRendering
         case networking
@@ -47,7 +44,6 @@ enum Logger {
     }
 
     private static func process(_ message: StaticString, category: Category, type: OSLogType, args: CVarArg...) {
-        guard isEnabled else { return }
         os_log(message, log: category.toOSLog(), type: type, args)
     }
 }

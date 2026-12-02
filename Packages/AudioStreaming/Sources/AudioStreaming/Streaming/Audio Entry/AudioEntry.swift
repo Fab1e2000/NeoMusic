@@ -6,7 +6,7 @@
 import AudioToolbox
 import AVFoundation
 
-public struct AudioEntryId: Equatable {
+public struct AudioEntryId: Equatable, Sendable {
     var unique = UUID()
     public var id: String
 }

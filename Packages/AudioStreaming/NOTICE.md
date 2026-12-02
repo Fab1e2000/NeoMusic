@@ -16,7 +16,7 @@ Test fixtures in `Tests/AudioStreamingTests/Fixtures` are synthetic chirps gener
 NeoMusic trial baseline: MeloX commit 3b937b3682f6274ef6157aef156cd59d32ba3dc5, vendor/AudioStreaming.
 Only the audio package and its decoder regression fixtures are included; MeloX application code is not included.
 
-NeoMusic changes in `Sources/AudioStreaming/Streaming` and tests in `Tests/AudioStreamingTests`:
+NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingTests`:
 - Linear PCM seeks reopen the container and discard decoded frames to the target; its stream parser rejects discontinuous packet input. Generated WAV waveform regressions cover this path.
 - Encoded waveform regression tests also cover 10%, 50%, and 90% positions.
 - Paused seeks stop at buffered target samples before render consumption; playback intent can change while seeking.
@@ -27,3 +27,4 @@ NeoMusic changes in `Sources/AudioStreaming/Streaming` and tests in `Tests/Audio
 - Seek positions that cannot be represented by the decoded sample counter restart from the beginning.
 - Completing an in-flight seek preserves and schedules any newer seek for the same entry.
 - Expose the duration of decoded frames waiting for render so the host can prepare the next stream silently.
+- Make the player configuration, entry IDs and render frame limit safe to share across queues, and remove an unused global logging switch.
