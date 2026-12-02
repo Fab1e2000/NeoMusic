@@ -24,6 +24,7 @@ final class NeteaseSearchStore {
     private(set) var categoryMoreError: String?
     private(set) var sessionID = UUID()
     var sessionOwnerID: String? { owner == "guest" ? nil : owner }
+    var isChangingSession: Bool { sessionTask != nil }
     @ObservationIgnored var onArtworkChange: ((Set<URL>) -> Void)?
     @ObservationIgnored private let artworkLoader: ScopedArtworkLoader
     @ObservationIgnored private let client: NeteaseSearchClient
@@ -32,7 +33,7 @@ final class NeteaseSearchStore {
     @ObservationIgnored private var credential: NeteaseCredential?
     @ObservationIgnored let sessionScope = NeteaseSessionScope()
     private var generation: UUID { sessionScope.revision }
-    @ObservationIgnored private var sessionTask: Task<Void, Never>?
+    private var sessionTask: Task<Void, Never>?
     @ObservationIgnored private var searchID = UUID()
     @ObservationIgnored private var suggestionID = UUID()
     @ObservationIgnored private var searchTask: Task<Void, Never>?

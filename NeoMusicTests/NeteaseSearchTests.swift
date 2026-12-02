@@ -308,6 +308,61 @@ import XCTest
         XCTAssertEqual(defaults.stringArray(forKey: "search.history.guest.online")?.first, "Another guest query")
     }
 
+    func testSearchAcceptsNewQueryAfterCancellingSessionChangeDuringDrain() async throws {
+        let searchPath = "/eapi/search/get"
+        let (client, network) = client(responses: [
+            searchPath: [
+                Data(#"{"code":200,"result":{"artists":[{"id":1,"name":"Original"}],"artistCount":1}}"#.utf8),
+                Data(#"{"code":200,"result":{"artists":[{"id":2,"name":"Next"}],"artistCount":1}}"#.utf8)
+            ],
+            "/eapi/playlist/catalogue": [Data(#"{"code":200,"sub":[]}"#.utf8)]
+        ])
+        defer { network.invalidateAndCancel() }
+        let suite = "search-cancelled-drain-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = NeteaseSearchStore(client: client, defaults: defaults)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired }, cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() }, clearAvatarCache: {}, search: store)
+        let integration = SearchMusicIntegration(account: account, container: AppContainer())
+        integration.connect()
+        integration.model.kind = .artist
+        integration.model.submit("Before")
+        try await waitForPublication { integration.model.groups.first?.items.first?.id == "100:1" }
+
+        let activeID = store.sessionID
+        let revision = store.sessionScope.revision
+        let (started, signal) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        _ = store.sessionScope.task {
+            await withCheckedContinuation { continuation in
+                signal.yield(continuation)
+                signal.finish()
+            }
+        }
+        var worker = started.makeAsyncIterator()
+        let continuation = await worker.next()
+        let release = try XCTUnwrap(continuation)
+        let activation = Task { await store.setSession(owner: 1, credential: nil) }
+        do {
+            defer { release.resume() }
+            try await waitForPublication { store.sessionScope.revision != revision }
+            integration.model.submit("While switching")
+            XCTAssertEqual(store.request?.query, "Before")
+            activation.cancel()
+        }
+        await activation.value
+
+        XCTAssertEqual(store.sessionID, activeID)
+        XCTAssertNil(store.sessionOwnerID)
+        XCTAssertEqual(store.recent(), ["Before"])
+        XCTAssertEqual(store.page?.groups.first?.items.first?.id, "100:1")
+        integration.model.submit("After")
+        try await waitForPublication { integration.model.groups.first?.items.first?.id == "100:2" }
+        XCTAssertEqual(store.recent(), ["After", "Before"])
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[searchPath] }, 2)
+    }
+
     func testRapidInputDebouncesAndAccountChangeCancelsSuggestions() async throws {
         let (client, network) = client(responses: [
             "/weapi/search/suggest/keyword": [Data(#"{"code":200,"result":{"allMatch":[{"keyword":"Latest"}]}}"#.utf8)],

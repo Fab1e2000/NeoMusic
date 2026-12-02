@@ -15,7 +15,6 @@ final class SearchMusicIntegration {
     @ObservationIgnored private var queryID = UUID()
     @ObservationIgnored private var sessionID: UUID?
     @ObservationIgnored private var sessionOwner: String?
-    @ObservationIgnored private var sessionRevision: UUID?
     @ObservationIgnored private var resources: [String: NeteaseSearchResource] = [:]
     @ObservationIgnored private var artworkURLs: [String: URL] = [:]
     @ObservationIgnored private var publishedSongs: [String: LibrarySongItem] = [:]
@@ -40,7 +39,7 @@ final class SearchMusicIntegration {
     }
     private var store: NeteaseSearchStore? { account.search }
     private var isCurrentSession: Bool {
-        sessionID == store?.sessionID && sessionRevision == store?.sessionScope.revision
+        sessionID == store?.sessionID && store?.isChangingSession != true
     }
 
     func connect() {
@@ -57,8 +56,10 @@ final class SearchMusicIntegration {
         model.onCategory = { [weak self] name in
             guard let self, let store, isCurrentSession else { return }
             model.category = name; model.categoryItems = []; model.categoryLoading = true
+            let revision = store.sessionScope.revision
             Task { [weak self] in
-                guard let self, self.isCurrentSession, self.model.category == name else { return }
+                guard let self, store.sessionScope.isCurrent(revision), self.isCurrentSession,
+                      self.model.category == name else { return }
                 await store.openCategory(name)
             }
         }
@@ -81,7 +82,8 @@ final class SearchMusicIntegration {
 
     private func observeSearch() {
         withObservationTracking {
-            _ = store?.sessionID; _ = store?.request; _ = store?.page; _ = store?.suggestions
+            _ = store?.sessionID; _ = store?.isChangingSession
+            _ = store?.request; _ = store?.page; _ = store?.suggestions
             _ = store?.categories; _ = store?.category; _ = store?.categoryPage
         } onChange: { [weak self] in Task { @MainActor in self?.observeSearch() } }
         if sessionID != store?.sessionID {
@@ -89,7 +91,6 @@ final class SearchMusicIntegration {
             let changedOwner = sessionID != nil && sessionOwner != owner
             sessionID = store?.sessionID
             sessionOwner = owner
-            sessionRevision = store?.sessionScope.revision
             queryTask?.cancel(); queryID = UUID()
             if changedOwner { clearSearchSelection() }
             resources = [:]; artworkURLs = [:]; publishedSongs = [:]
@@ -161,17 +162,18 @@ final class SearchMusicIntegration {
         model.error = nil; model.moreError = nil; model.hasMore = false
         if !submitted { model.keywords = []; model.suggestions = [] }
         model.isLoading = !query.isEmpty
+        let revision = store.sessionScope.revision
         queryTask = Task {
-            guard !Task.isCancelled, queryID == id, isCurrentSession else { return }
+            guard store.sessionScope.isCurrent(revision), queryID == id, isCurrentSession else { return }
             await store.cancelQuery()
-            guard !Task.isCancelled, queryID == id, isCurrentSession else { return }
+            guard store.sessionScope.isCurrent(revision), queryID == id, isCurrentSession else { return }
             guard !query.isEmpty else { model.isLoading = false; publish(); return }
             if submitted {
                 await store.search(query, kind: NeteaseSearchKind(rawValue: kind.rawValue) ?? .combined, force: force)
             } else {
                 await store.suggest(query)
             }
-            guard !Task.isCancelled, queryID == id, isCurrentSession else { return }
+            guard store.sessionScope.isCurrent(revision), queryID == id, isCurrentSession else { return }
             model.isLoading = false; publish()
         }
     }
