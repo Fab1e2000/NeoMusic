@@ -304,7 +304,7 @@ final class NeteaseArtworkCache {
     }
 }
 
-private actor NeteaseArtworkFiles {
+actor NeteaseArtworkFiles {
     typealias Snapshot = NeteaseArtworkCache.FileIndex.Snapshot
 
     private struct File {
@@ -339,8 +339,8 @@ private actor NeteaseArtworkFiles {
 
     func cachedFile(key: String) throws -> Snapshot? {
         try Task.checkCancellation()
-        guard !loaded else { return nil }
         if let existing = files[key] { return .delta(revision: revision, added: (key, existing.url), removed: []) }
+        guard !loaded else { return nil }
         let url = directory.appendingPathComponent(key)
         let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
         try Task.checkCancellation()

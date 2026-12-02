@@ -165,6 +165,33 @@ import XCTest
         XCTAssertEqual(ArtworkCacheProtocol.state.withLock { $0.requests }, 0)
     }
 
+    func testPointLookupUsesLoadedDirectoryBeforeFullSnapshotPublication() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let prefix = String(repeating: "a", count: 64) + "-"
+        let key = prefix + String(repeating: "b", count: 64) + ".image"
+        let otherKey = prefix + String(repeating: "c", count: 64) + ".image"
+        let file = directory.appendingPathComponent(key)
+        let other = directory.appendingPathComponent(otherKey)
+        try NeteaseArtworkTestFixture.png.write(to: file)
+        try NeteaseArtworkTestFixture.png.write(to: other)
+        let storage = NeteaseArtworkFiles(directory: directory, byteLimit: 4096, countLimit: 2)
+
+        let full = try await storage.snapshot()
+        let point = try await storage.cachedFile(key: key)
+        var index = NeteaseArtworkCache.FileIndex()
+        _ = index.apply(try XCTUnwrap(point))
+        XCTAssertEqual(index.files, [key: file])
+        _ = index.apply(full)
+        XCTAssertEqual(index.files, [key: file, otherKey: other])
+
+        let laterKey = prefix + String(repeating: "d", count: 64) + ".image"
+        try NeteaseArtworkTestFixture.png.write(to: directory.appendingPathComponent(laterKey))
+        let later = try await storage.cachedFile(key: laterKey)
+        XCTAssertNil(later)
+    }
+
     func testPointLookupResourceIsInvalidatedByLaterDirectoryEviction() async throws {
         let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
