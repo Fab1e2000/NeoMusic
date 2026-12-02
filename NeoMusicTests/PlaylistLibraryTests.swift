@@ -1,3 +1,5 @@
+import Observation
+import Synchronization
 import XCTest
 @testable import FrontAMPages
 @testable import NeoMusic
@@ -15,6 +17,40 @@ final class PlaylistLibraryTests: XCTestCase {
     private func song(_ id: String) -> LibrarySongItem {
         LibrarySongItem(id: id, title: id, artist: "艺人", album: "专辑", albumArtist: "艺人",
                         trackNumber: 1, artwork: .missing)
+    }
+
+    func testPlaylistLookupTracksReorderEditsAndDownloadedFallback() {
+        let first = LibraryPlaylistItem(id: "same", title: "First", artwork: .playlist)
+        let second = LibraryPlaylistItem(id: "same", title: "Second", artwork: .playlist)
+        let other = LibraryPlaylistItem(id: "other", title: "Other", artwork: .playlist)
+        let downloaded = LibraryPlaylistItem(id: "same", title: "Downloaded", artwork: .playlist,
+                                             isDownloadedSnapshot: true)
+        let library = PlaylistLibrary(playlists: [first, other, second])
+        library.downloadedSnapshotItems = [downloaded]
+        XCTAssertEqual(library.playlist("same"), first)
+
+        let primaryChanges = Mutex(0)
+        withObservationTracking {
+            XCTAssertEqual(library.playlist("same"), first)
+        } onChange: { primaryChanges.withLock { $0 += 1 } }
+        library.downloadedSnapshotItems = []
+        XCTAssertEqual(primaryChanges.withLock { $0 }, 0)
+        library.playlists.swapAt(0, 1)
+        XCTAssertEqual(primaryChanges.withLock { $0 }, 1)
+        XCTAssertEqual(library.playlist("same"), first)
+        library.playlists.swapAt(1, 2)
+        XCTAssertEqual(library.playlist("same"), second)
+        library.playlists[1].title = "Edited"
+        XCTAssertEqual(library.playlist("same")?.title, "Edited")
+
+        library.playlists = [other]
+        let fallbackChanges = Mutex(0)
+        withObservationTracking {
+            XCTAssertNil(library.playlist("same"))
+        } onChange: { fallbackChanges.withLock { $0 += 1 } }
+        library.downloadedSnapshotItems = [downloaded]
+        XCTAssertEqual(fallbackChanges.withLock { $0 }, 1)
+        XCTAssertEqual(library.playlist("same"), downloaded)
     }
 
     func testCollectedPlaylistDeletionAsksTheAccountAndCanThenDropTheCard() {

@@ -2,10 +2,11 @@ import SwiftUI
 
 @MainActor @Observable
 final class PlaylistLibrary {
-    var playlists: [LibraryPlaylistItem]
+    var playlists: [LibraryPlaylistItem] { didSet { playlistIndexByID = nil } }
     private(set) var folders: [PlaylistFolder]
     var placement: [String: String] = [:]
     private var nextOrder = 1000
+    @ObservationIgnored private var playlistIndexByID: [String: Int]?
     @ObservationIgnored private var songEntriesByID: [String: [(playlistID: String, item: LibrarySongItem)]]?
     var contents: [String: [LibrarySongItem]] = [:] { didSet { songEntriesByID = nil } }
     private var songAddedAt: [String: Date] = [:]
@@ -408,7 +409,17 @@ final class PlaylistLibrary {
     }
 
     func playlist(_ id: String) -> LibraryPlaylistItem? {
-        playlists.first { $0.id == id } ?? downloadedSnapshotItems.first { $0.id == id }
+        let items = playlists
+        if items.count > 1 {
+            if playlistIndexByID == nil {
+                playlistIndexByID = Dictionary(items.enumerated().lazy.map { ($0.element.id, $0.offset) },
+                                               uniquingKeysWith: { first, _ in first })
+            }
+            if let index = playlistIndexByID?[id] { return items[index] }
+        } else if let item = items.first, item.id == id {
+            return item
+        }
+        return downloadedSnapshotItems.first { $0.id == id }
     }
     func songs(in id: String) -> [LibrarySongItem] {
         let remote = contents[id] ?? []
