@@ -100,6 +100,26 @@ final class LocalAlbumIndexTests: XCTestCase {
         XCTAssertTrue(library.albumIndex.albumIDsByArtist.isEmpty)
     }
 
+    func testAlbumProjectionKeepsFirstKnownYearAndOrderedDeduplicatedCredits() throws {
+        let artists = (0..<24).map { "Artist \($0)" }
+        let tracks = (0..<26).map { index in
+            var track = song("track-\(index)", track: index + 1, artist: artists[index % artists.count])
+            track.addedOrder = index - 32
+            if index == 0 { track.artwork = .playlist }
+            if index == 3 { track.year = 2026 }
+            if index == 7 { track.year = 1985 }
+            return track
+        }
+        let index = LocalAlbumIndex(songs: Array(tracks.reversed()))
+        let album = try XCTUnwrap(index.items.first)
+        XCTAssertEqual(album.artwork, .playlist)
+        XCTAssertEqual(album.addedOrder, -7)
+        XCTAssertEqual(album.year, 2026)
+        XCTAssertEqual(album.subtitle, artists.joined(separator: " / "))
+        XCTAssertEqual(index.songIDsByAlbum[album.id], tracks.map(\.id))
+        XCTAssertEqual(index.albumIDsByArtist, Dictionary(uniqueKeysWithValues: artists.map { ($0, [album.id]) }))
+    }
+
     func testPresentationOverlaysAlbumPreferencesAndResolvesCurrentSongState() throws {
         let saved = LocalLibrary.songLibrary.songs
         let track = song("album-index-\(UUID().uuidString)", track: 1, directory: UUID().uuidString)

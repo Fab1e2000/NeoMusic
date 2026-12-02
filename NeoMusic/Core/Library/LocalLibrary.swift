@@ -104,13 +104,27 @@ final class LocalAlbumIndex {
             let members = groups[id, default: []].sorted(by: LibrarySongItem.albumOrder)
             guard let first = members.first else { continue }
             var credits: [String] = []
-            for member in members where !credits.contains(member.albumArtist) { credits.append(member.albumArtist) }
+            var seenCredits: Set<String>?
+            var ids: [String] = []
+            ids.reserveCapacity(members.count)
+            var addedOrder = first.addedOrder
+            var year: Int?
+            for member in members {
+                let artist = member.albumArtist
+                if seenCredits?.insert(artist).inserted ?? !credits.contains(artist) {
+                    credits.append(artist)
+                    // Avoid allocating a set for the usual album with only a few artists.
+                    if credits.count == 16 { seenCredits = Set(credits) }
+                }
+                addedOrder = max(addedOrder, member.addedOrder)
+                year = year ?? member.year
+                ids.append(member.id)
+            }
             items.append(LibraryShelfItem(id: id, title: first.album, subtitle: credits.joined(separator: " / "),
                                           artwork: first.artwork, route: .album(id),
-                                          addedOrder: members.map(\.addedOrder).max() ?? 0,
-                                          year: members.compactMap(\.year).first,
+                                          addedOrder: addedOrder, year: year,
                                           albumBackdrop: first.artworkBackdrop))
-            songIDs[id] = members.map(\.id)
+            songIDs[id] = ids
             for artist in credits { artistAlbums[artist, default: []].append(id) }
         }
         self.items = items
