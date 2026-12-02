@@ -250,8 +250,10 @@ final class PlaybackAudioBackend {
     }
 
     func seek(to seconds: Double, generation: Int, sequence: UInt64) {
-        guard generation == self.generation, player.itemID != nil else { return }
+        guard acceptsTransport(generation: generation, sequence: sequence), player.itemID != nil else { return }
         latestSequence = max(latestSequence, sequence)
+        // A seek for the outgoing track still advances the snapshot sequence after automatic handoff.
+        guard generation == self.generation else { return }
         cancelFade()
         cancelGapless()
         discardAutoMix()

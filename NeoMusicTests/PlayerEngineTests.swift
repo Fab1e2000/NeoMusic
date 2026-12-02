@@ -613,6 +613,46 @@ import XCTest
         XCTAssertEqual(promoted.rate, 0)
     }
 
+    func testOutgoingSeekDoesNotFreezePromotedPlaybackClock() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 8)
+        let second = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer {
+            try? FileManager.default.removeItem(at: first)
+            try? FileManager.default.removeItem(at: second)
+        }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend)
+        defer { engine.shutdown() }
+        let handoff = Mutex<(@Sendable () -> Void)?>(nil)
+        engine.load(url: first, nextURL: second, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed }
+        try await waitUntil { await engine.debugBackendState(prepared: true).isReady }
+        let expected = await engine.debugBackendState(prepared: true)
+
+        await Task { @PlaybackAudioActor in
+            let deliver = backend.onAdvanced
+            backend.onAdvanced = { outgoing, incoming, snapshot in
+                handoff.withLock { $0 = { deliver?(outgoing, incoming, snapshot) } }
+            }
+            backend.player.onEnded?()
+        }.value
+
+        engine.seek(to: 6)
+        let promoted = await engine.debugBackendState()
+        XCTAssertEqual(promoted.itemID, expected.itemID)
+        XCTAssertLessThan(try XCTUnwrap(promoted.currentPlaybackTime), 3)
+        let deliverHandoff = try XCTUnwrap(handoff.withLock { $0 })
+        deliverHandoff()
+
+        try await waitUntil { engine.duration == 12 && engine.timelineAnchor.rate > 0 }
+        XCTAssertLessThan(engine.elapsed, 3)
+        let finished = expectation(description: "Promoted track finishes")
+        engine.onFinished = { finished.fulfill() }
+        await Task { @PlaybackAudioActor in backend.player.onEnded?() }.value
+        await fulfillment(of: [finished], timeout: 3)
+        XCTAssertFalse(engine.isPlaying)
+    }
+
     func testMissingPreparedFileFallsBackToPlaybackCompletion() async throws {
         let first = try PlayerTestFixtures.silentAudio(seconds: 8)
         let missing = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
