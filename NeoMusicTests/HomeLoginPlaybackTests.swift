@@ -317,8 +317,11 @@ import XCTest
             integration.requestQuickAction(.privateRoaming)
             for _ in 0..<60 where home.quickActionStates[.privateRoaming] != .loading { try await Task.sleep(for: .milliseconds(5)) }
             integration.requestQuickAction(.hotSongs)
-            for _ in 0..<60 where integration.model.quickActionRoute == nil { try await Task.sleep(for: .milliseconds(25)) }
-            try await Task.sleep(for: .milliseconds(250))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while ContinuousClock.now < deadline,
+                  integration.model.quickActionRoute == nil || home.quickActionStates[.privateRoaming] != nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
             XCTAssertEqual(integration.model.quickActionRoute, .playlist("home:playlist:12"))
             XCTAssertNil(home.quickActionStates[.privateRoaming])
             XCTAssertNil(player.pendingPlay)

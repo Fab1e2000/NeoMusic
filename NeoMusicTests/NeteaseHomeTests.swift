@@ -737,6 +737,46 @@ import Synchronization
         XCTAssertTrue(store.cachedSongs.isEmpty)
     }
 
+    func testQuickActionCanRetryWhileCancelledRequestIsStillFinishing() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let network = try paginationNetwork(count: 1)
+        defer { network.invalidateAndCancel() }
+        let path = "/eapi/v1/radio/get"
+        let started = expectation(description: "Roaming request started")
+        HomePaginationProtocol.state.withLock {
+            $0.responses[path] = songResponse([7], key: "data")
+            $0.blocked.insert(path)
+            $0.started = { if $0 == path { started.fulfill() } }
+        }
+        let store = NeteaseHomeStore(client: .init(transport: .init(session: network)), directory: root)
+        await store.activate(try savedSession(), refresh: false)
+        let first = Task { try await store.performQuickAction(.privateRoaming) }
+        await fulfillment(of: [started], timeout: 3)
+
+        first.cancel()
+        let retrying = expectation(description: "Second action entered")
+        let retry = Task {
+            retrying.fulfill()
+            return try await store.performQuickAction(.privateRoaming)
+        }
+        await fulfillment(of: [retrying], timeout: 3)
+        HomePaginationProtocol.release(path)
+
+        let firstResult = await first.result
+        let retryResult = await retry.result
+        await store.flush()
+        guard case .failure(let error) = firstResult, error is CancellationError else {
+            return XCTFail("The first action must cancel: \(firstResult)")
+        }
+        guard case .success(.roaming(_, let songs)) = retryResult else {
+            return XCTFail("The retry must receive the prepared batch: \(retryResult)")
+        }
+        XCTAssertEqual(songs.map(\.id), [7])
+        XCTAssertEqual(HomePaginationProtocol.count(path), 1)
+        XCTAssertNil(store.quickActionStates[.privateRoaming])
+    }
+
     func testRoamingPrefetchAndTapShareBatchUntilPlaybackAcceptsIt() async throws {
         let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

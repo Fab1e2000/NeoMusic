@@ -495,8 +495,13 @@ import Observation
     }
     func performQuickAction(_ action: NeteaseHomeQuickAction, currentSongID: Int64? = nil) async throws -> NeteaseHomeQuickActionResult {
         try Task.checkCancellation()
-        if let task = quickActionTasks[action] { return try await task.value }
         let revision = generation, credential = credential
+        while let pending = quickActionTasks[action] {
+            let result = await pending.result
+            guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+            if case .failure = result, pending.isCancelled { continue }
+            return try result.get()
+        }
         quickActionStates[action] = .loading; onChange?()
         let task: Task<NeteaseHomeQuickActionResult, Error> = sessionScope.throwingTask { [self] in
             defer { if generation == revision { quickActionTasks[action] = nil } }
@@ -566,7 +571,9 @@ import Observation
             }
         }
         quickActionTasks[action] = task
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+        guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+        return try result.get()
     }
     private static func playlist(_ resource: NeteaseHomeFeed.Resource) -> NeteaseMusicPlaylist {
         .init(id: resource.numericID!, title: resource.title, creator: resource.uiElement?.subTitle?.title ?? "",
