@@ -187,6 +187,44 @@ import XCTest
         XCTAssertTrue(store.categories.isEmpty); XCTAssertNil(store.categoryPage); XCTAssertNil(store.category)
     }
 
+    func testCancellingCategoryRefreshKeepsPreviousPageAndCache() async {
+        let path = "/eapi/playlist/list"
+        let (client, network) = client(responses: [path: [
+            Data(#"{"code":200,"more":false,"playlists":[{"id":1,"name":"Original"}]}"#.utf8),
+            Data(#"{"code":200,"more":false,"playlists":[{"id":2,"name":"Cancelled"}]}"#.utf8),
+            Data(#"{"code":200,"more":false,"playlists":[{"id":3,"name":"Other category"}]}"#.utf8),
+            Data(#"{"code":200,"more":false,"playlists":[{"id":4,"name":"Refreshed"}]}"#.utf8)
+        ]])
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseSearchStore(client: client)
+        await store.openCategory("流行")
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1])
+
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await store.openCategory("流行", force: true)
+        }.value
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 1)
+
+        let refresh = Task { await store.openCategory("流行", force: true) }
+        SearchFixtureProtocol.state.withLock { $0.beforeResponse = { refresh.cancel() } }
+        await refresh.value
+
+        XCTAssertTrue(refresh.isCancelled)
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1])
+        XCTAssertNil(store.categoryError)
+        XCTAssertFalse(store.isLoadingCategory)
+
+        await store.openCategory("民谣")
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [3])
+        await store.openCategory("流行")
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1])
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 3)
+
+        await store.openCategory("流行", force: true)
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [4])
+    }
+
     func testCategoryMetadataProjectsIntoStableHotAndSemanticSections() {
         let source: [NeteaseSearchCategory] = [
             .init(name: "摇滚", group: 1, isHot: true),

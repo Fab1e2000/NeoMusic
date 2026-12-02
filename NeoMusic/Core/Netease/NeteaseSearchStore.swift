@@ -154,13 +154,18 @@ final class NeteaseSearchStore {
     }
 
     func openCategory(_ name: String, force: Bool = false) async {
-        guard await waitForSession() else { return }
+        guard await waitForSession(), !Task.isCancelled else { return }
         if !force, category == name, let categoryTask { await categoryTask.value; return }
         let id = UUID(); categoryID = id
         let enteredGeneration = generation
         let previous = categoryTask; previous?.cancel(); categoryTask = nil
         await previous?.value
         guard categoryID == id, generation == enteredGeneration else { return }
+        guard !Task.isCancelled else {
+            isLoadingCategory = false
+            isLoadingMoreCategory = false
+            return
+        }
         if category != name { categoryPage = nil }
         category = name; categoryError = nil; categoryMoreError = nil; isLoadingMoreCategory = false
         if !force, let cached = categoryCache[name] { categoryPage = cached; isLoadingCategory = false; return }
@@ -180,7 +185,7 @@ final class NeteaseSearchStore {
             }
         }
         categoryTask = work
-        await work.value
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if categoryID == id { categoryTask = nil }
     }
 
