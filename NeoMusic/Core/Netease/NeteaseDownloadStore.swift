@@ -6,7 +6,10 @@ final class NeteaseDownloadStore {
     typealias IndexWriter = @Sendable (Data, URL) async throws -> Void
     typealias Processor = @Sendable (URL, String, DownloadedAudioTags.Metadata, URL) async throws -> URL
     private(set) var states: [Int64: NeteaseDownloadState] = [:]
-    private(set) var records: [Int64: NeteaseDownloadRecord] = [:]
+    @ObservationIgnored private var recordSongIDsByPath: [String: Int64]?
+    private(set) var records: [Int64: NeteaseDownloadRecord] = [:] {
+        didSet { recordSongIDsByPath = nil }
+    }
     private(set) var availableFileIDs: Set<Int64> = []
     private(set) var collections: [String: NeteaseDownloadCollection] = [:]
     private(set) var isRestored = false
@@ -389,6 +392,15 @@ final class NeteaseDownloadStore {
         guard path.hasPrefix(Self.downloadPathPrefix) else { return false }
         guard let url = try? ownedFile(path) else { return true }
         return !Self.isRegularFile(url)
+    }
+
+    func recordedSongID(at path: String) -> Int64? {
+        let records = records
+        if let recordSongIDsByPath { return recordSongIDsByPath[path] }
+        let index = Dictionary(records.values.lazy.map { ($0.relativePath, $0.songID) },
+                               uniquingKeysWith: { first, _ in first })
+        recordSongIDsByPath = index
+        return index[path]
     }
 
     func resource(songID: Int64) -> URL? {

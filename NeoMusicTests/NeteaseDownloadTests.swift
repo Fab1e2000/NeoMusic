@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Synchronization
 import XCTest
 @testable import NeoMusic
@@ -73,6 +74,39 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         _ = await (first, second)
         XCTAssertTrue(store.isRestored)
         XCTAssertEqual(publications, 1)
+    }
+
+    @MainActor func testRecordPathLookupRefreshesWhenRestoringDownloads() async throws {
+        let root = try directory(), store = store(root)
+        let path = "网易云/Album/shared.flac"
+        let records = [Int64(12), 13].map {
+            NeteaseDownloadRecord(metadata: song($0), relativePath: path, lyricsRelativePath: nil,
+                                  quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        }
+        try persist(Saved(records: records), root: root)
+
+        XCTAssertNil(store.recordedSongID(at: path))
+        let changes = Mutex(0)
+        withObservationTracking {
+            XCTAssertNil(store.recordedSongID(at: path))
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+        await store.restore()
+
+        let expected = try XCTUnwrap(store.records.values.first { $0.relativePath == path }?.songID)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(store.recordedSongID(at: path), expected)
+        XCTAssertNil(store.recordedSongID(at: "Imported.flac"))
+
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
+        integration.connect()
+        withExtendedLifetime(integration) {
+            XCTAssertEqual(app.catalog.downloadedOnlineSongID?(path), expected)
+            XCTAssertEqual(app.catalog.downloadedOnlineSongID?("netease:1:13"), 13)
+            XCTAssertNil(app.catalog.downloadedOnlineSongID?("Imported.flac"))
+        }
     }
 
     @MainActor func testCellularRestrictionOnlyChangesWaitingPresentation() throws {
@@ -217,12 +251,15 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         }
         await store.restore()
         XCTAssertNil(store.resource(songID: 12)); XCTAssertTrue(NeteaseReplySequenceProtocol.state.withLock { $0.paths.isEmpty })
+        XCTAssertNil(store.recordedSongID(at: "Imported.flac"))
         await store.activate(try saved()); await store.waitForProcessing()
         let file = try XCTUnwrap(store.resource(songID: 12))
         XCTAssertEqual(try Data(contentsOf: file), Data("fLaC-fixture".utf8))
         XCTAssertEqual(store.states[12], .downloaded)
         XCTAssertEqual(store.records[12]?.metadata.trackNumber, 2)
         XCTAssertEqual(store.records[12]?.ownerID, 1)
+        let path = try XCTUnwrap(store.records[12]?.relativePath)
+        XCTAssertEqual(store.recordedSongID(at: path), 12)
         XCTAssertEqual(captured.withLock { $0?.albumArtist }, "Album Artist")
         XCTAssertTrue(captured.withLock { $0?.lyrics?.contains("翻译") } == true)
         let index = try String(contentsOf: root.appending(path: "index.json"), encoding: .utf8)
@@ -300,11 +337,14 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await store.activate(try saved())
         await finalWrite.waitUntilStarted()
         let lyrics = try XCTUnwrap(store.lyricsURL(songID: 12))
+        let path = try XCTUnwrap(store.records[12]?.relativePath)
+        XCTAssertEqual(store.recordedSongID(at: path), 12)
         let replacement = Data([0x00, 0x11, 0x22])
         try replacement.write(to: lyrics, options: .atomic)
         await finalWrite.open()
         await store.waitForProcessing()
         XCTAssertNil(store.records[12])
+        XCTAssertNil(store.recordedSongID(at: path))
         XCTAssertEqual(try Data(contentsOf: lyrics), replacement)
     }
 
@@ -525,10 +565,13 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let store = store(root, responses: [#"{"code":200}"#])
         await store.restore(); await store.activate(try saved()); await store.waitForProcessing()
         let file = try XCTUnwrap(store.resource(songID: 12))
+        let path = try XCTUnwrap(store.records[12]?.relativePath)
+        XCTAssertEqual(store.recordedSongID(at: path), 12)
         let unrelated = file.deletingLastPathComponent().appending(path: "imported.mp3")
         try Data("user-owned".utf8).write(to: unrelated)
         try await store.remove(songIDs: [12])
         XCTAssertNotNil(store.records[12]); XCTAssertNil(store.resource(songID: 12))
+        XCTAssertEqual(store.recordedSongID(at: path), 12)
         XCTAssertEqual(store.collections[collection.key], collection)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path)); XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
     }

@@ -87,7 +87,7 @@ final class DownloadMusicIntegration {
             guard let self else { return nil }
             if let songID = self.songID(id), store.records[songID] != nil { return songID }
             guard self.needsAvailabilityRefresh else { return nil }
-            return store.records.values.first { $0.relativePath == id }?.songID
+            return store.recordedSongID(at: id)
         }
         container.songLibrary.downloadedFavoriteAction = { [weak self, weak container, toasts = container.toasts] song, liked in
             guard let self, let id = container?.catalog.downloadedOnlineSongID?(song.id),
