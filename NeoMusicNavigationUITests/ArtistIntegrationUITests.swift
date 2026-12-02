@@ -48,8 +48,10 @@ final class ArtistIntegrationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["完成"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
         chart.tap()
-        XCTAssertTrue(app.navigationBars["歌曲排行"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
+        let rankedSong = app.collectionViews.cells.containing(.button, identifier: "更多").firstMatch
+        XCTAssertTrue(rankedSong.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(chart.waitForNonExistence(timeout: 5))
+        app.navigationBars.buttons["BackButton"].tap()
         XCTAssertTrue(app.buttons["艺人简介"].waitForExistence(timeout: 5))
         let release = app.buttons.containing(.staticText, identifier: "太阳之子").firstMatch
         XCTAssertTrue(release.waitForExistence(timeout: 5))
