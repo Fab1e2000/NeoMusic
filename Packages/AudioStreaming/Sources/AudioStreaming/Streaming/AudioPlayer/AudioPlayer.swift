@@ -797,8 +797,7 @@ open class AudioPlayer {
 
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
                 let reason = explicitReason ?? stopReason
                 asyncOnMain { [weak self] in
@@ -826,8 +825,7 @@ open class AudioPlayer {
             playerContext.entriesLock.unlock()
             if let entry = entry, !isPlayingSameItemProbablySeek {
                 let entryId = entry.id
-                let progressInFrames = entry.progressInFrames()
-                let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
+                let progress = entry.progress
                 let duration = entry.duration()
 
                 sourceQueue.async { [weak self] in

@@ -199,7 +199,7 @@ final class AudioSeekTests: XCTestCase {
         let decoded = expectation(description: "current source decoded")
         let openedNext = expectation(description: "retained source opened")
         let finished = expectation(description: "previous entry reported its stop reason")
-        let observer = CompletionObserver { entryID, reason in
+        let observer = CompletionObserver { entryID, reason, _ in
             XCTAssertEqual(entryID.id, "current")
             XCTAssertEqual(reason, .userAction)
             finished.fulfill()
@@ -227,6 +227,53 @@ final class AudioSeekTests: XCTestCase {
 
         wait(for: [openedNext, finished], timeout: 3, enforceOrder: true)
         XCTAssertEqual(player.stopReason, AudioPlayerStopReason.none)
+    }
+
+    func testFinishProgressAfterSeekUsesOutputSampleRate() throws {
+        let data = try m4aFixture()
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                                channels: 2, interleaved: true))
+        let player = AudioPlayer(outputFormat: format, externalRenderOutput: true)
+        let source = MemorySource(length: data.count, hint: kAudioFileM4AType, canSeek: false)
+        let opened = expectation(description: "44.1 kHz source opened")
+        let seekReachedSource = expectation(description: "seek reached the source")
+        let finished = expectation(description: "playback reported the finish position")
+        let observer = CompletionObserver { entryID, reason, progress in
+            XCTAssertEqual(entryID.id, "resampled")
+            XCTAssertEqual(reason, .eof)
+            XCTAssertEqual(progress, 6, accuracy: 0.02)
+            finished.fulfill()
+        }
+        player.delegate = observer
+        defer {
+            player.delegate = nil
+            player.stop()
+            player.sourceQueue.sync {}
+            withExtendedLifetime(observer) {}
+        }
+        source.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data.prefix(8192))
+            opened.fulfill()
+        }
+        source.onSeek = { _ in seekReachedSource.fulfill() }
+        player.play(source: source, entryId: "resampled", format: format)
+        wait(for: [opened], timeout: 3)
+        player.seek(to: 4)
+        wait(for: [seekReachedSource], timeout: 3)
+        player.sourceQueue.sync {
+            source.delegate?.dataAvailable(source: source, data: data)
+            source.delegate?.endOfFileOccurred(source: source)
+        }
+        XCTAssertEqual(player.progress, 4, accuracy: 0.00001)
+        XCTAssertGreaterThan(player.bufferedDuration, 1.9)
+
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+        for _ in 0..<32 {
+            output.frameLength = output.frameCapacity
+            XCTAssertEqual(player.renderExternal(inNumberFrames: output.frameLength, ioData: output.mutableAudioBufferList), noErr)
+            if player.progress == 0 { break }
+        }
+        wait(for: [finished], timeout: 3)
     }
 
     func testPlayerReleasesDecoderAfterFormatFailure() throws {
@@ -549,9 +596,9 @@ final class AudioSeekTests: XCTestCase {
 }
 
 private final class CompletionObserver: AudioPlayerDelegate {
-    private let onFinish: (AudioEntryId, AudioPlayerStopReason) -> Void
+    private let onFinish: (AudioEntryId, AudioPlayerStopReason, Double) -> Void
 
-    init(onFinish: @escaping (AudioEntryId, AudioPlayerStopReason) -> Void) {
+    init(onFinish: @escaping (AudioEntryId, AudioPlayerStopReason, Double) -> Void) {
         self.onFinish = onFinish
     }
 
@@ -560,7 +607,7 @@ private final class CompletionObserver: AudioPlayerDelegate {
     func audioPlayerStateChanged(player: AudioPlayer, with newState: AudioPlayerState, previous: AudioPlayerState) {}
     func audioPlayerDidFinishPlaying(player: AudioPlayer, entryId: AudioEntryId, stopReason: AudioPlayerStopReason,
                                      progress: Double, duration: Double) {
-        onFinish(entryId, stopReason)
+        onFinish(entryId, stopReason, progress)
     }
     func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError) {}
     func audioPlayerDidCancel(player: AudioPlayer, queuedItems: [AudioEntryId]) {}
