@@ -31,3 +31,4 @@ NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingT
 - Make the player configuration, entry IDs and render frame limit safe to share across queues, and remove an unused global logging switch.
 - Synchronize the weak URLSession delegate provider and scope synthetic networking callbacks to each test request URL.
 - Pass network path changes through a Sendable callback and validate the current request before retrying on the source queue.
+- Stop playback without reentering the control queue when removing an upcoming duplicate of the current URL.

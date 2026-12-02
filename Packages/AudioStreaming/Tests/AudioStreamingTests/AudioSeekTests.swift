@@ -157,6 +157,39 @@ final class AudioSeekTests: XCTestCase {
         player.stop()
     }
 
+    func testRemovingDuplicateOfCurrentURLStopsWithoutDroppingNextItem() throws {
+        let (player, current, data) = try makePlayerAndSource()
+        let url = URL(fileURLWithPath: "/duplicate.mp3")
+        let decoded = expectation(description: "current source decoded")
+        let closed = expectation(description: "current source closed")
+        current.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data.prefix(8192))
+            decoded.fulfill()
+        }
+        current.onClose = { [weak player] in
+            XCTAssertEqual(player?.stopReason, .userAction)
+            closed.fulfill()
+        }
+        player.play(source: current, entryId: url.absoluteString, format: player.renderAudioFormat)
+        wait(for: [decoded], timeout: 3)
+
+        let duplicate = MemorySource(length: data.count, hint: kAudioFileMP3Type)
+        duplicate.onOpen = { _ in XCTFail("The removed entry must not open") }
+        let next = MemorySource(length: data.count, hint: kAudioFileMP3Type)
+        let openedNext = expectation(description: "retained next source opened")
+        next.onOpen = { _ in openedNext.fulfill() }
+        player.queue(source: duplicate, entryId: url.absoluteString, format: player.renderAudioFormat)
+        player.queue(source: next, entryId: "next", format: player.renderAudioFormat)
+        player.sourceQueue.sync {}
+        XCTAssertEqual(Set(player.entriesQueue.pendingEntriesId().map(\.id)), [url.absoluteString, "next"])
+
+        player.removeFromQueue(url: url)
+
+        wait(for: [closed, openedNext], timeout: 3, enforceOrder: true)
+        player.stop()
+        player.sourceQueue.sync {}
+    }
+
     func testPlayerReleasesDecoderAfterFormatFailure() throws {
         let (player, _, _) = try makePlayerAndSource()
         let source = MemorySource(length: 6, hint: kAudioFileWAVEType)

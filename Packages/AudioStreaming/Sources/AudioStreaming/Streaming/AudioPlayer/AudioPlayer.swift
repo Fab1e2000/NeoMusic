@@ -327,8 +327,12 @@ open class AudioPlayer {
             if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
                 entriesQueue.remove(item: item, type: .upcoming)
 
-                if playerContext.audioPlayingEntry?.id.id == item.id.id {
-                    stop(clearQueue: false)
+                let isPlayingSameURL = playerContext.entriesLock.withLock {
+                    playerContext.audioPlayingEntry?.id.id == item.id.id
+                }
+                if isPlayingSameURL, playerContext.internalState != .stopped {
+                    stopEngine(reason: .userAction)
+                    finishStopping(clearQueue: false)
                 }
             }
         }
@@ -389,6 +393,10 @@ open class AudioPlayer {
         serializationQueue.sync {
             stopEngine(reason: .userAction)
         }
+        finishStopping(clearQueue: clearQueue)
+    }
+
+    private func finishStopping(clearQueue: Bool) {
         rendererContext.wakeDecoder()
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
