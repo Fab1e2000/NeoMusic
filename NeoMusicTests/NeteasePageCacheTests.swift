@@ -85,6 +85,38 @@ import SQLite3
         XCTAssertNil(evicted)
     }
 
+    func testEvictionFailureRollsBackPageSaveAndAllowsRetry() async throws {
+        let root = directory()
+        let cache = NeteasePageCache(directory: root, capacity: 1)
+        let previous = Snapshot(title: "Previous", nextOffset: 100)
+        let replacement = Snapshot(title: "New", nextOffset: 200)
+        try await cache.save(previous, scope: "42", key: "playlist:1")
+        try executeFixtureSQL("""
+            CREATE TRIGGER failEviction AFTER DELETE ON pageContent
+            BEGIN SELECT RAISE(ABORT, 'fixture eviction failed'); END;
+            """, at: root)
+
+        do {
+            try await cache.save(replacement, scope: "43", key: "playlist:1")
+            XCTFail("The injected eviction failure should reach the caller")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("fixture eviction failed"), "\(error)")
+        }
+
+        let reopened = NeteasePageCache(directory: root)
+        let preserved = try await reopened.load(Snapshot.self, scope: "42", key: "playlist:1")
+        let rolledBack = try await reopened.load(Snapshot.self, scope: "43", key: "playlist:1")
+        XCTAssertEqual(preserved, previous)
+        XCTAssertNil(rolledBack)
+
+        try executeFixtureSQL("DROP TRIGGER failEviction", at: root)
+        try await cache.save(replacement, scope: "43", key: "playlist:1")
+        let evicted = try await reopened.load(Snapshot.self, scope: "42", key: "playlist:1")
+        let saved = try await reopened.load(Snapshot.self, scope: "43", key: "playlist:1")
+        XCTAssertNil(evicted)
+        XCTAssertEqual(saved, replacement)
+    }
+
     func testCancelledSaveDoesNotOpenOrWriteCache() async {
         let root = directory()
         let cache = NeteasePageCache(directory: root)
@@ -182,5 +214,18 @@ import SQLite3
         guard bound == SQLITE_OK else { throw NSError(domain: "SQLiteFixture", code: Int(bound)) }
         let updated = sqlite3_step(statement)
         guard updated == SQLITE_DONE else { throw NSError(domain: "SQLiteFixture", code: Int(updated)) }
+    }
+
+    private func executeFixtureSQL(_ sql: String, at directory: URL) throws {
+        var database: OpaquePointer?
+        let opened = sqlite3_open_v2(directory.appendingPathComponent("content.sqlite").path, &database,
+                                     SQLITE_OPEN_READWRITE, nil)
+        defer { sqlite3_close_v2(database) }
+        guard opened == SQLITE_OK else { throw NSError(domain: "SQLiteFixture", code: Int(opened)) }
+        let status = sqlite3_exec(database, sql, nil, nil, nil)
+        guard status == SQLITE_OK else {
+            throw NSError(domain: "SQLiteFixture", code: Int(status),
+                          userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(database))])
+        }
     }
 }

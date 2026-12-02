@@ -226,6 +226,40 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(result.quality, .high)
         XCTAssertGreaterThan(result.expiresAt.timeIntervalSinceNow, 560)
     }
+
+    @MainActor func testPlaybackFallbackRequiresMatchingSongAndNetworkURL() async throws {
+        let client = makeClient([
+            #"{"code":200,"data":[{"id":8,"url":"https://example.com/wrong-song"}]}"#,
+            #"{"code":200,"data":[{"id":7,"url":"file:///not-a-stream"}]}"#,
+            #"{"code":200,"data":[{"id":8,"url":"https://example.com/wrong-song"},{"id":7,"url":"http://example.com/requested-song"}]}"#
+        ])
+
+        let stream = try await client.stream(id: 7, quality: .lossless, credential: credential())
+
+        XCTAssertEqual(stream.url.absoluteString, "https://example.com/requested-song")
+        XCTAssertEqual(stream.quality, .standard)
+        XCTAssertEqual(MusicFixtureProtocol.paths.withLock { $0 },
+                       Array(repeating: "/eapi/song/enhance/player/url/v1", count: 3))
+    }
+
+    @MainActor func testPlaybackExposesContentVersionOnlyForValidChecksum() async throws {
+        let client = makeClient([
+            #"{"code":200,"data":[{"id":7,"url":"https://example.com/full","size":4096,"md5":"0123456789ABCDEF0123456789ABCDEF"}]}"#,
+            #"{"code":200,"data":[{"id":7,"url":"https://example.com/rotated","size":-1,"md5":"Z123456789ABCDEF0123456789ABCDEF"}]}"#
+        ])
+
+        let verified = try await client.stream(id: 7, quality: .standard, credential: credential())
+        XCTAssertEqual(verified.byteCount, 4096)
+        XCTAssertEqual(verified.checksum, "0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(verified.contentVersion, "standard:0123456789abcdef0123456789abcdef")
+
+        let unverified = try await client.stream(id: 7, quality: .standard, credential: credential())
+        XCTAssertEqual(unverified.url.path, "/rotated")
+        XCTAssertNil(unverified.byteCount)
+        XCTAssertNil(unverified.checksum)
+        XCTAssertNil(unverified.contentVersion)
+    }
+
     @MainActor func testMissingSongsAreOmittedInsteadOfMarkedUnavailable() async throws {
         let client = makeClient([
             #"{"code":200,"playlist":{"id":2,"name":"Example","creator":{"userId":3,"nickname":"User"},"trackCount":2,"trackIds":[{"id":11,"at":1000},{"id":12}]}}"#,
