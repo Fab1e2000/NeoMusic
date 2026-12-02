@@ -412,6 +412,47 @@ import UIKit
         XCTAssertEqual(player.queue, afterInvalidation, "A late callback from the invalidated session must not publish")
     }
 
+    func testArtistArtworkURLChangeUpdatesOnlyCurrentMembersOfSharedCover() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try await contentStore(directory: directory, userID: 42)
+        let saved = NeteaseSavedSession(profile: .init(userID: 42, nickname: "Test", avatarURL: nil),
+                                        credential: try .init(musicU: "test"))
+        let account = NeteaseAccount(readSession: { saved }, saveSession: { _ in }, deleteSession: {},
+                                     validateCredential: { _ in saved.profile }, cachedAvatar: { _ in nil },
+                                     loadAvatar: { _ in Data() }, clearAvatarCache: {}, artists: store)
+        await account.restoreCachedContent()
+        let shared = try XCTUnwrap(URL(string: "https://artwork.test/\(UUID().uuidString).png"))
+        let replacement = try XCTUnwrap(URL(string: "https://artwork.test/\(UUID().uuidString).png"))
+        ArtistContentProtocol.state.withLock { $0.artworkURL = shared }
+        let container = AppContainer()
+        let player = container.player
+        defer { player.shutdownPlayback() }
+        player.restoreOnlineIdentity(ownerID: "42")
+        let integration = ArtistMusicIntegration(account: account, container: container)
+        integration.connect()
+        await store.loadArtistSongs(id: 7)
+        await store.loadArtistSongs(id: 8)
+        let first = try XCTUnwrap(integration.artistDetail(7)?.songs.first)
+        let second = try XCTUnwrap(integration.artistDetail(8)?.songs.first)
+        let sharedID = try XCTUnwrap(first.artwork.loadID)
+        XCTAssertEqual(second.artwork.loadID, sharedID)
+        var queuedSecond = second
+        queuedSecond.artwork = .missing
+        player.appendLater([first, queuedSecond])
+
+        ArtistContentProtocol.state.withLock { $0.artworkURL = replacement }
+        await store.loadArtistSongs(id: 7, force: true)
+        let replacementID = try XCTUnwrap(integration.artistDetail(7)?.songs.first?.artwork.loadID)
+        XCTAssertNotEqual(replacementID, sharedID)
+        XCTAssertEqual(player.queue.map { $0.artwork.loadID }, [sharedID, nil])
+        store.onArtworkChange?([shared])
+        XCTAssertEqual(player.queue.map { $0.artwork.loadID }, [sharedID, sharedID])
+        store.onArtworkChange?([replacement])
+        XCTAssertEqual(player.queue.map { $0.artwork.loadID }, [replacementID, sharedID])
+        await store.invalidate()
+    }
+
     func testFailedRefreshPreservesArtistAndRetryClearsError() async throws {
         let store = try await contentStore()
         await store.loadArtistSongs(id: 7)

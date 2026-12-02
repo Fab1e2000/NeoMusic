@@ -11,7 +11,7 @@ import Observation
     @ObservationIgnored private var backdrops: [Int64: AlbumArtworkBackdrop] = [:]
     @ObservationIgnored private var backdropTasks: [Int64: Task<Void, Never>] = [:]
     @ObservationIgnored private var backdropSources: [Int64: URL] = [:]
-    @ObservationIgnored private var artworkSongs: [URL: [NeteaseMusicSong]] = [:]
+    @ObservationIgnored private var artworkSongIDs: [URL: Set<Int64>] = [:]
     @ObservationIgnored private var artworkRoutes: [URL: Set<String>] = [:]
     @ObservationIgnored private var detailStates: [String: DetailState] = [:]
     @ObservationIgnored private var routeArtwork: [String: Set<URL>] = [:]
@@ -172,7 +172,7 @@ import Observation
                 backdropTasks = [:]; backdropSources = [:]; backdrops = [:]
                 for state in detailStates.values { state.artist = nil; state.album = nil; state.error = nil }
                 projectionCache.removeAll()
-                artworkSongs = [:]; artworkRoutes = [:]; routeArtwork = [:]; routeSongs = [:]
+                artworkSongIDs = [:]; artworkRoutes = [:]; routeArtwork = [:]; routeSongs = [:]
                 songRoutes = [:]; artistRoutes = [:]; albumRoutes = [:]; routeArtists = [:]; routeAlbums = [:]; songValues = [:]; projectedSongs = [:]; independentSongIDs = []
                 retainedUnroutedSongIDs = []
                 subscribedArtistIDs = []; subscribedAlbumIDs = []
@@ -269,7 +269,7 @@ import Observation
         retainedUnroutedSongIDs = orphanCandidates.intersection(referenced)
         let unused = orphanCandidates.subtracting(referenced)
         for id in unused {
-            if let url = songValues[id]?.artworkURL { artworkSongs[url]?.removeAll { $0.id == id } }
+            if let url = songValues[id]?.artworkURL { removeArtworkSong(id, from: url) }
             songValues[id] = nil; projectedSongs[id] = nil; songRoutes[id] = nil
             projectionCache.removeValue(forKey: id)
         }
@@ -280,18 +280,18 @@ import Observation
         for value in values {
             let item = songItem(value)
             if projectedSongs[value.id] != item { projectedSongs[value.id] = item; changed = true }
-            if let previous = songValues[value.id], previous.artworkURL != value.artworkURL, let url = previous.artworkURL {
-                artworkSongs[url]?.removeAll { $0.id == value.id }
+            let previousURL = songValues[value.id]?.artworkURL
+            if previousURL != value.artworkURL {
+                if let previousURL { removeArtworkSong(value.id, from: previousURL) }
+                if let url = value.artworkURL { artworkSongIDs[url, default: []].insert(value.id) }
             }
             songValues[value.id] = value
-            if let url = value.artworkURL {
-                var songs = artworkSongs[url] ?? []
-                if let index = songs.firstIndex(where: { $0.id == value.id }) { songs[index] = value }
-                else { songs.append(value) }
-                artworkSongs[url] = songs
-            }
         }
         return changed
+    }
+    private func removeArtworkSong(_ id: Int64, from url: URL) {
+        artworkSongIDs[url]?.remove(id)
+        if artworkSongIDs[url]?.isEmpty == true { artworkSongIDs[url] = nil }
     }
     private func rebuild(_ route: String, updateSongs shouldUpdateSongs: Bool, publishSongs shouldPublish: Bool = true) {
         guard let store, let id = route.split(separator: ":").last.flatMap({ Int64($0) }) else { return }
@@ -489,10 +489,11 @@ import Observation
         var routes = Set<String>()
         for url in urls {
             routes.formUnion(artworkRoutes[url] ?? [])
-            for value in artworkSongs[url] ?? [] {
+            for id in artworkSongIDs[url] ?? [] {
+                guard let value = songValues[id] else { continue }
                 let item = songItem(value)
                 songs[item.id] = item
-                projectedSongs[value.id] = item
+                projectedSongs[id] = item
             }
         }
         for route in routes where route.hasPrefix("album:") {
