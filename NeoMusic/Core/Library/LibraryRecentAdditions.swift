@@ -3,13 +3,31 @@ import Foundation
 enum LibraryRecentAdditions {
     static let datedOrderThreshold = 1_000_000_000
 
-    private typealias Ranked = (item: LibraryShelfItem, date: Date?, order: Int)
+    private struct Ranked {
+        enum Content {
+            case collection(LibraryShelfItem)
+            case song(LibrarySongItem)
+        }
+
+        let id: String
+        let date: Date?
+        let undatedOrder: Int
+        let content: Content
+
+        var item: LibraryShelfItem {
+            switch content {
+            case .collection(let collection): return collection
+            case .song(let song):
+                return LibraryShelfItem(id: id, title: song.title, subtitle: song.artist, artwork: song.artwork,
+                    isFavorite: song.isFavorite, addedOrder: date.map { Int($0.timeIntervalSince1970) } ?? 0,
+                    songID: song.id)
+            }
+        }
+    }
 
     static func ordered(collections: [(LibraryShelfItem, Date?)], songs: [(LibrarySongItem, Date?)],
                         limit: Int? = nil) -> [LibraryShelfItem] {
-        var ranked: [Ranked] = collections.map { item, date in
-            (item, date, item.addedOrder)
-        }
+        if let limit, limit <= 0 { return [] }
         var songsByID: [String: (song: LibrarySongItem, addedAt: Date?)] = [:]
         for (song, addedAt) in songs {
             let previous = songsByID[song.id]
@@ -22,39 +40,42 @@ enum LibraryRecentAdditions {
             }
             songsByID[song.id] = (preferredSong, latestAddedAt)
         }
-        for (song, date) in songsByID.values {
-            let item = songShelfItem(song, date: date)
-            ranked.append((item, date, item.addedOrder))
-        }
         func precedes(_ lhs: Ranked, _ rhs: Ranked) -> Bool {
             switch (lhs.date, rhs.date) {
             case let (left?, right?) where left != right: return left > right
             case (nil, .some): return false
             case (.some, nil): return true
-            case (nil, nil) where lhs.order != rhs.order: return lhs.order > rhs.order
-            default: return lhs.item.id < rhs.item.id
+            case (nil, nil) where lhs.undatedOrder != rhs.undatedOrder: return lhs.undatedOrder > rhs.undatedOrder
+            default: return lhs.id < rhs.id
             }
         }
-        guard let limit, limit < ranked.count else { return ranked.sorted(by: precedes).map(\.item) }
-        guard limit > 0 else { return [] }
+        let count = collections.count + songsByID.count
+        let maximum = limit ?? count
+        let isLimited = maximum < count
         var shelf: [Ranked] = []
-        shelf.reserveCapacity(limit + 1)
-        for candidate in ranked {
+        shelf.reserveCapacity(isLimited ? maximum + 1 : count)
+        func include(_ candidate: Ranked) {
+            guard isLimited else {
+                shelf.append(candidate)
+                return
+            }
             let index = shelf.firstIndex { precedes(candidate, $0) } ?? shelf.endIndex
-            guard index < limit else { continue }
+            guard index < maximum else { return }
             shelf.insert(candidate, at: index)
-            if shelf.count > limit { shelf.removeLast() }
+            if shelf.count > maximum { shelf.removeLast() }
         }
+        for (item, date) in collections {
+            include(Ranked(id: item.id, date: date, undatedOrder: item.addedOrder, content: .collection(item)))
+        }
+        for (song, date) in songsByID.values {
+            include(Ranked(id: "recent-song:\(song.id)", date: date, undatedOrder: 0, content: .song(song)))
+        }
+        if !isLimited { shelf.sort(by: precedes) }
         return shelf.map(\.item)
     }
 
     static func date(forAddedOrder order: Int) -> Date? {
         guard order >= datedOrderThreshold else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(order))
-    }
-
-    private static func songShelfItem(_ song: LibrarySongItem, date: Date?) -> LibraryShelfItem {
-        LibraryShelfItem(id: "recent-song:\(song.id)", title: song.title, subtitle: song.artist, artwork: song.artwork,
-                         isFavorite: song.isFavorite, addedOrder: date.map { Int($0.timeIntervalSince1970) } ?? 0, songID: song.id)
     }
 }

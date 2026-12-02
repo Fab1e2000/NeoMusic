@@ -1,3 +1,5 @@
+import Observation
+import Synchronization
 import XCTest
 @testable import NeoMusic
 
@@ -77,6 +79,31 @@ final class LibraryRecentAdditionsTests: XCTestCase {
         XCTAssertEqual(items[0].addedOrder, Int(added.timeIntervalSince1970))
         XCTAssertTrue(items[0].isFavorite)
         XCTAssertNil(items[0].route)
+    }
+
+    @MainActor func testLimitedShelfOnlyObservesArtworkForSelectedSongs() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let songs: [(LibrarySongItem, Date?)] = [
+            (song("visible"), now),
+            (song("off-shelf"), now.addingTimeInterval(-1))
+        ]
+        let changes = Mutex(0)
+        withObservationTracking {
+            let items = LibraryRecentAdditions.ordered(collections: [], songs: songs, limit: 1)
+            XCTAssertEqual(items.map(\.songID), ["visible"])
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+
+        var hiddenUpdate = songs[1].0
+        hiddenUpdate.artwork = .file(URL(fileURLWithPath: "/off-shelf.jpg"))
+        XCTAssertTrue(songs[1].0.publishArtwork(from: hiddenUpdate))
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+
+        var visibleUpdate = songs[0].0
+        visibleUpdate.artwork = .file(URL(fileURLWithPath: "/visible.jpg"))
+        XCTAssertTrue(songs[0].0.publishArtwork(from: visibleUpdate))
+        XCTAssertEqual(changes.withLock { $0 }, 1)
     }
 
     func testUndatedAlbumStaysBehindADatedAddition() {
