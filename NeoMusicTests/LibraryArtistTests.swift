@@ -72,6 +72,37 @@ final class LibraryArtistTests: XCTestCase {
         }
     }
 
+    func testRepeatedCreditFieldsKeepLocalIdentitiesAndDisplayOrder() throws {
+        try withPreferences { defaults, preferences in
+            let existing = track("solo.flac", artist: "Café")
+            preferences.registerLocalCredits(in: [existing])
+            let cafe = try XCTUnwrap(preferences.localIdentity(for: "Café"))
+            preferences.toggleFavorite(cafe, owner: nil)
+
+            let collaboration = LibrarySongItem(id: "collaboration.flac", title: "Duet",
+                artist: "  Cafe\u{0301} / Guest / \n ", album: "Album", albumArtist: "ＣＡＦÉ / 合唱",
+                trackNumber: 1, artwork: .missing)
+            let catalogGuest = track("download/guest.flac", artist: "Guest", providerArtist: "catalog:artist:7")
+            let catalogOnly = track("download/cloud.flac", artist: "Cloud", providerArtist: "catalog:artist:8")
+            preferences.registerLocalCredits(in: [catalogGuest, catalogOnly, collaboration, collaboration])
+
+            XCTAssertEqual(LibraryArtistPreferences.localCredits(for: collaboration), ["Café", "Guest", "ＣＡＦÉ", "合唱"])
+            XCTAssertEqual(preferences.localIdentity(for: "ＣＡＦÉ"), cafe)
+            let guest = try XCTUnwrap(preferences.localIdentity(for: "guest"))
+            let choir = try XCTUnwrap(preferences.localIdentity(for: "合唱"))
+            XCTAssertNotEqual(guest, choir)
+            XCTAssertNil(preferences.localIdentity(for: "Cloud"))
+            XCTAssertNil(preferences.localIdentity(for: ""))
+
+            preferences.registerLocalCredits(in: [collaboration])
+            let restored = LibraryArtistPreferences(defaults: defaults)
+            XCTAssertEqual(restored.localIdentity(for: "Café"), cafe)
+            XCTAssertEqual(restored.localIdentity(for: "Guest"), guest)
+            XCTAssertEqual(restored.localIdentity(for: "合唱"), choir)
+            XCTAssertTrue(restored.isFavorite(cafe, owner: nil))
+        }
+    }
+
     func testFiltersAndPinyinSearchUseLibraryMembership() throws {
         try withPreferences { _, preferences in
             let imported = track("local/track.mp3", artist: "北极圈", directory: "local", year: 2023)

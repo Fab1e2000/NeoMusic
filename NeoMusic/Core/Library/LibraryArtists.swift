@@ -52,23 +52,36 @@ final class LibraryArtistPreferences {
     }
 
     static func localCredits(for song: LibrarySongItem) -> [String] {
-        (song.artist.components(separatedBy: " / ") + song.albumArtist.components(separatedBy: " / "))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        localCredits(in: song.artist) + localCredits(in: song.albumArtist)
     }
+
+    private static func localCredits(in field: String) -> [String] {
+        field.components(separatedBy: " / ").compactMap { component in
+            let credit = component.trimmingCharacters(in: .whitespacesAndNewlines)
+            return credit.isEmpty ? nil : credit
+        }
+    }
+
+    private static let creditLocale = Locale(identifier: "en_US_POSIX")
 
     private static func creditKey(_ credit: String) -> String {
         credit.precomposedStringWithCanonicalMapping
-            .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .folding(options: [.caseInsensitive, .widthInsensitive], locale: creditLocale)
     }
 
     func registerLocalCredits(in songs: [LibrarySongItem]) {
         var updated = snapshot
-        for song in songs where song.artistReferences.isEmpty {
-            for credit in Self.localCredits(for: song) {
+        var seenFields = Set<String>()
+        func register(_ field: String) {
+            guard seenFields.insert(field).inserted else { return }
+            for credit in Self.localCredits(in: field) {
                 let key = Self.creditKey(credit)
                 if updated.localIDs[key] == nil { updated.localIDs[key] = UUID() }
             }
+        }
+        for song in songs where song.artistReferences.isEmpty {
+            register(song.artist)
+            register(song.albumArtist)
         }
         if updated.localIDs != snapshot.localIDs { save(updated) }
     }
