@@ -13,8 +13,7 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
 
     private(set) var position: Int
 
-    // Duration estimation can read the file size outside the source queue.
-    var length: Int { fileLength.value }
+    var length: Int { streamState.value.length }
 
     var audioFileHint: AudioFileTypeID {
         audioFileType(fileExtension: url.pathExtension)
@@ -30,11 +29,17 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
 
     private let url: URL
     private let fileManager: FileManager
-    private let fileLength = Atomic(0)
+
+    // Duration estimation and the player's teardown can run off the source queue.
+    private struct StreamState {
+        var input: InputStream?
+        var length = 0
+        var generation = 0
+    }
+    private let streamState = Atomic(StreamState())
 
     private let readSize: Int
     private let buffer: UnsafeMutablePointer<UInt8>
-    private var inputStream: InputStream?
 
     private let mp4Restructure: Mp4Restructure
 
@@ -58,23 +63,19 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
     }
 
     func close() {
-        guard let inputStream = inputStream else {
-            return
+        let retired = streamState.write { state in
+            defer { state.input = nil }
+            return state.input
         }
+        guard let inputStream = retired else { return }
         CFReadStreamSetDispatchQueue(inputStream, nil)
         inputStream.close()
         inputStream.delegate = nil
     }
 
-    // no-op
+    // File streams stay scheduled until close. Pause and resume affect rendering only.
     func suspend() {}
-
-    func resume() {
-        guard let inputStream = inputStream else {
-            return
-        }
-        CFReadStreamSetDispatchQueue(inputStream, underlyingQueue)
-    }
+    func resume() {}
 
     func seek(at offset: Int) {
         do {
@@ -86,11 +87,13 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
 
     private func performOpen(seek seekOffset: Int) throws {
         var reopened = false
+        let previous = streamState.value
+        var inputStream = previous.input
         let status = inputStream?.streamStatus ?? .closed
         if status == .atEnd || status == .closed || status == .error {
             reopened = true
             close()
-            try open()
+            inputStream = try open()
         }
 
         var offset = seekOffset
@@ -109,16 +112,17 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         }
 
         if !reopened {
+            let generation = previous.generation
             underlyingQueue.async { [weak self] in
-                if self?.inputStream?.hasBytesAvailable == true {
-                    self?.dataAvailable()
-                }
+                guard let self else { return }
+                let current = self.streamState.value
+                guard current.generation == generation, let input = current.input, input.hasBytesAvailable else { return }
+                self.dataAvailable(from: input)
             }
         }
     }
 
-    private func dataAvailable() {
-        guard let inputStream = inputStream else { return }
+    private func dataAvailable(from inputStream: InputStream) {
         let read = inputStream.read(buffer, maxLength: readSize)
         if read > 0 {
             position += read
@@ -169,28 +173,33 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         throw Mp4RestructureError.missingMoovAtom
     }
 
-    private func open() throws {
+    private func open() throws -> InputStream {
         guard let inputStream = InputStream(url: url) else {
             throw AudioSystemError.playerStartError
         }
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
         let length = (attributes[.size] as? Int) ?? 0
-        fileLength.write { $0 = length }
+        streamState.write {
+            $0.input = inputStream
+            $0.length = length
+            $0.generation &+= 1
+        }
 
-        self.inputStream = inputStream
         CFReadStreamSetDispatchQueue(inputStream, underlyingQueue)
         inputStream.delegate = self
         inputStream.open()
+        return inputStream
     }
 
 
 }
 
 extension FileAudioSource: StreamDelegate {
-    func stream(_: Stream, handle eventCode: Stream.Event) {
+    func stream(_ stream: Stream, handle eventCode: Stream.Event) {
+        guard let inputStream = streamState.value.input, stream === inputStream else { return }
         switch eventCode {
         case .hasBytesAvailable:
-            dataAvailable()
+            dataAvailable(from: inputStream)
         case .endEncountered:
             if isMp4, !mp4IsAlreadyOptimized, !mp4Restructure.dataOptimized {
                 delegate?.errorOccurred(source: self, error: Mp4RestructureError.missingMoovAtom)
