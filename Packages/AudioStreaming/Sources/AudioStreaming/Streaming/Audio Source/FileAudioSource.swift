@@ -173,14 +173,14 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         guard let inputStream = InputStream(url: url) else {
             throw AudioSystemError.playerStartError
         }
+        let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        let length = (attributes[.size] as? Int) ?? 0
+        fileLength.write { $0 = length }
+
         self.inputStream = inputStream
         CFReadStreamSetDispatchQueue(inputStream, underlyingQueue)
         inputStream.delegate = self
         inputStream.open()
-
-        let attributes = try fileManager.attributesOfItem(atPath: url.path)
-        let length = (attributes[.size] as? Int) ?? 0
-        fileLength.write { $0 = length }
     }
 
 
