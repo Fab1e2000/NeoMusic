@@ -329,6 +329,7 @@ final class LocalLibraryRuntime {
             ? await cache.restoreQueue(from: queueURL) : nil
         let (playlists, queue) = await (savedPlaylists, savedQueue)
         try Task.checkCancellation()
+        let hasHiddenAlbums = !deletedAlbums.ids.isEmpty
         let songs = localSongs
         if let playlists {
             hasRestoredPlaylists = playlistLibrary.configurePersistence(url: playlistURL, songs: songs, restoredState: playlists)
@@ -336,7 +337,13 @@ final class LocalLibraryRuntime {
         if let queue {
             configurePlayer()
             let keepsChosenQueue = player.hasCurrent
-            hasRestoredPlayback = keepsChosenQueue || player.restoreQueue(songs: songs, restoredState: queue)
+            if keepsChosenQueue {
+                hasRestoredPlayback = true
+            } else if hasHiddenAlbums {
+                hasRestoredPlayback = player.restoreQueue(songs: songs, restoredState: queue)
+            } else {
+                hasRestoredPlayback = player.restoreQueue(songForID: songLibrary.localSong(id:), restoredState: queue)
+            }
             if hasRestoredPlayback {
                 PerformanceDiagnostics.restoration("queue.ready current=\(player.hasCurrent) count=\(player.occurrences.count) keptChosenQueue=\(keepsChosenQueue)")
             } else if case .failure(let error) = queue {

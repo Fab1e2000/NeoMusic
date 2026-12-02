@@ -1088,6 +1088,18 @@ final class NowPlayingModel {
 
     @discardableResult
     func restoreQueue(songs: [LibrarySongItem], restoredState: Result<SavedQueue?, Error>? = nil) -> Bool {
+        var songsByID: [String: LibrarySongItem]?
+        return restoreQueue(songForID: { id in
+            if songsByID == nil {
+                songsByID = Dictionary(songs.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+            return songsByID?[id]
+        }, restoredState: restoredState)
+    }
+
+    @discardableResult
+    func restoreQueue(songForID: (String) -> LibrarySongItem?,
+                      restoredState: Result<SavedQueue?, Error>? = nil) -> Bool {
         guard let persistenceURL else { return true }
         resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation(); resourceTask = nil; resolvingResource = false
         do {
@@ -1104,7 +1116,6 @@ final class NowPlayingModel {
             recommendationTask = nil
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false
-            let map = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let snapshots = Dictionary((state.songs ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             pendingRestoredSongs = [:]
             offlineSongIDs = []
@@ -1116,7 +1127,7 @@ final class NowPlayingModel {
                     }
                     return mergingFavorite(into: offline, from: snapshots[id]?.song)
                 }
-                let metadata = map[id].map { mergingFavorite(into: $0, from: snapshots[id]?.song) } ?? snapshots[id]?.song
+                let metadata = songForID(id).map { mergingFavorite(into: $0, from: snapshots[id]?.song) } ?? snapshots[id]?.song
                 guard let owner = metadata?.onlineOwnerID ?? snapshots[id]?.onlineOwnerID else {
                     return metadata ?? .unavailable(id)
                 }
@@ -1163,8 +1174,7 @@ final class NowPlayingModel {
             if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID { stopAutomaticContinuation(); continuation = nil }
             isPlaying = false
             elapsed = state.elapsed.isFinite ? max(0, state.elapsed) : 0
-            unavailableIDs = Set(state.ids).subtracting(Set(map.keys).union(snapshots.keys).union(offlineSongIDs))
-                .union(restoredSongs.filter { $0.unavailabilityReason != nil }.map(\.id))
+            unavailableIDs = Set(restoredSongs.lazy.filter { $0.unavailabilityReason != nil }.map(\.id))
             errorMessage = nil
             updateNowPlaying()
             loadedEntry = nil

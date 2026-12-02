@@ -121,6 +121,69 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
 
 @MainActor
 final class LocalLibraryRuntimeTests: XCTestCase {
+    func testColdQueueRestorationUsesFirstVisibleLocalDuplicateAndPreservesOccurrences() async throws {
+        for hidesAlbum in [false, true] {
+            let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: documents) }
+            let store = documents.appending(path: "state")
+            let suite = "QueueRestoration.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            func track(_ id: String, _ title: String, folder: String) -> LocalTrack {
+                LocalTrack(id: id, title: title, artist: "Artist", album: folder, albumArtist: "Artist",
+                           trackNumber: 1, duration: 10, artworkData: nil, addedDate: .distantPast,
+                           albumDirectory: folder)
+            }
+
+            let duplicate = "duplicate.flac"
+            let hidden = "hidden.flac"
+            try AtomicJSONStore.write([
+                track(duplicate, "First", folder: "Hidden"),
+                track(duplicate, "Second", folder: "Visible"),
+                track(duplicate, "Third", folder: "Another"),
+                track(hidden, "Hidden track", folder: "Hidden")
+            ], to: store.appending(path: "tracks.json"))
+
+            let online = LibrarySongItem(id: "netease:42:10", title: "Online metadata", artist: "", album: "",
+                                         albumArtist: "", trackNumber: 1, artwork: .missing)
+            let snapshot = LibrarySongItem(id: "snapshot.flac", title: "Saved metadata", artist: "", album: "",
+                                           albumArtist: "", trackNumber: 1, artwork: .missing)
+            let missing = "missing.flac"
+            let queueIDs = [duplicate, duplicate, hidden, online.id, snapshot.id, missing]
+            let entryIDs = queueIDs.map { _ in UUID() }
+            let queue = NowPlayingModel.SavedQueue(ids: queueIDs, index: 1, elapsed: 23, repeatMode: .one,
+                shuffled: false, source: nil, entryIDs: entryIDs, songs: [PlaybackSongSnapshot(snapshot)])
+            try AtomicJSONStore.write(queue, to: store.appending(path: "playback.json"))
+
+            let songs = SongLibrary(songs: [], defaults: defaults)
+            songs.replaceOnline([online])
+            let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+            defer { player.shutdownPlayback() }
+            player.restoreOnlineIdentity(ownerID: "42")
+            let runtime = LocalLibraryRuntime(documents: documents, store: store, songLibrary: songs,
+                playlistLibrary: PlaylistLibrary(playlists: []), player: player,
+                favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
+                deletedAlbums: LibrarySelectionSet(ids: hidesAlbum ? ["folder:Hidden"] : []),
+                defaults: defaults, onLocalSongsApplied: { _ in })
+            await runtime.restoreCachedState()
+
+            XCTAssertTrue(runtime.hasRestoredPlayback)
+            XCTAssertEqual(player.queue.map(\.id), queueIDs)
+            XCTAssertEqual(player.entryIDs, entryIDs)
+            XCTAssertEqual(player.currentIndex, 1)
+            XCTAssertEqual(player.elapsed, 23)
+            XCTAssertEqual(player.repeatMode, .one)
+            XCTAssertFalse(player.isPlaying)
+            let expectedTitle = hidesAlbum ? "Second" : "First"
+            XCTAssertEqual(player.queue.prefix(2).map(\.title), [expectedTitle, expectedTitle])
+            XCTAssertEqual(player.queue.first { $0.id == snapshot.id }?.title, snapshot.title)
+            var unavailable: Set<String> = [online.id, missing]
+            if hidesAlbum { unavailable.insert(hidden) }
+            XCTAssertEqual(player.unavailableIDs, unavailable)
+        }
+    }
+
     func testColdRestoreUsesPersistedPaletteAndRefreshUpdatesIt() async throws {
         let documents = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: documents) }

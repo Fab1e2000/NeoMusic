@@ -151,6 +151,8 @@ private final class SongCatalogPartition: Observable {
         return entries[id]
     }
 
+    func sourceIndex(for id: String) -> Int? { entries[id]?.sourceIndex }
+
     func replace(_ tracks: [LibrarySongItem], localFiles: Set<String> = [], after preceding: SongCatalogPartition? = nil,
                  downloadedFileID: (@MainActor (String) -> String?)?) {
         var files = localFiles
@@ -302,6 +304,11 @@ final class SongLibrary {
 
     func song(id: String) -> LibrarySongItem? {
         (retained[id] ?? browsing[id])?.song
+    }
+
+    func localSong(id: String) -> LibrarySongItem? {
+        guard let index = retained.sourceIndex(for: id), songs.indices.contains(index) else { return nil }
+        return songs[index]
     }
 
     func visibleSong(id: String) -> LibrarySongItem? {
