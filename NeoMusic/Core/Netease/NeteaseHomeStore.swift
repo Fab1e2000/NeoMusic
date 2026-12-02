@@ -139,7 +139,6 @@ import Observation
                 snapshots[today.id] = today
             }
             cache = Cache(recommendations: loadedRecommendations, snapshots: snapshots)
-            restored = true
             let loadedFeed = try? await pageCache.load(NeteaseHomeFeed.self, scope: scope, key: "feed")
             guard revision == generation, !Task.isCancelled else { return }
             feed = loadedFeed
@@ -159,6 +158,8 @@ import Observation
                 _ = try? await restoreCachedDetail(id: id)
                 guard revision == generation, !Task.isCancelled else { return }
             }
+            guard revision == generation, !Task.isCancelled else { return }
+            restored = true
             onChange?()
             requestDisplayedArtwork()
             requestArtwork(daily?.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL) ?? [])

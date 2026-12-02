@@ -1,4 +1,5 @@
 import XCTest
+import Observation
 import Synchronization
 @testable import NeoMusic
 
@@ -1257,6 +1258,36 @@ import Synchronization
         let active = try await store.restoreCachedDetail(id: 12)
         XCTAssertEqual(active?.playlist.id, 12)
         await store.activate(nil, refresh: false)
+    }
+
+    func testCancelledHomeCacheRestorationRemainsRetryableForSameAccount() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let playlist = NeteaseMusicPlaylist(id: 12, title: "Saved", creator: "Creator", creatorID: 42,
+                                           artworkURL: nil, trackCount: 0, isFavorites: false)
+        let feed = NeteaseHomeFeed(blocks: [feedBlock("HOMEPAGE_BLOCK_TOPLIST", id: 21)], hasMore: false, cursor: nil)
+        let pageCache = NeteasePageCache(directory: root)
+        try await pageCache.save([playlist], scope: "42", key: "recommendations")
+        try await pageCache.save(feed, scope: "42", key: "feed")
+
+        let store = NeteaseHomeStore(directory: root)
+        store.onChange = { [weak store] in
+            guard let store else { return }
+            store.onChange = nil
+            withObservationTracking { _ = store.feed } onChange: {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        let session = try savedSession()
+        let activation = Task { await store.activate(session, refresh: false) }
+        await activation.value
+        XCTAssertTrue(activation.isCancelled)
+        XCTAssertFalse(store.isReady)
+
+        await store.activate(session, refresh: false)
+        XCTAssertTrue(store.isReady)
+        XCTAssertEqual(store.recommendations.map(\.id), [playlist.id])
+        XCTAssertEqual(store.feed, feed)
     }
 
     func testOlderQueueMetadataRecoveryReturnsOnlyRequestedSongsWithoutHydratingPages() async throws {
