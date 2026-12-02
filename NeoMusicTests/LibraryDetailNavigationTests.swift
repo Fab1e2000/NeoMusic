@@ -1917,15 +1917,23 @@ final class LibraryDetailNavigationTests: XCTestCase {
         list.setContentOffset(CGPoint(x: 0, y: min(maximumOffset, max(minimumOffset, coverFrame.minY - 40))), animated: false)
         try await settle()
         let retainedOffset = list.contentOffset
-        bridge.open(.album("long-album"), source: cover, animated: false)
+        let sourceProvider: () -> UIView? = { [weak card] in card?.libraryArtworkSource() }
+        XCTAssertNotNil(sourceProvider()?.window)
+        bridge.open(.album("long-album"), animated: false, sourceProvider: sourceProvider)
         try await settle()
         XCTAssertEqual(nav.viewControllers.count, 2)
         XCTAssertNotNil(nav.topViewController?.preferredTransition)
         nav.popViewController(animated: false)
         try await settle()
         XCTAssertTrue(nav.topViewController?.view === page)
-        XCTAssertTrue(card.libraryArtworkSource() === cover)
-        XCTAssertTrue(cover.isDescendant(of: page))
+        XCTAssertTrue(list.isDescendant(of: page))
+        XCTAssertTrue(card.isDescendant(of: list))
+        let returnedCover = try XCTUnwrap(sourceProvider() as? LibraryArtworkSurfaceView)
+        XCTAssertNotNil(returnedCover.window)
+        XCTAssertTrue(returnedCover.isDescendant(of: card))
+        XCTAssertEqual(descendants(of: LibraryArtworkSurfaceView.self, in: card).count, 1)
+        XCTAssertEqual(returnedCover.bounds.width, coverFrame.width, accuracy: 0.5)
+        XCTAssertEqual(returnedCover.bounds.width, returnedCover.bounds.height, accuracy: 0.5)
         XCTAssertEqual(list.contentOffset.y, retainedOffset.y, accuracy: 1)
     }
 
