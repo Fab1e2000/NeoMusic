@@ -291,6 +291,44 @@ import XCTest
         XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts["/weapi/search/suggest/keyword"] }, 1)
     }
 
+    func testCancellingSearchCallerDiscardsResponseAndLeavesRetryUncached() async {
+        let late = Data(#"{"code":200,"result":{"artists":[{"id":1,"name":"Late"}],"artistCount":1}}"#.utf8)
+        let current = Data(#"{"code":200,"result":{"artists":[{"id":2,"name":"Current"}],"artistCount":1}}"#.utf8)
+        let (client, network) = client(responses: ["/eapi/search/get": [late, current]])
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseSearchStore(client: client)
+
+        let request = Task { await store.search("test", kind: .artist) }
+        SearchFixtureProtocol.state.withLock { $0.beforeResponse = { request.cancel() } }
+        await request.value
+
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertNil(store.page)
+        XCTAssertNil(store.error)
+        XCTAssertFalse(store.isLoading)
+
+        await store.search("test", kind: .artist)
+        XCTAssertEqual(store.page?.groups.first?.items.map(\.resourceID), [2])
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts["/eapi/search/get"] }, 2)
+    }
+
+    func testCancellingSuggestionCallerDiscardsLateKeywords() async {
+        let (client, network) = client(responses: [
+            "/weapi/search/suggest/keyword": [Data(#"{"code":200,"result":{"allMatch":[{"keyword":"Late"}]}}"#.utf8)],
+            "/eapi/search/suggest/multimatch": [Data(#"{"code":200,"result":{}}"#.utf8)]
+        ])
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseSearchStore(client: client)
+
+        let request = Task { await store.suggest("test") }
+        SearchFixtureProtocol.state.withLock { $0.beforeResponse = { request.cancel() } }
+        await request.value
+
+        XCTAssertTrue(request.isCancelled)
+        XCTAssertTrue(store.suggestions.keywords.isEmpty)
+        XCTAssertNil(store.suggestionError)
+    }
+
     func testAccountRestorationSwitchAndLogoutKeepOnlineHistoryIsolated() async throws {
         let response = Data(#"{"code":200,"result":{"artists":[{"id":1,"name":"Artist"}],"artistCount":1}}"#.utf8)
         let (client, network) = client(responses: ["/eapi/search/get": [response]])
@@ -695,17 +733,23 @@ private final class SearchFixtureProtocol: URLProtocol, @unchecked Sendable {
     struct State {
         var responses: [String: [Data]]
         var counts: [String: Int] = [:]
+        var beforeResponse: (@Sendable () -> Void)?
     }
     static let state = Mutex(State(responses: [:]))
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let data = Self.state.withLock { value -> Data in
+        let (data, beforeResponse) = Self.state.withLock { value -> (Data, (@Sendable () -> Void)?) in
+            let callback = value.beforeResponse
+            value.beforeResponse = nil
             let key = request.url!.path; value.counts[key, default: 0] += 1
-            guard var values = value.responses[key], let result = values.first else { return Data(#"{"code":404}"#.utf8) }
+            guard var values = value.responses[key], let result = values.first else {
+                return (Data(#"{"code":404}"#.utf8), callback)
+            }
             if values.count > 1 { values.removeFirst(); value.responses[key] = values }
-            return result
+            return (result, callback)
         }
+        beforeResponse?()
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
     }

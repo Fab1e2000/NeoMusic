@@ -215,7 +215,7 @@ final class NeteaseSearchStore {
         let enteredGeneration = generation
         let previous = suggestionTask; previous?.cancel(); suggestionTask = nil
         await previous?.value
-        guard suggestionID == id, generation == enteredGeneration else { return }
+        guard suggestionID == id, generation == enteredGeneration, !Task.isCancelled else { return }
         suggestions = .init(keywords: [], resources: []); suggestionError = nil
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
@@ -235,7 +235,7 @@ final class NeteaseSearchStore {
             }
         }
         suggestionTask = work
-        await work.value
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if suggestionID == id { suggestionTask = nil }
     }
 
@@ -249,6 +249,7 @@ final class NeteaseSearchStore {
         suggestionTask?.cancel()
         await previous?.value
         guard searchID == id, generation == enteredGeneration else { return }
+        guard !Task.isCancelled else { isLoading = false; isLoadingMore = false; return }
         let changed = request != next
         if request?.query != next.query { cache = [:] }
         request = next; error = nil; moreError = nil; isLoadingMore = false
@@ -272,7 +273,7 @@ final class NeteaseSearchStore {
             }
         }
         searchTask = work
-        await work.value
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if searchID == id { searchTask = nil }
     }
 
