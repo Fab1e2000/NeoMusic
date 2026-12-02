@@ -2,14 +2,25 @@ import SwiftUI
 
 @MainActor @Observable
 final class PlaylistLibrary {
-    var playlists: [LibraryPlaylistItem] { didSet { playlistIndexByID = nil } }
+    var playlists: [LibraryPlaylistItem] {
+        didSet {
+            playlistIndexByID = nil
+            recentAdditions = nil
+        }
+    }
     private(set) var folders: [PlaylistFolder]
     var placement: [String: String] = [:]
     private var nextOrder = 1000
     @ObservationIgnored private var playlistIndexByID: [String: Int]?
     @ObservationIgnored private var songEntriesByID: [String: [(playlistID: String, item: LibrarySongItem)]]?
-    var contents: [String: [LibrarySongItem]] = [:] { didSet { songEntriesByID = nil } }
-    private var songAddedAt: [String: Date] = [:]
+    @ObservationIgnored private var recentAdditions: [String: (song: LibrarySongItem, addedAt: Date)]?
+    var contents: [String: [LibrarySongItem]] = [:] {
+        didSet {
+            songEntriesByID = nil
+            recentAdditions = nil
+        }
+    }
+    private var songAddedAt: [String: Date] = [:] { didSet { recentAdditions = nil } }
     var downloadedSnapshotItems: [LibraryPlaylistItem] = []
     var downloadedContents: [String: [LibrarySongItem]] = [:]
     var downloadedOnlineAliases: [String: String] = [:]
@@ -478,12 +489,20 @@ final class PlaylistLibrary {
 
     func recentlyAddedSongs() -> [String: (song: LibrarySongItem, addedAt: Date)] {
         guard !songAddedAt.isEmpty else { return [:] }
+        if let recentAdditions {
+            access(keyPath: \.playlists)
+            access(keyPath: \.contents)
+            return recentAdditions
+        }
         var songs: [String: (song: LibrarySongItem, addedAt: Date)] = [:]
+        var hasNonSystemPlaylist = false
         for playlist in playlists where !playlist.isSystem {
+            hasNonSystemPlaylist = true
             for song in contents[playlist.id, default: []] {
                 if let date = songAddedAt[song.id] { songs[song.id] = (song, date) }
             }
         }
+        if hasNonSystemPlaylist { recentAdditions = songs }
         return songs
     }
 

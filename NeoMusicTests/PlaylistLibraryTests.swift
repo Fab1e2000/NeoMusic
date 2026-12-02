@@ -14,8 +14,8 @@ final class PlaylistLibraryTests: XCTestCase {
         ])
     }
 
-    private func song(_ id: String) -> LibrarySongItem {
-        LibrarySongItem(id: id, title: id, artist: "艺人", album: "专辑", albumArtist: "艺人",
+    private func song(_ id: String, title: String? = nil) -> LibrarySongItem {
+        LibrarySongItem(id: id, title: title ?? id, artist: "艺人", album: "专辑", albumArtist: "艺人",
                         trackNumber: 1, artwork: .missing)
     }
 
@@ -284,6 +284,42 @@ final class PlaylistLibraryTests: XCTestCase {
         restored.removeSong("a", from: "one")
         await restored.flushPersistence()
         XCTAssertNil(restored.recentlyAddedSongs()["a"])
+    }
+
+    func testRecentSongProjectionTracksPlaylistOrderAndContentsAfterCacheHits() throws {
+        let library = library()
+        let first = song("a", title: "First copy")
+        let last = song("a", title: "Last copy")
+        library.addSongs([first], to: "one")
+        library.addSongs([last], to: "two")
+        library.contents["favorites"] = [song("a")]
+        let addedAt = try XCTUnwrap(library.recentlyAddedSongs()["a"]?.addedAt)
+
+        let changes = Mutex(0)
+        withObservationTracking {
+            XCTAssertEqual(library.recentlyAddedSongs()["a"]?.song.title, last.title)
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+        library.playlists.swapAt(0, 1)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(library.recentlyAddedSongs()["a"]?.song.title, first.title)
+        XCTAssertEqual(library.recentlyAddedSongs()["a"]?.addedAt, addedAt)
+
+        withObservationTracking {
+            XCTAssertEqual(library.recentlyAddedSongs()["a"]?.song.title, first.title)
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+        library.contents["one"] = []
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertEqual(library.recentlyAddedSongs()["a"]?.song.title, last.title)
+        let replacement = song("a", title: last.title)
+        XCTAssertEqual(replacement, last)
+        library.contents["two"] = [replacement]
+        XCTAssertEqual(library.recentlyAddedSongs()["a"]?.song.artworkIdentity, replacement.artworkIdentity)
+        library.contents["two"] = []
+        XCTAssertTrue(library.recentlyAddedSongs().isEmpty)
     }
 
     func testAddDeduplicatesAndPreservesOrderWithoutChangingOtherPlaylist() {
