@@ -71,14 +71,7 @@ open class AudioPlayer {
         let playingEntry = playerContext.audioPlayingEntry
         playerContext.entriesLock.unlock()
         guard let entry = playingEntry else { return 0 }
-        entry.seekRequest.lock.lock()
-        let seekRequested = entry.seekRequest.requested
-        let seekTime = entry.seekRequest.time
-        entry.seekRequest.lock.unlock()
-        if seekRequested {
-            return seekTime
-        }
-        return entry.progress
+        return entry.seekRequest.pending?.time ?? entry.progress
     }
 
     /// The number of audio frames that have been played
@@ -87,7 +80,7 @@ open class AudioPlayer {
         playerContext.entriesLock.lock()
         let entry = playerContext.audioPlayingEntry
         playerContext.entriesLock.unlock()
-        let requested = entry?.seekRequest.lock.withLock { entry?.seekRequest.requested ?? false } ?? false
+        let requested = entry?.seekRequest.pending != nil
         return requested || playerContext.internalState == .waitingForDataAfterSeek
     }
 
@@ -441,7 +434,7 @@ open class AudioPlayer {
                 Logger.debug("resuming audio engine failed: %@", category: .generic, args: error.localizedDescription)
             }
             if let playingEntry = playerContext.audioReadingEntry {
-                if playingEntry.seekRequest.requested {
+                if playingEntry.seekRequest.pending != nil {
                     rendererContext.resetBuffers()
                 }
                 playingEntry.resume()
@@ -461,17 +454,10 @@ open class AudioPlayer {
     public func seek(to time: Double, resumeAfterSeek: Bool = true) {
         self.resumeAfterSeek = resumeAfterSeek
         stateBeforePaused = .playing
-        guard let playingEntry = playerContext.audioPlayingEntry else {
+        guard let playingEntry = playerContext.entriesLock.withLock(body: { playerContext.audioPlayingEntry }) else {
             return
         }
-        playingEntry.seekRequest.lock.lock()
-        let alreadyRequestedToSeek = playingEntry.seekRequest.requested
-        playingEntry.seekRequest.requested = true
-        playingEntry.seekRequest.time = time
-        playingEntry.seekRequest.lock.unlock()
-
-        playingEntry.seekRequest.version.write { $0 += 1 }
-        if !alreadyRequestedToSeek {
+        if playingEntry.seekRequest.submit(time: time) {
             rendererContext.wakeDecoder()
             sourceQueue.async { [weak self] in
                 self?.processSource()
@@ -707,7 +693,7 @@ open class AudioPlayer {
             playerContext.setInternalState(to: .waitingForData)
             setCurrentReading(entry: entry, startPlaying: true, shouldClearQueue: true)
         } else if let playingEntry = playerContext.audioPlayingEntry,
-                  playingEntry.seekRequest.requested,
+                  playingEntry.seekRequest.pending != nil,
                   playingEntry != playerContext.audioReadingEntry
         {
             playingEntry.audioStreamState.processedDataFormat = false
@@ -737,31 +723,16 @@ open class AudioPlayer {
         }
 
         if let playingEntry = playerContext.audioPlayingEntry,
+           let request = playingEntry.seekRequest.pending,
            playingEntry.audioStreamState.processedDataFormat,
-           playingEntry.calculatedBitrate() > 0.0
+           playingEntry.calculatedBitrate() > 0.0,
+           playerContext.audioReadingEntry === playingEntry
         {
-            let currSeekVersion = playingEntry.seekRequest.version.value
-            playingEntry.seekRequest.lock.lock()
-            let originalSeekToTimeRequested = playingEntry.seekRequest.requested
-            playingEntry.seekRequest.lock.unlock()
-
-            if originalSeekToTimeRequested, playerContext.audioReadingEntry === playingEntry {
-                processSeekTime()
-
-                let version = playingEntry.seekRequest.version.value
-                if currSeekVersion == version {
-                    playingEntry.seekRequest.lock.lock()
-                    playingEntry.seekRequest.requested = false
-                    playingEntry.seekRequest.lock.unlock()
-                }
+            fileStreamProcessor.processSeek(to: request.time)
+            if playingEntry.seekRequest.finish(request) {
+                sourceQueue.async { [weak self] in self?.processSource() }
             }
         }
-    }
-
-    private func processSeekTime() {
-        assert(playerContext.audioReadingEntry === playerContext.audioPlayingEntry,
-               "reading and playing entry must be the same")
-        fileStreamProcessor.processSeek()
     }
 
     private func setCurrentReading(entry: AudioEntry?, startPlaying: Bool, shouldClearQueue: Bool) {
@@ -806,9 +777,7 @@ open class AudioPlayer {
                 nextEntry.lock.withLock {
                     nextEntry.seekTime = 0
                 }
-                nextEntry.seekRequest.lock.withLock {
-                    nextEntry.seekRequest.requested = false
-                }
+                nextEntry.seekRequest.reset()
             }
             playerContext.entriesLock.lock()
             playerContext.audioPlayingEntry = nextEntry

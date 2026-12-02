@@ -249,9 +249,8 @@ final class AudioSeekTests: XCTestCase {
         let data = try Data(contentsOf: url)
         let decoder = try Decoder(data: data, hint: kAudioFileMP3Type)
         try decoder.feed(data.prefix(8192), final: false)
-        decoder.entry.seekRequest.time = 3.125
         decoder.context.resumeAfterSeek.write { $0 = false }
-        decoder.processor.processSeek()
+        decoder.processor.processSeek(to: 3.125)
         try decoder.feed(data.dropFirst(decoder.source.position))
         XCTAssertEqual(decoder.context.state.value, .paused, "Readiness must not wait for an active output device")
         let render = AudioPlayerRenderProcessor(playerContext: decoder.context,
@@ -272,6 +271,57 @@ final class AudioSeekTests: XCTestCase {
         XCTAssertGreaterThan(decoder.entry.progress, 3.125)
     }
 
+    func testNewSeekIsProcessedAfterAnInFlightSeekWithoutWaitingForData() throws {
+        let data = try m4aFixture()
+        let player = AudioPlayer(externalRenderOutput: true)
+        let source = MemorySource(length: data.count, hint: kAudioFileM4AType)
+        let opened = expectation(description: "stream metadata loaded")
+        let first = expectation(description: "first seek reached the source")
+        let latest = expectation(description: "latest seek reached the source")
+        let finishFirst = DispatchSemaphore(value: 0)
+        defer { finishFirst.signal(); player.stop() }
+        source.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data.prefix(8192))
+            opened.fulfill()
+        }
+        var positions: [Int] = []
+        source.onSeek = { source in
+            positions.append(source.position)
+            if positions.count == 1 {
+                XCTAssertGreaterThan(source.position, 0, "The first seek must use the parsed packet table")
+                first.fulfill()
+                XCTAssertEqual(finishFirst.wait(timeout: .now() + 3), .success)
+            } else {
+                XCTAssertEqual(positions.count, 2)
+                XCTAssertGreaterThan(source.position, positions[0])
+                latest.fulfill()
+            }
+        }
+        player.play(source: source, entryId: "seek", format: player.renderAudioFormat)
+        wait(for: [opened], timeout: 3)
+        player.seek(to: 1, resumeAfterSeek: false)
+        wait(for: [first], timeout: 3)
+        player.seek(to: 2, resumeAfterSeek: false)
+        player.seek(to: 3, resumeAfterSeek: false)
+        finishFirst.signal()
+        wait(for: [latest], timeout: 3)
+        player.sourceQueue.sync {}
+        XCTAssertEqual(player.progress, 3, accuracy: 0.00001)
+    }
+
+    func testFinishingAnOldSeekKeepsTheNewestRequestPending() throws {
+        let request = SeekRequest()
+        XCTAssertTrue(request.submit(time: 1))
+        let first = try XCTUnwrap(request.pending)
+        XCTAssertFalse(request.submit(time: 2))
+        XCTAssertTrue(request.finish(first))
+        let latest = try XCTUnwrap(request.pending)
+        XCTAssertEqual(latest.time, 2)
+        XCTAssertFalse(request.finish(latest))
+        XCTAssertNil(request.pending)
+        XCTAssertTrue(request.submit(time: 3))
+    }
+
     func testUnrepresentableSeekRestartsAtBeginning() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
         let data = try Data(contentsOf: url)
@@ -284,8 +334,7 @@ final class AudioSeekTests: XCTestCase {
         for target in [Double.greatestFiniteMagnitude, overflowingSampleTime, .infinity, .nan] {
             let decoder = try Decoder(data: data, hint: kAudioFileMP3Type)
             try decoder.feed(data.prefix(8192), final: false)
-            decoder.entry.seekRequest.time = target
-            decoder.processor.processSeek()
+            decoder.processor.processSeek(to: target)
             XCTAssertEqual(decoder.source.position, 0)
             XCTAssertEqual(decoder.entry.progress, 0)
             try decoder.feed(data)
@@ -302,8 +351,7 @@ final class AudioSeekTests: XCTestCase {
         let decoder = try Decoder(data: data, hint: kAudioFileMP3Type, canSeek: false)
         try decoder.feed(data.prefix(8192), final: false)
         let target = 3.125
-        decoder.entry.seekRequest.time = target
-        decoder.processor.processSeek()
+        decoder.processor.processSeek(to: target)
         XCTAssertEqual(decoder.source.position, 0, "A non-seekable source must restart from the stream beginning")
         try decoder.feed(data)
         let actual = Array(decoder.samples.prefix(4096))
@@ -343,8 +391,7 @@ final class AudioSeekTests: XCTestCase {
         let decoder = try Decoder(data: data, hint: kAudioFileWAVEType)
         try decoder.feed(data.prefix(8192), final: false)
         for target in [0.6, 3.0, 5.4, 1.325, 0, 2.437, 2.437] {
-            decoder.entry.seekRequest.time = target
-            decoder.processor.processSeek()
+            decoder.processor.processSeek(to: target)
             XCTAssertEqual(decoder.source.position, 0)
             try decoder.feed(data)
             let actual = Array(decoder.samples.prefix(4096))
@@ -397,8 +444,7 @@ final class AudioSeekTests: XCTestCase {
             // Forward, backward, repeated and fractional-second lyric jumps.
             let duration = Double(file.length) / file.processingFormat.sampleRate
             for target in [duration * 0.1, duration * 0.5, duration * 0.9, 4.125, 1.325, 5.425, 0, 2.437, 2.437] {
-                decoder.entry.seekRequest.time = target
-                decoder.processor.processSeek()
+                decoder.processor.processSeek(to: target)
                 XCTAssertEqual(decoder.context.state.value, .bufferring)
                 try decoder.feed(data.dropFirst(decoder.source.position))
                 let actual = Array(decoder.samples.prefix(4096))
@@ -421,6 +467,7 @@ private final class MemorySource: CoreAudioStreamSource {
     weak var delegate: AudioStreamSourceDelegate?
     let underlyingQueue = DispatchQueue(label: "seek-test")
     var onOpen: ((MemorySource) -> Void)?
+    var onSeek: ((MemorySource) -> Void)?
     var onClose: (() -> Void)?
     init(length: Int, hint: AudioFileTypeID, canSeek: Bool = true) {
         self.length = length
@@ -429,9 +476,12 @@ private final class MemorySource: CoreAudioStreamSource {
     }
     func seek(at offset: Int) {
         position = offset
-        let callback = onOpen
-        onOpen = nil
-        callback?(self)
+        if let onOpen {
+            self.onOpen = nil
+            onOpen(self)
+        } else {
+            onSeek?(self)
+        }
     }
     func close() {
         let callback = onClose

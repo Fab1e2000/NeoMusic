@@ -116,10 +116,9 @@ final class AudioFileStreamProcessor {
         return noErr
     }
 
-    func processSeek() {
+    func processSeek(to requestedTime: Double) {
         guard let stream = audioFileStream,
               let entry = playerContext.audioReadingEntry else { return }
-        let requestedTime = entry.seekRequest.lock.withLock { entry.seekRequest.time }
         let time = requestedTime.isFinite ? max(0, requestedTime) : 0
         let sourceSampleRate = entry.audioStreamFormat.mSampleRate
         guard sourceSampleRate.isFinite, sourceSampleRate > 0, outputSampleRate.isFinite, outputSampleRate > 0 else { return }
@@ -512,7 +511,7 @@ final class AudioFileStreamProcessor {
 
     private func hasPendingSeek() -> Bool {
         guard let entry = playerContext.entriesLock.withLock(body: { playerContext.audioPlayingEntry }),
-              entry.seekRequest.lock.withLock(body: { entry.seekRequest.requested }) else { return false }
+              entry.seekRequest.pending != nil else { return false }
         return entry.calculatedBitrate() > 0
     }
 
