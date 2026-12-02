@@ -3,6 +3,23 @@ import XCTest
 @testable import AudioStreaming
 
 final class AudioSeekTests: XCTestCase {
+    func testDurationFallsBackToBitrateWhenPacketCountOverflowsAndClampsShortSource() {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8_000, channels: 1, interleaved: true)!
+        let source = MemorySource(length: 32_044, hint: kAudioFileWAVEType)
+        let entry = AudioEntry(source: source, entryId: AudioEntryId(id: "duration"), outputAudioFormat: format)
+        entry.sampleRate = Float(format.sampleRate)
+        entry.audioStreamFormat = format.basicStreamDescription
+        entry.audioStreamFormat.mFramesPerPacket = 2
+        entry.audioStreamState.dataOffset = 44
+
+        entry.audioStreamState.dataPacketOffset = 2_000
+        XCTAssertEqual(entry.duration(), 0.5)
+        entry.audioStreamState.dataPacketOffset = UInt64.max
+        XCTAssertEqual(entry.duration(), 1)
+        entry.audioStreamState.dataOffset = 32_045
+        XCTAssertEqual(entry.duration(), 0)
+    }
+
     func testRingCopiesAndConsumesLinearAndWrappedSamplesAndSeekReset() {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8_000, channels: 1, interleaved: true)!
         let renderer = AudioRendererContext(configuration: .init(bufferSizeInSeconds: 8.0 / 8_000), outputAudioFormat: format)

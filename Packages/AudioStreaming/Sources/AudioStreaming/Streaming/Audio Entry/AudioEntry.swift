@@ -111,7 +111,10 @@ class AudioEntry {
     }
 
     func calculatedBitrate() -> Double {
-        lock.lock(); defer { lock.unlock() }
+        lock.withLock { calculatedBitrateWhileLocked() }
+    }
+
+    private func calculatedBitrateWhileLocked() -> Double {
         let packets = processedPacketsState
         if packetDuration > 0 {
             let packetsCount = packets.count
@@ -144,25 +147,25 @@ class AudioEntry {
         if let audioDataPacketOffset = audioStreamState.dataPacketOffset {
             let framesPerPacket = UInt64(audioStreamFormat.mFramesPerPacket)
             if audioDataPacketOffset > 0, framesPerPacket > 0 {
-                let duration = Double(audioDataPacketOffset * framesPerPacket) / audioStreamFormat.mSampleRate
-                lock.unlock()
-                return duration
+                let (frameCount, overflow) = audioDataPacketOffset.multipliedReportingOverflow(by: framesPerPacket)
+                if !overflow {
+                    let duration = Double(frameCount) / audioStreamFormat.mSampleRate
+                    lock.unlock()
+                    return duration
+                }
             }
         }
+        let calculatedBitrate = calculatedBitrateWhileLocked()
+        let byteCount = audioStreamState.dataByteCount
+        let dataOffset = audioStreamState.dataOffset
         lock.unlock()
-        let calculatedBitrate = self.calculatedBitrate()
-        if calculatedBitrate < 1.0 || source.length == 0 {
-            return 0
-        }
-        return Double(audioDataLengthBytes()) / (calculatedBitrate / 8)
-    }
 
-    func audioDataLengthBytes() -> UInt {
-        if let byteCount = audioStreamState.dataByteCount {
-            return UInt(byteCount)
-        }
-        guard source.length > 0 else { return 0 }
-        return UInt(source.length) - UInt(audioStreamState.dataOffset)
+        guard calculatedBitrate >= 1 else { return 0 }
+        let sourceLength = source.length
+        guard sourceLength > 0 else { return 0 }
+        let length = UInt64(sourceLength)
+        let audioDataLength = byteCount ?? (length - min(dataOffset, length))
+        return Double(audioDataLength) / (calculatedBitrate / 8)
     }
 }
 

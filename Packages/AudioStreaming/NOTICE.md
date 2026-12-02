@@ -27,5 +27,6 @@ NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingT
 - Seek positions that cannot be represented by the decoded sample counter restart from the beginning.
 - Completing an in-flight seek preserves and schedules any newer seek for the same entry.
 - Expose the duration of decoded frames waiting for render so the host can prepare the next stream silently.
+- Read duration metadata under the decoder entry lock and bound fallback estimates when packet counts or byte offsets are invalid.
 - Make the player configuration, entry IDs and render frame limit safe to share across queues, and remove an unused global logging switch.
 - Synchronize the weak URLSession delegate provider and scope synthetic networking callbacks to each test request URL.
