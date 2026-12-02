@@ -106,17 +106,8 @@ final class LocalLibraryRuntime {
     }
 
     func visibleSong(id: String) -> LibrarySongItem? {
-        guard let song = songLibrary.visibleSong(id: id),
-              song.isOnline || !deletedAlbums.ids.contains(song.albumID) else { return nil }
-        return song
-    }
-
-    private func reconcilePlaybackAvailability() {
-        let hiddenAlbums = deletedAlbums.ids
-        player.reconcileAvailability(songForID: { id in
-            guard !failedIDs.contains(id) else { return nil }
-            return songLibrary.firstVisibleSong(id: id, excludingAlbums: hiddenAlbums)
-        })
+        guard !failedIDs.contains(id) else { return nil }
+        return songLibrary.firstVisibleSong(id: id, excludingAlbums: deletedAlbums.ids)
     }
 
     static func setFlag(_ id: String, value: Bool, key: String, defaults: UserDefaults = .standard) {
@@ -158,7 +149,8 @@ final class LocalLibraryRuntime {
             playlistLibrary.restoreOnlineIdentity(ownerID: ownerID)
             player.restoreOnlineIdentity(ownerID: ownerID)
             playlistLibrary.reconcileOnlineSongs(songs)
-            player.reconcileAvailability(songs: songs)
+            let scanFailures = failedIDs
+            player.reconcileAvailability(songs: songs.lazy.filter { !scanFailures.contains($0.id) })
             isInitialPlaybackReady = true
         }
         PerformanceDiagnostics.event("InitialPlaybackReady")
@@ -228,7 +220,7 @@ final class LocalLibraryRuntime {
             failedIDs.formUnion(result.failures)
             if tracks != cachedTracks { apply(tracks) }
             playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failedIDs, checkingLocalIDs: paths)
-            reconcilePlaybackAvailability()
+            player.reconcileAvailability(songForID: visibleSong(id:))
             if !result.issues.isEmpty { status = result.issues.joined(separator: "\n") }
             shouldDrainPendingImports = true
         } catch is CancellationError {
@@ -292,7 +284,7 @@ final class LocalLibraryRuntime {
         if tracks != cachedTracks { apply(tracks) }
         playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failed,
                                        failedDirectories: result.failedDirectoryPaths)
-        reconcilePlaybackAvailability()
+        player.reconcileAvailability(songForID: visibleSong(id:))
         var messages = result.issues
         if result.unsupportedCount > 0 { messages.insert("跳过 \(result.unsupportedCount) 个不支持的音频文件。", at: 0) }
         status = messages.isEmpty ? cacheWarning : messages.joined(separator: "\n")

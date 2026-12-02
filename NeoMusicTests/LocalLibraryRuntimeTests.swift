@@ -254,11 +254,21 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(player.entryIDs, entryIDs)
         XCTAssertEqual(player.unavailableIDs, [broken])
 
+        player.reconcileAvailability(songForID: runtime.visibleSong(id:))
+        XCTAssertEqual(player.queue.map(\.title), ["Second", "Cached broken", "Second"])
+        XCTAssertEqual(player.entryIDs, entryIDs)
+        XCTAssertEqual(player.unavailableIDs, [broken], "Publishing the online or downloaded catalog must respect local scan failures")
+
         await runtime.refresh()
         XCTAssertEqual(player.queue.map(\.title), ["repeated", "Cached broken", "repeated"])
         XCTAssertEqual(player.queue.map(\.id), queueIDs)
         XCTAssertEqual(player.entryIDs, entryIDs)
         XCTAssertEqual(player.unavailableIDs, [broken])
+
+        runtime.completeInitialPlaybackRestoration(ownerID: nil, songs: runtime.allSongs)
+        XCTAssertTrue(runtime.isInitialPlaybackReady)
+        XCTAssertEqual(player.entryIDs, entryIDs)
+        XCTAssertEqual(player.unavailableIDs, [broken], "Completing startup after a scan must respect local scan failures")
     }
 
     func testColdRestoreUsesPersistedPaletteAndRefreshUpdatesIt() async throws {
