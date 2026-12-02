@@ -2,7 +2,6 @@ import XCTest
 import AVFoundation
 @testable import NeoMusic
 
-// Override just the allocation on a test subclass; other analyzers keep their allocator.
 private final class MissingSpectrumStorage: AudioSpectrumAnalyzer {
     @objc(allocateAnalysisStorage) nonisolated class func failStorageAllocation() -> UnsafeMutableRawPointer? { nil }
 }

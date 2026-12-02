@@ -4,7 +4,6 @@ enum NeteaseAutoMixFileError: Error {
     case invalidResponse, oversized, incomplete, unsupported, busy, expired
 }
 
-/// One temporary transfer. Delegate work keeps URLSession's temporary file alive until it is moved.
 @MainActor
 final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
     private let destination: URL

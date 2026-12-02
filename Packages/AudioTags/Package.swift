@@ -1,7 +1,6 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
-// Official TagLib 2.3.2 sources, limited to MP3/FLAC tags and their shared support.
 let package = Package(
     name: "AudioTags",
     platforms: [.iOS(.v17)],

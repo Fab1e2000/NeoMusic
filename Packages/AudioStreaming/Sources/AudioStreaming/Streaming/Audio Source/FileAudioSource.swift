@@ -149,7 +149,6 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
     }
 
     private func performMp4Restructure(inputStream: InputStream, searchOffset: Int) throws {
-        // Read the tail independently so probing doesn't advance the streaming input.
         let tail = try FileHandle(forReadingFrom: url)
         defer { try? tail.close() }
         try tail.seek(toOffset: UInt64(searchOffset))

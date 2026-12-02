@@ -1,6 +1,5 @@
 import Foundation
 
-/// A session can revoke all of its files before the account's cache is removed.
 final class AutoMixFileAccess: @unchecked Sendable {
     private let lock = NSLock()
     private var valid = true
@@ -41,8 +40,6 @@ struct AutoMixRemoteSource: Sendable {
     let acquire: @Sendable (AutoMixTransferGate) async throws -> AutoMixFileLease
 }
 
-/// The audio backend publishes permission when its existing playback monitor
-/// detects a change. Each plan owns one gate for both of its audio sources.
 @PlaybackAudioActor
 final class AutoMixTransferGate {
     private(set) var isAllowed: Bool

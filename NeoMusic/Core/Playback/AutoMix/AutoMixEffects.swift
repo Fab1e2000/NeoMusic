@@ -33,7 +33,6 @@ import AVFoundation
         prepareForReuse(volume: 0)
     }
 
-    // An idle slot can still contain DSP tail samples after its player disconnects.
     func silence() {
         overlapGain = 0
         updateOutputVolume()
@@ -60,8 +59,6 @@ import AVFoundation
     func apply(_ plan: AutoMixTransitionPlan, deck: Deck, progress: Double) {
         let outgoing = deck == .outgoing
         let rates = outgoing ? (1.0, plan.outgoingEndPlaybackRate) : (plan.incomingStartPlaybackRate, 1.0)
-        // Once a live deck runs through the time-pitch unit, keep its latency path
-        // through the handoff. Bypass is restored only on a detached, silent slot.
         if rates.0 != 1 || rates.1 != 1, pitch.bypass { pitch.bypass = false }
         pitch.rate = AutoMixTempoEnvelope.playbackRate(at: progress, startRate: rates.0, endRate: rates.1)
         let gains = AutoMixFadeEnvelope.gains(at: progress)

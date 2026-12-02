@@ -21,7 +21,6 @@ final class LibraryDownloads {
         return songValues
     }
 
-    // Observation tracks the subscript argument as part of the key path.
     private subscript(song id: String) -> SongState? {
         access(keyPath: \.[song: id])
         return songValues[id]

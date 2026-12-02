@@ -38,7 +38,7 @@ struct NeteaseSearchSuggestions: Sendable {
     var resources: [NeteaseSearchResource]
 }
 
-/// Endpoint selection follows MeloX 09713ed (GPL-3.0), Features/Search and
+// Search endpoints follow MeloX 09713ed (GPL-3.0). See NeteaseSourceNotices.txt.
 final class NeteaseSearchClient: Sendable {
     let transport: NeteaseAccountClient
     init(transport: NeteaseAccountClient = .init()) { self.transport = transport }

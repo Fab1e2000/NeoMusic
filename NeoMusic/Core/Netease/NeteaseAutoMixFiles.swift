@@ -16,7 +16,6 @@ final class NeteaseAutoMixFiles {
         let url: URL
     }
 
-    // A cached file needs only its latest unversioned source URL.
     private var unknownVersions: [URL: (source: SourceURL, version: String)] = [:]
     private var activeTransfer: NeteaseAutoMixTransfer?
     private var transferWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
@@ -39,7 +38,6 @@ final class NeteaseAutoMixFiles {
     }
 
     func open(owner: Int64) {
-        // An app relaunch can recover a cache for the authenticated account.
         let account = accountDirectory(owner)
         for directory in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         where directory != account {
@@ -85,7 +83,6 @@ final class NeteaseAutoMixFiles {
         let manager = FileManager.default
         var reuse = false
         if leases[canonical] != nil {
-            // An older lease can open its URL again. Keep those bytes in place.
             if isUsable(canonical, expectedBytes: Int64(size)) {
                 let existingDigest = try? await Self.digest(file: canonical, expectsMD5: stream.checksum != nil)
                 try checkCurrent(access)
@@ -146,7 +143,6 @@ final class NeteaseAutoMixFiles {
             if isUsable(canonical, expectedBytes: stream.byteCount) {
                 return lease(for: canonical, version: version, owner: owner, access: access)
             }
-            // A repair made while the original was leased has a distinct filename.
             let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
             if let repaired = files.first(where: { $0.lastPathComponent.hasPrefix(key + "-")
                 && $0.pathExtension == ext && isUsable($0, expectedBytes: stream.byteCount) }) {

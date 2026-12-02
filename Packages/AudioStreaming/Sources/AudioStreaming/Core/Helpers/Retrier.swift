@@ -5,7 +5,6 @@
 
 import Foundation
 
-/// Access is serialized by the owning source's request lock.
 final class Retrier {
     private let queue: DispatchQueue
     private var pending: DispatchWorkItem?

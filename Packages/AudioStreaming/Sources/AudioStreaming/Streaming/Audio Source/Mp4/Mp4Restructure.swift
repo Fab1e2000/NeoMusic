@@ -26,7 +26,6 @@ final class Mp4Restructure {
         let type: UInt32
         let headerSize: Int
         let offset: Int
-        // A top-level atom may extend to EOF when the length is still unknown.
         let end: Int?
 
         var payloadOffset: Int { offset + headerSize }
@@ -58,7 +57,6 @@ final class Mp4Restructure {
         offset > moovSize ? offset - moovSize : 0
     }
 
-    /// Inspect the growing prefix without interpreting partial headers or atom bodies.
     func probe(_ data: Data, totalLength: Int?, atEOF: Bool = false) throws -> Mp4ProbeResult {
         let limit = atEOF ? data.count : totalLength
         while probeOffset < data.count {
@@ -77,8 +75,6 @@ final class Mp4Restructure {
         return .needsMoreData
     }
 
-    /// Locate a complete movie atom in a tail that begins immediately after the first mdat.
-    /// A nil result asks the caller to read more bytes.
     func restructureMoov(
         data: Data, tailLength: Int?, atEOF: Bool = false
     ) throws -> (initialData: Data, mdatOffset: Int)? {
@@ -90,7 +86,6 @@ final class Mp4Restructure {
             guard let end = atom.end, end <= data.count else { break }
             if atom.type == Self.moov {
                 var movie = data.subdata(in: (data.startIndex + offset)..<(data.startIndex + end))
-                // A movie atom sized to EOF moves in front of mdat, so give it a declared size.
                 if try Self.readInteger(UInt32.self, from: movie, at: 0) == 0 {
                     guard let size = UInt32(exactly: movie.count) else { throw Mp4RestructureError.invalidAtomSize }
                     Self.writeInteger(size, to: &movie, at: 0)

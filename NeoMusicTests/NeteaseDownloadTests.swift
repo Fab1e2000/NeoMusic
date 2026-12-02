@@ -638,7 +638,6 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(app.player.queue.map(\.id), Array(repeating: path, count: 6))
         XCTAssertEqual(feedback, Array(repeating: .impact, count: 6))
         try FileManager.default.removeItem(at: file)
-        // The index still reports a download when the menu is invoked.
         XCTAssertTrue(store.availableFileIDs.contains(12))
         invoke(offline: true)
         XCTAssertEqual(offlineNotices, 6)
@@ -664,7 +663,6 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(offlineNotices, 9)
         XCTAssertEqual(app.player.queue.count, 6)
 
-        // A local file can legitimately live there without a download record.
         try Data([2]).write(to: root.appending(path: "Music/" + otherPath))
         LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: { XCTFail() })) {
             for (actions, _) in rows { actions.playLater(cachedRow) }

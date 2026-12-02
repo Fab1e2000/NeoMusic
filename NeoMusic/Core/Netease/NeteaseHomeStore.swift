@@ -783,8 +783,6 @@ import Observation
         return detail
     }
 
-    // The library can restore a subscribed playlist before the home feed is activated.
-    // Read just its owner's persisted detail without changing the home store's session.
     func cachedPlaylistCoverFile(id: Int64, owner: Int64) async -> URL? {
         guard !Task.isCancelled else { return nil }
         let detail = try? await pageCache.load(NeteasePlaylistDetail.self, scope: String(owner), key: "playlist:\(id)")
@@ -948,7 +946,6 @@ import Observation
         let task = sessionScope.task { [self] in
             defer { queueArtworkTasks[id] = nil }
             if let pending {
-                // The next track already had foreground priority. Keep that request through promotion.
                 await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
                 guard !Task.isCancelled, generation == revision, cachedArtworkURL(remote: remote) == nil else { return }
             }

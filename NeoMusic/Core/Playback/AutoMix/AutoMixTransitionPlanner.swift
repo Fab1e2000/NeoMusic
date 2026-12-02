@@ -52,7 +52,6 @@ enum AutoMixTransitionPlanner {
     }
 
     static func fixedPlan(outgoingDuration: Double, incomingDuration: Double) -> AutoMixTransitionPlan {
-        // MeloX reserves four bars at the estimated 120 BPM when it cannot select a beat grid.
         let end = min(max(outgoingDuration - 8, 1), outgoingDuration)
         let duration = min(8, end, max(incomingDuration - 1, 1))
         return AutoMixTransitionPlan(kind: .fallback, outgoingStartTime: max(0, end - duration),

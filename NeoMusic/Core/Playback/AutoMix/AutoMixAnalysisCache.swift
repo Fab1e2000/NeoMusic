@@ -28,8 +28,6 @@ actor AutoMixAnalysisCache {
     private var pending: [Key: Job] = [:]
     var pendingWaiterCount: Int { pending.values.reduce(0) { $0 + $1.waiters.count } }
 
-    // Keep the actively used local pair warm across seeks. Online results stay
-    // on disk so the account can revoke access and remove them as one unit.
     private var recentLocal: [(key: Key, song: AnalyzedSong)] = []
     private let directory: URL
     private struct Budget {
@@ -99,7 +97,6 @@ actor AutoMixAnalysisCache {
                 try Task.checkCancellation()
                 guard pending[key]?.token == token else { throw CancellationError() }
                 if let expected = key.signature, try signature(url) != expected { throw CancellationError() }
-                // A full disk may prevent caching but the current pair can still use its measured analysis.
                 do {
                     let data = try PropertyListEncoder().encode(Entry(signature: key.signature, version: key.version, song: song))
                     let budget = lease == nil ? localBudget : onlineBudget
@@ -134,7 +131,6 @@ actor AutoMixAnalysisCache {
         }
     }
 
-    /// Only hash-named analysis entries in this cache directory participate in the budget.
     @discardableResult
     private func prune(in directory: URL, keeping file: URL, budget: Budget, reserving bytes: Int64? = nil) throws -> Bool {
         let manager = FileManager.default

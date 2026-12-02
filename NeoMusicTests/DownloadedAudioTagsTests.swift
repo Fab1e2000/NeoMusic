@@ -99,7 +99,7 @@ final class DownloadedAudioTagsTests: XCTestCase {
                 var artist = back
                 let relativeType = front.type - front.frame.lowerBound
                 if format == "flac" {
-                    back[0] &= 0x7f // These two blocks precede an existing block.
+                    back[0] &= 0x7f
                     artist[0] &= 0x7f
                     back[front.frame.count - 1] ^= 0x01
                     artist[front.frame.count - 1] ^= 0x02
@@ -138,7 +138,6 @@ final class DownloadedAudioTagsTests: XCTestCase {
     private func nonFrontPictures(in bytes: Data, format: String) throws -> [Data] {
         try pictureRanges(in: bytes, format: format).compactMap { record in
             guard bytes[record.type] != 3 else { return nil }
-            // Exclude block headers whose last-block bit may change on save.
             return bytes.subdata(in: (record.frame.lowerBound + (format == "flac" ? 4 : 10))..<record.frame.upperBound)
         }
     }
@@ -165,7 +164,6 @@ final class DownloadedAudioTagsTests: XCTestCase {
             let size = syncSafeSize(bytes[(offset + 4)..<(offset + 8)])
             let end = offset + 10 + size
             if Data(bytes[offset..<(offset + 4)]) == Data("APIC".utf8) {
-                // After the encoding byte and the NUL-terminated MIME string comes the picture type.
                 let mimeEnd = try XCTUnwrap(bytes[(offset + 11)..<end].firstIndex(of: 0))
                 pictures.append((offset..<end, mimeEnd + 1))
             }

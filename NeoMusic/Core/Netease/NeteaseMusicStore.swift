@@ -122,7 +122,6 @@ final class NeteaseMusicStore {
                 playlists = summary.playlists
                 confirmedLikes = summary.liked
                 confirmedLikeDates = summary.times
-                // Older versions wrote the summary before the first complete membership response.
                 hasCompleteLikes = summary.hasCompleteLikes ?? false
                 individuallyKnownLikes = summary.individuallyKnownLikes ?? []
                 publishFavorites()
@@ -632,7 +631,6 @@ final class NeteaseMusicStore {
         }
     }
 
-    // Fold optimistic and confirmed writes through the same ordering rules. Only confirmed data goes to disk.
     private func updatingFavoriteDetail(_ detail: NeteasePlaylistDetail, edits: [FavoriteEdit]) -> NeteasePlaylistDetail {
         guard !edits.isEmpty else { return detail }
         var order = detail.orderedTrackIDs
@@ -773,7 +771,6 @@ extension NeteaseMusicStore {
         }
     }
 
-    /// Read the authoritative order before retrying a partially completed edit.
     func confirmedEditingOrder(_ id: Int64) async throws -> [Int64] {
         guard let owner = userID else { throw NeteaseAccountError.authenticationRequired }
         let revision = generation
@@ -859,7 +856,6 @@ extension NeteaseMusicStore {
             onChange?()
         } catch {
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
-            // An acknowledged first step may already have changed membership.
             if let fresh = try? await run({ [client] in try await client.detail(id: id, credential: $0, trackLimit: 100) }),
                generation == revision {
                 apply(fresh)

@@ -121,7 +121,6 @@ actor LocalMusicScanner {
             var coverFiles: [URL] = []
             for url in children {
                 try Task.checkCancellation()
-                // The separate cover lookup used to include invisible artwork candidates.
                 if LocalAudioMetadataReader.isCoverCandidate(url) { coverFiles.append(url) }
                 guard !url.lastPathComponent.hasPrefix(".") else { continue }
                 let values: URLResourceValues

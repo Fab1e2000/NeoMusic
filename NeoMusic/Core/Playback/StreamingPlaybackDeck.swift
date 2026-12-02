@@ -64,7 +64,6 @@ import Foundation
         guard rate > 0, error == nil else { return false }
         if localNode != nil { return true }
         guard let audio else { return false }
-        // Keep a reserve for the audible stream, or its entire remaining tail.
         let remaining = playbackDuration.map { max(0, $0 - audio.progress) } ?? .infinity
         return audio.bufferedDuration >= min(3, max(Self.startupBuffer, remaining - 0.05))
     }
@@ -72,8 +71,6 @@ import Foundation
     func isReadyForHandoff(bufferedFor seconds: TimeInterval = startupBuffer) -> Bool {
         guard itemID != nil, error == nil else { return false }
         if localNode != nil { return !isLoading }
-        // A standby stream has no render clock yet. Inspect decoded samples
-        // without briefly playing (and losing) the beginning of the song.
         guard let audio, initialPosition == nil, !audio.isSeeking else { return false }
         let remaining = playbackDuration.map { max(0, $0 - audio.progress) } ?? .infinity
         return audio.bufferedDuration > 0 && audio.bufferedDuration >= min(seconds, remaining)
@@ -139,7 +136,6 @@ import Foundation
                 channels: renderFormat.channelCount
             ) ?? renderFormat
             let gate = StreamRenderGate(player: player, sourceFormat: renderFormat)
-            // AVAudioSourceNode converts packed decoder PCM to the graph's planar format.
             let node = Self.makeSourceNode(gate: gate, format: renderFormat)
             node.volume = self.volume
             do {
@@ -275,8 +271,6 @@ import Foundation
             finishStandbyIfReady()
         }
     }
-    /// Both sources feed the same silent standby rack. The stream remains buffered
-    /// and is available until the cached node has actually been scheduled.
     func stageAutoMixFile(_ file: AutoMixFileLease, at position: Double) throws {
         guard let streamEffects, !wantsPlayback, localNode == nil, file.access.isValid else {
             throw AutoMixAnalysisError.graphUnavailable
@@ -571,7 +565,6 @@ final class StreamRenderGate: @unchecked Sendable {
                                        bytesPerFrame: bytesPerFrame, render: activePlayer.renderExternal)
     }
 
-    // Only the first host-scheduled slice can include both silence and decoder frames.
     static func renderDelayedSlice(into outputData: UnsafeMutablePointer<AudioBufferList>,
                                    frameCount: AVAudioFrameCount, skipping skipFrames: AVAudioFrameCount,
                                    bytesPerFrame: Int,
@@ -581,7 +574,6 @@ final class StreamRenderGate: @unchecked Sendable {
         let output = outputData.pointee
         guard output.mNumberBuffers == 1, let data = output.mBuffers.mData,
               byteCount + prefixBytes <= Int(output.mBuffers.mDataByteSize) else { return kAudio_ParamError }
-        // Keep the decoder's buffer aligned and shift the one partial slice in place.
         var decoderBuffer = output
         decoderBuffer.mBuffers.mDataByteSize = UInt32(byteCount)
         let status = render(frameCount, &decoderBuffer)

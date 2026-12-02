@@ -566,7 +566,6 @@ import XCTest
                 let range = partial ? "Content-Range: bytes \(start)-\(end)/\(audio.count)\r\n" : ""
                 let header = "HTTP/1.1 \(status)\r\n\(range)Content-Type: audio/wav\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                 let send: @Sendable () -> Void = {
-                    // Hold most of the first song back to simulate a slow connection.
                     if !probe, headers.hasPrefix("get /slow.wav ") {
                         let prefix = body.count / 8
                         connection.send(content: Data(header.utf8) + body.prefix(prefix), completion: .contentProcessed { _ in

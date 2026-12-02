@@ -744,7 +744,6 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         case add([String]), remove(String), order(original: [String], desired: [String])
     }
 
-    /// A draft keeps the confirmed server baseline until both cloud order and local anchors are saved.
     private struct UnfinishedTrackEdit {
         let request: TrackEdit
         var remainingRemote: NeteasePartialTrackWrite? = nil

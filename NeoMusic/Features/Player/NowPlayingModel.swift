@@ -536,7 +536,6 @@ final class NowPlayingModel {
         var shuffled: Bool
         var source: String?
         var sourceOwnerID: String? = nil
-        // Earlier snapshots omitted the source identity entirely.
         var sourceIsLocal: Bool? = nil
         var entryIDs: [UUID]? = nil
         var originalOrder: [UUID]? = nil
@@ -1145,7 +1144,6 @@ final class NowPlayingModel {
             if let indices = artworkQueueIndex?.indices[id], let first = indices.first {
                 if offline != nil || occurrences[first].song.onlineOwnerID == nil
                     || (hasResolvedOnlineIdentity && occurrences[first].song.onlineOwnerID == resolvedOnlineOwnerID) {
-                    // Occurrences can share their artwork state. Check the playing occurrence first.
                     if hasCurrent, current.id == id {
                         currentChanged = current.publishArtwork(from: replacement) || currentChanged
                     }

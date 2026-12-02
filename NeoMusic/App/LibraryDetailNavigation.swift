@@ -92,7 +92,6 @@ private struct LibraryNavigationPreviewScope: View {
 }
 
 extension LibraryNavigationPreview {
-    /// Keep the handoff file captured by the source for the lifetime of this navigation page.
     @MainActor var retainingResolvedArtwork: Self {
         guard case .deferred = artwork, let backdropFile else { return self }
         var handoff = Self(route: route, ownerID: ownerID, title: title, subtitle: subtitle,

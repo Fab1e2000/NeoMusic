@@ -108,7 +108,6 @@ import XCTest
         artist.showsLogin = false
         search.showsLogin = false
 
-        // Reuse the menus created while logged in, as an open detail page can.
         await account.revalidate()
         XCTAssertEqual(account.validationState, .requiresLogin)
         invoke(offline: false)

@@ -444,7 +444,7 @@ final class AlbumArtworkBackdropTests: XCTestCase {
             directory: directory, artworkSession: session)
         let cache = NeteasePageCache(directory: directory.appendingPathComponent("Pages"))
         try await cache.save(BackdropSubscriptions(), scope: "42", key: "subscriptions")
-        let releaseTime = Date(timeIntervalSince1970: 1_638_892_800) // December 8 at midnight in Shanghai
+        let releaseTime = Date(timeIntervalSince1970: 1_638_892_800)
         let album = NeteaseArtistAlbum(id: 8, title: "Album", artist: "Artist / Guest", artworkURL: remote,
             publishTime: releaseTime, type: "Album", trackCount: 0,
             artists: [.init(id: 21, name: "Artist"), .init(id: 34, name: "Guest")])
@@ -485,7 +485,7 @@ final class AlbumArtworkBackdropTests: XCTestCase {
     }
 
     func testAlbumReleaseMetadataUsesShanghaiCalendarAndInterfaceLocale() {
-        let date = Date(timeIntervalSince1970: 1_609_430_400) // December 31 UTC, January 1 in Shanghai
+        let date = Date(timeIntervalSince1970: 1_609_430_400)
         let album = NeteaseArtistAlbum(id: 9, title: "Album", artist: "Artist", artworkURL: nil,
             publishTime: date, type: "Album", trackCount: 0)
         let chinese = Locale(identifier: "zh-Hans")

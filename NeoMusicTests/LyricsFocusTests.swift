@@ -471,7 +471,6 @@ final class LyricsFocusTests: XCTestCase {
         defer { window.isHidden = true }
 
         let visibleHeight = state.viewportHeight - LyricsFocusTestContent.bottomOverlayHeight
-        // The fixture contains a single-line lyric at 40 and an explicit line break at 41.
         for id in [40, 41] {
             state.activeID = id
             let aligned = try await waitUntil {

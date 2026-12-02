@@ -94,7 +94,6 @@ final class AudioPlayerRenderProcessor: NSObject {
                 }
             }
         }
-        // A paused seek keeps its target samples until the host resumes.
         let preparingPausedSeek = state == .waitingForDataAfterSeek && !playerContext.resumeAfterSeek.value
         let output = bufferList.mBuffers.mData
         var totalFramesCopied: UInt32 = 0

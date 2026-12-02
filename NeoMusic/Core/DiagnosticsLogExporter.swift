@@ -32,7 +32,6 @@ enum DiagnosticsLogExporter {
     }
 
     private static let redactions = [
-        // Headers may contain several short cookie values or folded continuation lines.
         #"(?i)\b(?:set-cookie|cookie|proxy-authorization|authorization)["']?[ \t]*[:=][^\r\n]*(?:(?:\r\n|\r|\n)[ \t]+[^\r\n]*)*"#,
         #"(?i)(?<![\w/])(?:file:(?:\\?/){2})?(?:\\?/)(?:Users|home|Volumes|private|var|tmp|Applications|Library)(?:\\?/)[^\r\n]*"#,
         #"(?i)\b[a-z][a-z0-9+.-]*(?::(?:\\?/){2}|%3a(?:%2f){2})[^\r\n]*"#,

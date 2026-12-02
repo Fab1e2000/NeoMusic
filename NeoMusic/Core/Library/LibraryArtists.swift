@@ -87,7 +87,6 @@ final class LibraryArtistPreferences {
         guard let albumArtist = tracks.first?.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines),
               !albumArtist.isEmpty else { return nil }
         let references = tracks.flatMap(\.artistReferences)
-        // An artist's actual name can contain the separator used in multi-artist metadata.
         let credit: String
         if references.contains(where: { $0.name == albumArtist }) {
             credit = albumArtist
@@ -112,7 +111,7 @@ final class LibraryArtistPreferences {
 
     func toggleFavorite(_ id: LibraryArtistIdentity, owner: String?) {
         guard id.belongs(to: owner) else { return }
-        if case .catalog(_, .some) = id { return } // Signed-in favorites are confirmed by the subscription service.
+        if case .catalog(_, .some) = id { return }
         var updated = snapshot
         if !updated.favorites.insert(id).inserted { updated.favorites.remove(id) }
         save(updated)

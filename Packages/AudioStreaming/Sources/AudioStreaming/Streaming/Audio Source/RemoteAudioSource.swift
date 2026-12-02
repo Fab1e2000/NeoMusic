@@ -72,8 +72,6 @@ public class RemoteAudioSource: AudioStreamSource {
     let streamOperationQueue: OperationQueue
     let netStatusService: NetStatusProvider
     var waitingForNetwork = false
-    // Decoder queue state. The delivered position measures raw HTTP bytes handed
-    // to the same decoder, including any bytes consumed by metadata processing.
     private var deliveredTransportPosition = 0
     private var deliveredPrefixHash: SHA256? = SHA256()
     private var replayPrefixHash = SHA256()
@@ -260,9 +258,6 @@ public class RemoteAudioSource: AudioStreamSource {
             return
         }
 
-        // A response without byte-range support cannot open at a later offset.
-        // Restart from the beginning and let AudioPlayer discard the prefix up
-        // to the requested position; returning here would leave the stream dead.
         if !supportsSeek, offset != 0 {
             seekOffset = 0
         }
@@ -290,8 +285,6 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    /// Called under requestLock. Keep transfer paused while PCM consumption is
-    /// suspended or the compressed-data queue is above its low-water mark.
     private func updateTransferSuspension() {
         if pendingNetworkBytes >= networkHighWaterMark {
             backpressureSuspended = true

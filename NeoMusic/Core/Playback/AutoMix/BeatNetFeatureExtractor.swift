@@ -70,8 +70,6 @@ nonisolated final class BeatNetFeatureExtractor {
         for frameIndex in 0..<Self.frameCount {
             if frameIndex.isMultiple(of: 16) { try checkCancellation() }
             let startSample = frameIndex * Self.hopSize - Self.frameSize / 2
-            // Once the window has passed the audio, the remaining bands and
-            // positive spectral deltas are zero. BeatNet still receives a full window.
             guard !samples.isEmpty, startSample < samples.count else { break }
             let windowRange = max(0, -startSample)..<min(Self.frameSize, samples.count - startSample)
             let sampleRange = (startSample + windowRange.lowerBound)..<(startSample + windowRange.upperBound)

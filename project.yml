@@ -97,7 +97,6 @@ targets:
       - target: NeoMusic
       - package: FrontAM
         product: FrontAMPlayer
-      # The hosted bundle resolves FrontAMPages, FrontAMNavigation, FrontAMPopup and LNPopup symbols through NeoMusic.
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

@@ -66,7 +66,6 @@ final class AudioFileStreamProcessor {
 
     deinit { releaseResources() }
 
-    /// Call on the decoder queue, after Core Audio and its synchronous callbacks return.
     func releaseResources() {
         closeFileStreamIfNeeded()
         disposeAudioConverter()
@@ -108,7 +107,6 @@ final class AudioFileStreamProcessor {
         }
     }
 
-    /// Finalize parsing and reject input that ended before an audio format was established.
     func finishFileStream() -> OSStatus {
         guard let stream = audioFileStream else { return kAudioFileStreamError_UnsupportedDataFormat }
         let status = AudioFileStreamParseBytes(stream, 0, nil, [])
@@ -128,8 +126,6 @@ final class AudioFileStreamProcessor {
         var decodedStart: Double = 0
 
         // Warm the decoder before the target packet (MP3 uses a bit reservoir).
-        // PCM stream parsers require the container header after a restart; they
-        // reject a discontinuity even when a packet byte offset is exact.
         if target > 0, entry.canSeek, entry.packetDuration > 0,
            entry.audioStreamFormat.mFormatID != kAudioFormatLinearPCM {
             let packet = max(Int64(floor((target + priming) / entry.packetDuration)) - 10, 0)
@@ -494,7 +490,6 @@ final class AudioFileStreamProcessor {
         }
     }
 
-    /// The caller holds the ring lock.
     private func isDecodeCancelled(generation: Int) -> Bool {
         let state = playerContext.internalState
         return generation != rendererContext.bufferGeneration
@@ -530,7 +525,6 @@ final class AudioFileStreamProcessor {
         notify?(Double(bufferedFrames) / outputSampleRate)
     }
 
-    /// Decoded target audio is ready even if the host hasn't started rendering.
     func completePausedSeek() {
         guard !playerContext.resumeAfterSeek.value else { return }
         playerContext.setInternalState(to: .paused, when: { $0 == .waitingForDataAfterSeek })

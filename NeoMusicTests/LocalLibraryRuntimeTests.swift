@@ -170,7 +170,6 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(published.artworkURL, artworkURL)
         XCTAssertEqual(try Data(contentsOf: artworkURL), data)
 
-        // Retain the cached track through a scan, even when metadata cannot be re-read.
         try Data("invalid audio".utf8).write(to: runtime.root.appendingPathComponent(track.id))
         await runtime.refresh()
         let color = try XCTUnwrap(songs.songs.first?.artworkBackdrop)

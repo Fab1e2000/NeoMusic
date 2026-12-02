@@ -43,7 +43,6 @@ import UIKit
     }
 
     private static func localSize(for request: PlayerArtworkRequest, usesTargetBounds: Bool) -> ImageSourceThumbnail.Size {
-        // The mini-player uses its original target bounds. Full-screen fill already uses bucketed longest edges.
         if request.fits || usesTargetBounds {
             return .target(width: request.pixelWidth, height: request.pixelHeight, fits: request.fits)
         }

@@ -3,7 +3,6 @@ import FrontAMNavigation
 import SwiftUI
 import UIKit
 
-// Runs the same tab, navigation, and list components with the in-memory audit library.
 struct SmokeJourneyPreview: View {
     @State private var fixture = LibraryAuditFixture()
     @State private var selectedTab = AppTab.library

@@ -763,7 +763,6 @@ final class LibraryDetailNavigationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
             let incoming = try XCTUnwrap(nav.topViewController as? LibraryDetailHostingController)
             incoming.chrome.setColorScheme(.dark)
-            // UIKit can finish the push and start the reverse transition in the same event.
             bridge.navigationController(nav, didShow: incoming, animated: true)
             nav.popViewController(animated: true)
             await Task.yield()

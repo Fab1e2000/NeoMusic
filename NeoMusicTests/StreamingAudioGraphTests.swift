@@ -5,7 +5,6 @@ import XCTest
 
 final class StreamingAudioGraphTests: XCTestCase {
     func testDelayedSlicePreservesStereoSamplesAndSilence() {
-        // Two silent frames precede three requested frames. Simulate the decoder supplying two.
         var samples: [Float] = Array(repeating: 0, count: 10)
         let frameBytes = 2 * MemoryLayout<Float>.size
         samples.withUnsafeMutableBytes { output in

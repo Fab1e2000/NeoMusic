@@ -15,7 +15,6 @@ enum OnlineSongIdentity: Equatable, Hashable, Sendable {
         return (String(parts.owner), song)
     }
 
-    // Older playback snapshots classified ownership without parsing the track token as a number.
     static func snapshotOwnerID(_ id: String) -> String? {
         fields(id, omittingEmptySubsequences: true).map { String($0.owner) }
     }

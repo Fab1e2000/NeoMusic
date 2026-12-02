@@ -90,15 +90,11 @@ final class NetworkDataStream {
 
     func suspend() {
         stateLock.withLock {
-            // A newly created URLSessionTask is already suspended.
             guard state == .resumed else { return }
             state = .suspended
             task?.suspend()
         }
     }
-
-    // These calls arrive on the serial URLSession delegate queue. Deliver before
-    // returning so backpressure can stop more data from reaching the decoder queue.
 
     func didReceive(response: HTTPURLResponse?) {
         let callback = stateLock.withLock { streamCallback }

@@ -110,8 +110,6 @@ final class PlaybackAudioBackend {
         cancelFade()
         cancelGapless()
         discardAutoMix()
-        // Inlets retain their clients' PCM formats. The main mixer adapts to the
-        // device format, so only its output-format-dependent tap needs replacing.
         graph.invalidateOutputTap()
         player.recoverAfterConfigurationChange()
         prepareAutoMix()
@@ -136,12 +134,9 @@ final class PlaybackAudioBackend {
         player.onEnded = { [weak self, weak observed] in
             guard let self, self.player === observed, self.isPlaying else { return }
             if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
-                // The monitor shortens the envelope when the audible stream ends early.
                 return
             }
             if self.preparedResource?.isValid == true, self.incoming.error == nil {
-                // An armed gapless source may already be playing. A standby source
-                // and an underflowing fade both need their actual playback checked.
                 if !self.isCrossfading { self.incoming.play() }
                 self.finishAutomaticHandoff()
             } else {
@@ -407,7 +402,6 @@ final class PlaybackAudioBackend {
             }
             incoming.commitStagedAutoMixFile()
         }
-        // Disconnect the muted source before cancellation can restore its gain.
         player.clear()
         discardAutoMix(keepIncomingFile: true)
         currentResource = preparedResource
@@ -531,7 +525,6 @@ final class PlaybackAudioBackend {
     func setAutoMixThreshold(_ value: AutoMixThreshold) {
         guard threshold != value else { return }
         threshold = value
-        // Finish an audible overlap with its original envelopes.
         guard mixStartHostTime == nil, !isCrossfading, !isGaplessArmed else { return }
         discardAutoMix()
         prepareAutoMix()
@@ -624,7 +617,6 @@ final class PlaybackAudioBackend {
         transferGate?.setAllowed(transferAllowed(headroom: headroom))
     }
 
-    /// Schedule both the entrance and envelope progress against the same host clock.
     private func updateAutoMix(elapsed: Double?, duration: Double?) -> Bool {
         guard isPlaying, let plan = transition, let elapsed else { return false }
         guard planAccess.allSatisfy(\.isValid) else {
@@ -670,8 +662,6 @@ final class PlaybackAudioBackend {
             guard started else { cancelFade(); discardAutoMix(); return false }
         }
         guard let start = mixStartHostTime else { return false }
-        // The wall clock can advance while iOS has stopped rendering this graph.
-        // In that case the mix cannot advance or retire its audible deck.
         guard let now = graph.lastRenderHostTime else { return true }
         let outgoingStalled = player.localNode == nil && (player.isLoading || player.rate == 0)
         if !isCrossfading, outgoingStalled {
@@ -723,8 +713,6 @@ final class PlaybackAudioBackend {
     }
 
     private func updateGapless(elapsed: Double?, duration: Double?) {
-        // Effect tails can delay dataPlayedBack beyond the scheduled start.
-        // Promote the already-rendering deck on the same clock that started it.
         if let gaplessStart, player.localNode?.effects != nil,
            mach_absolute_time() >= gaplessStart, incoming.localNode?.isPlaying == true {
             finishAutomaticHandoff()

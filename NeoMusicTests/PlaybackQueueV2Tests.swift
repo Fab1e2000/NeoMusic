@@ -522,7 +522,6 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         XCTAssertEqual(release(from: 0, at: -96, projected: -60, velocity: 0.5), rest + historyRest)
         XCTAssertEqual(release(from: 0, at: -96, projected: -97), rest + historyRest)
 
-        // Plan A: Free stopping anywhere inside History below the -96pt boundary magnet zone.
         XCTAssertEqual(release(from: historyRest, at: -220, projected: -180, velocity: 0.2), rest - 180,
                        "Users can stop freely in mid-History to view recent history alongside Continue Playing")
         XCTAssertNil(scroll.animatedContentOffset)
@@ -556,7 +555,6 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         list.contentOffset.y = 80
         try await settle(host)
         let header = try XCTUnwrap(list.historyHeader)
-        // History still pins at the original screen edge, below the extra artwork viewport.
         XCTAssertEqual(list.convert(header.bounds, from: header).minY,
                        list.bounds.minY + list.adjustedContentInset.top, accuracy: 1)
         let path = try XCTUnwrap(list.indexPathsForVisibleItems.first {
@@ -645,7 +643,6 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
 
         coordinator.playFromHistory(selectableHistoryEntry.id)
         XCTAssertEqual(inputs.player.currentTrack?.id, selectableHistoryEntry.song.id)
-        // A coalesced presentation can carry a different key from the one observed at the tap.
         update.trackTransitionKey = "coalesced-after-history-selection"
         update.history.append(PlayerHistoryEntry(id: UUID(), song: inputs.song))
         coordinator.update(with: update)
@@ -998,7 +995,6 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         loadedArtwork.mask = relativeMask
         artwork.addSublayer(loadedArtwork)
 
-        // An image can arrive with no cell layout or scroll update.
         XCTAssertTrue(loadedArtwork.superlayer?.mask === edgeMask)
         XCTAssertTrue(loadedArtwork.mask === relativeMask)
         XCTAssertEqual(artwork.convert(edgeMask.frame, to: list.layer).minY, list.bounds.minY, accuracy: 0.01)
@@ -1033,7 +1029,6 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         let list = try XCTUnwrap(collection(in: host.view) as? NowPlayingQueueList.EdgeFadedCollectionView)
         let source = try XCTUnwrap((list.delegate as? Coordinator)?.dataSource)
         let path = try XCTUnwrap(source.indexPath(for: .track(inputs.entries[0].id)))
-        // Leave part of the first row under the pinned title and part in the readable area.
         list.contentOffset.y = list.queueRestOffset + inputs.headerHeight + 18
         try await settle(host)
         let cell = try XCTUnwrap(list.cellForItem(at: path))

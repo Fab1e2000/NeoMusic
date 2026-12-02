@@ -14,7 +14,6 @@ enum AppLogger {
     static let navigation = Logger(subsystem: subsystem, category: "Navigation")
     static let ui = Logger(subsystem: subsystem, category: "UI")
 
-    // Error descriptions and userInfo can contain file paths, URLs, or server text.
     static func failure(_ logger: Logger, _ event: StaticString, error: any Error) {
         guard !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
         let kind = switch error {

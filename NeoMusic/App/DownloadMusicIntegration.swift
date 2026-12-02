@@ -71,7 +71,6 @@ final class DownloadMusicIntegration {
         container.catalog.downloadedOnlineSongID = { [weak self] id in
             guard let self else { return nil }
             if let songID = self.songID(id), store.records[songID] != nil { return songID }
-            // A restored record may arrive before its background metadata projection.
             guard self.needsAvailabilityRefresh else { return nil }
             return store.records.values.first { $0.relativePath == id }?.songID
         }
@@ -98,7 +97,6 @@ final class DownloadMusicIntegration {
             if store.resource(songID: number) != nil {
                 return self.song(record, id: record.relativePath, isAvailable: true)
             }
-            // A menu can still hold the local row after its file has been removed.
             guard song.id == record.relativePath else { return song }
             if let owner = record.ownerID {
                 return self.song(record, id: OnlineSongIdentity.format(owner: owner, song: number), isAvailable: false)
@@ -114,7 +112,6 @@ final class DownloadMusicIntegration {
             if store.resource(songID: id) != nil {
                 return self.song(record, id: record.relativePath, isAvailable: true)
             }
-            // A stale local row must not become a remote-only playlist entry.
             return song.id == record.relativePath ? nil : song
         }
         container.collectionDownloads = CollectionDownloadHandling(

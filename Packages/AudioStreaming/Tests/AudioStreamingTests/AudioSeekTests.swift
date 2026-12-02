@@ -167,7 +167,7 @@ final class AudioSeekTests: XCTestCase {
         let fixture = try m4aFixture()
         let expected: Mp4ProbeResult = .streamable
         XCTAssertEqual(try Mp4Restructure().probe(fixture, totalLength: fixture.count), expected)
-        let decisionOffset = 36 // Fixture: 28-byte ftyp followed by the 8-byte moov header.
+        let decisionOffset = 36
         for boundary in 0...decisionOffset {
             let parser = Mp4Restructure()
             let outcome = try parser.probe(fixture.prefix(boundary), totalLength: fixture.count)
@@ -185,7 +185,6 @@ final class AudioSeekTests: XCTestCase {
         let fixture = try m4aFixture()
         let movieRange = 28..<1831
         var movie = fixture.subdata(in: movieRange)
-        // Construct the corresponding legal tail-moov layout from the fast-start fixture.
         let chunkTable = try XCTUnwrap(movie.range(of: Data("stco".utf8))).lowerBound
         let entryCount = Int(readBE32(movie, chunkTable + 8))
         for entry in 0..<entryCount {
@@ -196,7 +195,7 @@ final class AudioSeekTests: XCTestCase {
         let tailOffset = fixture.count - movie.count
         let prefix = fixture.prefix(movieRange.lowerBound) + fixture.suffix(from: movieRange.upperBound)
         let tailFile = prefix + movie
-        let decisionOffset = 44 // ftyp + free + mdat header
+        let decisionOffset = 44
         for boundary in 0...decisionOffset {
             let parser = Mp4Restructure()
             XCTAssertEqual(try parser.probe(tailFile.prefix(boundary), totalLength: tailFile.count),

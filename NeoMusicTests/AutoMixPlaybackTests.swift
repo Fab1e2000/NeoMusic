@@ -231,7 +231,6 @@ final class AutoMixPlaybackTests: XCTestCase {
             outgoing: track(bpm: 124, phase: 0), incoming: track(bpm: 124 / 1.04, phase: 0.1),
             outgoingDuration: duration, incomingDuration: duration, desiredOutgoingEnd: duration - 10,
             transitionDuration: 22, outgoingEndRate: 1.04, incomingStartRate: 1 / 1.04, skipsQuietOpening: true))
-        // Reference from the same input before grouping the single-deck calculations.
         XCTAssertEqual(candidate.outgoingStartTime, 86.12903225806451, accuracy: 0.000_001)
         XCTAssertEqual(candidate.incomingStartTime, 24.758064516129036, accuracy: 0.000_001)
         XCTAssertEqual(candidate.score, 0.16931210192276408, accuracy: 0.000_001)
@@ -329,7 +328,6 @@ final class AutoMixPlaybackTests: XCTestCase {
         await fulfillment(of: [completed], timeout: 1)
         XCTAssertEqual(backend.debugState().deckID, incoming)
         XCTAssertEqual(try XCTUnwrap(backend.debugState().currentPlaybackTime), 2.75, accuracy: 0.35)
-        // The main actor can still issue a pause for the outgoing generation.
         backend.pause(generation: 1, sequence: 4)
         XCTAssertEqual(backend.debugState().deckID, incoming)
         XCTAssertEqual(backend.debugState().rate, 0)

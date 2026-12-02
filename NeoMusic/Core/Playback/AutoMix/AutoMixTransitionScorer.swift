@@ -41,7 +41,6 @@ nonisolated enum AutoMixTransitionScorer {
         }
         guard !outgoingCandidates.isEmpty, !incomingCandidates.isEmpty else { return nil }
 
-        // A beat's single-deck measurements are identical across all pairings.
         let overlap = AutoMixTransitionOverlapScorer(
             duration: transitionDuration, outgoingEndRate: outgoingEndRate, incomingStartRate: incomingStartRate)
         let incomingProfiles = incomingCandidates.map { beat in

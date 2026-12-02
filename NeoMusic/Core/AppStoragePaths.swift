@@ -6,7 +6,6 @@ enum AppStoragePaths {
     static let lyrics = URL.applicationSupportDirectory.appending(path: "Lyrics", directoryHint: .isDirectory)
     static let neteaseDownloads = URL.applicationSupportDirectory.appending(path: "NeteaseDownloads", directoryHint: .isDirectory)
     static let legacyNeteaseHome = URL.applicationSupportDirectory.appending(path: "NeteaseHome", directoryHint: .isDirectory)
-    // Daily snapshots are referenced by saved playback and remain in Application Support.
     static let neteaseDailyHistory = dailyHistory(in: legacyNeteaseHome)
     static let navigationDiagnostics = URL.applicationSupportDirectory.appending(path: "NavigationDiagnostics", directoryHint: .isDirectory)
 

@@ -14,7 +14,6 @@ struct OnlineSongFavorite: Equatable {
 }
 
 extension NeteaseAccount {
-    /// A matching account may still be loading membership. Its saved queue can supply that interim value.
     func songFavorite(_ songID: Int64, owner: Int64?) -> OnlineSongFavorite? {
         guard let owner, !isLoggingOut, owner == profile?.userID else { return .unliked }
         guard let music, music.userID == owner, let liked = music.knownFavorite(songID: songID) else { return nil }
@@ -37,7 +36,6 @@ enum OnlineSongProjector {
                          downloaded: DownloadedFields? = nil) -> LibrarySongItem {
         let metadata = downloaded?.record.metadata
         let local = downloaded?.localSong
-        // UInt32 seconds covers over 136 years per recording and leaves room for playlist sums in Int64.
         let seconds = UInt32(exactly: value.duration.rounded(.towardZero)) ?? 0
         return LibrarySongItem(
             id: id,

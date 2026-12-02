@@ -18,8 +18,6 @@
     private var slots: [Slot] = []
 
     func connectAutoMix(_ player: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects {
-        // Keep both effects chains attached for the graph's lifetime. During a
-        // handoff only the finished player disconnects from its inlet mixer.
         if slots.isEmpty {
             guard !engine.isRunning else {
                 throw AutoMixAnalysisError.graphUnavailable
@@ -64,7 +62,6 @@
                                    effects: AutoMixEffects) -> Bool {
         guard player.engine === engine,
               let index = slots.firstIndex(where: { $0.player === source && $0.effects === effects }) else { return false }
-        // The playing node already feeds this inlet. Keep its effects and gain live.
         slots[index].player = player
         detach(source)
         return true
@@ -136,7 +133,6 @@
         if !engine.isRunning {
             try startEngine(engine)
         }
-        // Read the output format after the engine negotiates it with the route.
         installTapIfNeeded()
     }
 
@@ -180,7 +176,6 @@
         guard !tapInstalled else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { return }
-        // Both tap APIs document a 100 ms minimum. Keep the previous request when it meets that minimum.
         let bufferSize = AVAudioFrameCount(max(1024, (format.sampleRate / 10).rounded(.up)))
         do {
             try engine.mainMixerNode.installAudioTap(onBus: 0, bufferSize: bufferSize, format: format) { [analyzer] buffer, _ in

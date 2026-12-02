@@ -1,7 +1,5 @@
 import AVFoundation
 
-/// The converter pulls sequentially from one local file. Its synchronous input block
-/// owns the only access to the file and scratch buffer while a window is read.
 private final class ConverterInput: @unchecked Sendable {
     let file: AVAudioFile
     let buffer: AVAudioPCMBuffer

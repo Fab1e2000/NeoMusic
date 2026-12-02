@@ -1,8 +1,10 @@
 # NeoMusic
 
-面向 iPhone（iOS 27+）的原生 SwiftUI / UIKit 音乐客户端，支持本地音乐与网易云音乐。
+NeoMusic 是面向 iPhone 的网易云音乐第三方客户端，采用 SwiftUI 和 UIKit，也支持本地音乐。
 
-当前开发重点是打磨现有 FrontAM 界面的浏览与播放体验。FrontAM 与 FrontMD3 双风格切换暂缓。
+- 将音频文件放入应用的 `Documents/音乐` 目录，即可在资料库按歌曲、专辑或艺人浏览，也可整理到本地歌单。本地播放无需登录。
+- 登录网易云后可浏览每日推荐、搜索音乐、管理喜爱歌曲和自建歌单，并下载歌曲供离线播放。自建网易云歌单也可在本机编入本地曲目，本地曲目的位置随账号保存在设备上。
+- 迷你播放器和全屏播放器共用播放队列。全屏页可查看歌词和播放历史，锁屏时也可控制播放。开启 AutoMix 后，具备分析数据的曲目可按节拍衔接。
 
 ## 环境要求
 
@@ -11,7 +13,7 @@
 
 ## 从源码构建
 
-当前开发版使用与 NeoMusic 配套的本机 FrontAM 源码。将两者放在同级目录，目录名分别为 `NeoMusic` 和 `FrontAM`，然后在 NeoMusic 中执行下列命令。远端 FrontAM 0.2.1 缺少当前开发版使用的接口。
+开发工作区从相邻的 `../FrontAM` 加载界面包。NeoMusic 提交 `39cf2c3` 对应的 FrontAM 提交为 `6489709`。准备好配套源码后，在 NeoMusic 根目录运行下列命令。
 
 ```sh
 brew install xcodegen
@@ -29,7 +31,7 @@ NeoMusic/
   Core/                         # 本地资料库、扫描、歌词、播放引擎与网易云业务
   Features/                     # 主页、资料库、搜索、账户与播放器宿主
   Resources/                    # 图标、资源与来源声明
-Packages/                       # AudioStreaming、AudioTags（FrontAM 作为远程 SPM 包引入）
+Packages/                       # 本地 Swift 包 AudioStreaming 和 AudioTags
 FullScreenPlayerTests/          # FrontAMPlayer 单元测试
 NeoMusicTests/                  # 应用单元测试
 NeoMusicNavigationUITests/      # 导航与交互 UI 测试
@@ -40,7 +42,9 @@ scripts/                        # 边界检查、本机 CI、推送门禁与打�
 
 ## 本机验证
 
-日常改动运行 `python3 scripts/check-module-boundaries.py`，并按影响范围选择测试。推送代码前使用 `bash scripts/ci.sh`，脚本会检查模块边界与第三方来源声明、运行脚本回归和 AudioStreaming 测试、重新生成工程，并在 iPhone 模拟器运行 Release 配置的 `NeoMusicTests` 和 `FullScreenPlayerTests`。
+代码改动运行 `python3 scripts/check-module-boundaries.py`，再通过开发工作区运行受影响的测试。命令见[架构说明的构建与检查一节](docs/architecture.md#7-构建与检查命令)。
+
+推送代码前的本机门禁 `bash scripts/ci.sh` 会检查脚本、模块边界与第三方来源，运行 AudioStreaming 测试，再生成独立工程并在模拟器运行两个 Release 单元测试目标。门禁和未签名打包脚本均使用 `NeoMusic.xcodeproj`。独立工程锁定的 FrontAM 0.2.1 缺少当前宿主使用的接口，独立构建需要先对齐依赖。
 
 ## 文档
 

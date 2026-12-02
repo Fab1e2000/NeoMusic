@@ -71,7 +71,6 @@ final class NeteaseSessionScope {
         registered = SessionTaskBag()
         active.cancelAll()
         pending.cancelAll()
-        // A second transition must also wait for work already taken by the first.
         let previous = draining?.task
         let id = UUID()
         let work = Task { [weak self] in

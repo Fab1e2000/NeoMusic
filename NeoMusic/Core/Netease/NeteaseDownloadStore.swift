@@ -360,7 +360,6 @@ final class NeteaseDownloadStore {
         try await persist()
     }
 
-    /// A retained song menu can outlive its file and download index entry.
     func isMissingDownloadFile(at path: String) -> Bool {
         guard path.hasPrefix(Self.downloadPathPrefix) else { return false }
         guard let url = try? ownedFile(path) else { return true }
@@ -475,7 +474,6 @@ final class NeteaseDownloadStore {
         case let .completed(id, file):
             transferring.remove(id)
             guard let job = jobs[id], !job.cancelled else {
-                // The transport hands off ownership of a completed payload even after its job is gone.
                 if Self.isRegularFile(file) { try? Self.unlinkFile(file) }
                 return
             }
@@ -571,7 +569,6 @@ final class NeteaseDownloadStore {
                     try Self.claimFile(candidate, at: lyricDestination)
                     newLyricIdentity = identity
                 } catch CocoaError.fileWriteFileExists {
-                    // A pre-existing sidecar belongs to the file's owner.
                 }
             }
             records[song.id] = .init(metadata: job.metadata, relativePath: relative,

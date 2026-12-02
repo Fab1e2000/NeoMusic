@@ -10,11 +10,11 @@
 
 之前的排查主要盯着回调先后。把页面颜色早些传给 LN，或让 LN 监听标签栏的模式变化，都能缩小日志里的时间差。问题在于，UIKit 还要决定当前标签项实际使用哪套外观。提早发布配色时，LN 先变；改在页面显示完成时发布，进入时又成了标签栏先变。这样反复调整通知时机，很容易把一次恰好同步的操作误判成已经修好。
 
-### 最终改了什么
+### 当时怎样修复，现在去哪里看
 
-1. **用最终显示的页面决定两条栏的颜色。** 导航通过 `didShow` 记录最终停留的页面，底部两条栏共同读取它的配色。比如从深色歌单侧滑返回，拖到一半又取消，最后仍停在歌单，两条栏就继续用深色。无需猜测手势结果或缩放时长。见[页面记录](../NeoMusic/App/LibraryDetailNavigation.swift)和[配色传递](../NeoMusic/App/AppShell.swift)。
-2. **把颜色设到当前选中的标签项。** UIKit 为标签项提供普通外观 `standardAppearance` 和滚动边缘外观 `scrollEdgeAppearance`。修复同时设置了当前 `UITabBarItem` 的这两套外观。可以把它们理解成同一个标签的两份配色表：缩放期间无论用到哪份，拿到的都是同一种深浅模式。真机对照中，补上这一处后，两个方向才稳定同帧。见[标签项外观实现](../NeoMusic/App/LibraryAppTabs.swift)。
-3. **玻璃底色和玻璃上的内容都要照顾到。** LN 的玻璃随容器继承外观，播放键和标题由 SwiftUI 绘制，需要接收同一个页面配色。中间版本就出现过两块玻璃都已变暗、播放键仍是黑色的情况。见[LN 播放条实现](../NeoMusic/Features/Player/Integration/PlayerPopup.swift)。
+1. **用最终显示的页面决定两条栏的颜色。** 导航通过 `didShow` 记录最终停留的页面，底部两条栏共同读取它的配色。比如从深色歌单侧滑返回，拖到一半又取消，最后仍停在歌单，两条栏就继续用深色。无需猜测手势结果或缩放时长。目前 FrontAM 在 `willShow` 时为导航栏更新配色，在 `didShow` 后记录仍处于栈顶的页面。NeoMusic 读取该页面的配色，传给标签栏和迷你播放器。见 [FrontAM 导航栈](https://github.com/Fab1e2000/FrontAM/blob/0.2.1/Sources/FrontAMNavigation/FrontAMNavigationStack.swift)和[宿主外观装配](../NeoMusic/App/AppShell.swift)。
+2. **把颜色设到当前选中的标签项。** UIKit 为标签项提供普通外观 `standardAppearance` 和滚动边缘外观 `scrollEdgeAppearance`。修复同时设置了当前 `UITabBarItem` 的这两套外观。可以把它们理解成同一个标签的两份配色表：缩放期间无论用到哪份，拿到的都是同一种深浅模式。真机对照中，补上这一处后，两个方向才稳定同帧。宿主将配色交给 `FrontAMTabs`，由它更新选中项的两套外观。见[宿主标签配置](../NeoMusic/App/LibraryAppTabs.swift)和 [FrontAM 标签项实现](https://github.com/Fab1e2000/FrontAM/blob/0.2.1/Sources/FrontAMNavigation/FrontAMTabs.swift)。
+3. **玻璃底色和玻璃上的内容都要照顾到。** LN 的玻璃随容器继承外观，播放键和标题由 SwiftUI 绘制，需要接收同一个页面配色。中间版本就出现过两块玻璃都已变暗、播放键仍是黑色的情况。见[宿主播放器适配](../NeoMusic/Features/Player/Integration/PlayerPopup.swift)和 [FrontAM 迷你栏实现](https://github.com/Fab1e2000/FrontAM/blob/0.2.1/Sources/FrontAMPopup/FrontAMPlayerPopup.swift)。
 
 ### 下次怎样尽早判断
 

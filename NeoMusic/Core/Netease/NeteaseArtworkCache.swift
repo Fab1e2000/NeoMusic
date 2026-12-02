@@ -173,7 +173,6 @@ final class NeteaseArtworkCache {
         } catch {
             try Task.checkCancellation()
             guard joinedPrefetch, !(error is CancellationError) else { throw error }
-            // A foreground consumer gets its own attempt if the shared prefetch fails.
             if let cached = cachedURL(for: remote, scope: scope) { return cached }
             data = try await Self.downloadArtwork(remote, pipeline: pipeline, priority: demand.priority)
         }
@@ -397,7 +396,6 @@ private actor NeteaseArtworkFiles {
                 guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
                       let bytes = attributes.fileSize, bytes > 0 else { continue }
                 if let version = identity.version, version != NeteaseArtworkURL.pixelSize {
-                    // A downgraded app should leave newer files for the next upgrade.
                     if version < NeteaseArtworkURL.pixelSize { obsolete.append(url) }
                     continue
                 }

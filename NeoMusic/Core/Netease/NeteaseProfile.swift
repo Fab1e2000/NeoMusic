@@ -76,8 +76,6 @@ enum NeteaseAccountError: Error, LocalizedError, Equatable, Sendable {
         }
     }
 
-    // A server response can disagree with a completed write. A failed transport
-    // cannot confirm it, and a second request would repeat the same wait.
     static func shouldReconcileWrite(after error: Error) -> Bool {
         if error is CancellationError { return false }
         let code: URLError.Code

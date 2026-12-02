@@ -65,7 +65,6 @@ final class OnlineAutoMixTests: XCTestCase {
         let server = try await AutoMixHTTPFixture.start(file: file)
         defer { server.listener.cancel() }
         let asset = AutoMixRemoteSource(version: nil) { _ in
-            // Simulate a source that only completes after the planned cut.
             try? await Task.sleep(for: .seconds(5))
             return AutoMixFileLease(url: file, version: "late", analysisDirectory: directory,
                                     access: AutoMixFileAccess(), release: {})

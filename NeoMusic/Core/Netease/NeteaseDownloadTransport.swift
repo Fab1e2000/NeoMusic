@@ -106,7 +106,6 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         }
     }
 
-    // Foundation's serial delegate queue submits each event to the main queue in delivery order.
     func deliver(_ event: Event) {
         switch event {
         case .completed(let id, _), .failed(let id, _, _): deliveredIDs.insert(id)

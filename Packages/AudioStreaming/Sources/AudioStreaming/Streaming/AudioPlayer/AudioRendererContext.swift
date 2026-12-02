@@ -60,8 +60,6 @@ final class AudioRendererContext {
         renderStorage.deallocate()
     }
 
-    /// Called by the serialized decoder. Check cancellation and register for a
-    /// wakeup atomically with the free-space check. Sleep outside the ring lock.
     func waitForFreeFrames(unless cancelled: () -> Bool) -> (count: UInt32, generation: Int)? {
         while true {
             lock.lock()
@@ -82,7 +80,6 @@ final class AudioRendererContext {
         }
     }
 
-    /// Called under the ring lock; signal the returned waiter after unlocking.
     func takeDecoderWaiter() -> DispatchSemaphore? {
         defer { decoderWaiter = nil }
         return decoderWaiter
@@ -103,7 +100,6 @@ final class AudioRendererContext {
         waiter?.signal()
     }
 
-    /// Copies and commits PCM against the current ring indices. The caller holds the ring lock.
     func appendFrames(from input: UnsafeRawPointer, count: UInt32) {
         let buffer = bufferContext
         precondition(count <= buffer.totalFrameCount - buffer.frameUsedCount)
@@ -118,7 +114,6 @@ final class AudioRendererContext {
         buffer.frameUsedCount += count
     }
 
-    /// Reads and consumes PCM as one operation. The caller holds the ring lock.
     func copyFrames(to output: UnsafeMutableRawPointer, count: UInt32, muted: Bool) -> UInt32 {
         let buffer = bufferContext
         let count = min(count, buffer.frameUsedCount)

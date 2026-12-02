@@ -54,7 +54,6 @@ final class AppContainer {
     }()
 }
 
-// Legacy previews and tests share the same dependencies as the default app runtime.
 @MainActor
 enum LocalLibrary {
     private static var shared: AppContainer { .shared }

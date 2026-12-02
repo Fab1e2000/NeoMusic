@@ -415,7 +415,6 @@ extension AppContainer {
 
     private func playerNavigationSong(id: String) -> LibrarySongItem? {
         if let indexed = song(id: id) { return indexed }
-        // An authenticated queue snapshot can restore the current song before any catalog source publishes it.
         let current = player.current
         guard player.hasCurrent, current.id == id, current.unavailabilityReason == nil,
               let owner = current.onlineOwnerID, owner == playbackAccountID else { return nil }

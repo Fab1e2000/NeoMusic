@@ -49,8 +49,6 @@ private actor NeoMusicArtworkBackdropDecoder {
     static func loadThumbnail(_ url: URL, pixels: Int) async -> UIImage? { await provider.loadThumbnail(url, pixels: pixels) }
     static func load(_ url: URL, size: ImageSourceThumbnail.Size) async -> UIImage? { await memory.load(url, size: size) }
 
-    /// Wait for the visible covers or the deadline. A slow disk read can still warm the
-    /// same image cache the visible views use after the deadline.
     static func prepareFirstShelf(_ artworks: [Artwork], timeout: Duration = .milliseconds(275),
                                   preparePortraits: @escaping @MainActor () async -> Void = {},
                                   resolveCached: @escaping @MainActor (String) async -> URL?) async {

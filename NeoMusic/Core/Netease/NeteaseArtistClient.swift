@@ -98,8 +98,7 @@ extension NeteaseMusicClient {
         }
     }
     @concurrent func setArtistSubscribed(id: Int64, subscribed: Bool, credential: NeteaseCredential) async throws {
-        // NeteaseCloudMusicApiEnhanced's artist_sub module (the backend Folia pins) sends this
-        // through weapi. The eapi route answers -460 even for an anonymous request.
+        // Artist subscription requests reference NeteaseCloudMusicApiEnhanced's artist_sub module.
         _ = try await transport.requestWeb(path: subscribed ? "/api/artist/sub" : "/api/artist/unsub",
             fields: ["artistId": id, "artistIds": "[\(id)]"], credential: credential)
     }

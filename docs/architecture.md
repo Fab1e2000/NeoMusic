@@ -35,8 +35,8 @@
 | `AudioStreaming` | 本地包 | `Packages/AudioStreaming` |
 | `AudioTags`（TagLib 封装） | 本地包 | `Packages/AudioTags` |
 | `Nuke` | SPM `13.2.0` | 远程包 |
-| `LNSwiftUIUtils` | SPM `1.1.5`（由 `FrontAM` 传递引入） | 远程包 |
-| `LNSystemMarqueeLabel` | SPM `0.1.2`（由 `FrontAM` 传递引入） | 远程包 |
+| `LNSwiftUIUtils` | SPM `1.1.5`（FrontAM 使用，宿主工程也声明精确版本） | 远程包 |
+| `LNSystemMarqueeLabel` | SPM `0.1.2`（FrontAM 使用，宿主工程也声明精确版本） | 远程包 |
 
 独立工程的 `Package.resolved` 锁定 FrontAM `0.2.1`。当前开发版通过 `NeoMusic-Development.xcworkspace` 使用相邻的 FrontAM 源码，依赖其中的播放器画面交接和宿主专辑身份接口。
 
@@ -67,7 +67,7 @@ NeoMusic/
 │       └── PlaybackQueuePersistence.swift
 └── Resources/                        # App 图标、资产与来源声明
 
-FrontAM（远程 SPM 包 Fab1e2000/FrontAM）Sources/
+FrontAM（开发工作区使用 ../FrontAM）Sources/
 ├── FrontAMCore/                       # 封面读取、取色、视觉组件与曲目播放状态接口
 ├── FrontAMPlayer/                     # 全屏播放器、Metal 着色器与来源声明
 ├── FrontAMPopup/                      # 迷你播放器与共享封面转场
@@ -80,7 +80,7 @@ FrontAM（远程 SPM 包 Fab1e2000/FrontAM）Sources/
 
 ## 3. 模块依赖边界
 
-`scripts/check-module-boundaries.py` 静态扫描 `NeoMusic/` 下的 Swift、C 系列和 Metal 源码（`FrontAM` 内部边界由其独立仓库的 `scripts/check-boundaries.py` 维护）。
+`scripts/check-module-boundaries.py` 静态扫描 `NeoMusic/` 下的 Swift、C 系列、汇编和 Metal 源码（`FrontAM` 内部边界由其独立仓库的 `scripts/check-boundaries.py` 维护）。
 
 ```mermaid
 flowchart TD
@@ -134,7 +134,7 @@ flowchart TD
    - 包源码中只有 `FrontAMPopup` 可导入 `LNPopupUI`。宿主的 `Features/Player` 可导入 `Nuke`、`MetalKit`。`NeteaseArtworkCache.swift` 可导入 `Nuke`。
    - `AudioStreaming` 仅允许在 `Core/Playback/StreamingPlaybackDeck.swift` 导入。
    - `AudioTagBridge` 仅允许在 `Core/LocalMusic/DownloadedAudioTags.swift` 导入。
-   - `SQLite3` 仅允许在 `Core/Netease/NeteasePageCache.swift` 导入；`Network` 仅允许在 `Core/Netease/NeteaseMusicStore.swift` 导入；`ImageIO` 额外允许在 `Core/Netease/NeteaseAvatarSnapshot.swift` 导入。
+   - `NeteasePageCache` 使用 SQLite3，`NeteaseMusicStore` 使用 Network。AutoMix 的 `AutoMixAudioAnalyzer` 可导入 CoreML，`BeatNetFeatureExtractor` 可导入 Accelerate。
 
 ---
 
@@ -146,7 +146,7 @@ flowchart TD
 - `AppRuntime` 构造并持有：
   - `NeteaseAccount`（注入 `NeteaseAccountClient`、`NeteaseCredentialStore`、`NeteaseAvatarClient`）
   - `OnlineLibraryIntegration`、`HomeMusicIntegration`、`ArtistMusicIntegration`、`SearchMusicIntegration`、`DownloadMusicIntegration`
-- 视图树通过 `LocalLibrary.app` 挂载，并经 SwiftUI `Environment` 向下注入 `account`、`libraryDownloads`、`homeMusicIntegration`、`artistMusicIntegration`、`searchMusicIntegration` 及 `artworkLoadAction`。
+- `AppContainer` 持有资料库、歌单、下载状态和播放器。正式入口挂载 `runtime.container.app`，经 SwiftUI 环境注入账号、首页、艺人、搜索和封面服务。部分预览和测试通过 `LocalLibrary` 访问共享容器。
 - `AppShell`、`LibraryAppTabs` 与 `LibraryDetailNavigation` 为 `FrontAMNavigation` 提供标签配置、各页内容、路由、预览和业务环境。
 
 ### 启动阶段并发流（`AppRuntime.start()`）
@@ -159,8 +159,8 @@ flowchart TD
 
 ### 前后台切换（`AppRuntime.sceneDidChange`）
 
-- 进入后台：持久化播放队列（`LocalLibrary.player.saveQueueForBackground()`）与歌单状态（`LocalLibrary.playlistLibrary.saveForBackground()`）。
-- 返回前台：触发本地目录刷新（`LocalLibrary.runtime.refresh()`）与账号重验（`account.revalidate()`）。
+- 启动后进入后台，`AppRuntime` 通知容器中的播放器与歌单保存状态，并请求写入待保存的封面取色缓存。
+- 离开后台且资料库已完成首次展示准备时，运行时刷新本地目录并重新校验账号。
 
 ### 封面路由（`AppRuntime.requestArtwork(for:)`）
 
@@ -174,7 +174,7 @@ flowchart TD
 
 ### 本地资料库与扫描（`Core/Library`、`Core/LocalMusic`）
 
-- `LocalLibrary` 与 `LocalLibraryRuntime` 管理本地曲目索引、专辑聚合、最近添加（`LibraryRecentAdditions`）、播放集合历史与歌单及文件夹（`PlaylistLibrary`）。
+- `LocalLibraryRuntime` 恢复资料库并协调目录扫描。`SongLibrary` 维护曲目索引，`PlaylistLibrary` 保存本地歌单和文件夹。读取已有歌单快照失败时，资料库报告读取错误并保留原文件。
 - `LocalMusicScanner` 扫描应用 Documents 下的音乐目录；`LocalAudioMetadataReader` 读取音频元数据与封面；`LocalArtworkImages` 负责首屏封面预热并接入 Core 的内存缓存，`AlbumArtworkBackdropPreparer` 管理磁盘派生缓存；`DownloadedAudioTags` 通过 `AudioTagBridge`（TagLib）为下载音频写入标签。
 - 资料库艺人由本机曲目、当前账号的喜爱歌曲与已载入的歌单曲目、收藏专辑及艺人订阅投影。`LibraryArtistPreferences` 保存本地艺人的 UUID、离线喜爱和按账号区分的艺人置顶，在线喜爱沿用账号的艺人订阅。`PinnedOrderStore` 保存艺人、专辑与播放列表的混合顺序。
 - `LibraryRoute.libraryArtist` 打开资料库艺人详情，`LibraryRoute.artist` 打开在线艺人主页。已下载专辑可以从资料库艺人详情进入基于本机曲目的专辑页。本地专辑沿用目录分组和文件中的年份标签。
@@ -185,7 +185,7 @@ flowchart TD
 - 全部歌曲、专辑、歌单与喜爱歌曲共用 `NativePlaylistTrackList`。按名称或艺人排序的全部歌曲使用 UIKit diffable data source 提供 Section 和原生索引。专辑与歌单的列表使用 `GenericCollectionList`，其网格与资料库艺人专辑共用 `LibraryCollectionGrid`。
 - `AccountPlaylistWriting` 连接资料库表单和当前登录账号。网易云业务层按创建者及歌单类型校验写权限，以服务端歌单 ID 写入并重新读取变更。普通本地歌单继续使用原有快照。
 - 自建在线歌单中的本地音频以曲目标识和下一首在线歌曲的位置保存在该账号的歌单整理文件中。展示与播放共用合并后的曲序。发送到网易云的曲目操作只包含在线歌曲 ID。
-- 在线歌单编辑草稿按账号会话保存目标曲序、已确认的云端中间结果和待保存的本地位置。重试时先读回云端曲序，并在保存本地位置前核对原锚点。检测到其他编辑时报告冲突。
+- 在线歌单编辑草稿按账号会话保存目标曲序、已确认的云端中间结果和待保存的本地位置。重试时先读回云端曲序，并在保存本地位置前核对原锚点。检测到其他编辑时报告冲突。服务端创建结果未能确认时，界面提示用户核对网易云歌单列表，以免重复创建。
 - 歌单移到文件夹时，由 `LibraryToastCenter` 显示可打开目标文件夹的提示。
 
 ### 播放与音频管线（`Core/Playback`、`Features/Player`）
@@ -210,26 +210,15 @@ flowchart TD
 - `NeteaseMusicStore` 按账号维护歌曲的喜爱状态和日期。同一曲目的写入按操作顺序发送，页面可先显示最新意图，缓存保存已确认的结果。下载副本通过在线曲目标识读取当前账号的喜爱状态。
 - **账户与凭据**：`NeteaseAccount` 协调登录、恢复、重验与退出；`NeteaseCredentialStore` 读写 Keychain；`NeteaseAvatarClient` 与 `NeteaseAvatarSnapshot` 管理头像缓存与本地缩略快照。
 - **在线数据与缓存**：`NeteaseMusicClient` / `NeteaseMusicStore`、`NeteaseHomeStore`、`NeteaseArtistClient` / `NeteaseArtistStore`、`NeteaseSearchClient` / `NeteaseSearchStore` 负责对应领域请求与状态；`NeteasePageCache` 使用 SQLite 按账号与键持久化页面缓存；`NeteaseArtworkCache` 通过 Nuke 管理在线封面缓存。
-- 五个在线 Store 共用 \`NeteaseSessionScope\` 管理会话版本和任务取消。Music、Home、Artist 共用 \`KeyedPageCacheWriter\`，Music、Home、Artist、Search 共用 \`ScopedArtworkLoader\`。
-- 首页页面缓存位于 `Caches/NeteaseHome/content.sqlite`。已保存的日推快照按账号保存在 `Application Support/NeteaseHome/DailyHistory`，供历史播放引用。
+- 五个在线 Store 各自持有 `NeteaseSessionScope`，用于管理本领域的会话版本和任务取消。Music、Home、Artist 通过 `KeyedPageCacheWriter` 写入缓存。Music、Home、Artist、Search 通过 `ScopedArtworkLoader` 加载封面。
+- 首页页面缓存位于 `Caches/NeteaseHome/content.sqlite`。历史播放引用的日推快照按账号保存在 `Application Support/NeteaseHome/DailyHistory`。读取归档时检查账号目录、文件路径及快照标识。
 - **下载**：`NeteaseDownloadStore`、`NeteaseDownloadClient`、`NeteaseDownloadTransport` 与 `NeteaseDownloadedAudio` 管理后台下载任务、NCM 解码与本地落地文件。
 
 ---
 
 ## 6. 全屏播放器模块（`FrontAMPlayer`）
 
-`FrontAMPlayer` 的入口视图为：
-
-```swift
-FullScreenPlayerView(
-    player: PlayerState,
-    services: PlayerServices,
-    initialPage: NowPlayingPage = .artwork,
-    isActive: Bool = true,
-    onDismiss: (() -> Void)? = nil,
-    artworkTransition: ArtworkTransition // 默认为 EmptyModifier
-)
-```
+宿主通过 `ReferenceNowPlayingView` 创建 `FullScreenPlayerView`，传入播放器状态、服务、初始页面、弹层活动状态和关闭回调。全屏页向宿主报告当前配色，并使用 `FrontAMPopupArtworkTransition` 衔接迷你栏封面。
 
 全屏播放器的队列页使用同一个 UICollectionView 展示历史记录、当前歌曲和继续播放。列表默认定位到当前歌曲，历史标题与包含播放模式按钮的继续播放区头由 UIKit 吸顶。
 
@@ -258,6 +247,7 @@ FullScreenPlayerView(
 Xcode 将 `NowPlayingStitchableShaders.metal` 编译为包资源 bundle 中的 `default.metallib`。模块通过 `ShaderLibrary.bundle(Bundle.module)` 使用着色器。播放器的 GPL-3.0 文本及来源清单随同 bundle 打包，FrontAM 原创部分采用 MIT 许可。
 
 `NeoMusic` scheme 保留独立的 `FullScreenPlayerTests` 测试 target，从实际链接的 `FrontAMPlayer` bundle 检查 `default.metallib`、着色器入口、来源声明与歌词模型行为；包契约与音量惯性测试随 `FrontAM` 独立仓库维护。NeoMusic scheme 的测试动作指定 `zh-Hans`。
+
 ### 迷你播放器模块（`FrontAMPopup`）
 
 `FrontAMPlayerPopup` 从 SwiftUI 环境读取 `PlayerState`。调用者传入展开状态 binding、可选的暂时隐藏曲目状态、迷你栏配色和关闭回调，并通过 `PlayerArtworkProvider` 提供同步缓存、即时备用位图、异步读取和预取。缺失封面及展开内容由 ViewBuilder 接入，展开内容收到当前活动状态与关闭动作。活动状态回调可用于诊断日志。
@@ -309,7 +299,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests
 模拟器 Release 构建：
 
 ```sh
-xcodebuild -project NeoMusic.xcodeproj -scheme NeoMusic -configuration Release \
+xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic -configuration Release \
   -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
 ```
@@ -317,13 +307,13 @@ xcodebuild -project NeoMusic.xcodeproj -scheme NeoMusic -configuration Release \
 定向单元测试（将 `<UDID>` 替换为本机 iOS 27.0 iPhone 模拟器 ID）：
 
 ```sh
-xcodebuild -project NeoMusic.xcodeproj -scheme NeoMusic -configuration Release \
+xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic -configuration Release \
   -destination 'platform=iOS Simulator,id=<UDID>' \
   -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO ENABLE_TESTABILITY=YES \
   -only-testing:NeoMusicTests -only-testing:FullScreenPlayerTests test
 ```
 
-本机全量检查与未签名打包脚本：
+以下两个脚本使用独立工程。独立工程的锁文件指定 FrontAM 0.2.1，缺少开发工作区所需的接口。对齐独立依赖后，可分别执行推送前门禁和未签名打包。
 
 ```sh
 bash scripts/ci.sh

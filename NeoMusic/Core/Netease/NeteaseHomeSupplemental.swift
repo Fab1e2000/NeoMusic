@@ -1,7 +1,7 @@
 import Foundation
 
-/// Endpoints follow NeteaseCloudMusicApiEnhanced/api-enhanced (GPL-3.0),
-/// Playback and new-song parameters follow MeloX (GPL-3.0),
+// Endpoints follow NeteaseCloudMusicApiEnhanced/api-enhanced (GPL-3.0).
+// Playback and new-song parameters follow MeloX (GPL-3.0).
 enum NeteaseHomeSupplemental {
     struct Intelligence: Decodable, Sendable {
         struct Item: Decodable, Sendable { let id: Int64 }

@@ -178,8 +178,6 @@ def run_ui(args):
                 self.end_headers()
                 self.wfile.write(payload)
 
-        # XCTest can reinstall the app and move its data container. Seed the
-        # installed container when the runner requests it, before the app launches.
         with HTTPServer(('127.0.0.1', 0), FixtureHandler) as server:
             environment['TEST_RUNNER_NEOMUSIC_PERFORMANCE_FIXTURE_URL'] = f'http://127.0.0.1:{server.server_port}/fixture'
             worker = Thread(target=server.serve_forever, daemon=True)

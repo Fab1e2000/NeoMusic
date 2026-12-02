@@ -5,7 +5,6 @@ import XCTest
 @testable import NeoMusic
 
 final class AutoMixLibraryAuditionTests: XCTestCase {
-    /// The opt-in device run reads existing library files. The test bundle contains no personal music.
     @PlaybackAudioActor func testQueueTransitionsWithLocalFiles() async throws {
         guard let json = ProcessInfo.processInfo.environment["NEOMUSIC_AUDITION_TRACKS"] else {
             throw XCTSkip("Requires local tracks in the host app music directory")
@@ -242,7 +241,6 @@ final class AutoMixLibraryAuditionTests: XCTestCase {
         }
     }
 
-    // Compress the completed recording off the audio callback before transferring it over Wi-Fi.
     private static func encodeExcerpt(from source: URL, to destination: URL, range: Range<Double>? = nil) throws {
         let input = try AVAudioFile(forReading: source)
         let format = input.processingFormat

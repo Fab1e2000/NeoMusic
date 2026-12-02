@@ -130,8 +130,6 @@ final class LocalAlbumIndex {
     }
 }
 
-// Retained tracks precede browsing results. Each partition owns only its own
-// download aliases, so publishing a browsing page never walks the retained tracks.
 @MainActor
 private final class SongCatalogPartition: Observable {
     struct Entry: Equatable {
@@ -184,8 +182,6 @@ private final class SongCatalogPartition: Observable {
     }
 
     private func replaceEntries(_ next: [String: Entry]) {
-        // Before the first lookup no key can have a reader, including a reader
-        // waiting for a missing song. Install the initial index in one assignment.
         guard let observation else {
             entries = next
             return

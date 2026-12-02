@@ -533,7 +533,6 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor func testLegacyLibrarySummaryOnlyConfirmsTheFavoriteIDsItContains() async throws {
-        // Previous releases also saved this format when playlists arrived before the membership response.
         struct LegacySummary: Encodable, Sendable {
             let playlists: [NeteaseMusicPlaylist]
             let liked: Set<Int64>
@@ -1120,8 +1119,8 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
         }
         let before = try detail(initial), after = try detail([22, 11])
         var responses = [#"{"code":200,"id":2}"#, before, before, #"{"code":200}"#]
-        if !reordering { responses.append(after) } // Membership read after adding B.
-        responses.append(after) // Server write confirmation.
+        if !reordering { responses.append(after) }
+        responses.append(after)
         responses.append(retry == .remoteConflict ? try detail([33, 22, 11]) : after)
         let store = NeteaseMusicStore(client: makeClient(responses), directory: root)
         let account = NeteaseAccount(readSession: { session }, saveSession: { _ in }, deleteSession: {},
@@ -1177,7 +1176,7 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
                 catch { XCTAssertTrue(error is PlaylistWriteFailure) }
                 XCTAssertEqual(library.onlinePreferences[route]?.localTracks ?? [], positionsAfterConflict)
                 let added = try await writer.apply(change, to: route, draft: AccountPlaylistDraft())
-                XCTAssertEqual(added, 1) // B was already confirmed by the server.
+                XCTAssertEqual(added, 1)
                 let reopened = try await writer.editingTracks(in: route)
                 XCTAssertEqual(reopened.map(\.id), [local.id, "netease:1:33", b.id, a.id])
                 do { try await writer.apply(change, to: route, draft: draft); XCTFail("Another edit revived the stale draft") }

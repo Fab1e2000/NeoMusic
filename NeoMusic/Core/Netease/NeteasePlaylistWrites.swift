@@ -10,7 +10,6 @@ enum PlaylistWriteFailure: LocalizedError {
     }
 }
 
-/// Membership and ordering are separate writes. Retain the acknowledged baseline if a later step fails.
 struct NeteasePartialTrackWrite: LocalizedError {
     let original: [Int64]
     let intermediate: [Int64]

@@ -147,7 +147,6 @@ actor NeteasePageCache {
         connection = opened
         if let legacyDirectoryToDiscard,
            legacyDirectoryToDiscard.resolvingSymlinksInPath().standardizedFileURL != directory.resolvingSymlinksInPath().standardizedFileURL {
-            // Only discard the recreatable SQLite store, including SQLite sidecar files.
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let file = legacyDirectoryToDiscard.appendingPathComponent(Self.databaseName + suffix)
                 guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }

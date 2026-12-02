@@ -1,4 +1,4 @@
-// and MeloX NeteaseDirectClient.swift (GPL-3.0), upstream commit
+// Adapted from NeoDizzy NeteaseClient.swift and MeloX NeteaseDirectClient.swift (GPL-3.0). See NeteaseSourceNotices.txt.
 import CommonCrypto
 import CryptoKit
 import Foundation
@@ -363,9 +363,7 @@ final class NeteaseAccountClient: Sendable {
         request.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         // Web client profile adapted from NeoDizzy NeteaseClient.makeWebRequest (GPL-3.0).
-        // Same browser/device cookie profile NeteaseCloudMusicApiEnhanced applies to weapi
-        // requests in util/request.js; web endpoints answer with an empty body or a refusal
-        // when only MUSIC_U is forwarded.
+        // Browser and device cookie profile reference: NeteaseCloudMusicApiEnhanced util/request.js.
         let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
         var cookies = ["__csrf": credential?.csrf ?? "",
                        "os": "pc", "appver": "3.1.17.204416",
@@ -404,7 +402,6 @@ final class NeteaseAccountClient: Sendable {
             try NeteaseAccountClient.validateCode(code, requiresAuthenticationFor301: false) {
                 let (primary, fallback) = try messages()
                 if code == 301 {
-                    // WEAPI also uses 301 for business rejections, including subscription writes.
                     guard let reason = [primary, fallback].compactMap({ $0 }).first(where: Self.isBusinessMessage) else {
                         return NeteaseAccountError.authenticationRequired
                     }

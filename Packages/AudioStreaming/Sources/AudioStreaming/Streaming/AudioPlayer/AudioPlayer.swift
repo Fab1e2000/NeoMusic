@@ -127,12 +127,10 @@ open class AudioPlayer {
     private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
     public var renderAudioFormat: AVAudioFormat { outputAudioFormat }
 
-    /// Decoded audio available to the output, without consuming any frames.
     public var bufferedDuration: TimeInterval {
         let frames = rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount }
         return Double(frames) / outputAudioFormat.sampleRate
     }
-    /// Called on the decoder queue after new PCM is committed to the output buffer.
     public var bufferedFramesDidChange: (@Sendable (TimeInterval) -> Void)? {
         get { rendererContext.lock.withLock { rendererContext.bufferedFramesDidChange } }
         set { rendererContext.lock.withLock { rendererContext.bufferedFramesDidChange = newValue } }
@@ -474,8 +472,6 @@ open class AudioPlayer {
 
         playingEntry.seekRequest.version.write { $0 += 1 }
         if !alreadyRequestedToSeek {
-            // The parser may still need incoming packets to learn the format and bitrate.
-            // processSource repositions the source once it has both.
             rendererContext.wakeDecoder()
             sourceQueue.async { [weak self] in
                 self?.processSource()
@@ -687,7 +683,6 @@ open class AudioPlayer {
         Logger.debug("engine stopped 🛑", category: .generic)
     }
 
-    /// Starts the currently configured player and output.
     private func startPlayer() {
         do {
             try startEngineIfNeeded()
@@ -789,7 +784,6 @@ open class AudioPlayer {
         entry.seek(at: 0)
     }
 
-    /// Decoder queue only. By this point no parser or converter call is in flight.
     private func releaseReadingEntry() {
         dispatchPrecondition(condition: .onQueue(sourceQueue))
         let entry = playerContext.entriesLock.withLock {

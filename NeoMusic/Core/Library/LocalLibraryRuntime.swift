@@ -351,7 +351,6 @@ final class LocalLibraryRuntime {
         let hidden = Set(defaults.stringArray(forKey: AppDefaultsKey.hiddenSongs) ?? [])
         songLibrary.replace(tracks.filter { !hidden.contains($0.id) }.map { track in
             let url = track.artworkKey.map { artworkDirectory.appending(path: $0 + ".image") }
-            // Older indices stored the cover inline. Keep it usable until the next scan externalizes it.
             let artwork = track.artworkData.flatMap { UIImage(data: $0) }.map { Artwork.image(Image(uiImage: $0)) }
                 ?? url.map(Artwork.file) ?? .missing
             return LibrarySongItem(id: track.id, title: track.title, artist: track.artist, album: track.album,

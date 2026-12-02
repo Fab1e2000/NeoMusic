@@ -59,7 +59,6 @@ def baseline_report(packages: Path) -> None:
         for reference in sorted(set(paths)):
             path = notice.parent / reference
             print(f"  {reference}{'/' if path.is_dir() else ''}")
-            # A notice may name a directory when its changes are documented by behavior.
             files = sorted(file for file in path.rglob("*") if file.is_file()) if path.is_dir() else [path]
             for file in files:
                 digest = sha256(file.read_bytes()).hexdigest()

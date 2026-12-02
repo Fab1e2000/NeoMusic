@@ -85,7 +85,6 @@ final class AppRuntime {
         }
     }
 
-    // Playlist IDs may require a detail fetch to discover their cover URL.
     func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
         switch DeferredArtworkKey(rawValue: id)?.domain {
         case .music:

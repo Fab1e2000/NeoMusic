@@ -422,7 +422,6 @@ import Observation
         let likedAt = account.music?.likedAt ?? [:]
         let version = CatalogVersion(session: session, revision: home?.songCatalogRevision)
         if projectedCatalog == version, preferAsync || cachedSongsPublishTask == nil {
-            // A pending group commits with the latest favorites.
             guard cachedSongsPublishTask == nil,
                   projectedLikedIDs != likedIDs || projectedLikedAt != likedAt else { return }
             commitCachedSongs(values, artworkByURL: artworkSongs, uniqueURLs: Array(artworkSongs.keys),
@@ -551,7 +550,6 @@ import Observation
                 songs[item.id] = item
             }
         }
-        // A download can finish before the asynchronous catalog index is published.
         if queueArtworkBindings?.revision != player.queueRevision {
             var bindings: [String: [LibrarySongItem]] = [:]
             for entry in player.occurrences {

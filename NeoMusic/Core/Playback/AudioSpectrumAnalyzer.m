@@ -21,7 +21,6 @@ static void initializeWindow(Analysis *s) {
     s->ceiling=-20;
     s->hop=MAX(1,MIN(N,(int)lround(s->rate/120)));
 }
-// Only the audio writer resets the non-atomic window and smoothing state.
 static void beginSubscribedBuffer(Analysis *s) {
     unsigned long generation = atomic_load(&s->generation);
     if (generation == atomic_load(&s->displayedGeneration)) return;
@@ -103,7 +102,6 @@ static void processTap(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioP
     MTAudioProcessingTapRef _tap;
     Analysis *_state;
 }
-// Both realtime setup and one-shot analysis use the same fallible allocation.
 + (void *)allocateAnalysisStorage { return calloc(1, sizeof(Analysis)); }
 + (FFTSetup)createAnalysisFFT { return vDSP_create_fftsetup(11, kFFTRadix2); }
 + (Analysis *)allocateAnalysis {

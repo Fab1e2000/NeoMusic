@@ -22,7 +22,6 @@ public protocol CoreAudioStreamSource: AnyObject {
     var position: Int { get }
     /// The length of the audio in bytes
     var length: Int { get }
-    /// Whether the source can open at a later byte offset.
     var canSeek: Bool { get }
 
     /// An `AudioStreamSourceDelegate` object to listen for events from the source

@@ -16,7 +16,6 @@ enum NeteaseSongPayload {
         let picUrl: String?
     }
 
-    // The song-detail API supplies the compact keys and optional disc/track metadata.
     struct Music: Decodable, Sendable {
         let id: Int64
         let name: String

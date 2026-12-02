@@ -74,7 +74,6 @@ def check_source(relative: Path, text: str) -> list[str]:
         allowed |= relative == Path("NeoMusic/Core/Library/LibrarySongSource.swift") and module == "FrontAMPages"
         if not allowed:
             errors.append(f"import {module} is outside this source's dependency boundary")
-    # Literal paths from the shared storage registry should not count as type references.
     type_text = re.sub(r'"[A-Za-z_][\w./-]*"', '""', text)
     if not (netease or account_ui or app) and re.search(r"\bNetease\w*\b", type_text):
         errors.append("NetEase types belong in Core/Netease, Features/Account or App assembly")

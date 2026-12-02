@@ -17,8 +17,6 @@ extension NowPlayingModel {
 
     func consumeMatchingOriginal(for songID: String) {
         guard let index = suspended.firstIndex(where: { $0.song.id == songID }) else { return }
-        // A played recommendation satisfies one parked occurrence. Manual selections
-        // and repeated selections of this same recommendation leave the rest intact.
         let consumed = suspended.remove(at: index)
         originalOrder.removeAll { $0 == consumed.id }
     }
@@ -77,7 +75,6 @@ extension NowPlayingModel {
                 endedWaitingForRecommendations = false
                 return
             }
-            // Only the first successful response takes over the source queue.
             let ordinary = hasRecommendationBatch ? [] : occurrences.dropFirst(currentIndex + 1).filter {
                 !userQueuedIDs.contains($0.id) && !recommendedEntries.contains($0.id)
             }

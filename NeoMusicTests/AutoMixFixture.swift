@@ -2,7 +2,6 @@ import AVFoundation
 import XCTest
 
 enum AutoMixFixture {
-    // Two independent local, stereo PCM songs. Beat grid, key and duration differ.
     static func write(at url: URL, bpm: Int, root: Double) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 2))
         let file = try AVAudioFile(forWriting: url, settings: format.settings)

@@ -23,7 +23,6 @@
     var volume: Float = 1 {
         didSet {
             if let effects {
-                // Mute after DSP so a reused slot cannot leak a previous track's tail.
                 effects.deckVolume = volume
             } else {
                 playerNode.volume = volume

@@ -63,7 +63,6 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private let activateSession: @Sendable () async throws -> Bool
     @ObservationIgnored private(set) var activation: Task<Void, Never>?
     @ObservationIgnored private var playRequested = false
-    // Only accepted backend snapshots can confirm playback, after loading and activation.
     @ObservationIgnored private(set) var isPlaybackConfirmed = false
     @ObservationIgnored private(set) var canPreloadNetwork = false
     @ObservationIgnored private var reportsActivationFailure = true
@@ -210,8 +209,6 @@ struct PlaybackResource: Sendable {
         guard previousGeneration == generation else { return }
         generation = nextGeneration
         autoMixHandoff = nil
-        // A queue edit can reach the main actor just as the render backend hands off.
-        // Discard that superseded handoff and resolve the updated queue normally.
         if snapshot.sequence < preparationSequence {
             let shouldAdvance = playRequested
             stop()

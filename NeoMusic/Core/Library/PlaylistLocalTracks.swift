@@ -1,6 +1,5 @@
 import Foundation
 
-/// Each device-only track follows its successor when the online order changes.
 struct PlaylistLocalTrack: Codable, Equatable, Sendable {
     var id: String
     var before: String?

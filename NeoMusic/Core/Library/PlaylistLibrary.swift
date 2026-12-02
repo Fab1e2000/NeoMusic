@@ -256,7 +256,6 @@ final class PlaylistLibrary {
                     savedArtwork = restoredArtwork
                 }
                 publishDownloadedPlaylists(onto: playlists.filter { !$0.isDownloadedSnapshot })
-                // Present recoverable entries while the existing read-error path protects the original file.
                 guard !hadDuplicateFolders else { throw CocoaError(.fileReadCorruptFile) }
                 persistenceURL = url
                 localPlaylistReadError = nil
