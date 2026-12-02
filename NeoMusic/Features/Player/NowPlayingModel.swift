@@ -581,8 +581,8 @@ final class NowPlayingModel {
 
     func reconcileOfflineAvailability() {
         let previous = queue, previousUnavailable = unavailableIDs
-        let currentSongs = queue.filter {
-            !offlineSongIDs.contains($0.id) || $0.isOnline || offlineSong?($0.id) != nil
+        let currentSongs = previous.filter { song in
+            song.isOnline || (!offlineSongIDs.contains(song.id) && !previousUnavailable.contains(song.id))
         }
         reconcileAvailability(songs: currentSongs)
         if previous != queue || previousUnavailable != unavailableIDs { saveQueue() }

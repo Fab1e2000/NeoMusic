@@ -191,6 +191,52 @@ final class DownloadedPlaybackTests: XCTestCase {
         XCTAssertFalse(model.isPlaying)
     }
 
+    func testOfflineRefreshPreservesMissingLocalSongsUntilCatalogRecoversThem() {
+        let missing = song("missing.wav"), present = song("present.wav"), downloaded = song("netease:12:34")
+        let model = NowPlayingModel(queue: [missing, present, downloaded, missing], currentIndex: 3, isPlaying: false, elapsed: 9)
+        defer { model.shutdownPlayback() }
+        let entries = model.entryIDs
+        var downloadedAvailable = false
+        model.configureOfflineSongs { id in
+            id == downloaded.id && downloadedAvailable ? downloaded : nil
+        }
+        model.reconcileAvailability(songs: [present])
+        XCTAssertEqual(model.unavailableIDs, [missing.id, downloaded.id])
+
+        downloadedAvailable = true
+        model.reconcileOfflineAvailability()
+
+        XCTAssertEqual(model.unavailableIDs, [missing.id])
+        XCTAssertEqual(model.entryIDs, entries)
+        XCTAssertEqual(model.currentIndex, 3)
+        XCTAssertEqual(model.elapsed, 9)
+        XCTAssertEqual(model.queue[2], downloaded)
+
+        model.reconcileAvailability(songs: [missing, present])
+        XCTAssertTrue(model.unavailableIDs.isEmpty)
+        XCTAssertEqual(model.entryIDs, entries)
+    }
+
+    func testRepeatedOfflineRefreshDoesNotReviveRemovedLocalDownloadAlias() {
+        let downloaded = song("网易云/Album/song.flac")
+        let model = NowPlayingModel(queue: [downloaded], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        var downloadedAvailable = true
+        model.configureOfflineSongs { $0 == downloaded.id && downloadedAvailable ? downloaded : nil }
+        XCTAssertTrue(model.hasOfflineCurrentSong)
+
+        downloadedAvailable = false
+        model.reconcileOfflineAvailability()
+        XCTAssertEqual(model.unavailableIDs, [downloaded.id])
+        model.reconcileOfflineAvailability()
+        XCTAssertEqual(model.unavailableIDs, [downloaded.id])
+
+        downloadedAvailable = true
+        model.reconcileOfflineAvailability()
+        XCTAssertTrue(model.hasOfflineCurrentSong)
+        XCTAssertTrue(model.unavailableIDs.isEmpty)
+    }
+
     func testRemovedOfflineFileReturnsToAccountAvailabilityRules() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
