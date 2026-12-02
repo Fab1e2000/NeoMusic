@@ -10,6 +10,7 @@ final class NeteaseDownloadStore {
     private(set) var availableFileIDs: Set<Int64> = []
     private(set) var collections: [String: NeteaseDownloadCollection] = [:]
     private(set) var isRestored = false
+    private(set) var storageRestoreError: String?
     private(set) var error: String?
     private(set) var userID: Int64?
     @ObservationIgnored let sessionScope = NeteaseSessionScope()
@@ -20,7 +21,9 @@ final class NeteaseDownloadStore {
     var allowsCellular: Bool {
         didSet {
             defaults.set(allowsCellular, forKey: AppDefaultsKey.neteaseDownloadCellular)
-            if oldValue != allowsCellular { Task { await restartTransfersForNetworkPolicy() } }
+            guard oldValue != allowsCellular else { return }
+            onChange?()
+            Task { await restartTransfersForNetworkPolicy() }
         }
     }
     @ObservationIgnored private let artworkSession = URLSession(configuration: NeteaseAccountClient.sessionConfiguration())
@@ -34,6 +37,7 @@ final class NeteaseDownloadStore {
     @ObservationIgnored private let client: NeteaseMusicClient
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let transport: NeteaseDownloadTransport
+    @ObservationIgnored private var nonCellularPathUnavailable = false
     @ObservationIgnored private let process: Processor
     @ObservationIgnored private let writeIndex: IndexWriter
     @ObservationIgnored private var committingJobs: Set<UUID> = []
@@ -44,7 +48,8 @@ final class NeteaseDownloadStore {
     @ObservationIgnored private var workers: [UUID: Task<Void, Never>] = [:]
     private struct PlanningTask { let id: UUID; let task: Task<Void, Error> }
     @ObservationIgnored private var plans: [String: PlanningTask] = [:]
-    @ObservationIgnored private var transferring: Set<UUID> = []
+    // A restored task without a verifiable request policy must go through reconciliation.
+    @ObservationIgnored private var transferring: [UUID: Bool?] = [:]
     @ObservationIgnored private var eventsBeforeRestore: [NeteaseDownloadTransport.Event] = []
     @ObservationIgnored private var changingSession = false
     @ObservationIgnored private var changingNetwork = false
@@ -72,6 +77,20 @@ final class NeteaseDownloadStore {
         self.transport.onEvent = { [weak self] in self?.receive($0) }
         self.transport.onFinishedEvents = { [weak self] ids in
             await self?.finishBackgroundDelivery(ids)
+        }
+    }
+
+    func updateNonCellularPath(unavailable: Bool) {
+        guard nonCellularPathUnavailable != unavailable else { return }
+        nonCellularPathUnavailable = unavailable
+        if !allowsCellular { onChange?() }
+    }
+
+    func presentationState(_ state: NeteaseDownloadState) -> NeteaseDownloadState {
+        guard !allowsCellular, nonCellularPathUnavailable else { return state }
+        switch state {
+        case .queued, .downloading: return .waiting
+        default: return state
         }
     }
 
@@ -110,7 +129,7 @@ final class NeteaseDownloadStore {
                 collections = Dictionary(snapshot.collections.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
                 for job in snapshot.jobs { updateJob(job.id, to: job) }
             }
-            transferring = await transport.activeIDs()
+            transferring = await transport.activeTransferPolicies()
             for job in jobs.values {
                 if job.cancelled { continue }
                 states[job.metadata.song.id] = job.error.map(NeteaseDownloadState.failed) ?? .queued
@@ -118,7 +137,7 @@ final class NeteaseDownloadStore {
             let available = await Self.availableSongIDs(records: records, musicDirectory: musicDirectory)
             availableFileIDs = available
             for id in available { states[id] = .downloaded }
-            for id in jobs.keys where !transferring.contains(id) {
+            for id in jobs.keys where transferring[id] == nil {
                 let filename = Self.transferFilename(id)
                 if Self.isDirectory(transport.spool), Self.isRegularFile(transferFile(id)) {
                     jobs[id]?.stagedFilename = filename
@@ -126,15 +145,20 @@ final class NeteaseDownloadStore {
                 if jobs[id]?.stagedFilename != nil { restoredStagedIDs.insert(id) }
             }
             if snapshot != nil {
-                recoverStaging(keeping: Set(jobs.keys).union(transferring))
+                recoverStaging(keeping: Set(jobs.keys).union(transferring.keys))
             }
+            if error == storageRestoreError { error = nil }
+            storageRestoreError = nil
             isRestored = true
             let buffered = eventsBeforeRestore; eventsBeforeRestore = []
             for event in buffered { receive(event) }
             onRecordsChanged?(); onChange?()
         } catch {
             AppLogger.failure(AppLogger.download, "download.index.restore", error: error)
-            self.error = "读取下载记录失败：\(error.localizedDescription)"
+            let message = "读取下载记录失败：\(error.localizedDescription)"
+            storageRestoreError = message
+            self.error = message
+            onChange?()
         }
     }
 
@@ -144,7 +168,7 @@ final class NeteaseDownloadStore {
         let sameIdentity = userID == saved?.profile.userID && session?.credential == saved?.credential
         if hasActivated, !changingSession, sameIdentity {
             session = saved
-            pump()
+            await restartTransfersForNetworkPolicy()
             return
         }
         changingSession = true
@@ -154,12 +178,12 @@ final class NeteaseDownloadStore {
             $0.cancelled || $0.ownerID != saved?.profile.userID || (hasActivated && !sameIdentity)
         }.map(\.id))
         for id in obsolete { jobs[id]?.cancelled = true }
-        let transfers = obsolete.union(transferring.filter { jobs[$0] == nil })
+        let transfers = obsolete.union(transferring.keys.filter { jobs[$0] == nil })
         let drain = sessionScope.cancelAndDrain { await self.transport.cancel(ids: transfers) }
         await drain.value
         guard sessionRevision == revision else { return }
         plans = [:]; workers = [:]
-        transferring.subtract(obsolete)
+        for id in transfers { transferring.removeValue(forKey: id) }
         for id in obsolete {
             guard let job = jobs[id] else { continue }
             cleanupTransfer(job)
@@ -170,7 +194,8 @@ final class NeteaseDownloadStore {
         do { try await persist() }
         catch { if sessionRevision == revision { self.error = error.localizedDescription } }
         guard sessionRevision == revision else { return }
-        onChange?(); pump()
+        onChange?()
+        await restartTransfersForNetworkPolicy()
     }
 
     func enqueue(songIDs: [Int64]) async throws {
@@ -335,7 +360,7 @@ final class NeteaseDownloadStore {
             if let job = jobs[id] { cleanupTransfer(job) }
             updateJob(id, to: nil)
         }
-        transferring.subtract(ids)
+        for id in ids { transferring.removeValue(forKey: id) }
         for id in songs where !availableFileIDs.contains(id) { states.removeValue(forKey: id) }
         do { try await persist() } catch { self.error = error.localizedDescription }
         onChange?(); pump()
@@ -432,7 +457,7 @@ final class NeteaseDownloadStore {
             let occupied = workers.count + (job.stagedFilename == nil ? transferring.count : 0)
             guard backgroundIDs != nil || occupied < 3 else { break }
             guard !job.cancelled, job.error == nil, job.ownerID == saved.profile.userID,
-                  workers[job.id] == nil, !transferring.contains(job.id) else { continue }
+                  workers[job.id] == nil, transferring[job.id] == nil else { continue }
             let revision = sessionRevision
             workers[job.id] = sessionScope.task { [weak self] in
                 guard let self else { return }
@@ -443,12 +468,19 @@ final class NeteaseDownloadStore {
                     } else {
                         let source = try await self.client.downloadSource(id: job.metadata.song.id, quality: job.requestedQuality, credential: saved.credential)
                         try self.check(job.id, revision: revision)
+                        guard self.jobs[job.id]?.stagedFilename == nil else { return }
                         self.jobs[job.id]?.actualQuality = source.quality; self.jobs[job.id]?.type = source.type
                         self.jobs[job.id]?.expectedSize = source.size
                         try await self.persist()
                         try self.check(job.id, revision: revision)
-                        self.transferring.insert(job.id)
-                        self.transport.start(id: job.id, url: source.url, allowsCellular: self.allowsCellular)
+                        guard self.jobs[job.id]?.stagedFilename == nil else { return }
+                        guard !self.changingNetwork else {
+                            self.set(.queued, for: job.metadata.song.id)
+                            return
+                        }
+                        let allowsCellular = self.allowsCellular
+                        self.transferring[job.id] = allowsCellular
+                        self.transport.start(id: job.id, url: source.url, allowsCellular: allowsCellular)
                         self.set(.downloading(0), for: job.metadata.song.id)
                     }
                 } catch {
@@ -472,7 +504,7 @@ final class NeteaseDownloadStore {
             guard let job = jobs[id], !job.cancelled, job.stagedFilename == nil else { return }
             set(.waiting, for: job.metadata.song.id)
         case let .completed(id, file):
-            transferring.remove(id)
+            transferring.removeValue(forKey: id)
             guard let job = jobs[id], !job.cancelled else {
                 if Self.isRegularFile(file) { try? Self.unlinkFile(file) }
                 return
@@ -490,8 +522,8 @@ final class NeteaseDownloadStore {
                 }
             }
         case let .failed(id, message, cancelled):
-            transferring.remove(id)
-            guard let job = jobs[id], !job.cancelled, !changingNetwork, !changingSession else { return }
+            transferring.removeValue(forKey: id)
+            guard let job = jobs[id], !job.cancelled, !changingSession else { return }
             if cancelled {
                 set(.queued, for: job.metadata.song.id); pump(); return
             }
@@ -620,12 +652,16 @@ final class NeteaseDownloadStore {
         } catch { return nil }
     }
     private func restartTransfersForNetworkPolicy() async {
-        guard !changingNetwork, !changingSession else { return }
+        guard hasActivated, !changingNetwork, !changingSession else { return }
         changingNetwork = true
-        let ids = transferring
-        await transport.cancel(ids: ids)
-        transferring.subtract(ids)
-        changingNetwork = false; pump()
+        while !changingSession {
+            let ids = Set(transferring.compactMap { id, policy in policy == allowsCellular ? nil : id })
+            if ids.isEmpty { break }
+            await transport.cancel(ids: ids)
+            for id in ids { transferring.removeValue(forKey: id) }
+        }
+        changingNetwork = false
+        pump()
     }
     private func check(_ id: UUID, revision: UUID) throws {
         try Task.checkCancellation()

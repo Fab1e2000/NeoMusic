@@ -4,6 +4,7 @@ import Observation
 extension NowPlayingModel {
     struct TrackPlaybackEvent: Identifiable {
         let id = UUID()
+        let entryID: UUID
         let song: LibrarySongItem
     }
 }
@@ -33,11 +34,11 @@ final class NowPlayingHistory {
         events.removeAll { isVisible($0.song, owner: owner) }
     }
 
-    func returnToPrevious(generation: UInt64, entry: UUID?, targetEntry: UUID, targetSongID: String, owner: String?) {
+    func returnToPrevious(generation: UInt64, entry: UUID?, targetEntry: UUID, owner: String?) {
         if let current = currentEvent(generation: generation, entry: entry) {
             events.removeAll { $0.id == current }
         }
-        if let last = events.last(where: { isVisible($0.song, owner: owner) }), last.song.id == targetSongID {
+        if let last = events.last(where: { isVisible($0.song, owner: owner) }), last.entryID == targetEntry {
             recorded = (generation, targetEntry, last.id)
         }
     }
@@ -46,9 +47,11 @@ final class NowPlayingHistory {
         if recorded?.entry == entry { recorded?.generation = generation }
     }
 
-    func record(_ song: LibrarySongItem, generation: UInt64, entry: UUID, owner: String?) {
-        guard currentEvent(generation: generation, entry: entry) == nil, isVisible(song, owner: owner) else { return }
-        let event = NowPlayingModel.TrackPlaybackEvent(song: song)
+    func record(_ resolveSong: @autoclosure () -> LibrarySongItem, generation: UInt64, entry: UUID, owner: String?) {
+        guard currentEvent(generation: generation, entry: entry) == nil else { return }
+        let song = resolveSong()
+        guard isVisible(song, owner: owner) else { return }
+        let event = NowPlayingModel.TrackPlaybackEvent(entryID: entry, song: song)
         recorded = (generation, entry, event.id)
         events.append(event)
     }

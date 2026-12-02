@@ -12,7 +12,6 @@ final class AppContainer {
         LibraryPlaylistItem(id: "favorites", title: "喜爱歌曲", artwork: .favorites,
                             isFavorite: true, isPinned: true, isSystem: true)
     ])
-    let downloadedPlaylistView = PlaylistLibrary(playlists: [])
     let downloads = LibraryDownloads()
     let toasts = LibraryToastCenter()
     let pinnedAlbums: LibrarySelectionSet

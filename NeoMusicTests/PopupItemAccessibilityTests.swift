@@ -34,7 +34,10 @@ final class PopupItemAccessibilityTests: XCTestCase {
         let bar = try XCTUnwrap(findBar(in: window))
         let item = try XCTUnwrap(bar.popupItem)
         XCTAssertEqual(bar.accessibilityLabel, "未在播放，迷你播放器")
+        XCTAssertEqual(bar.accessibilityIdentifier, "mini.empty")
+        XCTAssertEqual(bar.accessibilityElements?.count, 0)
         XCTAssertTrue(bar.isAccessibilityElement)
+        XCTAssertTrue(bar.accessibilityTraits.contains(.staticText))
         XCTAssertTrue(bar.accessibilityTraits.contains(.notEnabled))
         XCTAssertFalse(bar.popupOpenGestureRecognizer.isEnabled)
 
@@ -44,6 +47,8 @@ final class PopupItemAccessibilityTests: XCTestCase {
         XCTAssertTrue(bar.popupItem === item)
         XCTAssertTrue(bar.popupOpenGestureRecognizer.isEnabled)
         XCTAssertFalse(bar.isAccessibilityElement)
+        XCTAssertNil(bar.accessibilityIdentifier)
+        XCTAssertNil(bar.accessibilityElements)
         XCTAssertEqual(item.accessibilityLabel, "恢复的曲目，艺人，迷你播放器")
 
         owner.invalidateOnlinePlayback(ownerID: nil)
@@ -55,6 +60,8 @@ final class PopupItemAccessibilityTests: XCTestCase {
         XCTAssertTrue(findBar(in: window) === bar)
         XCTAssertTrue(bar.popupItem === item)
         XCTAssertEqual(item.accessibilityLabel, "未在播放，迷你播放器")
+        XCTAssertEqual(bar.accessibilityIdentifier, "mini.empty")
+        XCTAssertEqual(bar.accessibilityElements?.count, 0)
         XCTAssertTrue(bar.accessibilityTraits.contains(.notEnabled))
         XCTAssertFalse(bar.popupOpenGestureRecognizer.isEnabled)
     }

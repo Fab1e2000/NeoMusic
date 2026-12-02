@@ -131,9 +131,7 @@ final class LocalLibraryRuntime {
         }
     }
 
-    func completeInitialPresentation(songs: [LibrarySongItem]) {
-        playlistLibrary.reconcileOnlineSongs(songs)
-        player.reconcileAvailability(songs: songs)
+    func completeInitialPresentation() {
         isInitialPresentationReady = true
         PerformanceDiagnostics.event("LibraryContentPresented")
     }

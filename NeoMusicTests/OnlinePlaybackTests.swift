@@ -452,13 +452,60 @@ final class OnlinePlaybackTests: XCTestCase {
         await model.waitForResourceResolution()
         let progress = model.elapsed
         shouldFail.withLock { $0 = true }
-        model.reloadCurrentResource()
+        var replacementFailure: String?
+        model.reloadCurrentResource { replacementFailure = $0 }
         await model.waitForResourceResolution()
         XCTAssertTrue(model.hasAudioEngine)
         XCTAssertEqual(model.actualQuality, "lossless")
         XCTAssertEqual(model.elapsed, progress, accuracy: 0.1)
         XCTAssertFalse(model.isPlaying)
-        XCTAssertNotNil(model.errorMessage)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(replacementFailure, URLError(.notConnectedToInternet).localizedDescription)
+        await model.flushQueuePersistence()
+    }
+
+    func testQualityChangeRestartsAnInitialOnlineResolutionAndRejectsItsLateResult() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("initial.wav"), seconds: 12)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resolving = expectation(description: "initial resolver started")
+        let firstReturned = expectation(description: "initial resolver returned late")
+        var initialReply: CheckedContinuation<PlaybackResource, Never>?
+        var requests = 0
+        let track = song("netease:12:34")
+        let model = NowPlayingModel(queue: [track], currentIndex: 0, isPlaying: false)
+        defer {
+            initialReply?.resume(returning: PlaybackResource(url: url, quality: "standard"))
+            model.shutdownPlayback()
+        }
+        model.repeatMode = .off
+        model.configurePlayback(resolveResource: { _ in
+            requests += 1
+            guard requests == 1 else { return PlaybackResource(url: url, quality: "lossless") }
+            let resource = await withCheckedContinuation { continuation in
+                initialReply = continuation
+                resolving.fulfill()
+            }
+            firstReturned.fulfill()
+            return resource
+        }, persistenceURL: root.appendingPathComponent("queue.json"))
+        model.startCurrent(at: 2)
+        await fulfillment(of: [resolving], timeout: 2)
+
+        model.elapsed = 3
+        model.reloadCurrentResource()
+        await model.waitForResourceResolution()
+        let stale = initialReply
+        initialReply = nil
+        stale?.resume(returning: PlaybackResource(url: url, quality: "standard"))
+        await fulfillment(of: [firstReturned], timeout: 2)
+
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(model.current.id, track.id)
+        XCTAssertEqual(model.actualQuality, "lossless")
+        XCTAssertEqual(model.elapsed, 3, accuracy: 0.1)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertNil(model.errorMessage)
         await model.flushQueuePersistence()
     }
 

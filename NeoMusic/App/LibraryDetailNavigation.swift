@@ -43,7 +43,7 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
             },
             zoomAlignment: { route in
                 switch route {
-                case .album, .playlist: return { $0.libraryArtworkAlignmentRect() }
+                case .album, .playlist, .downloadedAlbum, .downloadedPlaylist: return { $0.libraryArtworkAlignmentRect() }
                 default: return nil
                 }
             },
@@ -149,7 +149,7 @@ extension LibraryRoute {
         case .category(let value): category = value
         case .downloadedCategory(.downloaded): return nil
         case .downloadedCategory(let value): category = value
-        case .album, .artist, .libraryArtist, .libraryArtistAlbum, .artistSection, .playlist, .playlistFolder, .searchCategory:
+        case .album, .artist, .libraryArtist, .libraryArtistAlbum, .artistSection, .playlist, .playlistFolder, .searchCategory, .downloadedAlbum, .downloadedPlaylist, .downloadedArtist:
             return nil
         }
         switch category {

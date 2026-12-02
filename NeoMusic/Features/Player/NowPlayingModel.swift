@@ -131,8 +131,9 @@ final class NowPlayingModel {
     var recommendationOwner: ((LibrarySongItem) -> String?)?
     var fetchRecommendations: (@MainActor (LibrarySongItem) async throws -> [LibrarySongItem])?
     var onRecommendationsQueued: (() -> Void)?
+    @ObservationIgnored var onRecommendationUnavailable: (() -> Void)?
     var canAutomaticallyContinue: Bool { hasCurrent && recommendationOwner?(current) != nil }
-    var pendingRecommendation: PlaybackQueueContinuation?
+    var pendingRecommendation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
     var isAutomaticContinuationEnabled: Bool { pendingRecommendation != nil || continuation?.kind == .recommendations }
     var hasRecommendationBatch = false
     var suspended: [QueueOccurrence] = [] { didSet { cachedQueueContent = nil } }
@@ -231,7 +232,10 @@ final class NowPlayingModel {
 
     var previous: LibrarySongItem? { occurrences.indices.contains(currentIndex - 1) ? occurrences[currentIndex - 1].song : nil }
     var next: LibrarySongItem? { occurrences.indices.contains(currentIndex + 1) ? occurrences[currentIndex + 1].song : nil }
-    var canSkipForward: Bool { hasCurrent && (next != nil || queueContinues || repeatMode == .all) }
+    private var tailContinuation: PlaybackQueueContinuation? {
+        continuation ?? (repeatMode == .off ? pendingRecommendation : nil)
+    }
+    var canSkipForward: Bool { hasCurrent && (next != nil || tailContinuation != nil || repeatMode == .all) }
     var upcoming: [LibrarySongItem] { occurrences.dropFirst(currentIndex + 1).map(\.song) }
     var hasUserQueuedUpcoming: Bool { occurrences.dropFirst(currentIndex + 1).contains { userQueuedIDs.contains($0.id) } }
 
@@ -254,7 +258,7 @@ final class NowPlayingModel {
     func skipForward() {
         guard canSkipForward else { return }
         guard next != nil else {
-            if let continuation { replenish(continuation, true, false); return }
+            if let tailContinuation { replenish(tailContinuation, true, false); return }
             if repeatMode == .all && hasCurrent { select(0) }
             return
         }
@@ -269,7 +273,7 @@ final class NowPlayingModel {
             let targetIndex = currentIndex - 1
             if occurrences.indices.contains(targetIndex) {
                 history.returnToPrevious(generation: playbackGeneration, entry: currentEntryID,
-                    targetEntry: occurrences[targetIndex].id, targetSongID: occurrences[targetIndex].song.id, owner: resolvedOnlineOwnerID)
+                    targetEntry: occurrences[targetIndex].id, owner: resolvedOnlineOwnerID)
             }
             select(targetIndex)
         }
@@ -487,14 +491,16 @@ final class NowPlayingModel {
     var hasAudioEngine: Bool { audio != nil }
     @ObservationIgnored private var mediaSession: PlaybackMediaSession?
     @ObservationIgnored private var lastPublishedPlaybackRate: Double?
-    private var loadedEntry: UUID?
-    @ObservationIgnored private var preparedEntry: UUID? { didSet { preparedQuality = nil } }
-    @ObservationIgnored private var preparedQuality: String?
+    private var loadedEntry: UUID? { didSet { loadedResourceURL = nil } }
+    @ObservationIgnored private var loadedResourceURL: URL?
+    @ObservationIgnored private var preparedEntry: UUID? { didSet { preparedResourceMetadata = nil } }
+    @ObservationIgnored private var preparedResourceMetadata: (url: URL, quality: String?)?
     @ObservationIgnored private var configuringAudio = false
     @ObservationIgnored private var lastSavedPlaybackTime = Date.distantPast
     @ObservationIgnored private var resolveResource: (@MainActor (String) async throws -> PlaybackResource)?
     @ObservationIgnored var shouldRetainSavedFavorite: ((LibrarySongItem) -> Bool)?
     @ObservationIgnored private var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
+    @ObservationIgnored private var downloadedHistorySong: (@MainActor (String, URL) -> LibrarySongItem?)?
     private var offlineSongIDs: Set<String> = []
     @ObservationIgnored private var resourceTask: Task<Void, Never>?
     private struct PreloadTarget: Equatable {
@@ -566,8 +572,10 @@ final class NowPlayingModel {
 
     func waitForResourceResolution() async { await resourceTask?.value }
 
-    func configureOfflineSongs(_ resolver: @escaping @MainActor (String) -> LibrarySongItem?) {
+    func configureOfflineSongs(historySong: (@MainActor (String, URL) -> LibrarySongItem?)? = nil,
+                               _ resolver: @escaping @MainActor (String) -> LibrarySongItem?) {
         offlineSong = resolver
+        downloadedHistorySong = historySong
         reconcileOfflineAvailability()
     }
 
@@ -618,11 +626,16 @@ final class NowPlayingModel {
         saveQueue()
     }
 
-    func reloadCurrentResource() {
-        guard hasCurrent, loadedEntry == currentEntryID else { return }
+    func reloadCurrentResource(onFailure: @escaping (String) -> Void = { _ in }) {
+        guard hasCurrent else { return }
+        if resolvingResource, loadedEntry != currentEntryID, current.isOnline {
+            resolveCurrent(at: elapsed)
+            return
+        }
+        guard loadedEntry == currentEntryID else { return }
         if current.isOnline {
             if isAutoMixEnabled { clearNextPreparation() }
-            resolveCurrent(at: elapsed, replacing: true)
+            resolveCurrent(at: elapsed, replacing: true, onReplacementFailure: onFailure)
         } else if requestedNext?.needsNetwork == true {
             clearNextPreparation()
             prepareNext()
@@ -675,6 +688,7 @@ final class NowPlayingModel {
         }
         if let owner = pendingCollection?.ownerID, owner != ownerID { pendingCollection = nil }
         if pendingPlay?.belongs(to: ownerID, canPlayOffline: canPlayOffline) == false { pendingPlay = nil }
+        if let owner = pendingRecommendation?.ownerID, owner != ownerID { stopAutomaticContinuation() }
         if let owner = continuation?.ownerID, owner != ownerID { stopAutomaticContinuation(); continuation = nil }
         let retryOffline = hasCurrent && resolvingResource && offlineSong?(current.id) != nil
             && (ownerID == nil || current.onlineOwnerID != ownerID)
@@ -723,7 +737,8 @@ final class NowPlayingModel {
                         artwork: .missing, unavailabilityReason: "请登录原账号后重试")
     }
 
-    private func resolveCurrent(at position: Double, replacing: Bool = false, requiringDownloadedFile: Bool = false) {
+    private func resolveCurrent(at position: Double, replacing: Bool = false, requiringDownloadedFile: Bool = false,
+                                onReplacementFailure: ((String) -> Void)? = nil) {
         guard hasCurrent, let resolveResource else { return }
         AppLogger.playback.notice("player.resource.request online=\(self.current.onlineOwnerID != nil) replacing=\(replacing) resume=\(position > 0) target=\(position)")
         clearNextPreparation()
@@ -754,6 +769,7 @@ final class NowPlayingModel {
         }
         resolvingResource = true; errorMessage = nil
         resourceTask = Task { [weak self] in
+            var replacementSwapped = false
             do {
                 var resource = try await resolveResource(songID)
                 resource.songID = songID
@@ -766,11 +782,20 @@ final class NowPlayingModel {
                 let autoplay = self.isPlaying
                 let resume = self.elapsed
                 if replacing {
-                    try await self.ensureAudioEngine().replaceResource(resource, shouldResume: { self.isPlaying })
+                    let replacementQuality = resource.quality
+                    let replacementURL = resource.url
+                    try await self.ensureAudioEngine().replaceResource(resource, onSwapped: {
+                        replacementSwapped = true
+                        if self.resourceRevision == revision, self.currentEntryID == entry {
+                            self.actualQuality = replacementQuality
+                            self.loadedResourceURL = replacementURL
+                        }
+                    }, shouldResume: { self.isPlaying })
                     guard self.resourceRevision == revision, !Task.isCancelled else { return }
                 } else {
                     self.configuringAudio = true
                     self.loadedEntry = entry
+                    self.loadedResourceURL = resource.url
                     self.ensureAudioEngine().load(resource: resource, position: resume, autoplay: autoplay)
                     self.configuringAudio = false
                 }
@@ -787,8 +812,23 @@ final class NowPlayingModel {
                 guard let self, self.resourceRevision == revision, !Task.isCancelled else { return }
                 AppLogger.playback.notice("player.resource.failed")
                 self.resolvingResource = false; self.resourceTask = nil
+                let playbackError = self.audio?.error
                 if !replacing { self.isPlaying = false; self.loadedEntry = nil }
-                self.errorMessage = error.localizedDescription
+                if replacementSwapped {
+                    let failedPosition = self.elapsed
+                    self.configuringAudio = true
+                    self.audio?.stop()
+                    self.loadedEntry = nil
+                    self.actualQuality = nil
+                    self.storedElapsed = failedPosition
+                    self.isPlaying = false
+                    self.configuringAudio = false
+                }
+                if let onReplacementFailure, !replacementSwapped, playbackError == nil {
+                    onReplacementFailure(error.localizedDescription)
+                } else {
+                    self.errorMessage = playbackError ?? error.localizedDescription
+                }
                 self.updateNowPlaying(); self.saveQueue()
             }
         }
@@ -805,8 +845,14 @@ final class NowPlayingModel {
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
         engine.onAdvanced = { [weak self] handoff in
             guard let self, let entry = self.preparedEntry, let index = self.occurrences.firstIndex(where: { $0.id == entry }) else { return }
+            if self.resolvingResource {
+                self.resourceRevision = UUID()
+                self.resourceTask?.cancel()
+                self.resourceTask = nil
+                self.resolvingResource = false
+            }
             let outgoing = self.current
-            let quality = self.preparedQuality
+            let resource = self.preparedResourceMetadata
             self.preparedEntry = nil
             self.requestedNext = nil
             self.currentIndex = index
@@ -815,7 +861,8 @@ final class NowPlayingModel {
             self.lastAutoMixHandoff = handoff.map { (outgoing, $0, self.playbackGeneration) }
             self.history.carryRecording(for: entry, to: self.playbackGeneration)
             self.loadedEntry = entry
-            self.actualQuality = quality
+            self.loadedResourceURL = resource?.url
+            self.actualQuality = resource?.quality
             self.errorMessage = nil
             self.syncTransport()
             if self.resolveResource == nil { self.prepareNext() }
@@ -833,7 +880,7 @@ final class NowPlayingModel {
                 self.isPlaying = true
                 self.select(self.currentIndex + 1)
                 if let continuation = self.continuation { self.replenish(continuation, false, false) }
-            } else if let continuation = self.continuation {
+            } else if let continuation = self.tailContinuation {
                 self.isPlaying = true
                 self.replenish(continuation, true, true)
             } else if let index = self.nextPlaybackIndex { self.isPlaying = true; self.select(index) }
@@ -864,7 +911,9 @@ final class NowPlayingModel {
         let next = nextPlaybackIndex
         guard let resolveResource else {
             preparedEntry = next.map { occurrences[$0].id }
-            audio.prepareNext(url: next.flatMap { resolveURL?(occurrences[$0].song.id) }, songID: next.map { occurrences[$0].song.id })
+            let nextURL = next.flatMap { resolveURL?(occurrences[$0].song.id) }
+            preparedResourceMetadata = nextURL.map { ($0, nil) }
+            audio.prepareNext(url: nextURL, songID: next.map { occurrences[$0].song.id })
             return
         }
         guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
@@ -895,7 +944,7 @@ final class NowPlayingModel {
             guard var resource, resource.isValid else { return }
             resource.songID = target.songID
             self.preparedEntry = target.entry
-            self.preparedQuality = resource.quality
+            self.preparedResourceMetadata = (resource.url, resource.quality)
             audio.prepareNext(resource: resource)
         }
     }
@@ -912,7 +961,8 @@ final class NowPlayingModel {
         if !audio.isActivating, isPlaying != audio.isPlaying { isPlaying = audio.isPlaying }
         if audio.isPlaybackConfirmed, !audio.isLoading, !resolvingResource, hasCurrent,
            let loadedEntry, loadedEntry == currentEntryID {
-            history.record(current, generation: playbackGeneration, entry: loadedEntry, owner: resolvedOnlineOwnerID)
+            history.record(historySong(), generation: playbackGeneration,
+                           entry: loadedEntry, owner: resolvedOnlineOwnerID)
             if recommendedEntries.contains(loadedEntry) {
                 recommendedEntries.remove(loadedEntry)
                 consumeMatchingOriginal(for: current.id)
@@ -929,6 +979,12 @@ final class NowPlayingModel {
         if let error = audio.error { errorMessage = error }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
         if publishNowPlaying || timelineAnchor.rate != lastPublishedPlaybackRate { updateNowPlaying() }
+    }
+
+    private func historySong() -> LibrarySongItem {
+        let song = current
+        guard let loadedResourceURL, loadedResourceURL.isFileURL, song.onlineOwnerID != nil else { return song }
+        return downloadedHistorySong?(song.id, loadedResourceURL) ?? song
     }
 
     private func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {
@@ -951,9 +1007,12 @@ final class NowPlayingModel {
         }
         errorMessage = nil
         loadedEntry = occurrences[currentIndex].id
+        loadedResourceURL = url
         let next = nextPlaybackIndex
         preparedEntry = next.map { occurrences[$0].id }
-        ensureAudioEngine().load(url: url, nextURL: next.flatMap { resolveURL(occurrences[$0].song.id) }, songID: current.id,
+        let nextURL = next.flatMap { resolveURL(occurrences[$0].song.id) }
+        preparedResourceMetadata = nextURL.map { ($0, nil) }
+        ensureAudioEngine().load(url: url, nextURL: nextURL, songID: current.id,
                                  nextSongID: next.map { occurrences[$0].song.id }, position: position, autoplay: autoplay)
     }
 

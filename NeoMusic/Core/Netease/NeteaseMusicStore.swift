@@ -74,6 +74,7 @@ final class NeteaseMusicStore {
     @ObservationIgnored private var detailTasks: [Int64: Task<Bool, Never>] = [:]
     @ObservationIgnored private var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
     @ObservationIgnored private let monitor = NWPathMonitor()
+    @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
 
     init(client: NeteaseMusicClient = NeteaseMusicClient(), directory: URL? = nil, defaults: UserDefaults = .standard,
          artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil) {
@@ -149,6 +150,19 @@ final class NeteaseMusicStore {
         let previous = playbackQuality
         isCellular = cellular
         if playbackQuality != previous { onQualityChange?() }
+    }
+
+    func observeNonCellularPath(_ update: @escaping @MainActor @Sendable (Bool) -> Void) {
+        nonCellularMonitor?.cancel()
+        let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.cellular])
+        nonCellularMonitor = monitor
+        monitor.pathUpdateHandler = { [weak monitor] _ in
+            Task { @MainActor in
+                guard let monitor else { return }
+                update(monitor.currentPath.status == .unsatisfied)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "NeoMusic.DownloadNetwork"))
     }
 
     func invalidate() async { _ = await resetSession() }

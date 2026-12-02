@@ -1081,18 +1081,25 @@ import Synchronization
         config.protocolClasses = [HomeFailureProtocol.self]
         let network = URLSession(configuration: config)
         defer { network.invalidateAndCancel() }
-        let song = NeteaseMusicSong(id: 1, title: "Yesterday", artist: "", album: "", artworkURL: nil, duration: 1)
+        let yesterdayArtwork = try XCTUnwrap(URL(string: "https://fixture.test/yesterday.jpg"))
+        let song = NeteaseMusicSong(id: 1, title: "Yesterday", artist: "", album: "", artworkURL: yesterdayArtwork, duration: 1)
         let snapshot = NeteaseDailySnapshot(date: NeteaseHomeStore.day(yesterday), songs: [song])
         try await NeteasePageCache(directory: root).save(snapshot, scope: "42", key: "daily:" + snapshot.date)
         let store = NeteaseHomeStore(client: .init(transport: .init(session: network)), directory: root, now: { now })
         await store.activate(try savedSession(), refresh: false)
         guard case .daily(let current) = try await store.performQuickAction(.dailySongs) else { return XCTFail() }
         XCTAssertEqual(current.id, snapshot.id)
+        XCTAssertEqual(store.quickActionArtwork(.dailySongs), yesterdayArtwork)
+        XCTAssertNotNil(store.dailyArtworkExpiresAt)
         now = yesterday.addingTimeInterval(86_400)
+        XCTAssertNil(store.quickActionArtwork(.dailySongs))
+        XCTAssertNil(store.dailyArtworkExpiresAt)
         do { _ = try await store.performQuickAction(.dailySongs); XCTFail("Yesterday published as today") }
         catch { XCTAssertNotNil(store.dailyError) }
+        XCTAssertNil(store.quickActionArtwork(.dailySongs))
         let historical = try await store.loadDailySnapshot(id: snapshot.id)
         XCTAssertEqual(historical?.id, snapshot.id)
+        XCTAssertEqual(historical?.songs.first?.artworkURL, yesterdayArtwork)
     }
 
     func testReplacingNativeNewSongsSectionFetchesSupplementOnce() async throws {
@@ -1689,7 +1696,8 @@ import Synchronization
         await integration.detailLibrary.loadOnlinePlaylist?(route)
         XCTAssertEqual(integration.detailLibrary.songs(in: route).map(\.id), ["netease:42:1"])
         XCTAssertEqual(HomePaginationProtocol.count("/eapi/v6/playlist/detail"), 1)
-        integration.requestPlayback(route, songID: 1, shuffled: false)
+        let rows = integration.detailLibrary.songs(in: route)
+        integration.songActions(forPlaylist: route).play(rows, 0, "List")
         for _ in 0..<60 where player.pendingPlay == nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(player.pendingPlay?.songs.map(\.id), ["netease:42:1"])
         XCTAssertEqual(HomePaginationProtocol.count("/eapi/v6/playlist/detail"), 1)

@@ -7,6 +7,7 @@ struct PlayerPopup: ViewModifier {
     let onClose: () -> Void
     var barColorScheme: ColorScheme? = nil
     var toasts: LibraryToastCenter? = nil
+    var openToastRoute: (LibraryRoute) -> Void = { _ in }
     var onPresentationColorSchemeChange: ((ColorScheme) -> Void)? = nil
     @Environment(\.artworkLoadAction) private var loadArtwork
 
@@ -28,17 +29,20 @@ struct PlayerPopup: ViewModifier {
             } expandedContent: { active, dismiss in
                 PlayerNowPlayingHostView(onDismiss: dismiss, isActive: active,
                                          onPresentationColorSchemeChange: onPresentationColorSchemeChange)
-                    .modifier(OptionalPlayerToastModifier(toasts: active ? toasts : nil))
+                    .modifier(OptionalPlayerToastModifier(toasts: active ? toasts : nil, openRoute: openToastRoute))
             })
     }
 }
 
 private struct OptionalPlayerToastModifier: ViewModifier {
     let toasts: LibraryToastCenter?
+    let openRoute: (LibraryRoute) -> Void
+
     func body(content: Content) -> some View {
         content.overlay {
             if let toasts {
                 Color.clear.libraryToasts(toasts)
+                    .environment(\.openLibraryRoute, OpenLibraryRouteAction(handler: openRoute))
             }
         }
     }

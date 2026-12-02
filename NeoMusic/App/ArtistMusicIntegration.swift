@@ -406,8 +406,11 @@ import Observation
         let albums = releases.filter { $0.type == "专辑" || $0.type == "Album" }
         var latest = releases.first.map(albumItem)
         if let first = releases.first { latest?.subtitle = "\(first.trackCount) 首歌曲" }
-        var detail = ArtistDetail(name: value.artist.name, artwork: artwork(value.artist.artworkURL), isFavorite: subscribedArtistIDs.contains(id), albums: albums.map(releaseItem), id: "catalog:artist:\(id)", biography: value.biography, songs: value.songs.map(songItem), singles: singles.map(releaseItem), similar: (store?.similar[id] ?? []).map(artistItem), latest: latest, latestCaption: releases.first?.publishTime?.formatted(.dateTime.year().month().day()), shareURL: value.artist.shareURL)
-        detail.errors = (store?.errors ?? [:]).filter { $0.key.hasSuffix(":\(id)") && !$0.key.hasPrefix("album:") && (owner != nil || !$0.key.hasPrefix("similar:")) }
+        var detail = ArtistDetail(name: value.artist.name, artwork: artwork(value.artist.artworkURL), isFavorite: subscribedArtistIDs.contains(id), albums: albums.map(releaseItem), id: "catalog:artist:\(id)", biography: value.biography, songs: value.songs.map(songItem), singles: singles.map(releaseItem), similar: (store?.similar[id] ?? []).map(artistItem), latest: latest, latestCaption: Self.albumReleaseDateText(releases.first?.publishTime), shareURL: value.artist.shareURL)
+        for part in NeteaseArtistStore.ArtistDetailPart.allCases where owner != nil || part != .similar {
+            let key = part.key(for: id)
+            detail.errors[key] = store?.errors[key]
+        }
         return detail
     }
     func albumDetail(_ id: Int64) -> CollectionDetail? {
@@ -457,6 +460,12 @@ import Observation
             await store?.loadAlbum(id: id)
             prepareBackdrop(id)
         default: await store?.loadArtist(id: id) }
+    }
+    func retryArtistDetail(_ route: LibraryRoute, key: String) async {
+        guard let store, store.isReady, store.userID == owner, let id = Self.number(route),
+              let part = NeteaseArtistStore.ArtistDetailPart.allCases.first(where: { $0.key(for: id) == key })
+        else { return }
+        await store.retryArtistDetail(part, id: id)
     }
     private func loadSongs(_ route: LibraryRoute) async -> Bool {
         guard let store, store.isReady, store.userID == owner, let id = Self.number(route) else { return false }
@@ -779,7 +788,11 @@ private struct ArtistCatalogDestination: View {
                 } else if let detail = integration.artistDetail(id) {
                     artistPage(detail)
                 } else if let error = integration.error(route) {
-                    ContentUnavailableView { Label("暂时无法读取", systemImage: "exclamationmark.circle") } description: { Text(error) } actions: { Button("重试") { Task { await integration.load(route) } } }
+                    ContentUnavailableView { Label("暂时无法读取", systemImage: "exclamationmark.circle") } description: { Text(error) } actions: {
+                        Button("重试") {
+                            Task { await integration.retryArtistDetail(route, key: NeteaseArtistStore.ArtistDetailPart.profile.key(for: id)) }
+                        }
+                    }
                 } else if case .artist = route {
                     Color.black.ignoresSafeArea()
                 } else { CatalogLoadingFeedback(title: "正在载入艺人") }
@@ -798,7 +811,7 @@ private struct ArtistCatalogDestination: View {
             ArtistDetailView(detail: detail, playSong: { integration.play(route, song: $0) },
                              playSongRow: playSongRow, toggleFavorite: { integration.toggle(route) }, collectRelease: { item in
                 integration.collectRelease(item)
-            }, retry: { _ in Task { await integration.load(route) } })
+            }, retry: { key in Task { await integration.retryArtistDetail(route, key: key) } })
         }
     }
 

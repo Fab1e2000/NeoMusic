@@ -127,7 +127,8 @@ enum AppTabOrder {
     }
 
     static func effectiveHidden(order: String, hidden: String?, playlists: [String] = []) -> Set<AppTab> {
-        policy.effectiveHidden(order: order, hidden: hidden, additional: additional(playlists))
+        Set(resolve(order, playlists: playlists))
+            .subtracting(visible(order: order, hidden: hidden, playlists: playlists))
     }
 
     static func visible(order: String, hidden: String?, playlists: [String] = []) -> [AppTab] {

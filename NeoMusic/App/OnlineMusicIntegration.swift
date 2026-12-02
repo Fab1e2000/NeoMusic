@@ -78,7 +78,11 @@ final class OnlineLibraryIntegration {
             container.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
             self?.onPublication?()
         }
-        music.onQualityChange = { container.player.reloadCurrentResource() }
+        music.onQualityChange = {
+            container.player.reloadCurrentResource { message in
+                container.toasts.show(.error("音质切换失败，继续使用原音源。\(message)"))
+            }
+        }
         container.runtime.onLibraryRestored = { [weak self] in
             self?.publish()
         }

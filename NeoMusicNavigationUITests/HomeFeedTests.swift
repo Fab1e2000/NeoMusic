@@ -69,19 +69,21 @@ final class HomeFeedTests: XCTestCase {
         let original = hot.frame
         hot.tap()
         XCTAssertTrue(app.navigationBars.buttons["BackButton"].waitForExistence(timeout: 30))
-        XCTAssertTrue(app.staticTexts["热歌榜"].waitForExistence(timeout: 10))
+        let title = app.staticTexts["热歌榜"]
+        let titleVisible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: title)
+        XCTAssertEqual(XCTWaiter.wait(for: [titleVisible], timeout: 20), .completed)
         attachScreenshot("Home hot chart cover", app: app)
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.45))
         let partialReturn = app.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: 0.45))
         edge.press(forDuration: 0.05, thenDragTo: partialReturn, withVelocity: .slow, thenHoldForDuration: 0.5)
         XCTAssertTrue(app.navigationBars.buttons["BackButton"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["热歌榜"].isHittable)
+        XCTAssertTrue(title.isHittable)
         attachScreenshot("Home hot chart after cancelled return", app: app)
         app.tabBars.buttons["资料库"].tap()
         XCTAssertTrue(app.navigationBars["资料库"].waitForExistence(timeout: 5))
         homeTab.tap()
         XCTAssertTrue(app.navigationBars.buttons["BackButton"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["热歌榜"].isHittable)
+        XCTAssertTrue(title.isHittable)
         app.navigationBars.buttons["BackButton"].tap()
         XCTAssertTrue(hot.waitForExistence(timeout: 5))
         XCTAssertEqual(hot.frame.minY, original.minY, accuracy: 1)
@@ -108,13 +110,26 @@ final class HomeFeedTests: XCTestCase {
         let play = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "播放", "mini.playPause")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 30))
         attachScreenshot("Public recommendation detail", app: app)
-        play.tap()
-        XCTAssertTrue(app.buttons["account.login.complete"].waitForExistence(timeout: 10))
-        app.navigationBars["登录网易云音乐"].buttons["BackButton"].tap()
-        XCTAssertTrue(app.buttons["account.close"].waitForExistence(timeout: 5))
-        app.buttons["account.close"].tap()
-        XCTAssertTrue(play.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.buttons["mini.playPause"].label, "播放")
+        let emptyPlayer = app.descendants(matching: .any).matching(identifier: "mini.empty").firstMatch
+        let wasEmpty = emptyPlayer.exists
+        let miniPlayback = app.buttons["mini.playPause"]
+        let previousPlayback = miniPlayback.exists ? miniPlayback.label : nil
+        let track = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library.track.home-guest:")).firstMatch
+        XCTAssertTrue(track.waitForExistence(timeout: 10))
+        for action in [track, play] {
+            XCTAssertTrue(action.isHittable)
+            action.tap()
+            XCTAssertTrue(app.buttons["account.login.complete"].waitForExistence(timeout: 10))
+            app.navigationBars["登录网易云音乐"].buttons["BackButton"].tap()
+            XCTAssertTrue(app.buttons["account.close"].waitForExistence(timeout: 5))
+            app.buttons["account.close"].tap()
+            XCTAssertTrue(play.waitForExistence(timeout: 5))
+            if wasEmpty {
+                XCTAssertTrue(emptyPlayer.exists)
+            } else {
+                XCTAssertEqual(miniPlayback.label, previousPlayback)
+            }
+        }
     }
 
     private func attachScreenshot(_ name: String, app: XCUIApplication) {

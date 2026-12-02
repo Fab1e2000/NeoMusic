@@ -334,6 +334,9 @@ extension LibraryRoute {
         case .artistSection(_, let section): "artist.\(section.rawValue)"
         case .category(let category): "category.\(category)"
         case .downloadedCategory(let category): "downloaded.\(category)"
+        case .downloadedAlbum: "downloaded.album"
+        case .downloadedPlaylist: "downloaded.playlist"
+        case .downloadedArtist: "downloaded.artist"
         case .playlistFolder: "playlistFolder"
         case .searchCategory: "searchCategory"
         }

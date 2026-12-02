@@ -74,6 +74,83 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(store.isRestored)
         XCTAssertEqual(publications, 1)
     }
+
+    @MainActor func testCellularRestrictionOnlyChangesWaitingPresentation() throws {
+        let store = store(try directory())
+        store.allowsCellular = false
+        store.updateNonCellularPath(unavailable: true)
+        XCTAssertEqual(store.presentationState(.queued), .waiting)
+        XCTAssertEqual(store.presentationState(.downloading(0.4)), .waiting)
+        XCTAssertEqual(store.presentationState(.processing), .processing)
+        XCTAssertEqual(store.presentationState(.downloaded), .downloaded)
+        XCTAssertEqual(store.presentationState(.failed("Failure")), .failed("Failure"))
+
+        store.updateNonCellularPath(unavailable: false)
+        XCTAssertEqual(store.presentationState(.downloading(0.4)), .downloading(0.4))
+        store.updateNonCellularPath(unavailable: true)
+        store.allowsCellular = true
+        XCTAssertEqual(store.presentationState(.queued), .queued)
+    }
+
+    @MainActor func testTransportDrainsOldCallbacksBeforeReusingJobID() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PendingDownloadProtocol.self]
+        let transport = NeteaseDownloadTransport(spool: try directory(), configuration: configuration)
+        let url = try XCTUnwrap(URL(string: "https://download.invalid/pending"))
+        let id = UUID()
+        var cancellations: [UUID] = []
+        transport.onEvent = { event in
+            if case let .failed(job, _, cancelled) = event, cancelled { cancellations.append(job) }
+        }
+
+        transport.start(id: id, url: url, allowsCellular: true)
+        await transport.cancel(ids: [id])
+        XCTAssertEqual(cancellations, [id])
+
+        transport.start(id: id, url: url, allowsCellular: false)
+        let active = await transport.activeTransferPolicies()
+        XCTAssertEqual(active, [id: false])
+        XCTAssertEqual(cancellations, [id])
+
+        await transport.cancel(ids: [id])
+        XCTAssertEqual(cancellations, [id, id])
+        let remaining = await transport.activeTransferPolicies()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    @MainActor func testUnreadableDownloadIndexReportsFailureAndCanReadRepairedIndex() async throws {
+        let root = try directory(), store = store(root)
+        let index = root.appending(path: "index.json")
+        let original = Data("incomplete".utf8)
+        try original.write(to: index)
+        let account = account(downloads: store) { try self.saved() }
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        integration.connect()
+        await account.restoreCachedContent()
+        await integration.restore()
+
+        XCTAssertEqual(account.profile?.userID, 1)
+        XCTAssertNil(store.userID)
+        XCTAssertNotNil(app.downloads.storageRestoreError)
+        XCTAssertEqual(try Data(contentsOf: index), original)
+
+        var requestsLogin = false
+        integration.requestLogin = { requestsLogin = true }
+        let online = LibrarySongItem(id: "netease:1:12", title: "Song", artist: "Artist", album: "Album",
+                                     albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        LibraryNetworkAccess.$override.withValue(.init(isOffline: { false }, reportOffline: { XCTFail() })) {
+            app.downloads.download([online])
+        }
+        XCTAssertFalse(requestsLogin)
+        XCTAssertEqual(app.toasts.current?.toast.title, app.downloads.storageRestoreError)
+
+        try persist(Saved(), root: root)
+        await app.downloads.retryStorageRestore?()
+        XCTAssertTrue(store.isRestored)
+        XCTAssertEqual(store.userID, 1)
+        XCTAssertNil(app.downloads.storageRestoreError)
+    }
     @MainActor func testTrialAndWrongIdentityFallBackToCompleteSource() async throws {
         let client = client([
             #"{"code":200,"data":{"id":12,"url":"https://example.com/trial","level":"hires","type":"ncm","freeTrialInfo":{}}}"#,
@@ -760,7 +837,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         try original.write(to: root.appending(path: "index.json"))
         let store = store(root)
         await store.restore(); await store.activate(try saved())
-        XCTAssertFalse(store.isRestored); XCTAssertNotNil(store.error)
+        XCTAssertFalse(store.isRestored)
+        XCTAssertNotNil(store.error)
+        XCTAssertNotNil(store.storageRestoreError)
         XCTAssertEqual(try Data(contentsOf: root.appending(path: "index.json")), original)
     }
     @MainActor func testAccountSwitchWaitsForProcessingAndRejectsLateResult() async throws {
@@ -833,6 +912,13 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(store.records[12]); XCTAssertEqual(store.records[99], record)
         XCTAssertEqual(try Data(contentsOf: existingURL), Data("existing".utf8))
     }
+}
+
+private final class PendingDownloadProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {}
+    override func stopLoading() {}
 }
 
 private actor DownloadProcessingGate {

@@ -361,7 +361,8 @@ struct PlaybackResource: Sendable {
         try await replaceResource(PlaybackResource(url: url), shouldResume: shouldResume)
     }
 
-    func replaceResource(_ resource: PlaybackResource, shouldResume: @escaping @MainActor () -> Bool) async throws {
+    func replaceResource(_ resource: PlaybackResource, onSwapped: @escaping @MainActor @Sendable () -> Void = {},
+                         shouldResume: @escaping @MainActor () -> Bool) async throws {
         try Task.checkCancellation()
         autoMixHandoff = nil
         let expectedGen = generation
@@ -379,6 +380,7 @@ struct PlaybackResource: Sendable {
             guard let self, self.generation == expectedGen else { return false }
             let wantResume = self.playRequested && shouldResume()
             self.generation = nextGen
+            onSwapped()
             self.isPlaybackConfirmed = false
             self.isStreamingNetwork = !resource.url.isFileURL
             self.cancelActivation()

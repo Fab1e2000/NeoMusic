@@ -74,6 +74,7 @@ private final class SearchPreviewPresentation {
     private var allGroups: [MusicSearchGroup] = []
     private var artworkTasks: [String: Task<Void, Never>] = [:]
     private var selectedMode: Mode = .browse
+    private let browseHistory: [String]
     private struct Snapshot: Codable {
         let categories: [NeteaseSearchCategory]
         let result: NeteaseSearchPage
@@ -83,14 +84,26 @@ private final class SearchPreviewPresentation {
     private let snapshotURL = FileManager.default.temporaryDirectory.appendingPathComponent("SearchPreview/catalog.json")
     var isCategoryMode: Bool { selectedMode == .category }
     init(page: String? = nil) {
-        isDisplayFixture = page != nil
         let args = ProcessInfo.processInfo.arguments
+        isDisplayFixture = page != nil || args.contains("-searchPreviewHistory")
+        if let index = args.firstIndex(of: "-searchPreviewHistory"), args.indices.contains(index + 1) {
+            browseHistory = [args[index + 1]]
+        } else {
+            browseHistory = []
+        }
         if let index = args.firstIndex(of: "-searchPreviewPage"), args.indices.contains(index + 1) {
             selectedMode = Mode(rawValue: args[index + 1]) ?? .browse
         }
         if let page { selectedMode = Mode(rawValue: page) ?? .browse }
         model.onKind = { [weak self] in self?.filter() }
-        model.onSubmit = { [weak self] in self?.show(.results) }
+        model.onSubmit = { [weak self] in
+            guard let self else { return }
+            let query = model.query
+            let history = model.history
+            show(.results)
+            model.query = query
+            model.history = history
+        }
         model.onQuery = { [weak self] in
             guard let self else { return }
             self.model.keywords = self.model.query.isEmpty ? [] : [self.model.query, "洛天依", "洛天依 热门歌曲"].reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
@@ -156,7 +169,7 @@ private final class SearchPreviewPresentation {
         model.query = [.browse, .recent, .category].contains(mode) ? "" : (isDisplayFixture ? "晨光" : "洛天依")
         model.submitted = mode == .results || mode == .songs
         model.kind = mode == .songs ? .song : .combined
-        model.history = mode == .recent ? ["洛天依", "初音未来", "周杰伦"] : []
+        model.history = mode == .recent ? ["洛天依", "初音未来", "周杰伦"] : mode == .browse ? browseHistory : []
         model.keywords = ["洛天依", "洛天依 权御天下", "洛天依 普通DISCO"]
         filter()
     }

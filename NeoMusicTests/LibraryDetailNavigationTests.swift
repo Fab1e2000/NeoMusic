@@ -1404,6 +1404,55 @@ final class LibraryDetailNavigationTests: XCTestCase {
         XCTAssertNil(page.navigationItem.searchController)
     }
 
+    func testSearchCategoryRegistersItsVisibleListAndRetainsScrollPosition() async throws {
+        let scene = try await applicationWindowScene()
+        let window = UIWindow(windowScene: scene)
+        let chrome = LibraryNavigationChrome(isRoot: true)
+        let page = LibraryDetailHostingController(chrome: chrome)
+        let model = SearchPageModel()
+        let groups = MusicSearchKind.allCases.filter { $0 != .combined }.map { kind in
+            MusicSearchGroup(kind: kind, items: (0..<24).map { index in
+                MusicSearchItem(id: "\(kind.rawValue):\(index)", kind: kind,
+                                title: "测试结果 \(index)", subtitle: "测试副标题", artwork: .missing)
+            })
+        }
+        let songs = groups.filter { $0.kind == .song }
+        model.query = "测试"
+        model.submitted = true
+        model.groups = groups
+        model.cachedGroups = [.combined: groups, .song: songs]
+        page.rootView = AnyView(SearchPageView(model: model).environment(\.libraryNavigationChrome, chrome))
+        window.rootViewController = UINavigationController(rootViewController: page)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        try await settle()
+
+        func nativeList() throws -> UIScrollView {
+            try XCTUnwrap(page.contentScrollView(for: .top) as? UICollectionView)
+        }
+
+        let combined = try nativeList()
+        let insets = combined.adjustedContentInset
+        let scrollableHeight = combined.contentSize.height - combined.bounds.height + insets.top + insets.bottom
+        XCTAssertGreaterThan(scrollableHeight, 10)
+        combined.setContentOffset(CGPoint(x: 0, y: min(90, scrollableHeight) - insets.top), animated: false)
+        try await settle()
+        let savedPosition = combined.contentOffset.y + combined.adjustedContentInset.top
+
+        model.groups = songs
+        model.select(.song)
+        try await settle()
+        let songList = try nativeList()
+        XCTAssertFalse(combined === songList)
+        XCTAssertTrue(combined.isDescendant(of: page.view))
+
+        model.groups = groups
+        model.select(.combined)
+        try await settle()
+        XCTAssertTrue(try nativeList() === combined)
+        XCTAssertEqual(combined.contentOffset.y + combined.adjustedContentInset.top, savedPosition, accuracy: 1)
+    }
+
     func testZoomSourceIsArtworkOnly() {
         let card = UIView(frame: CGRect(x: 0, y: 0, width: 160, height: 210))
         let cover = LibraryArtworkSurfaceView(frame: CGRect(x: 0, y: 0, width: 160, height: 160))

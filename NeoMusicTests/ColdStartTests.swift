@@ -126,12 +126,37 @@ import SwiftUI
         XCTAssertEqual(actions.artistNames(for: track), ["Artist"])
         actions.openArtist("Artist", track: track)
         actions.openAlbum(track)
+        actions.addToPlaylist(track)
         XCTAssertEqual(routes, [.artist(artistID), .album("catalog:album:78")])
+        XCTAssertEqual(container.playlistLibrary.pendingAddition?.songs.map(\.id), [song.id])
 
+        container.playlistLibrary.pendingAddition = nil
         container.playbackAccountID = "99"
         actions.openArtist("Artist", track: track)
         actions.openAlbum(track)
+        actions.addToPlaylist(track)
         XCTAssertEqual(routes, [.artist(artistID), .album("catalog:album:78")])
+        XCTAssertNil(container.playlistLibrary.pendingAddition)
+    }
+
+    func testLocalSongMenuOpensItsLibraryArtist() throws {
+        let preferenceKey = AppDefaultsKey.libraryArtistPreferences
+        let previousPreferences = UserDefaults.standard.object(forKey: preferenceKey)
+        defer { UserDefaults.standard.set(previousPreferences, forKey: preferenceKey) }
+        let container = AppContainer()
+        let song = LibrarySongItem(id: "local-artist.m4a", title: "Local song", artist: "Local artist",
+            album: "Local album", albumArtist: "Local artist", trackNumber: 1, artwork: .missing, duration: 10)
+        container.artistPreferences.registerLocalCredits(in: [song])
+        container.songLibrary.replace([song])
+        let track = PlayerTrack(id: song.id, title: song.title, artists: song.artist,
+            albumTitle: song.album, coverURL: nil, duration: Double(song.duration))
+        let identity = try XCTUnwrap(container.artistPreferences.localIdentity(for: song.artist))
+        var routes: [LibraryRoute] = []
+        let actions = container.playerActions(navigate: { route, _ in routes.append(route) }, openAudioQualitySettings: nil)
+
+        XCTAssertEqual(actions.artistNames(for: track), [song.artist])
+        actions.openArtist(song.artist, track: track)
+        XCTAssertEqual(routes, [.libraryArtist(identity)])
     }
 
     func testMissingFileFailsFirstPlayWithoutCreatingTransportOrLosingQueue() async throws {

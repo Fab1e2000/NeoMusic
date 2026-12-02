@@ -435,7 +435,7 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertTrue(runtime.isInitialLibraryReady)
         XCTAssertFalse(runtime.isInitialPresentationReady)
         XCTAssertFalse(player.hasAudioEngine)
-        runtime.completeInitialPresentation(songs: LocalLibrary.songs)
+        runtime.completeInitialPresentation()
         XCTAssertTrue(runtime.isInitialPresentationReady)
         XCTAssertFalse(runtime.isInitialPlaybackReady)
         runtime.completeInitialPlaybackRestoration(ownerID: nil, songs: LocalLibrary.songs)
@@ -484,7 +484,7 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertNotEqual(restored.songs(in: playlistID).first?.title, song.title)
         XCTAssertFalse(runtime.isInitialPresentationReady)
 
-        runtime.completeInitialPresentation(songs: LocalLibrary.songs)
+        runtime.completeInitialPresentation()
         XCTAssertTrue(runtime.isInitialPresentationReady)
         XCTAssertFalse(runtime.isInitialPlaybackReady)
 

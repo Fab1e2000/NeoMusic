@@ -8,15 +8,17 @@ struct AccountPage: View {
     let account: NeteaseAccount
     private let authenticationEnabled: Bool
     private let tabOrderDefaults: UserDefaults
+    private let onLoginCompleted: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var path: [AccountRoute]
 
     init(account: NeteaseAccount, initialRoute: AccountRoute? = nil, authenticationEnabled: Bool = true,
-         tabOrderDefaults: UserDefaults = .standard) {
+         tabOrderDefaults: UserDefaults = .standard, onLoginCompleted: (() -> Void)? = nil) {
         self.account = account
         self.authenticationEnabled = authenticationEnabled
         self.tabOrderDefaults = tabOrderDefaults
+        self.onLoginCompleted = onLoginCompleted
         let route = initialRoute == .login && !authenticationEnabled ? nil : initialRoute
         _path = State(initialValue: route.map { [$0] } ?? [])
     }
@@ -85,12 +87,16 @@ struct AccountPage: View {
                     TabOrderPage(defaults: tabOrderDefaults)
                 case .login:
                     if authenticationEnabled {
-                        NeteaseLoginPage(account: account) { path.removeAll() }
+                        NeteaseLoginPage(account: account) {
+                            if let onLoginCompleted { onLoginCompleted() }
+                            else { path.removeAll() }
+                        }
                     }
                 }
             }
             .accessibilityIdentifier("account.page")
         }
+        .modifier(MusicQualityFeedback(isVisible: path.contains(.quality)))
         .onChange(of: account.profile?.userID) { previous, current in
             if previous != nil, current == nil { path.removeAll() }
         }
@@ -253,8 +259,8 @@ private struct TabOrderPage: View {
         }
     }
     private var order: [AppTab] { AppTabOrder.resolve(storedOrder, playlists: playlistIDs) }
+    private var shown: [AppTab] { AppTabOrder.visible(order: storedOrder, hidden: storedHidden, playlists: playlistIDs) }
     private var hidden: Set<AppTab> { AppTabOrder.effectiveHidden(order: storedOrder, hidden: storedHidden, playlists: playlistIDs) }
-    private var shown: [AppTab] { order.filter { !hidden.contains($0) } }
     private var hiddenInOrder: [AppTab] { order.filter { hidden.contains($0) } }
 
     init(defaults: UserDefaults = .standard) {

@@ -192,7 +192,7 @@ private struct LibraryAuditDestination: View {
 
     @ViewBuilder private var content: some View {
         switch route {
-        case .album(let id):
+        case .album(let id), .downloadedAlbum(let id):
             if let album = fixture.albums.first(where: { $0.id == id }) {
                 CollectionDetailView(detail: CollectionDetail(
                     kind: .album, title: album.title, subtitle: album.subtitle, caption: "2026年",
@@ -202,7 +202,7 @@ private struct LibraryAuditDestination: View {
                 ))
                 .accessibilityIdentifier("library-audit.album")
             }
-        case .playlist(let id):
+        case .playlist(let id), .downloadedPlaylist(let id):
             PlaylistDetailView(playlistID: id, library: fixture.library, songs: [],
                                availableSongs: { fixture.songs }, recentlyPlayedSongs: Array(fixture.songs.prefix(8)))
                 .accessibilityIdentifier("library-audit.playlist")
@@ -225,7 +225,7 @@ private struct LibraryAuditDestination: View {
             DownloadedLibraryView(albums: fixture.albums)
         case .artist(let id):
             ArtistDetailView(detail: fixture.artistDetail(id), playSong: { fixture.recordPlay($0) })
-        case .libraryArtist(let id):
+        case .libraryArtist(let id), .downloadedArtist(let id):
             let artist = fixture.artistDetail(id.itemID)
             LibraryArtistDetailView(artist: .init(id: id, name: artist.name, portrait: artist.artwork,
                                                   songs: artist.songs, albums: artist.albums)) { _ in

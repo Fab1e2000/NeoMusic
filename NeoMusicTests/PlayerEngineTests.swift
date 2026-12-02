@@ -385,7 +385,9 @@ import XCTest
         engine.load(url: first, autoplay: true)
         try await waitUntil({ await activation.count == 1 })
         let previous = engine.activation
-        try await engine.replaceResource(url: second, shouldResume: { true })
+        var swaps = 0
+        try await engine.replaceResource(PlaybackResource(url: second), onSwapped: { swaps += 1 }, shouldResume: { true })
+        XCTAssertEqual(swaps, 1)
         try await waitUntil({ await activation.count == 2 })
         try await activation.complete(1)
         try await waitUntil({ engine.isPlaying && engine.duration > 0 })

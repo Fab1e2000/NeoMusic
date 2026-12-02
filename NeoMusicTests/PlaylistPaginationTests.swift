@@ -3,6 +3,23 @@ import XCTest
 @testable import NeoMusic
 
 @MainActor final class PlaylistPaginationTests: XCTestCase {
+    func testTrackPositionSurvivesFilteringAndSelectsSecondOccurrence() {
+        func track(_ id: String, _ title: String) -> LibrarySongItem {
+            .init(id: id, title: title, artist: "", album: "", albumArtist: "", trackNumber: 1, artwork: .missing)
+        }
+        let first = track("a", "Original"), other = track("b", "Other"), second = track("a", "Remapped")
+        let tracks = [first, other, second]
+        let result = TrackFilterProjectionInput(tracks: tracks, query: "Remapped", sort: .title).calculate()
+        XCTAssertEqual(result.sourceIndices, [2])
+        XCTAssertEqual(result.sourcePositions[2].occurrence, 1)
+        let selection = PlaylistTrackSelection(playlistID: "local", songID: "a", query: "", sort: .order, occurrence: 1)
+        guard case .ready(let ordered, let index) = selection.outcome(in: tracks) else {
+            return XCTFail("The second occurrence should be selectable")
+        }
+        XCTAssertEqual(ordered, tracks)
+        XCTAssertEqual(index, 2)
+    }
+
     func testSavedOffsetBoundsAndLegacyPageLength() throws {
         let playlist = NeteaseMusicPlaylist(id: 4, title: "List", creator: "", creatorID: 1,
             artworkURL: nil, trackCount: 2, isFavorites: true)

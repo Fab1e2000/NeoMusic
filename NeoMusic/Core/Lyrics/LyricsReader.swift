@@ -3,9 +3,23 @@ import CryptoKit
 import Foundation
 
 actor LyricsReader {
-    enum Failure: Error { case invalidFile, outsideLibrary }
+    enum Failure: LocalizedError {
+        case invalidFile, outsideLibrary
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidFile: "文件无法读取，或没有可显示的歌词。"
+            case .outsideLibrary: "音频文件已不在资料库中。"
+            }
+        }
+    }
     private let storageDirectory: URL
-    init(storageDirectory: URL) { self.storageDirectory = storageDirectory }
+    private let acceptsImportedLyrics: @Sendable (LyricsDocument) -> Bool
+
+    init(storageDirectory: URL, acceptsImportedLyrics: @escaping @Sendable (LyricsDocument) -> Bool = { !$0.isEmpty }) {
+        self.storageDirectory = storageDirectory
+        self.acceptsImportedLyrics = acceptsImportedLyrics
+    }
 
     func load(songID: String, audioURL: URL, root: URL) async throws -> LyricsDocument {
         try Task.checkCancellation()
@@ -55,6 +69,7 @@ actor LyricsReader {
         let saved = importedURL(songID)
         guard FileManager.default.fileExists(atPath: saved.path) else { return nil }
         var document = try Self.decode(Self.readBounded(saved))
+        guard acceptsImportedLyrics(document) else { return nil }
         document.source = "已导入歌词"
         return document
     }
@@ -63,7 +78,7 @@ actor LyricsReader {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let data = try Self.readBounded(url)
-        guard try !Self.decode(data).isEmpty else { throw Failure.invalidFile }
+        guard try acceptsImportedLyrics(Self.decode(data)) else { throw Failure.invalidFile }
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try data.write(to: importedURL(songID), options: .atomic)
     }

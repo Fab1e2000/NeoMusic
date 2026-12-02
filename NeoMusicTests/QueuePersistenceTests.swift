@@ -248,11 +248,17 @@ final class QueuePersistenceTests: XCTestCase {
     func testRecommendationFailureAndLateAccountResponsePreserveQueue() async {
         let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false)
         XCTAssertFalse(model.canAutomaticallyContinue)
+        model.repeatMode = .one
+        var unavailableCount = 0
+        model.onRecommendationUnavailable = { unavailableCount += 1 }
         model.recommendationOwner = { _ in "42" }
         model.fetchRecommendations = { _ in throw URLError(.notConnectedToInternet) }
         model.toggleAutomaticContinuation()
+        XCTAssertEqual(model.repeatMode, .one)
         await model.recommendationTask?.value
         XCTAssertFalse(model.isAutomaticContinuationEnabled)
+        XCTAssertEqual(model.repeatMode, .one)
+        XCTAssertEqual(unavailableCount, 1)
         let started = expectation(description: "fetch started")
         var reply: CheckedContinuation<[LibrarySongItem], Never>?
         model.fetchRecommendations = { _ in
@@ -267,6 +273,8 @@ final class QueuePersistenceTests: XCTestCase {
         await pending?.value
         XCTAssertFalse(model.isAutomaticContinuationEnabled)
         XCTAssertEqual(model.queue.map(\.id), ["seed", "original"])
+        XCTAssertEqual(model.repeatMode, .one)
+        XCTAssertEqual(unavailableCount, 1)
     }
 
     func testArtworkArrivalUpdatesOccurrencesWithoutSavingOrChangingPlaybackState() async {

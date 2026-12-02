@@ -117,6 +117,8 @@ final class NeteaseAccount {
                      avatarClient: NeteaseAvatarClient,
                      avatarSnapshotStore: NeteaseAvatarSnapshotStore = NeteaseAvatarSnapshotStore()) {
         let musicClient = NeteaseMusicClient(transport: client)
+        let music = NeteaseMusicStore(client: musicClient)
+        let downloads = NeteaseDownloadStore(client: musicClient)
         self.init(readSession: { try await credentialStore.read() },
                   saveSession: { try await credentialStore.save($0) },
                   deleteSession: { try await credentialStore.delete() },
@@ -129,12 +131,15 @@ final class NeteaseAccount {
                   },
                   clearSessionCookies: { client.clearSessionCookies(for: $0) },
                   loadStartupAvatar: { await avatarSnapshotStore.loadInBackground() },
-                  music: NeteaseMusicStore(client: musicClient),
+                  music: music,
                   home: NeteaseHomeStore(client: musicClient),
                   artists: NeteaseArtistStore(client: musicClient),
-                  downloads: NeteaseDownloadStore(client: musicClient),
+                  downloads: downloads,
                   search: NeteaseSearchStore(client: NeteaseSearchClient(transport: client)),
                   saveAvatarSnapshot: { await avatarSnapshotStore.save($0, for: $1) })
+        music.observeNonCellularPath { [weak downloads] unavailable in
+            downloads?.updateNonCellularPath(unavailable: unavailable)
+        }
     }
 
     func restore() async {
@@ -157,9 +162,13 @@ final class NeteaseAccount {
     }
 
     func restoreHomeCachedContent() async {
-        guard hasRestored, !isAuthenticating, !Task.isCancelled else { return }
+        guard hasRestored || canRestorePublicHome, !isAuthenticating, !Task.isCancelled else { return }
         if let logoutTask { _ = await logoutTask.result; return }
         await validate(restoring: false, validateSession: false)
+    }
+
+    private var canRestorePublicHome: Bool {
+        session == nil && validationState == .unverified && !isAuthenticating && !isLoggingOut
     }
 
     func revalidate() async {
@@ -167,7 +176,11 @@ final class NeteaseAccount {
         guard !isAuthenticating, !Task.isCancelled else { return }
         if !hasRestored {
             await restoreCachedContent()
-            guard hasRestored, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
+            if !hasRestored {
+                if canRestorePublicHome { await home?.activate(nil) }
+                return
+            }
         }
         guard session != nil else { await downloads?.activate(nil); await home?.activate(nil); await artists?.activate(nil); await search?.activate(nil); return }
         await validate(restoring: false)
@@ -361,12 +374,12 @@ final class NeteaseAccount {
         loginRecoveryTask?.cancel()
         loginID = id
         isAuthenticating = true
-        error = nil
         let task = Task { [self] in
             defer {
                 if session?.credential.musicU != credential.musicU { clearSessionCookies(credential) }
                 if loginID == id { loginTask = nil; loginID = nil; isAuthenticating = false }
             }
+            var didCommit = false
             do {
                 if case .failure(let failure as CredentialRollbackFailure) = await previousLogin?.result {
                     throw failure
@@ -400,6 +413,7 @@ final class NeteaseAccount {
                 if session?.profile.userID != candidate.userID { clearAvatarCache() }
                 if session?.credential.musicU != credential.musicU { endCookieSession() }
                 session = saved
+                didCommit = true
                 profile = candidate
                 hasRestored = true
                 validationState = .valid
@@ -421,8 +435,11 @@ final class NeteaseAccount {
                     if validationID == nil { validationTask = nil }
                     if avatarID == nil { avatarTask = nil }
                     if validationState == .validating { validationState = .unverified }
-                    if error is CredentialRollbackFailure || (!(error is CancellationError) && !Task.isCancelled) {
+                    if didCommit { refreshAfterLogin() }
+                    if error is CredentialRollbackFailure {
                         self.setError(error)
+                    } else if !(error is CancellationError), !Task.isCancelled {
+                        AppLogger.failure(AppLogger.account, "account.login.candidate.failed", error: error)
                     }
                 }
                 throw error

@@ -1308,6 +1308,28 @@ final class LyricsFocusTests: XCTestCase {
         XCTAssertTrue(shrank)
     }
 
+    func testTranslationOnlyTimedRowDisplaysTextAndRemainsSeekable() async throws {
+        let state = LyricsFocusTestState(lineCount: 3, activeID: 1)
+        state.lyrics = PlayerLyrics(lines: [
+            .init(id: 0, time: 0, text: "First"),
+            .init(id: 1, time: 2, text: "", translation: String(repeating: "这一行仅有译文，仍然可读。", count: 8)),
+            .init(id: 2, time: 4, text: "Last")
+        ])
+        state.showsTranslation = true
+        let window = try await mount(state, size: .large)
+        defer { window.isHidden = true }
+        let table = try XCTUnwrap(scrollViews(in: window).compactMap { $0 as? NativeLyricsScrollView }.first)
+        let drewTranslation = try await waitUntil {
+            guard let translationHeight = state.geometry.height(for: 1),
+                  let originalHeight = state.geometry.height(for: 0) else { return false }
+            return translationHeight > originalHeight * 2
+        }
+        XCTAssertTrue(drewTranslation)
+        XCTAssertNil(table.expandedInterludeRowIndex)
+        table.performSeek(row: 1)
+        XCTAssertEqual(state.seekCount, 1)
+    }
+
     private func mount(_ state: LyricsFocusTestState, size: DynamicTypeSize,
                        layout: ReferenceNowPlayingLayout = .init()) async throws -> UIWindow {
         let content = LyricsFocusTestContent(state: state)

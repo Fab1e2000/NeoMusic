@@ -145,6 +145,37 @@ import Synchronization
         await store.invalidate()
     }
 
+    func testArtistDetailRetryUsesOnlyItsFailedRead() async throws {
+        let container = AppContainer()
+        let (integration, store, directory) = try await fixture(container: container)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        integration.connect()
+        let route = LibraryRoute.artist("catalog:artist:7")
+        ArtistFrontendProtocol.state.withLock {
+            $0.rejectArtistWrite = true
+            $0.rejectBiography = true
+        }
+        await integration.load(route)
+        await integration.setSubscribed(route, subscribed: true)?.value
+        XCTAssertNotNil(store.errors["write:true:7"])
+        XCTAssertEqual(integration.artistDetail(7)?.errors.keys.sorted(), ["biography:7"])
+        XCTAssertEqual(integration.artistDetail(7)?.latestCaption,
+                       ArtistMusicIntegration.albumReleaseDateText(Date(timeIntervalSince1970: 1_609_430_400)))
+
+        ArtistFrontendProtocol.state.withLock {
+            $0.paths.removeAll()
+            $0.rejectBiography = false
+        }
+        await integration.retryArtistDetail(route, key: "write:true:7")
+        await integration.retryArtistDetail(route, key: "biography:7")
+        let paths = ArtistFrontendProtocol.state.withLock { $0.paths }
+        XCTAssertEqual(paths.count, 1)
+        XCTAssertTrue(paths.first?.hasSuffix("/artist/introduction") == true)
+        XCTAssertEqual(integration.artistDetail(7)?.biography, "Artist biography")
+        XCTAssertTrue(integration.artistDetail(7)?.errors.isEmpty == true)
+        await store.invalidate()
+    }
+
     func testArtistFailureDoesNotPublishSuccess() async throws {
         let (integration, store, directory) = try await fixture(offline: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -189,6 +220,7 @@ private final class ArtistFrontendProtocol: URLProtocol, @unchecked Sendable {
         var writes = 0
         var artistSubscribed = false
         var rejectArtistWrite = false
+        var rejectBiography = false
         var paths: [String] = []
     }
     static let state = Mutex(State())
@@ -198,14 +230,14 @@ private final class ArtistFrontendProtocol: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let path = request.url!.path
-        let (offline, artistSubscribed, reject) = Self.state.withLock { state in
+        let (offline, artistSubscribed, reject, rejectBiography) = Self.state.withLock { state in
             state.paths.append(path)
             if path.hasSuffix("/sub") { state.writes += 1 }
             if !state.offline && !state.rejectArtistWrite {
                 if path == "/weapi/artist/sub" { state.artistSubscribed = true }
                 if path == "/weapi/artist/unsub" { state.artistSubscribed = false }
             }
-            return (state.offline, state.artistSubscribed, state.rejectArtistWrite)
+            return (state.offline, state.artistSubscribed, state.rejectArtistWrite, state.rejectBiography)
         }
         if offline {
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
@@ -219,6 +251,14 @@ private final class ArtistFrontendProtocol: URLProtocol, @unchecked Sendable {
                 : #"{"code":200,"data":[],"hasMore":false}"#
         } else if path.contains("album/sublist") {
             body = #"{"code":200,"data":[{"id":8,"name":"Album","artists":[{"id":7,"name":"Artist"}],"size":10}],"hasMore":false}"#
+        } else if path.hasSuffix("/v1/artist/7") {
+            body = #"{"code":200,"artist":{"id":7,"name":"Artist"},"hotSongs":[]}"#
+        } else if path.hasSuffix("/artist/introduction") {
+            body = rejectBiography ? #"{"code":500}"# : #"{"code":200,"briefDesc":"Artist biography"}"#
+        } else if path.hasSuffix("/artist/albums/7") {
+            body = #"{"code":200,"hotAlbums":[{"id":8,"name":"Album","publishTime":1609430400000,"type":"Album","size":10}],"more":false}"#
+        } else if path.hasSuffix("/discovery/simiArtist") {
+            body = #"{"code":200,"artists":[]}"#
         } else {
             body = #"{"code":200}"#
         }

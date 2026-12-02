@@ -21,8 +21,9 @@ import XCTest
         XCTAssertEqual(selected.title, "根据《Song》推荐")
         XCTAssertFalse(selected.givesFeedback)
         XCTAssertNil(HomeMusicIntegration.feedPlayback(feed, section: feed.blocks[0].id, item: "song/99"))
-        let sections = HomeMusicIntegration.feedSections(feed, artwork: { _ in .missing })
+        let sections = HomeMusicIntegration.feedSections(feed, ownerID: "42", artwork: { _ in .missing })
         XCTAssertEqual(sections[0].items.map(\.groupID), ["song/1", "song/1", "song/1", "song/4", "song/4", "song/4"])
+        XCTAssertEqual(sections[0].items.map(\.playbackSongID), (1...6).map { "netease:42:\($0)" })
         XCTAssertEqual(sections[0].items.map(\.action), Array(repeating: .playSong, count: 6))
     }
 

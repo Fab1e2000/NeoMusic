@@ -49,7 +49,18 @@ final class DownloadMusicIntegration {
             self?.scheduleMetadataPublication(revalidateFiles: true)
             Task { await runtime.importFile(path) }
         }
-        store.onChange = { [weak self] in self?.publishStates() }
+        store.onChange = { [weak self, weak store] in
+            guard let self, let store else { return }
+            let downloads = self.container.downloads
+            if downloads.storageRestoreError != store.storageRestoreError {
+                downloads.storageRestoreError = store.storageRestoreError
+            }
+            self.publishStates()
+        }
+        container.downloads.storageRestoreError = store.storageRestoreError
+        container.downloads.retryStorageRestore = { [weak self] in
+            await self?.retryStorageRestore()
+        }
         store.onRecordsChanged = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
         }
@@ -57,7 +68,11 @@ final class DownloadMusicIntegration {
             guard let self, let songID = self.songID(id), let url = store.resource(songID: songID) else { return nil }
             return PlaybackResource(url: url, quality: store.records[songID]?.quality.rawValue)
         }
-        container.player.configureOfflineSongs { [weak self] in self?.offlineSong($0) }
+        container.player.configureOfflineSongs(historySong: { [weak self] id, playedURL in
+            guard let self, let songID = self.songID(id), let record = store.records[songID],
+                  store.resource(songID: songID)?.standardizedFileURL == playedURL.standardizedFileURL else { return nil }
+            return self.song(record, id: record.relativePath, isAvailable: true)
+        }) { [weak self] in self?.offlineSong($0) }
         container.playlistLibrary.configureOfflineSongs { [weak self] in self?.offlineSong($0) }
         runtime.onLibraryPublished = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
@@ -186,6 +201,12 @@ final class DownloadMusicIntegration {
         await publishMetadataAsync()
     }
 
+    private func retryStorageRestore() async {
+        await restore()
+        guard !Task.isCancelled, account.downloads?.isRestored == true else { return }
+        await account.resumeRestoredDownloads()
+    }
+
     func scheduleMetadataPublication(revalidateFiles: Bool = false, removeMissingFiles: Bool = false) {
         if revalidateFiles || removeMissingFiles {
             needsAvailabilityRefresh = true
@@ -260,8 +281,11 @@ final class DownloadMusicIntegration {
             }
             if NeteaseDownloadStore.isRegularFile(url) {
                 availableSongIDs.insert(record.songID)
-                if let albumID = record.song.albumID, albumsByID[albumID] == nil {
-                    albumsByID[albumID] = record
+                if let albumID = record.song.albumID {
+                    let previous = albumsByID[albumID]
+                    if previous == nil || previous.map({ ($0.downloadedAt, $0.songID) < (record.downloadedAt, record.songID) }) == true {
+                        albumsByID[albumID] = record
+                    }
                 }
             } else {
                 if !FileManager.default.fileExists(atPath: url.path) { missingPaths.append(path) }
@@ -353,7 +377,7 @@ final class DownloadMusicIntegration {
         }
         container.playlistLibrary.replaceDownloadedPlaylists(items: items, songs: contents, onlineAliases: aliases)
         publishStates()
-        container.refreshDownloadedPlaylistsPresentation()
+        container.playlistLibrary.reconcileOfflineAvailability()
         if container.songLibrary.catalogRevision != previousCatalogRevision {
             container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
         } else {
@@ -390,7 +414,7 @@ final class DownloadMusicIntegration {
                 subtitle: subtitle,
                 artwork: local?.artwork ?? .missing,
                 route: .album(routeID),
-                addedOrder: local?.addedOrder ?? 0,
+                addedOrder: Int(first.downloadedAt.timeIntervalSince1970),
                 year: first.metadata.year ?? local?.year,
                 albumBackdrop: local?.artworkBackdrop
             )
@@ -488,7 +512,16 @@ final class DownloadMusicIntegration {
     }
 
     private func enqueue(route: LibraryRoute? = nil, songIDs: [Int64]? = nil, _ operation: @escaping @MainActor () async throws -> Void) {
-        guard let store = account.downloads, store.userID != nil else { requestLogin?(); return }
+        guard let store = account.downloads else { return }
+        if let error = store.storageRestoreError {
+            container.toasts.show(.error(error))
+            return
+        }
+        guard store.userID != nil else {
+            if account.sessionOwnerID == nil { requestLogin?() }
+            else { container.toasts.show(.error("正在准备下载，请稍后重试。")) }
+            return
+        }
         if let route, resolving[route] != nil { return }
         let id = UUID()
         let revision = store.sessionRevision
@@ -604,7 +637,7 @@ final class DownloadMusicIntegration {
 
     private func publishProgress(_ id: Int64) {
         guard let store = account.downloads, let state = store.states[id] else { return }
-        let shown = Self.projectedState(state)
+        let shown = Self.projectedState(store.presentationState(state))
         var aliases = progressAliases[id, default: []]
         if let owner = store.userID { aliases.insert("netease:\(owner):\(id)") }
         if let record = store.records[id] { aliases.insert(record.relativePath) }
@@ -614,7 +647,7 @@ final class DownloadMusicIntegration {
 
     private func publishStates() {
         guard let store = account.downloads else { return }
-        let states = store.states.mapValues(Self.projectedState)
+        let states = store.states.mapValues { Self.projectedState(store.presentationState($0)) }
         var values: [String: LibraryDownloads.SongState] = [:]
         var managed: Set<String> = []
         var aliases = stateAliases

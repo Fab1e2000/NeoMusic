@@ -31,9 +31,11 @@ import XCTest
             XCTAssertTrue(integration.showsLogin)
             XCTAssertEqual(integration.pendingQuickAction, .privateRoaming)
             try await account.completeLogin(credential: .init(musicU: "test"))
+            XCTAssertTrue(integration.showsLogin)
+            XCTAssertNil(player.pendingPlay)
+            integration.loginSucceeded()
             for _ in 0..<60 where player.pendingPlay == nil { try await Task.sleep(for: .milliseconds(25)) }
             XCTAssertFalse(integration.showsLogin)
-            integration.loginDismissed()
             XCTAssertNil(integration.pendingQuickAction)
             XCTAssertEqual(player.current.id, "local")
             XCTAssertEqual(player.pendingPlay?.songs.map(\.id), ["netease:42:7", "netease:42:9"])
@@ -267,6 +269,7 @@ import XCTest
             integration.requestQuickAction(.dailySongs)
             XCTAssertTrue(integration.showsLogin)
             try await account.completeLogin(credential: .init(musicU: "test"))
+            integration.loginSucceeded()
             for _ in 0..<60 where integration.model.quickActionRoute == nil { try await Task.sleep(for: .milliseconds(25)) }
             guard let destination = integration.model.quickActionRoute, case .playlist(let route) = destination else {
                 return XCTFail("Daily route was not published")
@@ -430,14 +433,18 @@ import XCTest
         try await withQuickActionIntegration { account, _, integration, player in
             let route = "home:playlist:12"
             integration.detailAppeared(route)
-            integration.requestPlayback(route, songID: 9, shuffled: false)
+            let song = LibrarySongItem(id: "home-guest:9", title: "Song", artist: "", album: "", albumArtist: "",
+                                       trackNumber: 0, artwork: .missing)
+            integration.songActions(forPlaylist: route).play([song], 0, "List")
+            XCTAssertTrue(integration.showsLogin)
             integration.detailDisappeared(route)
-            if cancel { integration.showsLogin = false; integration.loginDismissed() }
+            if cancel { integration.loginDismissed() }
             try await account.completeLogin(credential: .init(musicU: "test"))
-            integration.resumePendingPlayback()
             if !cancel {
+                XCTAssertTrue(integration.showsLogin)
+                XCTAssertNil(player.pendingPlay)
+                integration.loginSucceeded()
                 XCTAssertFalse(integration.showsLogin)
-                integration.loginDismissed()
                 for _ in 0..<60 where player.pendingPlay == nil { try await Task.sleep(for: .milliseconds(25)) }
                 XCTAssertEqual(player.pendingPlay?.songs.map(\.id), ["netease:42:9"])
                 XCTAssertEqual(player.pendingPlay?.startingIndex, 0)
@@ -454,7 +461,7 @@ import XCTest
         let integration = makeIntegration()
         let route = "home:playlist:42"
         integration.detailAppeared(route)
-        integration.requestPlayback(route, songID: 7, shuffled: false)
+        selectGuestSong(7, route: route, integration: integration)
         XCTAssertTrue(integration.showsLogin)
         integration.detailDisappeared(route)
         XCTAssertEqual(integration.pending?.route, route)
@@ -462,25 +469,75 @@ import XCTest
         integration.loginDismissed()
         XCTAssertNil(integration.pending)
     }
-    func testUnreadyAccountDoesNotConsumePendingPlayback() {
+    func testStoreActivationDoesNotConsumePendingPlaybackBeforeSheetSuccess() async throws {
+        try await withQuickActionIntegration { account, _, integration, player in
+            let route = "home:playlist:12"
+            integration.detailAppeared(route)
+            selectGuestSong(9, route: route, integration: integration)
+            try await account.completeLogin(credential: .init(musicU: "test"))
+            XCTAssertNotNil(integration.pending)
+            XCTAssertTrue(integration.showsLogin)
+            XCTAssertNil(player.pendingPlay)
+            integration.loginDismissed()
+        }
+    }
+    func testFilteredAndReorderedHomePlaylistRowsDriveQueueAfterLogin() async throws {
+        HomeLoginProtocol.multiplePlaylistTracks.withLock { $0 = true }
+        defer { HomeLoginProtocol.multiplePlaylistTracks.withLock { $0 = false } }
+        try await withQuickActionIntegration { account, _, integration, player in
+            let route = "home:playlist:12"
+            XCTAssertNotNil(integration.destination(for: .playlist(route)))
+            integration.detailAppeared(route)
+            await integration.detailLibrary.loadOnlinePlaylist?(route)
+            let tracks = integration.detailLibrary.songs(in: route)
+            XCTAssertEqual(tracks.map(\.id), ["home-guest:7", "home-guest:8", "home-guest:9"])
+            let filtered = [try XCTUnwrap(tracks.last), try XCTUnwrap(tracks.first)]
+            integration.songActions(forPlaylist: route).play(filtered, 0, "List")
+            XCTAssertTrue(integration.showsLogin)
+
+            try await account.completeLogin(credential: .init(musicU: "test"))
+            integration.loginSucceeded()
+            for _ in 0..<60 where player.pendingPlay == nil { try await Task.sleep(for: .milliseconds(25)) }
+            XCTAssertEqual(player.pendingPlay?.startingIndex, 0)
+            XCTAssertEqual(player.pendingPlay?.songs.map(\.id), ["netease:42:9", "netease:42:7"])
+            XCTAssertEqual(integration.detailLibrary.songs(in: route).map(\.id), ["netease:42:7", "netease:42:8", "netease:42:9"])
+        }
+    }
+
+    func testSamePlaylistOnAnotherPageCancelsEarlierIntent() {
         let integration = makeIntegration()
         let route = "home:playlist:42"
-        integration.detailAppeared(route)
-        integration.requestPlayback(route, songID: 7, shuffled: false)
-        integration.resumePendingPlayback()
-        XCTAssertEqual(integration.pending?.songID, 7)
-        XCTAssertTrue(integration.showsLogin)
+        let firstPage = UUID()
+        integration.detailAppeared(route, pageID: firstPage)
+        selectGuestSong(7, route: route, integration: integration)
+        let secondPage = UUID()
+        integration.detailAppeared(route, pageID: secondPage)
+        XCTAssertNil(integration.pending)
+        selectGuestSong(8, route: route, integration: integration)
+        integration.detailDisappeared(route, pageID: firstPage)
+        XCTAssertEqual(integration.pending?.pageID, secondPage)
     }
+
     func testNewRequestReplacesPriorAndLeavingDetailCancels() {
         let integration = makeIntegration()
         let route = "home:playlist:42"
         integration.detailAppeared(route)
-        integration.requestPlayback(route, songID: 7, shuffled: false)
-        integration.requestPlayback(route, songID: 8, shuffled: false)
-        XCTAssertEqual(integration.pending?.songID, 8)
+        selectGuestSong(7, route: route, integration: integration)
+        selectGuestSong(8, route: route, integration: integration)
+        guard case .rows(let songIDs, let index)? = integration.pending?.selection else {
+            return XCTFail("Missing row selection")
+        }
+        XCTAssertEqual(songIDs, [8])
+        XCTAssertEqual(index, 0)
         integration.showsLogin = false
         integration.detailDisappeared(route)
         XCTAssertNil(integration.pending)
+    }
+
+    private func selectGuestSong(_ id: Int, route: String, integration: HomeMusicIntegration) {
+        let song = LibrarySongItem(id: "home-guest:\(id)", title: "Song", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 0, artwork: .missing)
+        integration.songActions(forPlaylist: route).play([song], 0, "List")
     }
 }
 
@@ -488,6 +545,7 @@ private final class HomeLoginProtocol: URLProtocol, @unchecked Sendable {
     static let radioScript = Mutex<[String]>([])
     static let radioRequestCount = Mutex(0)
     static let radioResponseCount = Mutex(0)
+    static let multiplePlaylistTracks = Mutex(false)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -496,8 +554,13 @@ private final class HomeLoginProtocol: URLProtocol, @unchecked Sendable {
         switch path {
         case "/eapi/v6/playlist/detail":
             Thread.sleep(forTimeInterval: 0.15)
-            body = #"{"code":200,"playlist":{"id":12,"name":"List","creator":{"userId":42,"nickname":"Test"},"trackCount":1,"trackIds":[{"id":9}]}}"#
-        case "/eapi/v3/song/detail": body = #"{"code":200,"songs":[{"id":9,"name":"Song","ar":[{"name":"Artist"}],"al":{"name":"Album"},"dt":10000}]}"#
+            body = Self.multiplePlaylistTracks.withLock { $0 }
+                ? #"{"code":200,"playlist":{"id":12,"name":"List","creator":{"userId":42,"nickname":"Test"},"trackCount":3,"trackIds":[{"id":7},{"id":8},{"id":9}]}}"#
+                : #"{"code":200,"playlist":{"id":12,"name":"List","creator":{"userId":42,"nickname":"Test"},"trackCount":1,"trackIds":[{"id":9}]}}"#
+        case "/eapi/v3/song/detail":
+            body = Self.multiplePlaylistTracks.withLock { $0 }
+                ? #"{"code":200,"songs":[{"id":7,"name":"First","ar":[],"al":{"name":"Album"},"dt":10000},{"id":8,"name":"Middle","ar":[],"al":{"name":"Album"},"dt":10000},{"id":9,"name":"Last","ar":[],"al":{"name":"Album"},"dt":10000}]}"#
+                : #"{"code":200,"songs":[{"id":9,"name":"Song","ar":[{"name":"Artist"}],"al":{"name":"Album"},"dt":10000}]}"#
         case "/eapi/user/playlist": body = #"{"code":200,"playlist":[],"more":false}"#
         case "/eapi/song/like/get": body = #"{"code":200,"ids":[]}"#
         case "/eapi/v3/discovery/recommend/songs": body = #"{"code":200,"data":{"dailySongs":[{"id":9,"name":"Daily song","ar":[{"name":"Artist"}],"al":{"name":"Album","picUrl":"https://fixture.test/daily-cover"},"dt":10000}]}}"#

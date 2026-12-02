@@ -18,6 +18,9 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
     nonisolated let spool: URL
     private let configuration: URLSessionConfiguration
     private lazy var session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    private var activeTasks: [Int: URLSessionTask] = [:]
+    private var completedBeforeRestore: Set<Int> = []
+    private var hasRestoredTasks = false
     private struct CancellationBatch {
         var remaining: Set<Int>
         let continuation: CheckedContinuation<Void, Never>
@@ -35,11 +38,17 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         super.init()
     }
 
-    func activeIDs() async -> Set<UUID> {
+    func activeTransferPolicies() async -> [UUID: Bool?] {
         let tasks = await session.allTasks
-        return Set(tasks.lazy.filter { $0.state != .completed }.compactMap {
-            $0.taskDescription.flatMap(UUID.init(uuidString:))
-        })
+        for task in tasks where !completedBeforeRestore.contains(task.taskIdentifier) {
+            if task.taskDescription.flatMap(UUID.init(uuidString:)) != nil { activeTasks[task.taskIdentifier] = task }
+        }
+        hasRestoredTasks = true
+        completedBeforeRestore.removeAll()
+        return Dictionary(activeTasks.values.compactMap { task in
+            guard let id = task.taskDescription.flatMap(UUID.init(uuidString:)) else { return nil }
+            return (id, task.originalRequest?.allowsCellularAccess)
+        }, uniquingKeysWith: { first, second in first == second ? first : nil })
     }
 
     func start(id: UUID, url: URL, allowsCellular: Bool) {
@@ -47,12 +56,14 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         request.allowsCellularAccess = allowsCellular
         let task = session.downloadTask(with: request)
         task.taskDescription = id.uuidString
+        activeTasks[task.taskIdentifier] = task
         task.resume()
     }
 
     func cancel(ids: Set<UUID>) async {
-        let tasks = await session.allTasks.filter {
-            $0.state != .completed && $0.taskDescription.flatMap(UUID.init(uuidString:)).map(ids.contains) == true
+        // A terminal delegate event can still be en route after the session stops enumerating its task.
+        let tasks = activeTasks.values.filter {
+            $0.taskDescription.flatMap(UUID.init(uuidString:)).map(ids.contains) == true
         }
         guard !tasks.isEmpty else { return }
         await withCheckedContinuation { continuation in
@@ -97,6 +108,8 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if let id, let message { self.deliver(.failed(id, message, cancelled: cancelled)) }
+            self.activeTasks.removeValue(forKey: taskID)
+            if !self.hasRestoredTasks { self.completedBeforeRestore.insert(taskID) }
             for id in Array(self.cancellationBatches.keys) {
                 self.cancellationBatches[id]?.remaining.remove(taskID)
                 if self.cancellationBatches[id]?.remaining.isEmpty == true {

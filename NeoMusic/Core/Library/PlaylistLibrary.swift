@@ -508,6 +508,16 @@ final class PlaylistLibrary {
         markUpdated(id)
     }
 
+    func removeSong(at index: Int, from id: String, expectedSongIDs: [String]) -> Bool {
+        guard canDelete(id), var tracks = contents[id], tracks.indices.contains(index),
+              tracks.map(\.id) == expectedSongIDs else { return false }
+        tracks.remove(at: index)
+        contents[id] = tracks
+        markUpdated(id)
+        persist()
+        return true
+    }
+
     func renamePlaylist(_ id: String, to name: String) {
         defer { persist() }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -525,8 +535,14 @@ final class PlaylistLibrary {
         playlists[index].description = description
         playlists[index].showsOnProfile = showsOnProfile
         playlists[index].artwork = artwork
-        var seen = Set<String>()
-        contents[id] = songs.filter { seen.insert($0.id).inserted }
+        let existingCounts = Dictionary(grouping: contents[id, default: []], by: \.id).mapValues(\.count)
+        var acceptedCounts: [String: Int] = [:]
+        contents[id] = songs.filter { song in
+            let accepted = acceptedCounts[song.id, default: 0]
+            guard accepted < max(1, existingCounts[song.id, default: 0]) else { return false }
+            acceptedCounts[song.id] = accepted + 1
+            return true
+        }
         markUpdated(id)
     }
 

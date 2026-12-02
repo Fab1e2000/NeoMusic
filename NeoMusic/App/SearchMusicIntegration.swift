@@ -96,7 +96,6 @@ final class SearchMusicIntegration {
             lastPublished = [:]
             container.songLibrary.replaceExternalSongs([], source: "search")
             model.cachedGroups = [:]; model.groups = []; model.suggestions = []; model.categoryItems = []
-            showsLogin = false
             Task { await store?.loadCategories() }
             if !changedOwner {
                 if let category = model.category { model.onCategory?(category) }

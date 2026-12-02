@@ -255,4 +255,18 @@ final class AppStartupPerformanceTests: XCTestCase {
         let playlistTabs = try XCTUnwrap(findTabs(window.rootViewController!))
         XCTAssertEqual(playlistTabs.tabs.map(\.title), ["夜游", "主页", "搜索"])
     }
+
+    func testTabEditorUsesAndRetainsTheFallbackAfterItsOnlyPlaylistDisappears() {
+        let order = AppTabOrder.raw([.playlist("removed")] + AppTab.reorderable)
+        let hidden = AppTabOrder.raw(AppTab.reorderable)
+        XCTAssertEqual(AppTabOrder.displayed(order: order, hidden: hidden, playlists: ["removed"]),
+                       [.playlist("removed"), .search])
+        XCTAssertEqual(AppTabOrder.visible(order: order, hidden: hidden), [.library])
+
+        let hiddenInEditor = AppTabOrder.effectiveHidden(order: order, hidden: hidden)
+        XCTAssertFalse(hiddenInEditor.contains(.library))
+        XCTAssertTrue(hiddenInEditor.contains(.songs))
+        let updatedHidden = AppTabOrder.raw(hiddenInEditor.subtracting([.songs]))
+        XCTAssertEqual(AppTabOrder.displayed(order: order, hidden: updatedHidden), [.library, .songs, .search])
+    }
 }

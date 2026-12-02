@@ -7,6 +7,12 @@ final class NeteaseArtistStore {
         case reset, artist(Int64), album(Int64), song(Int64)
         case subscribedArtists(Set<Int64>), subscribedAlbums(Set<Int64>), error(String)
     }
+
+    enum ArtistDetailPart: String, CaseIterable {
+        case profile = "artist", biography, releases, similar
+
+        func key(for id: Int64) -> String { "\(rawValue):\(id)" }
+    }
     private(set) var userID: Int64?
     private(set) var details: [Int64: NeteaseArtistDetail] = [:]
     private(set) var releases: [Int64: [NeteaseArtistAlbum]] = [:]
@@ -311,6 +317,15 @@ final class NeteaseArtistStore {
         async let works: Void = loadReleases(id: id, force: force)
         async let related: Void = loadSimilar(id: id, force: force)
         _ = await (profile, biography, works, related)
+    }
+
+    func retryArtistDetail(_ part: ArtistDetailPart, id: Int64) async {
+        switch part {
+        case .profile: await loadArtistSongs(id: id)
+        case .biography: await loadBiography(id: id, force: false)
+        case .releases: await loadReleases(id: id, force: false)
+        case .similar: await loadSimilar(id: id, force: false)
+        }
     }
     private func loadBiography(id: Int64, force: Bool) async {
         let key = "biography:\(id)"

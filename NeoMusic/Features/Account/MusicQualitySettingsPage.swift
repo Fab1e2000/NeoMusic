@@ -55,6 +55,20 @@ struct MusicQualitySettingsPage: View {
     }
 }
 
+struct MusicQualityFeedback: ViewModifier {
+    var isVisible = true
+    @Environment(\.libraryToastCenter) private var toasts
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .bottom) {
+            if isVisible, let toasts, let presentation = toasts.current, case .error = presentation.toast {
+                LibraryToastView(toast: presentation.toast, dismiss: { toasts.dismiss(presentation) }, openRoute: { _ in })
+                    .padding(presentation.toast.insets)
+            }
+        }
+    }
+}
+
 private struct DownloadQualitySection: View {
     @Bindable var downloads: NeteaseDownloadStore
     var body: some View {

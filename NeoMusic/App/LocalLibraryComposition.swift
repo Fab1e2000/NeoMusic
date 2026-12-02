@@ -76,16 +76,29 @@ extension AppContainer {
         return withPinState(item)
     }
     var downloadedAlbumItems: [LibraryShelfItem] {
-        let local = songLibrary.albumIndex.items.filter { !deletedAlbums.ids.contains($0.id) }.map(withPinState)
+        let local = songLibrary.albumIndex.items.filter { !deletedAlbums.ids.contains($0.id) }
         let catalogByID = Dictionary(uniqueKeysWithValues: catalog.albums.map { ($0.id, $0) })
-        let netease = catalog.downloadedAlbums.map { catalogByID[$0.id] ?? $0 }
-        return netease + local
+        let netease = catalog.downloadedAlbums.map { download in
+            var item = catalogByID[download.id] ?? download
+            item.addedOrder = download.addedOrder
+            switch item.artwork {
+            case .missing, .deferred:
+                item.artwork = download.artwork
+                item.albumBackdrop = download.albumBackdrop
+            default:
+                break
+            }
+            return item
+        }
+        return (netease + local).map(withPinState).sorted {
+            $0.addedOrder == $1.addedOrder ? $0.id < $1.id : $0.addedOrder > $1.addedOrder
+        }
     }
 
     private func withPinState(_ album: LibraryShelfItem) -> LibraryShelfItem {
         var album = album
         album.isPinned = pinnedAlbums.ids.contains(album.id)
-        album.isFavorite = favoriteAlbums.ids.contains(album.id)
+        if !CatalogRouteIdentity.isCatalogID(album.id) { album.isFavorite = favoriteAlbums.ids.contains(album.id) }
         return album
     }
 
@@ -131,7 +144,7 @@ extension AppContainer {
             songs: { self.allSongs },
             libraryArtists: { self.libraryArtists },
             albums: { self.albums.map(self.withPinState) },
-            downloadedAlbums: { self.downloadedAlbumItems.map(self.withPinState) },
+            downloadedAlbums: { self.downloadedAlbumItems },
             recentlyAdded: { self.allRecentlyAdded },
             recentlyPlayed: { self.player.recentlyPlayedSongs },
             sessionID: { self.catalog.activeArtistSession?() },
@@ -143,6 +156,7 @@ extension AppContainer {
             hasReceivedPlaylistDetail: playlistLibrary.hasReceivedPlaylistDetail(for:),
             playlistLibrary: playlistLibrary,
             albumSongs: { self.albumSongs($0) },
+            downloadedAlbumSongs: { self.downloadedAlbumSongs($0) },
             loadAlbumSongs: { id in
                 if CatalogRouteIdentity.isCatalogID(id), let load = self.catalog.loadAlbumSongs {
                     return try await load(id)
@@ -191,27 +205,125 @@ extension AppContainer {
     }
 
 
-    var downloadedPlaylists: PlaylistLibrary { downloadedPlaylistView }
-
-    func refreshDownloadPresentation() {
-        songLibrary.refreshDownloadPresentation()
-        refreshDownloadedPlaylistsPresentation()
-    }
-
-    func refreshDownloadedPlaylistsPresentation() {
-        playlistLibrary.reconcileOfflineAvailability()
+    var downloadedPlaylists: [LibraryPlaylistItem] {
         let candidates = playlistLibrary.downloadedSnapshotItems + playlistLibrary.playlists.filter { !$0.isReadOnly }
-        var items: [LibraryPlaylistItem] = []
-        var contents: [String: [LibrarySongItem]] = [:]
-        for var item in candidates {
-            let available = playlistLibrary.songs(in: item.id).filter { downloads.state(of: $0.id) == .downloaded }
-            guard !available.isEmpty else { continue }
-            item.isReadOnlyContent = true
-            items.append(item)
-            contents[item.id] = available
+        return candidates.compactMap { candidate in
+            let available = downloadedPlaylistSongs(candidate.id)
+            guard !available.isEmpty else { return nil }
+            var item = candidate
+            if item.artwork == .playlist { item.artwork = available[0].artwork }
+            return item
         }
-        downloadedPlaylistView.replaceDownloadedPlaylists(items: items, songs: contents)
     }
+
+    private func downloadedPlaylistSongs(_ id: String) -> [LibrarySongItem] {
+        let source = id == "favorites" ? favorites : playlistLibrary.songs(in: id)
+        return source.compactMap { song in
+            if song.isOnline || song.displaySource.isCatalogGuest {
+                guard let local = downloadedSong(for: song) ?? prepareSongForLibraryAction?(song),
+                      !local.isOnline, !local.displaySource.isCatalogGuest, local.unavailabilityReason == nil,
+                      downloads.state(of: local.id) == .downloaded else { return nil }
+                return local
+            }
+            guard downloads.state(of: song.id) == .downloaded, song.unavailabilityReason == nil else { return nil }
+            return song
+        }
+    }
+
+    private var downloadedSongs: [LibrarySongItem] {
+        songs.filter { downloads.state(of: $0.id) == .downloaded && $0.unavailabilityReason == nil }
+    }
+
+    private func downloadedAlbumSongs(_ id: String) -> [LibrarySongItem] {
+        downloadedSongs.filter { $0.albumID == id }.sorted(by: LibrarySongItem.albumOrder)
+    }
+
+    private var downloadedArtists: [LibraryArtistEntry] {
+        let owner = libraryArtistOwner
+        return LibraryArtistCatalog.make(local: downloadedSongs, online: [],
+                                  subscribed: catalog.artistOwnerID == owner ? catalog.artists : [],
+                                  albums: downloadedAlbumItems, owner: owner,
+                                  preferences: artistPreferences,
+                                  downloadedID: { catalog.downloadedOnlineSongID?($0) }).filter(\.isDownloaded)
+    }
+
+    private func downloadedAlbumDetail(_ id: String) -> CollectionDetail? {
+        guard let item = downloadedAlbumItems.first(where: { $0.id == id }) else { return nil }
+        let tracks = downloadedAlbumSongs(id)
+        guard !tracks.isEmpty else { return nil }
+        let artist = artistPreferences.primaryAlbumArtist(albumCredits: item.artistReferences, tracks: tracks, owner: libraryArtistOwner)
+        return CollectionDetail(kind: .album, title: item.title, subtitle: item.subtitle,
+            caption: CollectionDetail.releaseYearCaption(item.year), artwork: item.artwork,
+            tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop, isFavorite: item.isFavorite,
+            isPinned: item.isPinned, songs: tracks, route: .downloadedAlbum(id),
+            albumArtistRoute: artist.map(LibraryRoute.downloadedArtist))
+    }
+
+    private var downloadedAlbumRows: [LibraryShelfItem] {
+        downloadedAlbumItems.map { item in
+            var item = item
+            item.route = .downloadedAlbum(item.id)
+            return item
+        }
+    }
+
+    private func downloadedCollection(_ route: LibraryRoute) -> (title: String, songs: [LibrarySongItem])? {
+        switch route {
+        case .downloadedAlbum(let id):
+            return downloadedAlbumDetail(id).map { ($0.title, $0.songs) }
+        case .downloadedPlaylist(let id):
+            return playlistLibrary.playlist(id).map { ($0.title, downloadedPlaylistSongs(id)) }
+        case .downloadedArtist(let id):
+            return downloadedArtists.first(where: { $0.id == id }).map { ($0.name, $0.songs) }
+        default: return nil
+        }
+    }
+
+    private var downloadedMenuActions: CollectionMenuActions {
+        var actions = menuActions
+        let ordinary = actions
+        func original(_ route: LibraryRoute) -> LibraryRoute {
+            switch route {
+            case .downloadedAlbum(let id): .album(id)
+            case .downloadedPlaylist(let id): .playlist(id)
+            case .downloadedArtist(let id): .libraryArtist(id)
+            default: route
+            }
+        }
+        actions.play = { route, shuffled in
+            guard let collection = self.downloadedCollection(route), !collection.songs.isEmpty else { return }
+            self.player.requestPlay(collection.songs, from: collection.title, shuffled: shuffled,
+                                    collection: self.playbackCollection(route))
+        }
+        actions.playNext = { route in
+            guard let collection = self.downloadedCollection(route), !collection.songs.isEmpty else { return }
+            self.player.insertNext(collection.songs)
+            self.toasts.show(.playingNext)
+        }
+        actions.playLater = { route in
+            guard let collection = self.downloadedCollection(route), !collection.songs.isEmpty else { return }
+            self.player.appendLater(collection.songs)
+            self.toasts.show(.addedToQueue)
+        }
+        actions.addToPlaylist = { route in
+            guard let collection = self.downloadedCollection(route), !collection.songs.isEmpty else { return }
+            self.playlistLibrary.pendingAddition = .init(songs: collection.songs)
+        }
+        actions.toggleFavorite = { ordinary.toggleFavorite(original($0)) }
+        actions.togglePin = { ordinary.togglePin(original($0)) }
+        actions.showsPlaylistEditingActions = { _ in false }
+        actions.canDelete = { _ in false }
+        actions.canDownload = { _ in false }
+        actions.isDownloaded = { self.downloadedCollection($0)?.songs.isEmpty == false }
+        actions.canRemoveDownload = { self.downloadedCollection($0)?.songs.contains(where: self.downloads.canRemove) == true }
+        actions.removeDownload = { route in
+            guard let collection = self.downloadedCollection(route) else { return }
+            self.downloads.requestRemoval(collection.songs)
+        }
+        actions.defersQueueNotice = true
+        return actions
+    }
+
     var playlists: [LibraryPlaylistItem] { playlistLibrary.playlists }
     var artists: [LibraryArtistItem] { catalog.artists }
 
@@ -421,6 +533,16 @@ extension AppContainer {
         return current
     }
 
+    private func localArtistRoutes(for song: LibrarySongItem) -> [(name: String, route: LibraryRoute)] {
+        guard !song.isOnline else { return [] }
+        var seen = Set<LibraryArtistIdentity>()
+        return LibraryArtistPreferences.localCredits(for: song).compactMap { credit in
+            guard let identity = artistPreferences.localIdentity(for: credit),
+                  seen.insert(identity).inserted, libraryArtist(identity) != nil else { return nil }
+            return (credit, .libraryArtist(identity))
+        }
+    }
+
     func playerActions(navigate: @escaping (LibraryRoute, LibraryNavigationPreview?) -> Void,
                        openAudioQualitySettings: (() -> Void)?) -> PlayerActions {
         let openRoute: (LibraryRoute) -> Void = { navigate($0, nil) }
@@ -436,7 +558,7 @@ extension AppContainer {
                 self.songLibrary.setFavorite(id, !self.resolvingFavorite(song).isFavorite)
             },
             addToPlaylist: { id in
-                guard let song = self.song(id: id) else { return }
+                guard let song = self.playerNavigationSong(id: id) else { return }
                 if let prepareSongForLibraryAction = self.prepareSongForLibraryAction {
                     guard let prepared = prepareSongForLibraryAction(song) else { return }
                     self.playlistLibrary.pendingAddition = .init(songs: [prepared])
@@ -450,6 +572,7 @@ extension AppContainer {
                 guard let song = self.playerNavigationSong(id: id) else { return }
                 if let ref = song.artistReferences.first { openRoute(.artist(ref.id)) }
                 else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, nil, openRoute) }
+                else if let route = self.localArtistRoutes(for: song).first?.route { openRoute(route) }
             }, artistNames: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return [] }
                 let refs = song.artistReferences.map(\.name)
@@ -457,11 +580,12 @@ extension AppContainer {
                 if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil {
                     return song.artist.isEmpty ? [] : [song.artist]
                 }
-                return []
+                return self.localArtistRoutes(for: song).map(\.name)
             }, openNamedArtist: { id, name in
                 guard let song = self.playerNavigationSong(id: id) else { return }
                 if let ref = song.artistReferences.first(where: { $0.name == name }) { openRoute(.artist(ref.id)) }
                 else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, name, openRoute) }
+                else if let route = self.localArtistRoutes(for: song).first(where: { $0.name == name })?.route { openRoute(route) }
             }, prepareFavoriteFeedback: { LibraryHaptics.prepareSuccess() }, feedback: { LibraryHaptics.success() }, notify: { self.toasts.show(LibraryToast($0)) }, completesFavoriteSynchronously: { id in
                 guard let song = self.song(id: id) else { return false }
                 return !self.favoriteRequiresAccount(song)
@@ -492,7 +616,7 @@ extension AppContainer {
         case .album(let id):
             guard let detail = albumDetail(id) else { return nil }
             return .init(kind: .localAlbum, id: id, ownerID: nil, title: detail.title)
-        case .playlist(let id):
+        case .playlist(let id), .downloadedPlaylist(let id):
             guard let item = playlistLibrary.playlist(id) else { return nil }
             if item.isSystem { return .init(kind: .favorites, id: id, ownerID: playbackAccountID, title: item.title) }
             return .init(kind: item.sourceOwnerID == nil ? .localPlaylist : .onlinePlaylist,
@@ -585,7 +709,6 @@ extension AppContainer {
                 switch route {
                 case .playlist(let id):
                     self.playlistLibrary.toggleFavorite(id)
-                    if case .downloaded = PlaylistRouteIdentity(id) { self.refreshDownloadedPlaylistsPresentation() }
                 case .album(let id): self.favoriteAlbums.toggle(id)
                 case .artist(let id): self.favoriteArtists.toggle(id)
                 case .libraryArtist(let id): self.toggleLibraryArtistFavorite(id)
@@ -601,7 +724,6 @@ extension AppContainer {
                 switch route {
                 case .playlist(let id):
                     self.playlistLibrary.togglePin(id)
-                    if case .downloaded = PlaylistRouteIdentity(id) { self.refreshDownloadedPlaylistsPresentation() }
                 case .album(let id): self.pinnedAlbums.toggle(id)
                 case .libraryArtist(let id):
                     guard let artist = self.libraryArtist(id) else { return }
@@ -731,6 +853,24 @@ extension AppContainer {
             self.player.requestPlay(songs, startingAt: index, from: source, collection: self.playbackCollection(route), givesFeedback: false)
         }
         actions.playAfterPreparation = actions.play
+        switch route {
+        case .downloadedAlbum, .downloadedPlaylist, .downloadedCategory(.songs):
+            actions.openAlbum = { song, open in
+                guard self.downloadedAlbumDetail(song.albumID) != nil else { return }
+                open(.downloadedAlbum(song.albumID))
+            }
+            actions.openArtist = { song, open in
+                if let artist = self.downloadedArtists.first(where: { entry in entry.songs.contains { $0.id == song.id } }) {
+                    open(.downloadedArtist(artist.id))
+                }
+            }
+            actions.albumPreview = { _, route in
+                guard case .downloadedAlbum(let id) = route, let detail = self.downloadedAlbumDetail(id) else { return nil }
+                return LibraryNavigationPreview(route: route, ownerID: nil, title: detail.title, subtitle: detail.subtitle,
+                                                artwork: detail.artwork, albumBackdrop: detail.albumBackdrop)
+            }
+        default: break
+        }
         return actions
     }
 
@@ -794,12 +934,42 @@ extension AppContainer {
 
     @ViewBuilder fileprivate func destination(_ route: LibraryRoute) -> some View {
         switch route {
-        case .category(.downloaded): DownloadedLibraryView(albums: downloadedAlbumItems.map(withPinState))
-        case .downloadedCategory(.songs): SongsListView(songs: songs.filter { downloads.state(of: $0.id) == .downloaded }, playAll: playSongs)
-        case .downloadedCategory(.albums): AlbumsGridView(albums: downloadedAlbumItems.map(withPinState), playAll: playAlbums)
+        case .category(.downloaded):
+            DownloadedLibraryView(albums: downloadedAlbumRows, storageError: downloads.storageRestoreError,
+                                  retryStorage: downloads.retryStorageRestore.map { retry in { Task { await retry() } } })
+                .environment(\.collectionMenuActions, downloadedMenuActions)
+        case .downloadedCategory(.songs):
+            SongsListView(songs: downloadedSongs, playAll: playSongs)
+                .environment(\.songMenuActions, songActions(for: route))
+        case .downloadedCategory(.albums):
+            AlbumsGridView(albums: downloadedAlbumRows, playAll: { ids, shuffled in
+                let tracks = ids.flatMap(self.downloadedAlbumSongs)
+                self.player.requestPlay(tracks, from: "专辑", shuffled: shuffled)
+            })
+            .environment(\.collectionMenuActions, downloadedMenuActions)
         case .downloadedCategory(.artists):
-            ArtistsListView(artists: libraryArtists, filter: .downloaded)
-        case .downloadedCategory(.playlists): PlaylistsListView(library: downloadedPlaylists)
+            ArtistsListView(artists: downloadedArtists, downloadedOnly: true)
+        case .downloadedCategory(.playlists):
+            PlaylistsListView(library: playlistLibrary, downloadedItems: downloadedPlaylists)
+                .environment(\.collectionMenuActions, downloadedMenuActions)
+        case .downloadedAlbum(let id):
+            if let detail = downloadedAlbumDetail(id) {
+                CollectionDetailView(detail: detail)
+                    .environment(\.collectionMenuActions, downloadedMenuActions)
+            } else { ContentUnavailableView("专辑已不可用", systemImage: "square.stack") }
+        case .downloadedPlaylist(let id):
+            let tracks = downloadedPlaylistSongs(id)
+            PlaylistDetailView(playlistID: id, library: playlistLibrary, songs: [],
+                               loadsOnlineDetailOnAppearance: false, downloadedTracks: tracks)
+                .environment(\.collectionMenuActions, downloadedMenuActions)
+        case .downloadedArtist(let id):
+            if let artist = downloadedArtists.first(where: { $0.id == id }) {
+                LibraryArtistDetailView(artist: artist, beginPlay: { shuffled in
+                    self.player.requestPlay(artist.songs, from: artist.name, shuffled: shuffled)
+                    return nil
+                }, downloadedOnly: true)
+                    .environment(\.collectionMenuActions, downloadedMenuActions)
+            } else { ContentUnavailableView("艺人已不可用", systemImage: "music.microphone") }
         case .downloadedCategory(.downloaded): EmptyView()
         case .category(.songs): SongsListView(songs: songs, playAll: playSongs)
         case .category(.albums): AlbumsGridView(albums: albums.map(withPinState), playAll: playAlbums)
@@ -889,7 +1059,7 @@ private struct LocalDestination: View {
 
     @ViewBuilder var body: some View {
         switch route {
-        case .album, .playlist:
+        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist:
             container.destination(route)
                 .environment(\.songMenuActions, container.songActions(for: route))
                 #if DEBUG
@@ -931,14 +1101,27 @@ struct LocalFavoritesDetail: View {
             } ?? false
             let awaitingDetail = detail.songs.isEmpty
                 && (!container.runtime.isInitialLibraryReady || awaitingOnlineDetail)
+            let loadError = request.flatMap { account.music?.playlistErrors[$0.playlistID] }
+                ?? (detail.songs.isEmpty ? account.music?.error : nil)
             CollectionDetailView(
                 detail: detail,
                 awaitingDetail: awaitingDetail,
+                loadError: loadError,
+                retry: loadError.map { _ in
+                    {
+                        Task {
+                            if let request, let music = account.music, music.sessionRevision == request.revision {
+                                await library.loadOnlinePlaylist?("favorites")
+                            } else { await loadFavorites(force: true) }
+                        }
+                    }
+                },
                 hasMoreSongs: library.onlineHasMore.contains("favorites"),
                 totalSongCount: library.onlineTrackCounts["favorites"],
                 onReachedEnd: {
-                    guard container.playlistLibrary.onlineHasMore.contains("favorites"),
-                          container.playlistLibrary.onlineErrors["favorites"] == nil else { return }
+                    guard let request, container.playlistLibrary.onlineHasMore.contains("favorites"),
+                          account.music?.playlistErrors[request.playlistID] == nil,
+                          account.music?.loadingPlaylists.contains(request.playlistID) == false else { return }
                     Task { await container.playlistLibrary.loadMoreOnlinePlaylist?("favorites") }
                 },
                 onPrepareCompleteCollection: {

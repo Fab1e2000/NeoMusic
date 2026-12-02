@@ -58,6 +58,61 @@ import MetalKit
         XCTAssertEqual(model.availability(for: "new"), .failed)
     }
 
+    func testReadFailureCanOpenLyricsAndRetryWithoutChangingTrack() async {
+        let model = NowPlayingLyricsModel()
+        var requests = 0
+        let source = PlayerLyricsSource(load: { _ in
+            requests += 1
+            if requests == 1 { throw URLError(.notConnectedToInternet) }
+            return PlayerLyrics(plainText: "Lyrics after reconnecting")
+        })
+        let library = ObjectIdentifier(source)
+        await model.load(key: .init(trackID: "track", library: library, libraryRevision: 0,
+                                    refreshRevision: model.revision), library: source)
+        XCTAssertTrue(model.availability(for: "track").canOpenPage)
+        XCTAssertFalse(model.availability(for: "other").canOpenPage)
+        XCTAssertFalse(NowPlayingLyricsModel.Availability.empty.canOpenPage)
+        XCTAssertNotNil(model.error?.read)
+
+        model.retry(trackID: "other")
+        XCTAssertEqual(model.revision, 0)
+        model.retry(trackID: "track")
+        XCTAssertEqual(model.revision, 1)
+        await model.load(key: .init(trackID: "track", library: library, libraryRevision: 0,
+                                    refreshRevision: model.revision), library: source)
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(model.availability(for: "track"), .available)
+        XCTAssertNil(model.error)
+    }
+
+    func testPickerFailureFollowsImportTargetAndPreservesLyrics() async {
+        let model = NowPlayingLyricsModel()
+        let lyrics = PlayerLyrics(plainText: "Existing")
+        await model.load(trackID: "active") { lyrics }
+        model.reportImportFailure(CocoaError(.fileReadNoPermission), trackID: "previous")
+        XCTAssertNil(model.importError)
+
+        model.reportImportFailure(CocoaError(.fileReadNoPermission), trackID: "active")
+        XCTAssertNotNil(model.importError)
+        XCTAssertEqual(model.lyrics, lyrics)
+        XCTAssertEqual(model.revision, 0)
+        await model.load(trackID: "next") { PlayerLyrics(plainText: "Next") }
+        XCTAssertNil(model.importError)
+    }
+
+    func testTimedLyricsPreserveUnicodeTextAndTranslationOnlyLines() async {
+        let model = NowPlayingLyricsModel()
+        let lines = [
+            PlayerLyricLine(id: 0, time: 1, text: "İİİ by X"),
+            PlayerLyricLine(id: 1, time: 2, text: "", translation: "A line with only a translation")
+        ]
+        await model.load(trackID: "track") { PlayerLyrics(lines: lines) }
+        XCTAssertEqual(model.availability(for: "track"), .available)
+        XCTAssertEqual(model.lyrics?.lines, lines)
+        await model.load(trackID: "translation") { PlayerLyrics(lines: [lines[1]]) }
+        XCTAssertEqual(model.availability(for: "translation"), .available)
+    }
+
     func testCancelledLyricsDoNotPublishAndImportReloadsOnlyCurrentTrack() async {
         let model = NowPlayingLyricsModel()
         let task = Task {

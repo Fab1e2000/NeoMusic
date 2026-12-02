@@ -28,7 +28,9 @@ actor PlayerLyricsStoreAdapter {
     func configureRemoteLyrics(_ load: @escaping @MainActor @Sendable (String) async throws -> LyricsDocument) { remoteLyrics = load }
     private let resolve: @MainActor @Sendable (String) -> URL?
     init(storageDirectory: URL, root: URL, resolveAudioURL: @escaping @MainActor @Sendable (String) -> URL?) {
-        reader = LyricsReader(storageDirectory: storageDirectory); self.root = root; resolve = resolveAudioURL
+        reader = LyricsReader(storageDirectory: storageDirectory) { $0.playerLyrics.hasDisplayableText }
+        self.root = root
+        resolve = resolveAudioURL
     }
     func load(trackID: String) async throws -> LyricsDocument {
         try Task.checkCancellation()

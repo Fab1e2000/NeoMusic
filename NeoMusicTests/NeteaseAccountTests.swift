@@ -159,6 +159,34 @@ final class NeteaseAccountTests: XCTestCase {
         XCTAssertEqual(account.validationState, .unverified)
     }
 
+    func testUnreadableCredentialStillRestoresOnlyPublicHomeCache() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let publicPlaylist = NeteaseMusicPlaylist(id: 12, title: "Public", creator: "Creator", creatorID: 42,
+                                                  artworkURL: nil, trackCount: 1, isFavorites: false)
+        let privatePlaylist = NeteaseMusicPlaylist(id: 13, title: "Private", creator: "Creator", creatorID: 42,
+                                                   artworkURL: nil, trackCount: 1, isFavorites: false)
+        let cache = NeteasePageCache(directory: directory)
+        try await cache.save([publicPlaylist], scope: "public", key: "recommendations")
+        try await cache.save([privatePlaylist], scope: String(first.userID), key: "recommendations")
+        let home = NeteaseHomeStore(directory: directory)
+        let account = NeteaseAccount(readSession: { throw NeteaseAccountError.keychain(-34018) },
+            saveSession: { _ in XCTFail("Public restoration must not save credentials") },
+            deleteSession: { XCTFail("Public restoration must not delete credentials") },
+            validateCredential: { _ in XCTFail("Public restoration must not validate credentials"); return self.first },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, home: home)
+
+        await account.restoreCachedContent()
+        await account.restoreHomeCachedContent()
+
+        XCTAssertTrue(home.isReady)
+        XCTAssertNil(home.userID)
+        XCTAssertEqual(home.recommendations, [publicPlaylist])
+        XCTAssertFalse(account.hasRestored)
+        XCTAssertEqual(account.restoredPlaybackIdentity, .pending)
+        XCTAssertEqual(account.errorTechnicalDetails, "Keychain OSStatus -34018")
+    }
+
     func testLogoutWaitsForCacheReadAndRejectsItsLateSession() async throws {
         let storage = AccountTestStorage()
         storage.saved = NeteaseSavedSession(profile: first, credential: try credential("saved"))
@@ -871,6 +899,7 @@ final class NeteaseAccountTests: XCTestCase {
         catch { XCTAssertEqual(error as? NeteaseAccountError, .authenticationRequired) }
         XCTAssertEqual(account.profile, first)
         XCTAssertEqual(account.validationState, .valid)
+        XCTAssertNil(account.error)
         XCTAssertEqual(storage.saved, oldSaved)
         XCTAssertEqual(storage.cacheClears, oldCacheClears)
         storage.validationError = nil
@@ -879,7 +908,7 @@ final class NeteaseAccountTests: XCTestCase {
         catch { XCTAssertEqual(error as? NeteaseAccountError, .keychain(-1)) }
         XCTAssertEqual(account.profile, first)
         XCTAssertEqual(storage.saved, oldSaved)
-        XCTAssertNotNil(account.error)
+        XCTAssertNil(account.error)
         XCTAssertEqual(storage.cacheClears, oldCacheClears)
         storage.saveError = nil
         try await account.completeLogin(credential: credential("second"))

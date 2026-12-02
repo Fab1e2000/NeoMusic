@@ -37,6 +37,7 @@ import Observation
     @ObservationIgnored var onDetailChange: ((Int64) -> Void)?
     @ObservationIgnored var onArtworkChange: ((Set<URL>) -> Void)?
     var sessionRevision: UUID { generation }
+    var isReady: Bool { restored }
     @ObservationIgnored private var credential: NeteaseCredential?
     @ObservationIgnored private let client: NeteaseMusicClient
     @ObservationIgnored private let dailyHistoryDirectory: URL
@@ -313,7 +314,7 @@ import Observation
     }
     func canOpenCachedQuickAction(_ action: NeteaseHomeQuickAction) -> Bool {
         switch action {
-        case .dailySongs: daily?.date == Self.day(now()) && daily?.songs.isEmpty == false
+        case .dailySongs: currentDailySnapshot?.songs.isEmpty == false
         case .hotSongs: hotChart?.numericID.flatMap { cachedDetail(id: $0) }?.hasInitialPage == true
         case .privateRadar: radarPlaylist?.numericID.flatMap { cachedDetail(id: $0) }?.hasInitialPage == true
         default: false
@@ -322,13 +323,28 @@ import Observation
 
     func quickActionArtwork(_ action: NeteaseHomeQuickAction) -> URL? {
         switch action {
-        case .dailySongs: daily?.songs.first?.artworkURL
+        case .dailySongs: currentDailySnapshot?.songs.first?.artworkURL
         case .hotSongs: hotChart?.numericID.flatMap(firstTrackArtwork)
         case .heartMode: likedSeedID.flatMap { likedSongs[$0]?.artworkURL }
         case .privateRadar: radarPlaylist?.numericID.flatMap(firstTrackArtwork)
         case .privateRoaming: roamingCache?.songs.first?.artworkURL
         case .similarSongs: nil
         }
+    }
+
+    private var currentDailySnapshot: NeteaseDailySnapshot? {
+        guard let daily, daily.date == Self.day(now()) else { return nil }
+        return daily
+    }
+
+    var currentDailySnapshotID: String? { currentDailySnapshot?.id }
+
+    var dailyArtworkExpiresAt: Date? {
+        let date = now()
+        guard daily?.date == Self.day(date) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+        return calendar.dateInterval(of: .day, for: date)?.end
     }
 
     private func firstTrackArtwork(_ id: Int64) -> URL? {
@@ -488,11 +504,11 @@ import Observation
                 let result: NeteaseHomeQuickActionResult
                 switch action {
                 case .dailySongs:
-                    if daily?.date != Self.day(now()) || daily?.songs.isEmpty != false {
+                    if currentDailySnapshot?.songs.isEmpty != false {
                         await refreshDaily(credential: credential, revision: revision)
                     }
                     try Task.checkCancellation()
-                    guard let daily, daily.date == Self.day(now()), !daily.songs.isEmpty else {
+                    guard let daily = currentDailySnapshot, !daily.songs.isEmpty else {
                         if let dailyError { throw NeteaseHomeActionError.requestFailed(dailyError) }
                         throw NeteaseHomeActionError.emptySongs
                     }

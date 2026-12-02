@@ -27,7 +27,6 @@ struct AppShell<Library: View>: View {
     var playlistEditorSongs: @MainActor () -> [LibrarySongItem] = { [] }
     @State private var showsAudioQualitySettings = false
     @State private var playerPresentationColorScheme: ColorScheme = .dark
-    @State private var loginIncludesHome = false
     @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
     @Environment(\.homeMusicIntegration) private var home
@@ -68,11 +67,8 @@ struct AppShell<Library: View>: View {
                 tabNavigations.prunePlaylists(keeping: Set(ids))
             }
             .ignoresSafeArea()
-            .onChange(of: home?.showsLogin == true, initial: true) { _, requested in
-                if requested { loginIncludesHome = true }
-            }
-            .sheet(isPresented: loginPresentation, onDismiss: finishLoginPresentation) {
-                AccountPage(account: account, initialRoute: .login)
+            .sheet(isPresented: loginPresentation) {
+                AccountPage(account: account, initialRoute: .login, onLoginCompleted: finishSuccessfulLogin)
                     .preferredColorScheme(presentationColorScheme)
             }
             .sheet(isPresented: $showsAudioQualitySettings) {
@@ -87,18 +83,17 @@ struct AppShell<Library: View>: View {
                                 }
                             }
                     }
+                    .modifier(MusicQualityFeedback())
                     .environment(\.songRowPlayback, nowPlaying)
+                    .environment(\.libraryToastCenter, toasts)
                     .preferredColorScheme(presentationColorScheme)
                 }
             }
             .onChange(of: artworkSessions) { previous, current in
                 LocalArtworkImages.removeResolvedArtwork(sessions: previous.subtracting(current))
             }
-            .onChange(of: account.profile?.userID) { _, id in
-                if id != nil { home?.resumePendingPlayback() }
-            }
-            .onChange(of: selection) { _, tab in
-                if tab != .home { home?.cancelPendingPlayback() }
+            .onChange(of: selection) { _, _ in
+                home?.cancelPendingNavigationActions()
             }
             .libraryToastFeedback(toasts)
             .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: chromeColorScheme)
@@ -108,7 +103,7 @@ struct AppShell<Library: View>: View {
             .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
             .modifier(PlayerPopup(isPresented: $isPlayerPresented, isSuppressed: !isInitialContentReady,
                                   onClose: popupClosed, barColorScheme: chromeColorScheme,
-                                  toasts: toasts,
+                                  toasts: toasts, openToastRoute: { openFromPlayer($0, nil) },
                                   onPresentationColorSchemeChange: { playerPresentationColorScheme = $0 }))
             .environment(referencePlayer)
             .environment(referenceLibrary)
@@ -134,16 +129,16 @@ struct AppShell<Library: View>: View {
             home?.showsLogin == true || artists?.showsLogin == true || search?.showsLogin == true
         }, set: { presented in
             guard !presented else { return }
-            if home?.showsLogin == true { loginIncludesHome = true }
-            home?.showsLogin = false
+            if home?.showsLogin == true { home?.loginDismissed() }
             artists?.showsLogin = false
             search?.showsLogin = false
         })
     }
 
-    private func finishLoginPresentation() {
-        if loginIncludesHome { home?.loginDismissed() }
-        loginIncludesHome = home?.showsLogin == true
+    private func finishSuccessfulLogin() {
+        if home?.showsLogin == true { home?.loginSucceeded() }
+        artists?.showsLogin = false
+        search?.showsLogin = false
     }
 
     private var effectiveSearchContent: AnyView? {

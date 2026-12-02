@@ -24,6 +24,36 @@ final class NowPlayingLyricsLoadingTests: XCTestCase {
         XCTAssertEqual(otherOwner.plainText, "Remote netease:99:34")
     }
 
+    func testUndisplayableTimedImportsPreserveExistingLyricsAndLegacyFallback() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("custom.lrc")
+        let storage = root.appendingPathComponent("imports")
+        let id = "netease:12:34"
+        let reader = PlayerLyricsStoreAdapter(storageDirectory: storage, root: root, resolveAudioURL: { _ in nil })
+        await reader.configureRemoteLyrics { _ in LyricsDocument(plainText: "Remote") }
+
+        try Data("[00:02]Existing lyrics".utf8).write(to: input)
+        try await reader.importFile(input, trackID: id)
+        for unusable in ["[00:01]\n[00:07]", "[00:00]纯音乐，请欣赏"] {
+            try Data(unusable.utf8).write(to: input)
+            do {
+                try await reader.importFile(input, trackID: id)
+                XCTFail("Imported lyrics must contain displayable text")
+            } catch LyricsReader.Failure.invalidFile {}
+            let retained = try await reader.load(trackID: id)
+            XCTAssertEqual(retained.lines.first?.text, "Existing lyrics")
+        }
+
+        let saved = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: storage, includingPropertiesForKeys: nil).first)
+        let legacyBytes = Data("[00:00]纯音乐，请欣赏".utf8)
+        try legacyBytes.write(to: saved)
+        let fallback = try await reader.load(trackID: id)
+        XCTAssertEqual(fallback.plainText, "Remote")
+        XCTAssertEqual(try Data(contentsOf: saved), legacyBytes)
+    }
+
     func testLoadingFeedbackWaitsThreeSeconds() async throws {
         let feedback = NowPlayingLyricsLoadingFeedback()
         let started = ContinuousClock.now

@@ -145,6 +145,54 @@ final class PlaybackTests: XCTestCase {
         await player.flushQueuePersistence()
     }
 
+    func testPreviousDoesNotReuseHistoryOfAnUnplayedDuplicateOccurrence() {
+        let history = NowPlayingHistory()
+        let first = UUID(), duplicate = UUID(), following = UUID()
+        history.record(song("a"), generation: 1, entry: first, owner: nil)
+        history.record(song("b"), generation: 2, entry: following, owner: nil)
+
+        history.returnToPrevious(generation: 2, entry: following, targetEntry: duplicate, owner: nil)
+        history.carryRecording(for: duplicate, to: 3)
+        history.record(song("a"), generation: 3, entry: duplicate, owner: nil)
+
+        XCTAssertEqual(history.visible(owner: nil, generation: 3, entry: duplicate).map(\.entryID), [first])
+        XCTAssertEqual(history.visible(owner: nil, generation: 4, entry: following).map(\.entryID), [first, duplicate])
+    }
+
+    func testOfflinePlaylistHistoryUsesTheDownloadedFileIdentity() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("history.wav"), seconds: 10)
+        let cachedStream = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("cached-stream.wav"), seconds: 10)
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        defer { player.shutdownPlayback() }
+        let downloaded = song("netease:42:7")
+        let downloadFile = song("Downloaded/history.wav")
+        let onlineOnly = song("netease:42:8")
+        let local = song("another.wav")
+        player.configurePlayback(resolveResource: { PlaybackResource(url: $0 == onlineOnly.id ? cachedStream : file) },
+                                 persistenceURL: directory.appendingPathComponent("queue.json"))
+        player.configureOfflineSongs(historySong: { _, playedURL in playedURL == file ? downloadFile : nil }) {
+            $0 == downloaded.id ? downloaded : nil
+        }
+        player.restoreOnlineIdentity(ownerID: "42")
+        player.play([onlineOnly], from: "Online playlist", shuffled: false)
+        try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == onlineOnly.id }
+
+        player.invalidateOnlinePlayback(ownerID: nil)
+        player.requestPlay([downloaded, local], from: "Downloaded playlist", shuffled: false)
+        try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == downloadFile.id }
+        player.skipForward()
+        try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == local.id }
+
+        XCTAssertEqual(player.playbackHistory.map(\.song.id), [downloadFile.id])
+        XCTAssertEqual(player.recentlyPlayedSongs.map(\.id), [local.id, downloadFile.id])
+        player.restoreOnlineIdentity(ownerID: "42")
+        XCTAssertEqual(player.playbackHistory.map(\.song.id), [onlineOnly.id, downloadFile.id])
+        await player.flushQueuePersistence()
+    }
+
     private func waitForTrackHistory(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }

@@ -4,14 +4,7 @@ extension NowPlayingModel {
     func toggleAutomaticContinuation() {
         if isAutomaticContinuationEnabled { stopAutomaticContinuation(); return }
         guard hasCurrent, let owner = recommendationOwner?(current), fetchRecommendations != nil else { return }
-        repeatMode = .off
-        let token = PlaybackQueueContinuation(ownerID: owner, kind: .recommendations)
-        if let roaming = continuation, roaming.ownerID == owner, roaming.kind != .recommendations {
-            pendingRecommendation = token
-        } else {
-            continuation = token
-        }
-        saveQueue()
+        pendingRecommendation = PlaybackQueueContinuation(ownerID: owner, kind: .recommendations)
         requestRecommendations()
     }
 
@@ -65,14 +58,24 @@ extension NowPlayingModel {
         let seed = current
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            let batch = try? await fetchRecommendations(seed)
+            let batch: [LibrarySongItem]?
+            let wasCancelled: Bool
+            do {
+                batch = try await fetchRecommendations(seed)
+                wasCancelled = false
+            } catch {
+                batch = nil
+                wasCancelled = error is CancellationError
+            }
             guard let self, !Task.isCancelled, (pendingRecommendation ?? continuation) == token else { return }
             recommendationTask = nil
             guard recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
             if batch == nil, hasRecommendationBatch {
+                let shouldNotify = advanceAfterRecommendations != nil && !wasCancelled
                 if endedWaitingForRecommendations { isPlaying = false }
                 advanceAfterRecommendations = nil
                 endedWaitingForRecommendations = false
+                if shouldNotify { onRecommendationUnavailable?() }
                 return
             }
             let ordinary = hasRecommendationBatch ? [] : occurrences.dropFirst(currentIndex + 1).filter {
@@ -82,7 +85,9 @@ extension NowPlayingModel {
             var known = Set(occurrences.lazy.filter { !parked.contains($0.id) }.map(\.song.id))
             let additions = (batch ?? []).filter { $0.unavailabilityReason == nil && known.insert($0.id).inserted }
             guard !additions.isEmpty else {
+                let shouldNotify = (pendingRecommendation != nil || advanceAfterRecommendations != nil) && !wasCancelled
                 stopAutomaticContinuation()
+                if shouldNotify { onRecommendationUnavailable?() }
                 return
             }
             if pendingRecommendation != nil {
@@ -98,6 +103,7 @@ extension NowPlayingModel {
             let resume = advance && endedWaitingForRecommendations
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false
+            if repeatMode != .off { repeatMode = .off }
             appendToEnd(additions, userQueued: false, recommended: true)
             onRecommendationsQueued?()
 

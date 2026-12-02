@@ -11,7 +11,13 @@ struct LyricsDocument: Equatable, Sendable {
     var lines: [LyricsLine] = []
     var plainText = ""
     var source = ""
-    var isEmpty: Bool { lines.isEmpty && plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var isEmpty: Bool {
+        if lines.isEmpty { return plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return lines.allSatisfy {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && $0.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     func activeLine(at time: TimeInterval) -> Int? {
         lines.last(where: { $0.time <= time })?.id

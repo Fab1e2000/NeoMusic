@@ -36,7 +36,7 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(account.restoredPlaybackIdentity, .signedOut)
     }
 
-    func testCancellingStartupDuringCredentialReadPreventsAccountPublication() async throws {
+    func testLocalPresentationOpensWhileCredentialReadCanStillBeCancelled() async throws {
         let entered = expectation(description: "Startup reads saved credentials")
         let saved = NeteaseSavedSession(profile: .init(userID: 42, nickname: "Fixture", avatarURL: nil),
                                         credential: try .init(musicU: "fixture"))
@@ -56,7 +56,7 @@ final class AppRuntimeTests: XCTestCase {
         let runtime = AppRuntime(account: account, container: AppContainer())
         let localReady = expectation(description: "Local restore finishes while credentials are pending")
         withObservationTracking {
-            _ = runtime.container.runtime.isInitialLibraryReady
+            _ = runtime.container.runtime.isInitialPresentationReady
         } onChange: {
             localReady.fulfill()
         }
@@ -64,12 +64,13 @@ final class AppRuntimeTests: XCTestCase {
         let startup = try XCTUnwrap(runtime.startupTask)
         await fulfillment(of: [entered, localReady], timeout: 5)
         XCTAssertTrue(runtime.container.runtime.isInitialLibraryReady)
-        XCTAssertFalse(runtime.container.runtime.isInitialPresentationReady)
+        XCTAssertTrue(runtime.container.runtime.isInitialPresentationReady)
+        XCTAssertFalse(runtime.container.runtime.isInitialPlaybackReady)
         startup.cancel()
         finishRead?.resume()
         await startup.value
 
-        XCTAssertFalse(runtime.container.runtime.isInitialPresentationReady)
+        XCTAssertTrue(runtime.container.runtime.isInitialPresentationReady)
         XCTAssertTrue(readWasCancelled)
         XCTAssertFalse(account.hasRestored)
         XCTAssertNil(account.profile)

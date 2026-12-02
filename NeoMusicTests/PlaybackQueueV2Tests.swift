@@ -570,6 +570,30 @@ final class NowPlayingQueueListUpdateTests: XCTestCase {
         XCTAssertEqual(list.contentOffset.y, -list.adjustedContentInset.top, accuracy: 1)
     }
 
+    func testHistoryRowsGrowAtAccessibilitySizeAndKeepTheQueueRestPosition() async throws {
+        let inputs = QueueListTestInputs()
+        inputs.history = (0..<3).map { _ in PlayerHistoryEntry(id: UUID(), song: inputs.song) }
+        let (window, host) = try mount(inputs)
+        defer { window.isHidden = true }
+        try await settle(host)
+
+        let list = try XCTUnwrap(collection(in: host.view) as? NowPlayingQueueList.EdgeFadedCollectionView)
+        let coordinator = try coordinator(in: host.view)
+        let source = try XCTUnwrap(coordinator.dataSource)
+        let index = try XCTUnwrap(source.indexPath(for: .history(inputs.history[0].id)))
+        let regularHeight = try XCTUnwrap(list.collectionViewLayout.layoutAttributesForItem(at: index)).size.height
+        let regularRest = list.queueRestOffset
+        XCTAssertEqual(regularHeight, NowPlayingQueueList.historyRowHeight, accuracy: 0.5)
+
+        inputs.dynamicTypeSize = .accessibility5
+        try await settle(host)
+
+        let largeHeight = try XCTUnwrap(list.collectionViewLayout.layoutAttributesForItem(at: index)).size.height
+        XCTAssertGreaterThan(largeHeight, regularHeight)
+        XCTAssertGreaterThan(list.queueRestOffset, regularRest)
+        XCTAssertEqual(list.contentOffset.y, list.queueRestOffset, accuracy: 1)
+    }
+
     func testHistoryTrackChangesKeepBrowsingAndHistorySelectionReturnsToQueue() async throws {
         let inputs = QueueListTestInputs()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1199,6 +1223,7 @@ private final class QueueListTestInputs {
     var headerHeight: CGFloat = NowPlayingQueuePage.songHeaderHeight
     var history: [PlayerHistoryEntry] = []
     var subtitle = "Next songs"
+    var dynamicTypeSize: DynamicTypeSize = .large
     var visualsActive = true
     var actions = PlayerTestFixtures.actions()
     var player = PlayerTestFixtures.state(tracks: [])
@@ -1224,6 +1249,7 @@ private struct QueueListTestView: View {
             .environment(inputs.player)
             .environment(inputs.actions)
             .environment(inputs.services)
+            .dynamicTypeSize(inputs.dynamicTypeSize)
             .environment(\.playerVisualsActive, inputs.visualsActive)
             .environment(\.artworkLoadAction, ArtworkLoadAction(handler: { inputs.artworkRequests.append($0) }))
     }

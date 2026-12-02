@@ -39,24 +39,18 @@ final class AppRuntime {
             artists.connect()
             onlineLibrary.connect()
             await onlineLibrary.connectLyrics()
-            do {
-                let interval = PerformanceDiagnostics.begin("StartupRestore")
-                defer { PerformanceDiagnostics.end("StartupRestore", interval) }
-                async let local: Void = container.runtime.restoreCachedState()
-                async let online: Void = restoreInitialOnlineContent()
-                _ = await (local, online)
-                guard !Task.isCancelled else { return }
-                await onlineLibrary.finishPendingPublication()
-                await downloads.publishMetadataAsync()
-                guard !Task.isCancelled else { return }
-                completeRestoredPlayback()
-                await prepareInitialLibraryArtwork()
-                guard !Task.isCancelled else { return }
-                container.runtime.completeInitialPresentation(songs: container.allSongs)
-            }
+            async let online: Void = restoreInitialOnlineContent()
+            await restoreInitialLocalPresentation()
+            guard !Task.isCancelled else { return }
             async let scan: Void = container.runtime.refresh()
-            async let validation: Void = restoreRemainingOnlineContent()
-            _ = await (scan, validation)
+            await online
+            guard !Task.isCancelled else { return }
+            await onlineLibrary.finishPendingPublication()
+            await downloads.publishMetadataAsync()
+            guard !Task.isCancelled else { return }
+            completeRestoredPlayback()
+            await restoreRemainingOnlineContent()
+            await scan
         }
     }
 
@@ -141,6 +135,18 @@ final class AppRuntime {
         await downloads.restore()
         guard !Task.isCancelled else { return }
         await account.restoreCachedContent()
+        guard !Task.isCancelled else { return }
+        await account.restoreHomeCachedContent()
+    }
+
+    private func restoreInitialLocalPresentation() async {
+        let interval = PerformanceDiagnostics.begin("StartupRestore")
+        defer { PerformanceDiagnostics.end("StartupRestore", interval) }
+        await container.runtime.restoreCachedState()
+        guard !Task.isCancelled else { return }
+        await prepareInitialLibraryArtwork()
+        guard !Task.isCancelled else { return }
+        container.runtime.completeInitialPresentation()
     }
 
     private func prepareInitialLibraryArtwork() async {
@@ -164,8 +170,6 @@ final class AppRuntime {
 
     private func restoreRemainingOnlineContent() async {
         await account.resumeRestoredDownloads()
-        guard !Task.isCancelled else { return }
-        await account.restoreHomeCachedContent()
         guard !Task.isCancelled else { return }
         await onlineLibrary.restoreReferencedMetadata()
         guard !Task.isCancelled else { return }

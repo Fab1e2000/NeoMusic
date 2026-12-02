@@ -422,6 +422,51 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertEqual(restored.songs(in: "local"), expected)
     }
 
+    func testLocalPlaylistTitleEditPreservesRepeatedPositionsAndRemovalChecksSnapshot() {
+        let library = PlaylistLibrary(playlists: [.init(id: "local", title: "Local", artwork: .playlist)])
+        let file = song("Downloads/a.flac"), first = song("a"), second = song("b")
+        library.addSongs([first, second, file], to: "local")
+        library.remapSongReferences([file.id: first])
+        let original = library.songs(in: "local")
+        library.savePlaylist("local", title: "Renamed", description: "", showsOnProfile: false, artwork: .playlist, songs: original)
+        XCTAssertEqual(library.songs(in: "local").map(\.id), ["a", "b", "a"])
+
+        XCTAssertFalse(library.removeSong(at: 2, from: "local", expectedSongIDs: ["a", "a", "b"]))
+        XCTAssertTrue(library.removeSong(at: 2, from: "local", expectedSongIDs: ["a", "b", "a"]))
+        XCTAssertEqual(library.songs(in: "local").map(\.id), ["a", "b"])
+    }
+
+    func testDownloadedPlaylistProjectionFollowsEditsImmediately() throws {
+        let app = AppContainer()
+        let library = app.playlistLibrary
+        let track = song("Imported/song.flac")
+        app.downloads.setLocalSongs([track])
+        let playlist = try XCTUnwrap(library.createPlaylist(named: "Local", artwork: .playlist, in: nil))
+        XCTAssertFalse(app.downloadedPlaylists.contains { $0.id == playlist.id })
+
+        library.addSongs([track], to: playlist.id)
+        XCTAssertEqual(app.downloadedPlaylists.first { $0.id == playlist.id }?.title, "Local")
+        library.renamePlaylist(playlist.id, to: "Renamed")
+        XCTAssertEqual(app.downloadedPlaylists.first { $0.id == playlist.id }?.title, "Renamed")
+        library.deletePlaylist(playlist.id)
+        XCTAssertFalse(app.downloadedPlaylists.contains { $0.id == playlist.id })
+    }
+
+    func testDownloadedAlbumKeepsAccountFavoriteAndUsesDownloadDate() throws {
+        let app = AppContainer()
+        let older = "catalog:album:2"
+        let newer = "catalog:album:4"
+        app.catalog.albums = [.init(id: newer, title: "New", artwork: .missing, route: .album(newer),
+                                    isFavorite: true, addedOrder: 1, sourceOwnerID: "12")]
+        app.catalog.downloadedAlbums = [
+            .init(id: older, title: "Old", artwork: .missing, route: .album(older), addedOrder: 10),
+            .init(id: newer, title: "New", artwork: .missing, route: .album(newer), addedOrder: 20)
+        ]
+        XCTAssertEqual(app.downloadedAlbumItems.map(\.id), [newer, older])
+        XCTAssertTrue(try XCTUnwrap(app.downloadedAlbumItems.first).isFavorite)
+        XCTAssertTrue(try XCTUnwrap(app.musicPickerSource.albums().first).isFavorite)
+    }
+
     func testFavoritesKeepOnlineRowIdentityAcrossDownloadStateChanges() {
         let liked = Date(timeIntervalSince1970: 1_800_000_000)
         let older = Date(timeIntervalSince1970: 1_700_000_000)

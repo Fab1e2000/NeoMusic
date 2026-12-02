@@ -1,6 +1,31 @@
 import XCTest
 
 final class LibraryInteractionTests: XCTestCase {
+    @MainActor func testDownloadedPlaylistsOmitCreationWhileLibraryStillOffersIt() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-mockPage", "downloaded"]
+        app.launch()
+        let downloads = app.navigationBars["已下载"]
+        XCTAssertTrue(downloads.waitForExistence(timeout: 15))
+        let downloadedPlaylists = app.buttons["播放列表"].firstMatch
+        XCTAssertTrue(downloadedPlaylists.waitForExistence(timeout: 8))
+        downloadedPlaylists.tap()
+
+        let playlists = app.navigationBars["播放列表"]
+        XCTAssertTrue(playlists.waitForExistence(timeout: 8))
+        XCTAssertFalse(playlists.buttons["新建"].exists)
+
+        playlists.buttons["BackButton"].tap()
+        XCTAssertTrue(downloads.waitForExistence(timeout: 8))
+        downloads.buttons["BackButton"].tap()
+        XCTAssertTrue(app.navigationBars["资料库"].waitForExistence(timeout: 8))
+        let libraryPlaylists = app.buttons["播放列表"].firstMatch
+        XCTAssertTrue(libraryPlaylists.waitForExistence(timeout: 8))
+        libraryPlaylists.tap()
+        XCTAssertTrue(playlists.buttons["新建"].waitForExistence(timeout: 8))
+    }
+
     @MainActor func testAuditZoomCancellationAndReturnRepeatsFiveTimes() {
         continueAfterFailure = false
         let app = XCUIApplication()

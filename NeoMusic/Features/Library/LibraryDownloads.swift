@@ -10,6 +10,8 @@ final class LibraryDownloads {
     @ObservationIgnored private var remoteStates: [String: SongState] = [:]
     private(set) var managedSongIDs: Set<String> = []
     private(set) var pendingRemoval: [LibrarySongItem] = []
+    var storageRestoreError: String?
+    var retryStorageRestore: (() async -> Void)?
     var downloadAction: ([LibrarySongItem]) -> Void = { _ in }
     var stopAction: ([LibrarySongItem]) -> Void = { _ in }
     var removeAction: ([LibrarySongItem]) -> Void = { _ in }
