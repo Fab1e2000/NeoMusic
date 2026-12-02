@@ -397,6 +397,78 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         await player.flushQueuePersistence()
     }
 
+    func testCancelledImportHandsOffQueuedPaths() async throws {
+        let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let store = documents.appending(path: "state")
+        let cacheURL = store.appending(path: "tracks.json")
+        let root = try LocalMusicScanner.prepareDirectory(documents: documents)
+        let suite = "ImportHandoff.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let firstID = "first.wav"
+        let queuedID = "queued.wav"
+        let expectedIDs: Set<String> = [firstID, queuedID]
+        try writeWave(root.appending(path: firstID))
+        try writeWave(root.appending(path: queuedID))
+        let cover = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { context in
+            UIColor.black.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        try XCTUnwrap(cover.pngData()).write(to: root.appending(path: "cover.png"))
+
+        let extracting = expectation(description: "First import reached the artwork extractor")
+        let published = expectation(description: "Follow-up import published both paths")
+        let release = DispatchSemaphore(value: 0)
+        let pauseOnce = Mutex(true)
+        let preparer = AlbumArtworkBackdropPreparer { _ in
+            if pauseOnce.withLock({ pending in
+                defer { pending = false }
+                return pending
+            }) {
+                extracting.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+            }
+            return nil
+        }
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = LocalLibraryRuntime(documents: documents, store: store,
+            songLibrary: SongLibrary(songs: [], defaults: defaults), playlistLibrary: PlaylistLibrary(playlists: []),
+            player: player, favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
+            deletedAlbums: LibrarySelectionSet(ids: []), defaults: defaults, backdropPreparer: preparer,
+            onLocalSongsApplied: { songs in
+                if Set(songs.map(\.id)) == expectedIDs {
+                    XCTAssertFalse(Task.isCancelled)
+                    published.fulfill()
+                }
+            })
+        await runtime.restoreCachedState()
+
+        // Keep the synchronous extraction gate off the cooperative executor.
+        let scannerExecutor = DispatchQueue(label: "LocalLibraryRuntimeTests.import")
+        let first = Task(executorPreference: scannerExecutor) { await runtime.importFile(firstID) }
+        guard await XCTWaiter.fulfillment(of: [extracting], timeout: 5) == .completed else {
+            first.cancel()
+            release.signal()
+            await first.value
+            return XCTFail("Initial import did not reach the extraction gate")
+        }
+        XCTAssertTrue(runtime.isScanning)
+        XCTAssertTrue(runtime.localSongs.isEmpty)
+        XCTAssertNil(try AtomicJSONStore.read([LocalTrack].self, from: cacheURL))
+        await runtime.importFile(queuedID)
+        first.cancel()
+        release.signal()
+        await first.value
+
+        await fulfillment(of: [published], timeout: 5)
+        XCTAssertEqual(Set(runtime.localSongs.map(\.id)), expectedIDs)
+        let tracks = try XCTUnwrap(AtomicJSONStore.read([LocalTrack].self, from: cacheURL))
+        XCTAssertEqual(Set(tracks.map(\.id)), expectedIDs)
+    }
+
     func testCancelledMissingFileBatchRetriesWithoutDiscardingUnrelatedPlaylistTracks() async throws {
         let documents = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: documents) }

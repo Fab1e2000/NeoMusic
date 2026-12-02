@@ -193,13 +193,13 @@ final class LocalLibraryRuntime {
     private func importPendingFiles() async {
         guard !isScanning, !pendingImports.isEmpty else { return }
         isScanning = true
-        var succeeded = false
+        var shouldDrainPendingImports = false
         let paths = pendingImports
         pendingImports.subtract(paths)
         defer {
             isScanning = false
             if refreshPending { Task { await self.refresh() } }
-            else if succeeded && !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
+            else if shouldDrainPendingImports && !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
         }
         do {
             try await cache.prepare(documents: documents, store: store)
@@ -217,8 +217,10 @@ final class LocalLibraryRuntime {
             playlistLibrary.reconcileSongs(localSongs, failedIDs: failedIDs, checkingLocalIDs: paths)
             player.reconcileAvailability(songs: allSongs.filter { !failedIDs.contains($0.id) })
             if !result.issues.isEmpty { status = result.issues.joined(separator: "\n") }
-            succeeded = true
+            shouldDrainPendingImports = true
         } catch is CancellationError {
+            // A request registered during this batch still needs a worker.
+            shouldDrainPendingImports = !pendingImports.isEmpty
             pendingImports.formUnion(paths)
         } catch {
             AppLogger.failure(AppLogger.library, "library.import.failed", error: error)
