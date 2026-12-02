@@ -9,10 +9,12 @@ import AVFoundation
 final class FileAudioSource: NSObject, CoreAudioStreamSource {
     weak var delegate: AudioStreamSourceDelegate?
 
-    var underlyingQueue: DispatchQueue
+    let underlyingQueue: DispatchQueue
 
-    var position: Int
-    var length: Int
+    private(set) var position: Int
+
+    // Duration estimation can read the file size outside the source queue.
+    var length: Int { fileLength.value }
 
     var audioFileHint: AudioFileTypeID {
         audioFileType(fileExtension: url.pathExtension)
@@ -28,12 +30,13 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
 
     private let url: URL
     private let fileManager: FileManager
+    private let fileLength = Atomic(0)
 
-    private var readSize: Int
-    private var buffer: UnsafeMutablePointer<UInt8>
+    private let readSize: Int
+    private let buffer: UnsafeMutablePointer<UInt8>
     private var inputStream: InputStream?
 
-    private var mp4Restructure: Mp4Restructure
+    private let mp4Restructure: Mp4Restructure
 
     init(url: URL,
          fileManager: FileManager = .default,
@@ -47,7 +50,6 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         self.mp4Restructure = Mp4Restructure()
         buffer = UnsafeMutablePointer.uint8pointer(of: readSize)
         position = 0
-        length = 0
     }
 
     deinit {
@@ -177,7 +179,8 @@ final class FileAudioSource: NSObject, CoreAudioStreamSource {
         inputStream.open()
 
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
-        length = (attributes[.size] as? Int) ?? 0
+        let length = (attributes[.size] as? Int) ?? 0
+        fileLength.write { $0 = length }
     }
 
 

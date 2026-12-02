@@ -32,3 +32,4 @@ NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingT
 - Synchronize the weak URLSession delegate provider and scope synthetic networking callbacks to each test request URL.
 - Pass network path changes through a Sendable callback and validate the current request before retrying on the source queue.
 - Stop playback without reentering the control queue when removing an upcoming duplicate of the current URL.
+- Synchronize file-size publication for duration estimates that run outside the local source queue.
