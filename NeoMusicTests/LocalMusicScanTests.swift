@@ -1,4 +1,5 @@
 import AVFoundation
+import Synchronization
 import XCTest
 @testable import NeoMusic
 
@@ -30,6 +31,50 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(result.tracks.map(\.id), ["new.wav"])
         XCTAssertEqual(result.tracks.first?.artworkData, cover)
         XCTAssertTrue(result.failures.isEmpty)
+    }
+
+    func testMetadataOnlyLoadsValuesUsedByTheLibrary() async throws {
+        let loads = Mutex<[String: Int]>([:])
+        func item(_ id: String, key: String, value: String = "", data: Data? = nil) -> AVMetadataItem {
+            let properties = AVMutableMetadataItem()
+            properties.keySpace = .common
+            properties.key = key as NSString
+            return AVMetadataItem(propertiesOf: properties) { request in
+                loads.withLock { $0[id, default: 0] += 1 }
+                if let data { request.respond(value: data as NSData) }
+                else { request.respond(value: value as NSString) }
+            }
+        }
+        var metadata = LocalAudioMetadata()
+        let cover = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz8AAAAASUVORK5CYII=")!
+        let entries = [
+            item("title", key: "title", value: " First Title "),
+            item("duplicate title", key: "title", value: "Second Title"),
+            item("unused comment", key: "description", value: "Comment"),
+            item("first artist", key: "artist", value: "First Artist"),
+            item("repeated artist", key: "artist", value: "First Artist"),
+            item("second artist", key: "artist", value: "Second Artist"),
+            item("album artist", key: "albumartist", value: "Album Artist"),
+            item("bad year", key: "year", value: "invalid"),
+            item("release year", key: "year", value: "2026-12-02"),
+            item("track", key: "trkn", data: Data([0, 0, 0, 7])),
+            item("disc", key: "disk", value: "2/3"),
+            item("cover", key: "artwork", data: cover),
+            item("duplicate cover", key: "artwork", data: cover),
+        ]
+        try await LocalAudioMetadataReader.applyMetadata(entries, to: &metadata)
+
+        XCTAssertEqual(metadata.title, "First Title")
+        XCTAssertEqual(metadata.artist, "First Artist / Second Artist")
+        XCTAssertEqual(metadata.albumArtist, "Album Artist")
+        XCTAssertEqual(metadata.year, 2026)
+        XCTAssertEqual(metadata.trackNumber, 7)
+        XCTAssertEqual(metadata.discNumber, 2)
+        XCTAssertEqual(metadata.artworkData, cover)
+        XCTAssertEqual(loads.withLock { $0 }, [
+            "title": 1, "first artist": 1, "repeated artist": 1, "second artist": 1,
+            "album artist": 1, "bad year": 1, "release year": 1, "track": 1, "disc": 1, "cover": 1,
+        ])
     }
 
     func testFLACVorbisTrackNumberUsesTagInsteadOfFilename() async throws {

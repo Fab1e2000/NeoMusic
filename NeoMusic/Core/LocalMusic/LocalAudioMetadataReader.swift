@@ -34,6 +34,24 @@ enum LocalAudioMetadataReader {
             try Task.checkCancellation()
             entries += (try? await asset.loadMetadata(for: format)) ?? []
         }
+        try await applyMetadata(entries, to: &output)
+        try Task.checkCancellation()
+        let comments = flacComments(url)
+        if let values = comments["ARTIST"], !values.isEmpty {
+            var credits: [String] = []
+            values.forEach { appendCredits($0, to: &credits) }
+            output.artist = credits.joined(separator: " / ")
+        }
+        if let values = comments["ALBUMARTIST"], !values.isEmpty {
+            var credits: [String] = []
+            values.forEach { appendCredits($0, to: &credits) }
+            output.albumArtist = credits.joined(separator: " / ")
+        }
+        output.year = (comments["DATE"] ?? comments["YEAR"] ?? []).compactMap(releaseYear).first ?? output.year
+        return output
+    }
+
+    static func applyMetadata(_ entries: [AVMetadataItem], to output: inout LocalAudioMetadata) async throws {
         var artists: [String] = []
         var albumArtists: [String] = []
         for entry in entries {
@@ -44,41 +62,45 @@ enum LocalAudioMetadataReader {
             func matches(_ values: Set<String>) -> Bool {
                 keys.contains { key in values.contains(key) || values.contains(String(key.split(separator: "/").last ?? "")) }
             }
-            let text = ((try? await entry.load(.stringValue)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
-                if output.title.isEmpty && (entry.commonKey == .commonKeyTitle || matches(["title", "tit2", "©nam"])) { output.title = text }
-                if output.album.isEmpty && (entry.commonKey == .commonKeyAlbumName || matches(["album", "talb", "©alb"])) { output.album = text }
-                if matches(["albumartist", "albumartists", "tpe2", "aart"]) { appendCredits(text, to: &albumArtists) }
-                else if entry.commonKey == .commonKeyArtist || matches(["artist", "artists", "tpe1", "©art", "author"]) { appendCredits(text, to: &artists) }
+            let commonKey = entry.commonKey
+            let needsTitle = output.title.isEmpty && (commonKey == .commonKeyTitle || matches(["title", "tit2", "©nam"]))
+            let needsAlbum = output.album.isEmpty && (commonKey == .commonKeyAlbumName || matches(["album", "talb", "©alb"]))
+            let isAlbumArtist = matches(["albumartist", "albumartists", "tpe2", "aart"])
+            let isArtist = !isAlbumArtist && (commonKey == .commonKeyArtist || matches(["artist", "artists", "tpe1", "©art", "author"]))
+            let needsTrack = output.trackNumber == 0 && matches(["tracknumber", "trck", "trkn"])
+            let needsDisc = output.discNumber == 0 && matches(["discnumber", "disk", "tpos"])
+            let needsYear = output.year == nil && (commonKey == .commonKeyCreationDate
+                || matches(["date", "year", "tdrc", "tyer", "©day"]))
+            let text = if needsTitle || needsAlbum || isAlbumArtist || isArtist || needsTrack || needsDisc || needsYear {
+                ((try? await entry.load(.stringValue)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                ""
             }
-            if output.trackNumber == 0 && matches(["tracknumber", "trck", "trkn"]) {
+            if !text.isEmpty {
+                if needsTitle { output.title = text }
+                if needsAlbum { output.album = text }
+                if isAlbumArtist { appendCredits(text, to: &albumArtists) }
+                if isArtist { appendCredits(text, to: &artists) }
+            }
+            if needsTrack {
                 output.trackNumber = number(text)
                 if output.trackNumber == 0, let bytes = try? await entry.load(.dataValue), bytes.count >= 4 {
                     output.trackNumber = Int(bytes[bytes.startIndex + 2]) * 256 + Int(bytes[bytes.startIndex + 3])
                 }
             }
-            if output.discNumber == 0 && matches(["discnumber", "disk", "tpos"]) {
+            if needsDisc {
                 output.discNumber = number(text)
                 if output.discNumber == 0, let bytes = try? await entry.load(.dataValue), bytes.count >= 4 {
                     output.discNumber = Int(bytes[bytes.startIndex + 2]) * 256 + Int(bytes[bytes.startIndex + 3])
                 }
             }
-            if output.year == nil && (entry.commonKey == .commonKeyCreationDate
-                || matches(["date", "year", "tdrc", "tyer", "©day"])) {
-                output.year = releaseYear(text)
-            }
-            if output.artworkData == nil && (entry.commonKey == .commonKeyArtwork || matches(["apic", "covr", "metadatablockpicture"])) {
+            if needsYear { output.year = releaseYear(text) }
+            if output.artworkData == nil && (commonKey == .commonKeyArtwork || matches(["apic", "covr", "metadatablockpicture"])) {
                 if let data = try? await entry.load(.dataValue), validArtwork(data) { output.artworkData = data }
             }
         }
-        try Task.checkCancellation()
-        let comments = flacComments(url)
-        if let values = comments["ARTIST"], !values.isEmpty { artists = []; values.forEach { appendCredits($0, to: &artists) } }
-        if let values = comments["ALBUMARTIST"], !values.isEmpty { albumArtists = []; values.forEach { appendCredits($0, to: &albumArtists) } }
-        output.year = (comments["DATE"] ?? comments["YEAR"] ?? []).compactMap(releaseYear).first ?? output.year
         output.artist = artists.joined(separator: " / ")
         output.albumArtist = albumArtists.joined(separator: " / ")
-        return output
     }
 
     static func number(_ value: String) -> Int {
