@@ -104,17 +104,21 @@ final class AudioSeekTests: XCTestCase {
         wait(for: [queueDrained], timeout: 3)
     }
 
-    func testDecodedPCMNotificationOccursAfterSamplesAreCommitted() throws {
+    @MainActor func testDecodedPCMNotificationOccursAfterSamplesAreCommitted() async throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
         let data = try Data(contentsOf: url)
         let decoder = try Decoder(data: data, hint: kAudioFileMP3Type)
         let firstReady = Atomic(0.0)
         let renderer = decoder.renderer
-        renderer.bufferedFramesDidChange = { [weak renderer] duration in
+        let verifyCommit: @MainActor @Sendable (TimeInterval) -> Void = { [weak renderer] duration in
             guard let renderer else { return }
             let frames = renderer.lock.withLock { renderer.bufferContext.frameUsedCount }
             XCTAssertEqual(duration, Double(frames) / 44_100)
             firstReady.write { if $0 == 0 { $0 = duration } }
+        }
+        renderer.bufferedFramesDidChange = { duration in
+            // The fixture feeds the decoder synchronously on the main actor.
+            MainActor.assumeIsolated { verifyCommit(duration) }
         }
         XCTAssertEqual(firstReady.value, 0)
         try decoder.feed(data.prefix(8192), final: false)
