@@ -376,7 +376,7 @@ final class LocalLibraryRuntime {
             let artwork = track.artworkData.flatMap { UIImage(data: $0) }.map { Artwork.image(Image(uiImage: $0)) }
                 ?? url.map(Artwork.file) ?? .missing
             let duration = UInt32(exactly: track.duration.rounded(.towardZero)) ?? 0
-            let addedOrder = Int(exactly: track.addedDate.timeIntervalSince1970.rounded(.towardZero)) ?? 0
+            let addedOrder = LibraryRecentAdditions.addedOrder(for: track.addedDate)
             return LibrarySongItem(id: track.id, title: track.title, artist: track.artist, album: track.album,
                 albumArtist: track.albumArtist, trackNumber: track.trackNumber, artwork: artwork,
                 albumDirectory: track.albumDirectory, discNumber: track.discNumber ?? 1, artworkData: track.artworkData, artworkURL: url,

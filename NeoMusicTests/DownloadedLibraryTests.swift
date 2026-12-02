@@ -8,7 +8,7 @@ final class DownloadedLibraryTests: XCTestCase {
                         trackNumber: 1, artwork: .missing)
     }
 
-    func testSignedOutSongMenuAddsDownloadedFileIdentityToLocalPlaylist() async throws {
+    func testSignedOutSongMenuAddsDownloadedFileIdentityWithOutOfRangeDate() async throws {
         struct DownloadIndex: Encodable {
             let records: [NeteaseDownloadRecord]
             let collections: [NeteaseDownloadCollection] = []
@@ -23,7 +23,8 @@ final class DownloadedLibraryTests: XCTestCase {
         try Data([1]).write(to: file)
         let record = NeteaseDownloadRecord(metadata: .init(song: .init(id: 12, title: "Song", artist: "Artist",
             album: "Album", artworkURL: nil, duration: 45, albumID: 3), albumArtist: "Artist", trackNumber: 1,
-            discNumber: 1), relativePath: path, lyricsRelativePath: nil, quality: .lossless, downloadedAt: Date(), ownerID: 7)
+            discNumber: 1), relativePath: path, lyricsRelativePath: nil, quality: .lossless,
+            downloadedAt: Date(timeIntervalSince1970: 1e100), ownerID: 7)
         try AtomicJSONStore.write(DownloadIndex(records: [record]), to: root.appending(path: "index.json"))
         let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
         let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
@@ -35,6 +36,9 @@ final class DownloadedLibraryTests: XCTestCase {
         integration.requestLogin = { XCTFail("Adding a downloaded file to a local playlist requires no account") }
         integration.connect()
         await integration.restore()
+        let album = try XCTUnwrap(app.catalog.downloadedAlbums.first)
+        XCTAssertEqual(album.id, "catalog:album:3")
+        XCTAssertEqual(album.addedOrder, 0)
         let library = app.playlistLibrary
         let playlistURL = root.appending(path: "playlists.json")
         XCTAssertTrue(library.configurePersistence(url: playlistURL, songs: [song(path)]))

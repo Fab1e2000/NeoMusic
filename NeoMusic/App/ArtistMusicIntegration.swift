@@ -379,7 +379,11 @@ import Observation
         if case .file(let url) = cover, backdropSources[value.id] == url { retained = backdrops[value.id] }
         else { retained = nil }
         let albumRouteID = CatalogRouteIdentity.albumID(value.id)
-        return .init(id: albumRouteID, title: value.title, subtitle: value.artist, artwork: cover, route: .album(albumRouteID), isFavorite: subscribedAlbumIDs.contains(value.id), addedOrder: store?.albumAddedDate(value.id).map { Int($0.timeIntervalSince1970) } ?? 0, year: value.releaseYear, sourceOwnerID: owner.map(String.init), albumArtist: value.artist, albumBackdrop: prepared ?? retained,
+        let addedOrder = LibraryRecentAdditions.addedOrder(for: store?.albumAddedDate(value.id))
+        return .init(id: albumRouteID, title: value.title, subtitle: value.artist, artwork: cover,
+                     route: .album(albumRouteID), isFavorite: subscribedAlbumIDs.contains(value.id),
+                     addedOrder: addedOrder, year: value.releaseYear, sourceOwnerID: owner.map(String.init),
+                     albumArtist: value.artist, albumBackdrop: prepared ?? retained,
                      artistReferences: (value.artists ?? []).map {
                          .init(id: CatalogRouteIdentity.artistID($0.id), name: $0.name, artwork: artwork($0.artworkURL))
                      })

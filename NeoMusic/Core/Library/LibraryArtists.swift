@@ -206,8 +206,9 @@ enum LibraryArtistCatalog {
                 let known = albumsByID[id]
                 guard known != nil || CatalogRouteIdentity.parseAlbumID(id) != nil else { return nil }
                 let tracks = groups[id, default: []]
-                let addedOrder = tracks.lazy.map { max($0.addedOrder, Int($0.favoriteAddedAt?.timeIntervalSince1970 ?? 0)) }
-                    .max() ?? 0
+                let addedOrder = tracks.lazy.map {
+                    max($0.addedOrder, LibraryRecentAdditions.addedOrder(for: $0.favoriteAddedAt))
+                }.max() ?? 0
                 if var known {
                     known.addedOrder = max(known.addedOrder, addedOrder)
                     if known.artwork == .missing,

@@ -369,7 +369,7 @@ extension AppContainer {
                     var song = songLibrary.song(id: track.id) ?? track
                     guard matches(song), song.onlineSongID.map(downloaded.contains) != true else { continue }
                     if let date = additions[track.id]?.addedAt {
-                        song.addedOrder = max(song.addedOrder, Int(date.timeIntervalSince1970))
+                        song.addedOrder = max(song.addedOrder, LibraryRecentAdditions.addedOrder(for: date))
                     }
                     online.append(song)
                 }

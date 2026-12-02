@@ -19,7 +19,7 @@ enum LibraryRecentAdditions {
             case .collection(let collection): return collection
             case .song(let song):
                 return LibraryShelfItem(id: id, title: song.title, subtitle: song.artist, artwork: song.artwork,
-                    isFavorite: song.isFavorite, addedOrder: date.map { Int($0.timeIntervalSince1970) } ?? 0,
+                    isFavorite: song.isFavorite, addedOrder: LibraryRecentAdditions.addedOrder(for: date),
                     songID: song.id)
             }
         }
@@ -77,5 +77,10 @@ enum LibraryRecentAdditions {
     static func date(forAddedOrder order: Int) -> Date? {
         guard order >= datedOrderThreshold else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(order))
+    }
+
+    static func addedOrder(for date: Date?) -> Int {
+        guard let date else { return 0 }
+        return Int(exactly: date.timeIntervalSince1970.rounded(.towardZero)) ?? 0
     }
 }

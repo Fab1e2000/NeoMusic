@@ -81,6 +81,25 @@ final class LibraryRecentAdditionsTests: XCTestCase {
         XCTAssertNil(items[0].route)
     }
 
+    func testRecentSongProjectionKeepsFractionalDateOrderWithoutIntegerOverflow() {
+        let dates: [Date?] = [
+            Date(timeIntervalSince1970: 1e100),
+            Date(timeIntervalSince1970: 1_800_000_000.75),
+            Date(timeIntervalSince1970: 1_800_000_000.25),
+            Date(timeIntervalSince1970: -16.75),
+            Date(timeIntervalSince1970: -1e100),
+            nil
+        ]
+        let titles = ["Overflow", "Later", "Earlier", "Before epoch", "Underflow", "Undated"]
+        let songs = zip(titles, dates).map { title, date in (song(title), date) }
+
+        let items = LibraryRecentAdditions.ordered(collections: [], songs: songs)
+
+        let expectedOrders = Dictionary(uniqueKeysWithValues: zip(titles, [0, 1_800_000_000, 1_800_000_000, -16, 0, 0]))
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: items.map { ($0.title, $0.addedOrder) }), expectedOrders)
+        XCTAssertEqual(items.filter { $0.addedOrder != 0 }.map(\.title), ["Later", "Earlier", "Before epoch"])
+    }
+
     @MainActor func testLimitedShelfOnlyObservesArtworkForSelectedSongs() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let songs: [(LibrarySongItem, Date?)] = [

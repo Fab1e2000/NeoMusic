@@ -176,7 +176,8 @@ final class LibraryArtistTests: XCTestCase {
             let second = song("second", album: 9, disc: 1, number: 2, cover: trackCover,
                               favoriteAddedAt: Date(timeIntervalSince1970: 80))
             let last = song("last", album: 9, disc: 2, number: 1, cover: laterCover, addedOrder: 60)
-            let unknownFirst = song("other-first", album: 10, disc: 1, number: 1, year: 2021)
+            let unknownFirst = song("other-first", album: 10, disc: 1, number: 1,
+                                    favoriteAddedAt: Date(timeIntervalSince1970: 1e100), year: 2021)
             let unknownLast = song("other-last", album: 10, disc: 2, number: 1, cover: laterCover,
                                    addedOrder: 65, year: 2025)
             var known = LibraryShelfItem(id: first.albumID, title: "Saved album", artwork: albumCover,
