@@ -6,7 +6,12 @@
 import Foundation
 
 final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
-    weak var taskProvider: StreamTaskProvider?
+    private let providerSlot = WeakTaskProvider()
+
+    var taskProvider: StreamTaskProvider? {
+        get { providerSlot.value }
+        set { providerSlot.value = newValue }
+    }
 
     func stream(for task: URLSessionTask) -> NetworkDataStream? {
         // URLSession can deliver queued callbacks after its owning client has
@@ -46,5 +51,17 @@ final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
         }
         completionHandler(.allow)
         stream.didReceive(response: response as? HTTPURLResponse)
+    }
+}
+
+// The weak reference is read and written only under the lock. A retrieved
+// provider's task lookup owns its own synchronization.
+private final class WeakTaskProvider: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private weak var provider: StreamTaskProvider?
+
+    var value: StreamTaskProvider? {
+        get { lock.withLock { provider } }
+        set { lock.withLock { provider = newValue } }
     }
 }

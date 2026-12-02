@@ -56,15 +56,19 @@ final class RemoteAudioSourceTests: XCTestCase {
 
     func testIncompleteNonRangePrefixRestartsWithoutDuplicateBytes() {
         let complete = expectation(description: "reopened stream completed")
+        let receivedPrefix = expectation(description: "received the original prefix")
         let prefix = Data([1, 2, 3, 4])
         let suffix = Data([5, 6, 7, 8])
-        var transferCount = 0
+        let transferCount = Atomic(0)
         let (source, networking) = makeSource { request in
             request.respond(length: 8)
             guard request.request.value(forHTTPHeaderField: "Range") == nil else { return }
-            transferCount += 1
+            let transfer = transferCount.write { count in
+                count += 1
+                return count
+            }
             request.client?.urlProtocol(request, didLoad: prefix)
-            if transferCount == 2 {
+            if transfer == 2 {
                 request.client?.urlProtocol(request, didLoad: suffix)
                 request.client?.urlProtocolDidFinishLoading(request)
             }
@@ -79,7 +83,7 @@ final class RemoteAudioSourceTests: XCTestCase {
             } else {
                 XCTAssertEqual(data, prefix)
                 didSeek = true
-                source.underlyingQueue.async { source.seek(at: 0) }
+                receivedPrefix.fulfill()
             }
         }, onEOF: {
             XCTAssertEqual(afterSeek, prefix + suffix)
@@ -88,6 +92,8 @@ final class RemoteAudioSourceTests: XCTestCase {
         })
         source.delegate = delegate
         source.seek(at: 0)
+        wait(for: [receivedPrefix], timeout: 3)
+        source.underlyingQueue.sync { source.seek(at: 0) }
         wait(for: [complete], timeout: 3)
         withExtendedLifetime(delegate) {}
     }
@@ -108,7 +114,7 @@ final class RemoteAudioSourceTests: XCTestCase {
         let completed = expectation(description: "reconnect verified or rejected")
         let prefix = Data([1, 2, 3, 4])
         let suffix = Data([5, 6, 7, 8])
-        let firstRequest = Atomic<AudioURLProtocol?>(nil)
+        let receivedPrefix = DispatchSemaphore(value: 0)
         let transferCount = Atomic(0)
         let (source, networking) = makeSource(onStart: { request in
             let range = request.request.value(forHTTPHeaderField: "Range")
@@ -118,12 +124,15 @@ final class RemoteAudioSourceTests: XCTestCase {
                 request.respond(length: 8, eTag: initialETag)
                 return
             }
-            transferCount.write { $0 += 1 }
-            let transfer = transferCount.value
+            let transfer = transferCount.write { count in
+                count += 1
+                return count
+            }
             if transfer == 1 {
-                firstRequest.write { $0 = request }
                 request.respond(length: 8, eTag: initialETag)
                 request.client?.urlProtocol(request, didLoad: prefix)
+                XCTAssertEqual(receivedPrefix.wait(timeout: .now() + 3), .success)
+                request.client?.urlProtocol(request, didFailWithError: URLError(.networkConnectionLost))
             } else {
                 XCTAssertEqual(transfer, 2)
                 request.respond(length: 8, eTag: changedETag ? "\"new\"" : nil)
@@ -136,12 +145,9 @@ final class RemoteAudioSourceTests: XCTestCase {
 
         var delivered = Data()
         let delegate = SourceDelegate(onData: { data in
+            let firstChunk = delivered.isEmpty
             delivered.append(data)
-            let pendingFailure = firstRequest.value
-            firstRequest.write { $0 = nil }
-            if let request = pendingFailure {
-                request.client?.urlProtocol(request, didFailWithError: URLError(.networkConnectionLost))
-            }
+            if firstChunk { receivedPrefix.signal() }
         }, onError: { error in
             XCTAssertFalse(shouldResume)
             guard case RemoteAudioSourceError.changedContent = error else {
@@ -169,11 +175,15 @@ final class RemoteAudioSourceTests: XCTestCase {
         let paused = expectation(description: "URLSession stream suspended")
         let resumed = expectation(description: "URLSession stream resumed")
         let firstBytes = Data([1, 2, 3, 4])
-        var didSendFirstBytes = false
+        let didSendFirstBytes = Atomic(false)
         let (source, networking) = makeSource { request in
             request.respond(length: 16)
-            guard request.request.value(forHTTPHeaderField: "Range") == nil, !didSendFirstBytes else { return }
-            didSendFirstBytes = true
+            guard request.request.value(forHTTPHeaderField: "Range") == nil else { return }
+            let shouldSend = didSendFirstBytes.write { sent in
+                defer { sent = true }
+                return !sent
+            }
+            guard shouldSend else { return }
             request.client?.urlProtocol(request, didLoad: firstBytes)
         }
         defer { source.close(); networking.session.invalidateAndCancel() }
@@ -209,11 +219,15 @@ final class RemoteAudioSourceTests: XCTestCase {
         let drained = expectation(description: "queued chunks reached the decoder")
         let releaseDecoder = DispatchSemaphore(value: 0)
         let data = Data(repeating: 0x42, count: 768 * 1024)
-        var sent = false
+        let sent = Atomic(false)
         let (source, networking) = makeSource { request in
             request.respond(length: data.count * 2)
-            guard request.request.value(forHTTPHeaderField: "Range") == nil, !sent else { return }
-            sent = true
+            guard request.request.value(forHTTPHeaderField: "Range") == nil else { return }
+            let shouldSend = sent.write { sent in
+                defer { sent = true }
+                return !sent
+            }
+            guard shouldSend else { return }
             request.client?.urlProtocol(request, didLoad: data)
         }
         defer { source.close(); networking.session.invalidateAndCancel() }
@@ -252,15 +266,17 @@ final class RemoteAudioSourceTests: XCTestCase {
         return false
     }
 
-    private func makeSource(onStart: @escaping (AudioURLProtocol) -> Void,
-                            onStop: @escaping (AudioURLProtocol) -> Void = { _ in },
+    private func makeSource(onStart: @escaping AudioURLProtocol.Callback,
+                            onStop: @escaping AudioURLProtocol.Callback = { _ in },
                             netStatus: NetStatusProvider? = nil) -> (RemoteAudioSource, NetworkingClient) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [AudioURLProtocol.self]
-        AudioURLProtocol.onStart = onStart
-        AudioURLProtocol.onStop = onStop
+        let url = URL(string: "https://audiosource.invalid/\(UUID().uuidString)/song.mp3")!
+        AudioURLProtocol.callbacks.write { $0[url] = .init(onStart: onStart, onStop: onStop) }
+        addTeardownBlock {
+            AudioURLProtocol.callbacks.write { $0[url] = nil }
+        }
         let networking = NetworkingClient(configuration: configuration)
-        let url = URL(string: "https://audiosource.invalid/song.mp3")!
         let queue = DispatchQueue(label: "remote-audio-source-test")
         let source: RemoteAudioSource
         if let netStatus {
@@ -276,13 +292,26 @@ final class RemoteAudioSourceTests: XCTestCase {
 }
 
 private final class AudioURLProtocol: URLProtocol {
-    static var onStart: ((AudioURLProtocol) -> Void)?
-    static var onStop: ((AudioURLProtocol) -> Void)?
+    typealias Callback = @Sendable (AudioURLProtocol) -> Void
+    struct Callbacks: Sendable {
+        let onStart: Callback
+        let onStop: Callback
+    }
+    static let callbacks = Atomic<[URL: Callbacks]>([:])
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() { Self.onStart?(self) }
-    override func stopLoading() { Self.onStop?(self) }
+    override func startLoading() {
+        guard let url = request.url, let fixture = Self.callbacks.value[url] else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
+        fixture.onStart(self)
+    }
+    override func stopLoading() {
+        guard let url = request.url else { return }
+        Self.callbacks.value[url]?.onStop(self)
+    }
 
     func respond(length: Int, eTag: String? = nil) {
         var headers = ["Content-Type": "audio/mpeg", "Content-Length": String(length), "Accept-Ranges": "none"]

@@ -28,6 +28,7 @@ public enum NetworkError: Error, Equatable {
     }
 }
 
+// URLSession calls this on its delegate queue while the client may update its tasks.
 protocol StreamTaskProvider: AnyObject {
     func dataStream(for request: URLSessionTask) -> NetworkDataStream?
 }
@@ -49,8 +50,8 @@ final class NetworkingClient {
     weak var delegate: NetworkSessionDelegate?
     let networkQueue: DispatchQueue
 
-    var tasksLock = UnfairLock()
-    var tasks = BiMap<URLSessionTask, NetworkDataStream>()
+    private let tasksLock = UnfairLock()
+    private var tasks = BiMap<URLSessionTask, NetworkDataStream>()
 
     init(configuration: URLSessionConfiguration = .networkingConfiguration,
          delegate: NetworkSessionDelegate = NetworkSessionDelegate(),
@@ -82,21 +83,6 @@ final class NetworkingClient {
                 tasks[task] = nil
             }
         }
-    }
-
-    @discardableResult
-    func task(request: URLRequest, completion: @escaping (Result<Data, Error>) -> Void) -> URLSessionDataTask {
-        let task = session.dataTask(with: request) { data, _, error in
-            if let error {
-                completion(Result<Data, Error>.failure(error))
-                return
-            }
-            if let data {
-                completion(Result<Data, Error>.success(data))
-            }
-        }
-        task.resume()
-        return task
     }
 
     // MARK: Private

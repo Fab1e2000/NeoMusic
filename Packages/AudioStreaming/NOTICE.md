@@ -28,3 +28,4 @@ NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingT
 - Completing an in-flight seek preserves and schedules any newer seek for the same entry.
 - Expose the duration of decoded frames waiting for render so the host can prepare the next stream silently.
 - Make the player configuration, entry IDs and render frame limit safe to share across queues, and remove an unused global logging switch.
+- Synchronize the weak URLSession delegate provider and scope synthetic networking callbacks to each test request URL.

@@ -15,10 +15,14 @@ final class Atomic<Value> {
 
     var value: Value { lock.withLock { _value } }
 
-    func write(_ transform: (inout Value) -> Void) {
+    @discardableResult
+    func write<Result>(_ transform: (inout Value) -> Result) -> Result {
         lock.withLock { transform(&self._value) }
     }
 }
+
+// The private lock guards every access and the inout mutation stays inside the lock's scope.
+extension Atomic: @unchecked Sendable where Value: Sendable {}
 
 extension Atomic: Equatable where Value: Equatable {
     static func == (lhs: Atomic, rhs: Atomic) -> Bool {
