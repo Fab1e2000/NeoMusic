@@ -208,26 +208,33 @@ extension AppContainer {
     var downloadedPlaylists: [LibraryPlaylistItem] {
         let candidates = playlistLibrary.downloadedSnapshotItems + playlistLibrary.playlists.filter { !$0.isReadOnly }
         return candidates.compactMap { candidate in
-            let available = downloadedPlaylistSongs(candidate.id)
-            guard !available.isEmpty else { return nil }
-            var item = candidate
-            if item.artwork == .playlist { item.artwork = available[0].artwork }
-            return item
+            for song in downloadedPlaylistSourceSongs(candidate.id) {
+                guard let available = downloadedPlaylistSong(song) else { continue }
+                var item = candidate
+                if item.artwork == .playlist { item.artwork = available.artwork }
+                return item
+            }
+            return nil
         }
     }
 
+    private func downloadedPlaylistSourceSongs(_ id: String) -> [LibrarySongItem] {
+        id == "favorites" ? favorites : playlistLibrary.songs(in: id)
+    }
+
     private func downloadedPlaylistSongs(_ id: String) -> [LibrarySongItem] {
-        let source = id == "favorites" ? favorites : playlistLibrary.songs(in: id)
-        return source.compactMap { song in
-            if song.isOnline || song.displaySource.isCatalogGuest {
-                guard let local = downloadedSong(for: song) ?? prepareSongForLibraryAction?(song),
-                      !local.isOnline, !local.displaySource.isCatalogGuest, local.unavailabilityReason == nil,
-                      downloads.state(of: local.id) == .downloaded else { return nil }
-                return local
-            }
-            guard downloads.state(of: song.id) == .downloaded, song.unavailabilityReason == nil else { return nil }
-            return song
+        downloadedPlaylistSourceSongs(id).compactMap(downloadedPlaylistSong)
+    }
+
+    private func downloadedPlaylistSong(_ song: LibrarySongItem) -> LibrarySongItem? {
+        if song.isOnline || song.displaySource.isCatalogGuest {
+            guard let local = downloadedSong(for: song) ?? prepareSongForLibraryAction?(song),
+                  !local.isOnline, !local.displaySource.isCatalogGuest, local.unavailabilityReason == nil,
+                  downloads.state(of: local.id) == .downloaded else { return nil }
+            return local
         }
+        guard downloads.state(of: song.id) == .downloaded, song.unavailabilityReason == nil else { return nil }
+        return song
     }
 
     private var downloadedSongs: [LibrarySongItem] {

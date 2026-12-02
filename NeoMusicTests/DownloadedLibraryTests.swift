@@ -456,6 +456,33 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertFalse(app.downloadedPlaylists.contains { $0.id == playlist.id })
     }
 
+    func testDownloadedPlaylistShelfResolvesOnlyThroughFirstAvailableTrack() throws {
+        let app = AppContainer()
+        let library = app.playlistLibrary
+        let playlist = try XCTUnwrap(library.createPlaylist(named: "Local", artwork: .playlist, in: nil))
+        let tracks = (1...64).map { song(OnlineSongIdentity.format(owner: 7, song: Int64($0))) }
+        var first = song("Downloads/first.flac")
+        first.artwork = .favorites
+        let second = song("Downloads/second.flac")
+        XCTAssertEqual(library.addSongs(tracks, to: playlist.id), tracks.count)
+        app.downloads.setLocalSongs([first, second])
+
+        var resolvedIDs: [String] = []
+        app.prepareSongForLibraryAction = { candidate in
+            resolvedIDs.append(candidate.id)
+            if candidate.id == tracks[0].id { return nil }
+            return candidate.id == tracks[1].id ? first : second
+        }
+
+        XCTAssertEqual(app.downloadedPlaylists.first { $0.id == playlist.id }?.artwork, first.artwork)
+        XCTAssertEqual(resolvedIDs, tracks.prefix(2).map(\.id))
+
+        resolvedIDs.removeAll()
+        app.downloads.setLocalSongs([second])
+        XCTAssertEqual(app.downloadedPlaylists.first { $0.id == playlist.id }?.artwork, second.artwork)
+        XCTAssertEqual(resolvedIDs, tracks.prefix(3).map(\.id))
+    }
+
     func testDownloadedAlbumKeepsAccountFavoriteAndUsesDownloadDate() throws {
         let app = AppContainer()
         let older = "catalog:album:2"
