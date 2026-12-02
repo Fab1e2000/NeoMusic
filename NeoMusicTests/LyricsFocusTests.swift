@@ -781,16 +781,19 @@ final class LyricsFocusTests: XCTestCase {
         let committedOffset = table.contentOffset.y
 
         let visualHeight = table.bounds.height - 2 * NativeLyricsScrollView.viewportOverscan
-        var minimumGap = CGFloat.greatestFiniteMagnitude
+        var minimumGap: CGFloat?
         for _ in 0..<25 {
+            guard table.isRowTransitionAnimating else { break }
+            // This fixture's line IDs match the table rows. The view records each text height with its presentation top.
             let tops = table.visibleLineIDs.compactMap { row -> (row: Int, top: CGFloat, height: CGFloat)? in
-                guard let top = table.presentationViewportTop(forRow: row),
-                      let height = table.cellForRow(at: IndexPath(row: row, section: 0))?.bounds.height,
+                guard let top = state.geometry.top(for: row),
+                      let height = state.geometry.height(for: row),
                       top + height > 0, top < visualHeight else { return nil }
                 return (row, top, height)
             }.sorted { $0.row < $1.row }
             for (upper, lower) in zip(tops, tops.dropFirst()) where lower.row == upper.row + 1 {
-                minimumGap = min(minimumGap, lower.top - (upper.top + upper.height))
+                let gap = lower.top - (upper.top + upper.height)
+                minimumGap = min(minimumGap ?? gap, gap)
             }
             try await Task.sleep(for: .milliseconds(16))
         }
@@ -798,7 +801,8 @@ final class LyricsFocusTests: XCTestCase {
         try await assertFocus(42, in: state)
         XCTAssertEqual(committedOffset, table.contentOffset.y, accuracy: 2,
                        "A line change must commit its final offset immediately; the viewport must not shift again after the spring settles")
-        XCTAssertGreaterThan(minimumGap, -4,
+        let sampledGap = try XCTUnwrap(minimumGap, "Sample adjacent visible lyrics during the line spring")
+        XCTAssertGreaterThan(sampledGap, -4,
                              "Rows must not be drawn on top of each other during a rapid line change")
     }
 
