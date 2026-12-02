@@ -54,6 +54,46 @@ final class RemoteAudioSourceTests: XCTestCase {
         withExtendedLifetime(delegate) {}
     }
 
+    func testNetworkPathRecoveryRetriesDisconnectedTransfer() {
+        let checkedOfflinePath = expectation(description: "stream failure checks the offline path")
+        let complete = expectation(description: "recovered stream completes")
+        let network = RecoveringNetwork(checkedOfflinePath: checkedOfflinePath)
+        let transfers = Atomic(0)
+        let audio = Data([1, 2, 3, 4])
+        let (source, networking) = makeSource(onStart: { request in
+            if request.request.value(forHTTPHeaderField: "Range") != nil {
+                request.respond(length: audio.count)
+                return
+            }
+            let attempt = transfers.write { count in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                request.client?.urlProtocol(request, didFailWithError: URLError(.notConnectedToInternet))
+            } else {
+                request.respond(length: audio.count)
+                request.client?.urlProtocol(request, didLoad: audio)
+                request.client?.urlProtocolDidFinishLoading(request)
+            }
+        }, netStatus: network)
+        defer { source.close(); networking.session.invalidateAndCancel() }
+
+        var delivered = Data()
+        let delegate = SourceDelegate(onData: { delivered.append($0) }, onEOF: {
+            XCTAssertEqual(delivered, audio)
+            complete.fulfill()
+        })
+        source.delegate = delegate
+        source.seek(at: 0)
+        wait(for: [checkedOfflinePath], timeout: 3)
+        networking.networkQueue.sync {} // Wait for the failure handler to record the pending retry.
+        network.recover()
+        wait(for: [complete], timeout: 3)
+        XCTAssertEqual(transfers.value, 2)
+        withExtendedLifetime(delegate) {}
+    }
+
     func testIncompleteNonRangePrefixRestartsWithoutDuplicateBytes() {
         let complete = expectation(description: "reopened stream completed")
         let receivedPrefix = expectation(description: "received the original prefix")
@@ -343,6 +383,37 @@ private final class SourceDelegate: AudioStreamSourceDelegate {
 private final class ConnectedNetwork: NetStatusProvider {
     var isConnected: Bool { true }
     var connectionType: NetConnectionType { .wifi(connected: true) }
-    func start(connectionChange: @escaping (NetConnectionType) -> Void) {}
+    func start(connectionChange: @escaping @Sendable (NetConnectionType) -> Void) {}
     func stop() {}
+}
+
+private final class RecoveringNetwork: NetStatusProvider {
+    private let checkedOfflinePath: XCTestExpectation
+    private let callback = Atomic<(@Sendable (NetConnectionType) -> Void)?>(nil)
+    private let connected = Atomic(false)
+
+    init(checkedOfflinePath: XCTestExpectation) {
+        self.checkedOfflinePath = checkedOfflinePath
+    }
+
+    var isConnected: Bool {
+        let value = connected.value
+        if !value { checkedOfflinePath.fulfill() }
+        return value
+    }
+
+    var connectionType: NetConnectionType { .wifi(connected: connected.value) }
+
+    func start(connectionChange: @escaping @Sendable (NetConnectionType) -> Void) {
+        callback.write { $0 = connectionChange }
+    }
+
+    func recover() {
+        connected.write { $0 = true }
+        callback.value?(connectionType)
+    }
+
+    func stop() {
+        callback.write { $0 = nil }
+    }
 }

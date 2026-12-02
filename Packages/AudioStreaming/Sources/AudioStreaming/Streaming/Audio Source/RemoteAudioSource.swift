@@ -71,7 +71,7 @@ public class RemoteAudioSource: AudioStreamSource {
     public let underlyingQueue: DispatchQueue
     let streamOperationQueue: OperationQueue
     let netStatusService: NetStatusProvider
-    var waitingForNetwork = false
+    private var waitingForNetwork = false
     private var deliveredTransportPosition = 0
     private var deliveredPrefixHash: SHA256? = SHA256()
     private var replayPrefixHash = SHA256()
@@ -301,18 +301,37 @@ public class RemoteAudioSource: AudioStreamSource {
     // MARK: Private
 
     private func startNetworkService() {
-        netStatusService.start { [weak self] connection in
-            guard let self, connection.isConnected else { return }
-            let generation = self.requestLock.withLock {
-                self.waitingForNetwork ? self.activeStreamGeneration : nil
+        let recovery = NetworkRecovery(source: self)
+        netStatusService.start { connection in
+            if connection.isConnected { recovery.scheduleRetry() }
+        }
+    }
+
+    // The weak reference is set only in init. The monitor reads only state
+    // protected by requestLock, and retryTransfer runs on the source queue.
+    private final class NetworkRecovery: @unchecked Sendable {
+        private weak var source: RemoteAudioSource?
+
+        init(source: RemoteAudioSource) {
+            self.source = source
+        }
+
+        func scheduleRetry() {
+            guard let source else { return }
+            let generation = source.requestLock.withLock {
+                source.waitingForNetwork ? source.activeStreamGeneration : nil
             }
             guard let generation else { return }
-            self.underlyingQueue.async { [weak self] in
-                guard let self, self.isCurrent(generation) else { return }
-                let shouldResume = self.requestLock.withLock { self.waitingForNetwork }
-                guard shouldResume else { return }
-                self.retryTransfer(generation: generation)
+            source.underlyingQueue.async { self.retryIfCurrent(generation: generation) }
+        }
+
+        private func retryIfCurrent(generation: Int) {
+            guard let source else { return }
+            dispatchPrecondition(condition: .onQueue(source.underlyingQueue))
+            let shouldResume = source.requestLock.withLock {
+                source.waitingForNetwork && source.activeStreamGeneration == generation
             }
+            if shouldResume { source.retryTransfer(generation: generation) }
         }
     }
 

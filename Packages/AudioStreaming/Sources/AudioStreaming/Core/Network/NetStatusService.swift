@@ -6,7 +6,7 @@
 import Foundation
 import Network
 
-enum NetConnectionType: Equatable {
+enum NetConnectionType: Equatable, Sendable {
     case cellular(connected: Bool)
     case wifi(connected: Bool)
     case other(connected: Bool)
@@ -28,7 +28,7 @@ protocol NetStatusProvider {
     var isConnected: Bool { get }
     var connectionType: NetConnectionType { get }
 
-    func start(connectionChange: @escaping (NetConnectionType) -> Void)
+    func start(connectionChange: @escaping @Sendable (NetConnectionType) -> Void)
     func stop()
 }
 
@@ -56,9 +56,8 @@ final class NetStatusService: NetStatusProvider {
 
     /// Starts the monitoring of connection changes
     ///
-    /// - parameter connectionChange: A callback block to listen to changes of the network type, this skips duplicates.
-    /// - Note:  The callback will be executed on the main thread.
-    func start(connectionChange: @escaping (NetConnectionType) -> Void) {
+    /// - parameter connectionChange: Receives path changes on the monitor queue.
+    func start(connectionChange: @escaping @Sendable (NetConnectionType) -> Void) {
         network.pathUpdateHandler = { path in
             let connectionType = path.toNetConnectionType()
             connectionChange(connectionType)

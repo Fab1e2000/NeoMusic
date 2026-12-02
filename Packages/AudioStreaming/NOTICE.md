@@ -30,3 +30,4 @@ NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingT
 - Read duration metadata under the decoder entry lock and bound fallback estimates when packet counts or byte offsets are invalid.
 - Make the player configuration, entry IDs and render frame limit safe to share across queues, and remove an unused global logging switch.
 - Synchronize the weak URLSession delegate provider and scope synthetic networking callbacks to each test request URL.
+- Pass network path changes through a Sendable callback and validate the current request before retrying on the source queue.
