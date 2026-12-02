@@ -196,6 +196,63 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         }
     }
 
+    func testImportAndScanReconcileVisibleQueueMatchesWithoutMovingOccurrences() async throws {
+        let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let store = documents.appending(path: "state")
+        let suite = "QueueScan.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = try LocalMusicScanner.prepareDirectory(documents: documents)
+        try FileManager.default.createDirectory(at: root.appending(path: "Visible"), withIntermediateDirectories: true)
+        let duplicate = "Visible/repeated.wav"
+        let broken = "broken.wav"
+        try writeWave(root.appending(path: duplicate))
+        try Data("invalid audio".utf8).write(to: root.appending(path: broken))
+
+        func track(_ id: String, title: String, folder: String) -> LocalTrack {
+            LocalTrack(id: id, title: title, artist: "Artist", album: folder, albumArtist: "Artist",
+                       trackNumber: 1, duration: 10, artworkData: nil, addedDate: .distantPast,
+                       albumDirectory: folder)
+        }
+        try AtomicJSONStore.write([
+            track(duplicate, title: "First", folder: "Hidden"),
+            track(duplicate, title: "Second", folder: "Visible"),
+            track(duplicate, title: "Third", folder: "Other"),
+            track(broken, title: "Cached broken", folder: "")
+        ], to: store.appending(path: "tracks.json"))
+        let queueIDs = [duplicate, broken, duplicate]
+        let entryIDs = queueIDs.map { _ in UUID() }
+        let queue = NowPlayingModel.SavedQueue(ids: queueIDs, index: 0, elapsed: 0, repeatMode: .off,
+                                              shuffled: false, entryIDs: entryIDs)
+        try AtomicJSONStore.write(queue, to: store.appending(path: "playback.json"))
+
+        let deletedAlbums = LibrarySelectionSet(ids: [])
+        let songs = SongLibrary(songs: [], defaults: defaults)
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = LocalLibraryRuntime(documents: documents, store: store, songLibrary: songs,
+            playlistLibrary: PlaylistLibrary(playlists: []), player: player, favoriteAlbums: LibrarySelectionSet(ids: []),
+            pinnedAlbums: LibrarySelectionSet(ids: []), deletedAlbums: deletedAlbums, defaults: defaults,
+            onLocalSongsApplied: { _ in })
+        await runtime.restoreCachedState()
+        XCTAssertEqual(player.queue.map(\.title), ["First", "Cached broken", "First"])
+        XCTAssertTrue(player.unavailableIDs.isEmpty)
+
+        deletedAlbums.insert("folder:Hidden")
+        await runtime.importFile(broken)
+        XCTAssertEqual(player.queue.map(\.title), ["Second", "Cached broken", "Second"])
+        XCTAssertEqual(player.queue.map(\.id), queueIDs)
+        XCTAssertEqual(player.entryIDs, entryIDs)
+        XCTAssertEqual(player.unavailableIDs, [broken])
+
+        await runtime.refresh()
+        XCTAssertEqual(player.queue.map(\.title), ["repeated", "Cached broken", "repeated"])
+        XCTAssertEqual(player.queue.map(\.id), queueIDs)
+        XCTAssertEqual(player.entryIDs, entryIDs)
+        XCTAssertEqual(player.unavailableIDs, [broken])
+    }
+
     func testColdRestoreUsesPersistedPaletteAndRefreshUpdatesIt() async throws {
         let documents = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: documents) }

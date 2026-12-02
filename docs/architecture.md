@@ -174,7 +174,7 @@ flowchart TD
 
 ### 本地资料库与扫描（`Core/Library`、`Core/LocalMusic`）
 
-- `LocalLibraryRuntime` 恢复资料库并协调目录扫描。`SongLibrary` 维护曲目索引，`PlaylistLibrary` 保存本地歌单和文件夹。本地歌单恢复和扫描对账通过曲目索引查询已有引用。隐藏了专辑时按过滤后曲序查找第一项。读取已有歌单快照失败时，资料库报告读取错误并保留原文件。
+- `LocalLibraryRuntime` 恢复资料库并协调目录扫描。`SongLibrary` 维护曲目索引，`PlaylistLibrary` 保存本地歌单和文件夹。本地歌单恢复、扫描对账和待播队列校对通过曲目索引查询已有引用。隐藏了专辑时按过滤后曲序查找第一项。读取已有歌单快照失败时，资料库报告读取错误并保留原文件。
 - `LocalMusicScanner` 扫描应用 Documents 下的音乐目录；`LocalAudioMetadataReader` 读取音频元数据与封面；`LocalArtworkImages` 负责首屏封面预热并接入 Core 的内存缓存，`AlbumArtworkBackdropPreparer` 管理磁盘派生缓存；`DownloadedAudioTags` 通过 `AudioTagBridge`（TagLib）为下载音频写入标签。
 - 资料库艺人由本机曲目、当前账号的喜爱歌曲与已载入的歌单曲目、收藏专辑及艺人订阅投影。`LibraryArtistPreferences` 保存本地艺人的 UUID、离线喜爱和按账号区分的艺人置顶，在线喜爱沿用账号的艺人订阅。`PinnedOrderStore` 保存艺人、专辑与播放列表的混合顺序。
 - `LibraryRoute.libraryArtist` 打开资料库艺人详情，`LibraryRoute.artist` 打开在线艺人主页。已下载专辑可以从资料库艺人详情进入基于本机曲目的专辑页。本地专辑沿用目录分组和文件中的年份标签。

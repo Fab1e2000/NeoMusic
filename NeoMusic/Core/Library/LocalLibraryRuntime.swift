@@ -111,6 +111,14 @@ final class LocalLibraryRuntime {
         return song
     }
 
+    private func reconcilePlaybackAvailability() {
+        let hiddenAlbums = deletedAlbums.ids
+        player.reconcileAvailability(songForID: { id in
+            guard !failedIDs.contains(id) else { return nil }
+            return songLibrary.firstVisibleSong(id: id, excludingAlbums: hiddenAlbums)
+        })
+    }
+
     static func setFlag(_ id: String, value: Bool, key: String, defaults: UserDefaults = .standard) {
         var ids = Set(defaults.stringArray(forKey: key) ?? [])
         if value { ids.insert(id) } else { ids.remove(id) }
@@ -220,7 +228,7 @@ final class LocalLibraryRuntime {
             failedIDs.formUnion(result.failures)
             if tracks != cachedTracks { apply(tracks) }
             playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failedIDs, checkingLocalIDs: paths)
-            player.reconcileAvailability(songs: allSongs.filter { !failedIDs.contains($0.id) })
+            reconcilePlaybackAvailability()
             if !result.issues.isEmpty { status = result.issues.joined(separator: "\n") }
             shouldDrainPendingImports = true
         } catch is CancellationError {
@@ -284,7 +292,7 @@ final class LocalLibraryRuntime {
         if tracks != cachedTracks { apply(tracks) }
         playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failed,
                                        failedDirectories: result.failedDirectoryPaths)
-        player.reconcileAvailability(songs: allSongs.filter { !failed.contains($0.id) })
+        reconcilePlaybackAvailability()
         var messages = result.issues
         if result.unsupportedCount > 0 { messages.insert("跳过 \(result.unsupportedCount) 个不支持的音频文件。", at: 0) }
         status = messages.isEmpty ? cacheWarning : messages.joined(separator: "\n")

@@ -153,6 +153,16 @@ private final class SongCatalogPartition: Observable {
 
     func sourceIndex(for id: String) -> Int? { entries[id]?.sourceIndex }
 
+    func firstVisibleSong(id: String, excludingAlbums: Set<String>) -> LibrarySongItem? {
+        guard let entry = entries[id], let index = entry.visibleIndex else { return nil }
+        let song = visible[index]
+        if song.isOnline || !excludingAlbums.contains(song.albumID) { return song }
+        guard entry.hasDuplicates else { return nil }
+        return visible[(index + 1)...].first {
+            $0.id == id && ($0.isOnline || !excludingAlbums.contains($0.albumID))
+        }
+    }
+
     func replace(_ tracks: [LibrarySongItem], localFiles: Set<String> = [], after preceding: SongCatalogPartition? = nil,
                  downloadedFileID: (@MainActor (String) -> String?)?) {
         var files = localFiles
@@ -314,6 +324,11 @@ final class SongLibrary {
     func visibleSong(id: String) -> LibrarySongItem? {
         guard let entry = retained[id] ?? browsing[id], entry.visibleIndex != nil else { return nil }
         return entry.song
+    }
+
+    func firstVisibleSong(id: String, excludingAlbums: Set<String>) -> LibrarySongItem? {
+        retained.firstVisibleSong(id: id, excludingAlbums: excludingAlbums)
+            ?? browsing.firstVisibleSong(id: id, excludingAlbums: excludingAlbums)
     }
 
     private func rebuildCatalog(retainedChanged: Bool = true) {
