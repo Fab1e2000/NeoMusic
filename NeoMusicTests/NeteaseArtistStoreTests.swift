@@ -637,6 +637,31 @@ import UIKit
         await store.invalidate()
     }
 
+    func testCachedSongLookupStopsDecodingAfterFirstMatchInCacheKeyOrder() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = NeteasePageCache(directory: directory.appendingPathComponent("Pages"))
+        func page(artistID: Int64, title: String) -> ArtistPageFixture {
+            let artist = NeteaseArtistReference(id: artistID, name: "Artist \(artistID)", artworkURL: nil)
+            let song = NeteaseMusicSong(id: 70, title: title, artist: artist.name, album: "Album",
+                                        artworkURL: nil, duration: 1)
+            return ArtistPageFixture(detail: .init(artist: artist, biography: "", songs: [song]),
+                                     biography: nil, releases: nil, similar: nil, refreshedAt: [:])
+        }
+        try await cache.save(page(artistID: 2, title: "Later match"), scope: "42", key: "artist:2")
+        try await cache.save("Unvisited page", scope: "42", key: "artist:99")
+        try await cache.save("Visited malformed page", scope: "42", key: "artist:0")
+        try await cache.save(page(artistID: 10, title: "First match"), scope: "42", key: "artist:10")
+        let store = try await contentStore(directory: directory, userID: 42)
+        let songs = await store.restoreCachedSongs(ids: [70])
+        let skipped = try await cache.load(String.self, scope: "42", key: "artist:99")
+        let malformed = try await cache.load(String.self, scope: "42", key: "artist:0")
+        XCTAssertEqual(songs.map(\.title), ["First match"])
+        XCTAssertEqual(skipped, "Unvisited page")
+        XCTAssertNil(malformed)
+        await store.invalidate()
+    }
+
 }
 
 private final class ArtistStoreProtocol: URLProtocol, @unchecked Sendable {

@@ -74,32 +74,50 @@ actor NeteasePageCache {
     }
 
     func entries<Value: Decodable & Sendable>(_ type: Value.Type, scope: String, prefix: String) throws -> [String: Value] {
+        try reduceEntries(type, scope: scope, prefix: prefix, into: [String: Value]()) { values, key, value in
+            values[key] = value
+            return true
+        }
+    }
+
+    func reduceEntries<Value: Decodable & Sendable, Result: Sendable>(
+        _ type: Value.Type, scope: String, prefix: String, into initial: Result,
+        while shouldContinue: @Sendable (inout Result, String, Value) -> Bool
+    ) throws -> Result {
         try Task.checkCancellation()
         let database = try database()
-        let query = try statement("""
-            SELECT cacheKey, payload FROM pageContent
-            WHERE scope = ? AND substr(cacheKey, 1, length(?)) = ?
-            """, database: database)
-        defer { sqlite3_finalize(query) }
-        try bind(scope, at: 1, to: query, database: database)
-        try bind(prefix, at: 2, to: query, database: database)
-        try bind(prefix, at: 3, to: query, database: database)
-        var values: [String: Value] = [:]
+        let decoder = JSONDecoder()
+        var result = initial
         var invalidKeys: [String] = []
-        while true {
-            try Task.checkCancellation()
-            let status = sqlite3_step(query)
-            if status == SQLITE_DONE { break }
-            guard status == SQLITE_ROW, let keyBytes = sqlite3_column_text(query, 0) else {
-                throw failure(database, code: status)
+        do {
+            let query = try statement("""
+                SELECT cacheKey, payload FROM pageContent
+                WHERE scope = ? AND substr(cacheKey, 1, length(?)) = ?
+                ORDER BY cacheKey
+                """, database: database)
+            defer { sqlite3_finalize(query) }
+            try bind(scope, at: 1, to: query, database: database)
+            try bind(prefix, at: 2, to: query, database: database)
+            try bind(prefix, at: 3, to: query, database: database)
+            while true {
+                try Task.checkCancellation()
+                let status = sqlite3_step(query)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW, let keyBytes = sqlite3_column_text(query, 0) else {
+                    throw failure(database, code: status)
+                }
+                let key = String(cString: keyBytes)
+                do {
+                    let value = try decoder.decode(type, from: payload(query, column: 1))
+                    if !shouldContinue(&result, key, value) { break }
+                } catch is DecodingError {
+                    invalidKeys.append(key)
+                }
             }
-            let key = String(cString: keyBytes)
-            do { values[key] = try JSONDecoder().decode(type, from: payload(query, column: 1)) }
-            catch is DecodingError { invalidKeys.append(key) }
         }
         try Task.checkCancellation()
         for key in invalidKeys { try remove(scope: scope, key: key) }
-        return values
+        return result
     }
 
     func remove(scope: String, key: String) throws {

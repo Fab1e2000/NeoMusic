@@ -64,26 +64,34 @@ final class NeteaseArtistStore {
         var songs = ids.reduce(into: [Int64: NeteaseMusicSong]()) { $0[$1] = resolvedSongs[$1] }
         var missing = ids.subtracting(songs.keys)
         if !missing.isEmpty {
-            let artists = (try? await pageCache.entries(ArtistPage.self, scope: owner, prefix: "artist:")) ?? [:]
-            guard token == revision, isReady, !Task.isCancelled else { return [] }
-            for key in artists.keys.sorted() {
-                for song in artists[key]?.detail?.songs ?? [] where missing.remove(song.id) != nil {
-                    songs[song.id] = resolvedSongs[song.id] ?? song
-                }
-                if missing.isEmpty { break }
+            let matches = await cachedSongMatches(ArtistPage.self, scope: owner, prefix: "artist:", ids: missing) {
+                $0.detail?.songs ?? []
             }
+            guard token == revision, isReady, !Task.isCancelled else { return [] }
+            for (id, song) in matches { songs[id] = resolvedSongs[id] ?? song }
+            missing.subtract(matches.keys)
         }
         if !missing.isEmpty {
-            let albums = (try? await pageCache.entries(AlbumPage.self, scope: owner, prefix: "album:")) ?? [:]
-            guard token == revision, isReady, !Task.isCancelled else { return [] }
-            for key in albums.keys.sorted() {
-                for song in albums[key]?.detail.songs ?? [] where missing.remove(song.id) != nil {
-                    songs[song.id] = resolvedSongs[song.id] ?? song
-                }
-                if missing.isEmpty { break }
+            let matches = await cachedSongMatches(AlbumPage.self, scope: owner, prefix: "album:", ids: missing) {
+                $0.detail.songs
             }
+            guard token == revision, isReady, !Task.isCancelled else { return [] }
+            for (id, song) in matches { songs[id] = resolvedSongs[id] ?? song }
         }
         return ids.sorted().compactMap { resolvedSongs[$0] ?? songs[$0] }
+    }
+
+    private func cachedSongMatches<Page: Decodable & Sendable>(
+        _ type: Page.Type, scope: String, prefix: String, ids: Set<Int64>,
+        songs: @Sendable (Page) -> [NeteaseMusicSong]
+    ) async -> [Int64: NeteaseMusicSong] {
+        (try? await pageCache.reduceEntries(type, scope: scope, prefix: prefix, into: [Int64: NeteaseMusicSong]()) {
+            matches, _, page in
+            for song in songs(page) where ids.contains(song.id) && matches[song.id] == nil {
+                matches[song.id] = song
+            }
+            return matches.count < ids.count
+        }) ?? [:]
     }
     init(client: NeteaseMusicClient = NeteaseMusicClient(), directory: URL? = nil,
          artworkSession: URLSession? = nil) {
