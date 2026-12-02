@@ -238,6 +238,14 @@ extension AppContainer {
         downloadedSongs.filter { $0.albumID == id }.sorted(by: LibrarySongItem.albumOrder)
     }
 
+    func downloadedAlbumSongs(_ ids: [String]) -> [LibrarySongItem] {
+        guard !ids.isEmpty else { return [] }
+        let requested = Set(ids)
+        let tracksByAlbum = Dictionary(grouping: downloadedSongs.lazy.filter { requested.contains($0.albumID) }, by: \.albumID)
+            .mapValues { $0.sorted(by: LibrarySongItem.albumOrder) }
+        return ids.flatMap { tracksByAlbum[$0] ?? [] }
+    }
+
     private var downloadedArtists: [LibraryArtistEntry] {
         let owner = libraryArtistOwner
         return LibraryArtistCatalog.make(local: downloadedSongs, online: [],
@@ -943,7 +951,7 @@ extension AppContainer {
                 .environment(\.songMenuActions, songActions(for: route))
         case .downloadedCategory(.albums):
             AlbumsGridView(albums: downloadedAlbumRows, playAll: { ids, shuffled in
-                let tracks = ids.flatMap(self.downloadedAlbumSongs)
+                let tracks = self.downloadedAlbumSongs(ids)
                 self.player.requestPlay(tracks, from: "专辑", shuffled: shuffled)
             })
             .environment(\.collectionMenuActions, downloadedMenuActions)

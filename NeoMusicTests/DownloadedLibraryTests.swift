@@ -467,6 +467,35 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(app.musicPickerSource.albums().first).isFavorite)
     }
 
+    func testDownloadedAlbumBatchKeepsRequestedOrderAndSkipsUnavailableTracks() throws {
+        let suite = "DownloadedAlbumBatch.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppContainer(albumDefaults: defaults)
+        func track(_ name: String, number: Int, disc: Int = 1, catalogAlbum: Int64? = nil) -> LibrarySongItem {
+            LibrarySongItem(id: "\(name).flac", title: name, artist: "Artist", album: "Album",
+                            albumArtist: "Artist", trackNumber: number, artwork: .missing,
+                            discNumber: disc, onlineAlbumID: catalogAlbum)
+        }
+        let first = track("first", number: 2)
+        let second = track("second", number: 1, disc: 2)
+        let catalog = track("catalog", number: 1, catalogAlbum: 42)
+        let hidden = track("hidden", number: 1, catalogAlbum: 43)
+        let waiting = track("waiting", number: 1)
+        var missing = track("missing", number: 1)
+        missing.unavailabilityReason = "Missing"
+        app.songLibrary.replace([second, waiting, catalog, hidden, missing, first])
+        app.downloads.setLocalSongs([first, second, catalog, hidden, missing])
+        app.deletedAlbums.insert(hidden.albumID)
+
+        XCTAssertEqual(app.downloadedAlbumSongs([catalog.albumID, hidden.albumID, "unknown",
+                                                first.albumID, catalog.albumID]).map(\.id),
+                       [catalog.id, first.id, second.id, catalog.id])
+        XCTAssertTrue(app.downloadedAlbumSongs([]).isEmpty)
+        app.downloads.setLocalSongs([second, catalog])
+        XCTAssertEqual(app.downloadedAlbumSongs([first.albumID]).map(\.id), [second.id])
+    }
+
     func testFavoritesKeepOnlineRowIdentityAcrossDownloadStateChanges() {
         let liked = Date(timeIntervalSince1970: 1_800_000_000)
         let older = Date(timeIntervalSince1970: 1_700_000_000)
