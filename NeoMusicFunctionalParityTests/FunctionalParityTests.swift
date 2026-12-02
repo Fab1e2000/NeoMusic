@@ -1142,18 +1142,23 @@ final class FunctionalParityTests: XCTestCase {
             version = name
             let app = launch(bundle)
             open("播放列表", in: app)
-            XCTAssertTrue(app.searchFields.firstMatch.isHittable)
+            let search = app.searchFields.firstMatch
+            let playlists = app.collectionViews.firstMatch
+            let collapsesSearchWhenScrolling = name == "candidate"
+            if collapsesSearchWhenScrolling { app.swipeDown() }
+            XCTAssertTrue(search.wait(for: \.isHittable, toEqual: true, timeout: 5))
             try capture(app, "85-playlist-search-initial")
-            app.collectionViews.firstMatch.swipeUp()
-            XCTAssertTrue(app.searchFields.firstMatch.isHittable)
+            playlists.swipeUp()
+            XCTAssertTrue(search.wait(for: \.isHittable, toEqual: !collapsesSearchWhenScrolling, timeout: 5))
             try capture(app, "86-playlist-search-scrolled")
-            app.collectionViews.firstMatch.swipeDown()
+            playlists.swipeDown()
+            XCTAssertTrue(search.wait(for: \.isHittable, toEqual: true, timeout: 5))
             try capture(app, "87-playlist-search-pulled-down")
             app.navigationBars.buttons["更多"].tap(); app.buttons["网格"].tap()
             try capture(app, "88-playlists-grid")
             app.navigationBars.buttons["更多"].tap(); app.buttons["列表"].tap()
-            XCTAssertTrue(app.searchFields.firstMatch.isHittable)
-            Thread.sleep(forTimeInterval: 2)
+            if collapsesSearchWhenScrolling && !search.isHittable { app.swipeDown() }
+            XCTAssertTrue(search.wait(for: \.isHittable, toEqual: true, timeout: 5))
             try capture(app, "89-playlists-back-to-list")
             XCTAssertTrue(app.navigationBars.staticTexts["播放列表"].waitForExistence(timeout: 5))
             app.terminate()
