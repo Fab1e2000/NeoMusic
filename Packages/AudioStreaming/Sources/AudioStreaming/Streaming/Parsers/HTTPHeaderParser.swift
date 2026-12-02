@@ -17,7 +17,7 @@ enum IcyHeaderField {
     public static let icyMetaint = "icy-metaint"
 }
 
-struct HTTPHeaderParserOutput {
+struct HTTPHeaderParserOutput: Sendable {
     let fileLength: Int
     let typeId: AudioFileTypeID
     // Metadata Support

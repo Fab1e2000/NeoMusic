@@ -34,3 +34,4 @@ NeoMusic changes in `Sources/AudioStreaming` and tests in `Tests/AudioStreamingT
 - Stop playback without reentering the control queue when removing an upcoming duplicate of the current URL.
 - Synchronize file-size publication for duration estimates that run outside the local source queue.
 - Pad the final render slice with silence while completing playback without reporting a buffer underrun.
+- Publish parsed HTTP and ICY headers atomically for cross-queue source length and format reads.

@@ -22,8 +22,7 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public var length: Int {
-        guard let parsedHeader = parsedHeaderOutput else { return 0 }
-        return parsedHeader.fileLength
+        parsedHeader.value?.fileLength ?? 0
     }
 
     public var canSeek: Bool { supportsSeek }
@@ -44,7 +43,8 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private var additionalRequestHeaders: [String: String]
 
-    private var parsedHeaderOutput: HTTPHeaderParserOutput?
+    // Duration estimation reads the source length outside the source queue.
+    private let parsedHeader = Atomic<HTTPHeaderParserOutput?>(nil)
     private var relativePosition: Int
     private var seekOffset: Int
     private var supportsSeek: Bool
@@ -60,7 +60,7 @@ public class RemoteAudioSource: AudioStreamSource {
     private let icycastHeadersProcessor: IcycastHeadersProcessor
 
     public var audioFileHint: AudioFileTypeID {
-        guard let output = parsedHeaderOutput, output.typeId != 0 else {
+        guard let output = parsedHeader.value, output.typeId != 0 else {
             return audioFileType(fileExtension: url.pathExtension)
         }
         return output.typeId
@@ -245,7 +245,7 @@ public class RemoteAudioSource: AudioStreamSource {
         relativePosition = 0
         seekOffset = offset
 
-        if parsedHeaderOutput?.isMp4 != true,
+        if parsedHeader.value?.isMp4 != true,
            !cachedPrefixData.isEmpty,
            supportsSeek || cachedPrefixEOF,
            offset >= 0,
@@ -371,7 +371,7 @@ public class RemoteAudioSource: AudioStreamSource {
     private func performOpen(seek seekOffset: Int, generation: Int) {
         if seekOffset == 0 {
             if hasCompletedInitialRequest {
-                if parsedHeaderOutput?.isMp4 == true {
+                if parsedHeader.value?.isMp4 == true {
                     handleMp4Files(generation: generation)
                 } else {
                     doPerfomOpen(seek: 0, generation: generation)
@@ -381,7 +381,7 @@ public class RemoteAudioSource: AudioStreamSource {
             initialRequest(generation: generation) { [weak self] in
                 guard let self, self.isCurrent(generation) else { return }
                 self.hasCompletedInitialRequest = true
-                if self.parsedHeaderOutput?.isMp4 == true {
+                if self.parsedHeader.value?.isMp4 == true {
                     self.handleMp4Files(generation: generation)
                 } else {
                     self.doPerfomOpen(seek: 0, generation: generation)
@@ -501,7 +501,7 @@ public class RemoteAudioSource: AudioStreamSource {
                         self.failTransfer(RemoteAudioSourceError.changedContent, generation: generation)
                         return
                     }
-                    if self.parsedHeaderOutput?.isMp4 != true,
+                    if self.parsedHeader.value?.isMp4 != true,
                        self.seekOffset + self.relativePosition == self.cachedPrefixData.count
                     {
                         self.cachedPrefixEOF = true
@@ -606,10 +606,10 @@ public class RemoteAudioSource: AudioStreamSource {
             let (header, extractedAudio) = icycastHeadersProcessor.process(data: audioData)
             if let header {
                 shouldTryParsingIcycastHeaders = false
-                let parser = IcycastHeaderParser()
-                parsedHeaderOutput = parser.parse(input: header)
-                if let metadataStep = parsedHeaderOutput?.metadataStep {
-                    metadataStreamProcessor.metadataAvailable(step: metadataStep)
+                let output = IcycastHeaderParser().parse(input: header)
+                parsedHeader.write { $0 = output }
+                if let output {
+                    metadataStreamProcessor.metadataAvailable(step: output.metadataStep)
                 }
             }
             let audioCount = processAudio(data: extractedAudio)
@@ -644,7 +644,7 @@ public class RemoteAudioSource: AudioStreamSource {
         } else {
             output = data
         }
-        if parsedHeaderOutput?.isMp4 != true,
+        if parsedHeader.value?.isMp4 != true,
            seekOffset + relativePosition == cachedPrefixData.count,
            cachedPrefixData.count + output.count <= maxPrefixCacheBytes
         {
@@ -658,9 +658,10 @@ public class RemoteAudioSource: AudioStreamSource {
         guard let response = response else { return }
         let httpStatusCode = response.statusCode
         let parser = HTTPHeaderParser()
-        parsedHeaderOutput = parser.parse(input: response)
+        let output = parser.parse(input: response)
+        parsedHeader.write { $0 = output }
 
-        if parsedHeaderOutput == nil {
+        guard let output else {
             if !continuesDecoding { shouldTryParsingIcycastHeaders = true }
             checkHTTP(statusCode: httpStatusCode)
             return
@@ -673,8 +674,8 @@ public class RemoteAudioSource: AudioStreamSource {
         }
 
         // check to see if we have metadata to process
-        if !continuesDecoding, let metadataStep = parsedHeaderOutput?.metadataStep {
-            metadataStreamProcessor.metadataAvailable(step: metadataStep)
+        if !continuesDecoding {
+            metadataStreamProcessor.metadataAvailable(step: output.metadataStep)
         }
         checkHTTP(statusCode: httpStatusCode)
     }
