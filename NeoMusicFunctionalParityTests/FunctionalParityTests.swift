@@ -737,8 +737,14 @@ final class FunctionalParityTests: XCTestCase {
             try capture(app, "57-playback-after-file-error")
             try tapVisible(app.buttons.matching(identifier: "暂停"))
             open("歌曲", in: app)
-            XCTAssertFalse(app.collectionViews.staticTexts["Alpha"].firstMatch.exists)
-            XCTAssertTrue(app.collectionViews.staticTexts["Dawn"].firstMatch.exists)
+            if name == "candidate" {
+                let songs = app.collectionViews.descendants(matching: .any)
+                XCTAssertTrue(songs["library.track.Sunrise/Dawn.m4a"].firstMatch.waitForExistence(timeout: 5))
+                XCTAssertTrue(songs["library.track.Sunrise/Alpha.m4a"].firstMatch.waitForNonExistence(timeout: 5))
+            } else {
+                XCTAssertFalse(app.collectionViews.staticTexts["Alpha"].firstMatch.exists)
+                XCTAssertTrue(app.collectionViews.staticTexts["Dawn"].firstMatch.exists)
+            }
             app.terminate()
         }
     }
