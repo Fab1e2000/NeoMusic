@@ -459,9 +459,7 @@ open class AudioPlayer {
         }
         if playingEntry.seekRequest.submit(time: time) {
             rendererContext.wakeDecoder()
-            sourceQueue.async { [weak self] in
-                self?.processSource()
-            }
+            enqueueSourceProcessing()
         }
     }
 
@@ -682,6 +680,10 @@ open class AudioPlayer {
         }
     }
 
+    private func enqueueSourceProcessing() {
+        sourceQueue.async { [weak self] in self?.processSource() }
+    }
+
     /// Processing the `playerContext` state to ensure correct behavior of playing/stop/seek
     private func processSource() {
         dispatchPrecondition(condition: .onQueue(sourceQueue))
@@ -730,7 +732,7 @@ open class AudioPlayer {
         {
             fileStreamProcessor.processSeek(to: request.time)
             if playingEntry.seekRequest.finish(request) {
-                sourceQueue.async { [weak self] in self?.processSource() }
+                enqueueSourceProcessing()
             }
         }
     }
