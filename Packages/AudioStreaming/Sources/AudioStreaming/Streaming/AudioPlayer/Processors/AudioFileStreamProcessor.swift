@@ -119,22 +119,39 @@ final class AudioFileStreamProcessor {
     func processSeek() {
         guard let stream = audioFileStream,
               let entry = playerContext.audioReadingEntry else { return }
-        let target = max(entry.seekRequest.time, 0)
-        let priming = Double(entry.audioStreamState.packetTableInfo?.mPrimingFrames ?? 0)
-            / entry.audioStreamFormat.mSampleRate
-        var byteOffset: Int64 = 0
-        var decodedStart: Double = 0
+        let requestedTime = entry.seekRequest.lock.withLock { entry.seekRequest.time }
+        let time = requestedTime.isFinite ? max(0, requestedTime) : 0
+        let sourceSampleRate = entry.audioStreamFormat.mSampleRate
+        guard sourceSampleRate.isFinite, sourceSampleRate > 0, outputSampleRate.isFinite, outputSampleRate > 0 else { return }
+        let priming = Double(max(0, entry.audioStreamState.packetTableInfo?.mPrimingFrames ?? 0)) / sourceSampleRate
+        guard let primingFrames = Int(exactly: (priming * outputSampleRate).rounded()) else { return }
+        let requestedFrames = Int(exactly: (time * outputSampleRate).rounded()).flatMap { frames -> Int? in
+            let (primed, overflow) = frames.addingReportingOverflow(primingFrames)
+            return overflow ? nil : primed
+        }
+        // A requested position outside the sample counter's range restarts at zero.
+        let target = requestedFrames == nil ? 0 : time
+        let targetFrame = requestedFrames ?? primingFrames
+        var byteOffset = 0
+        var startFrame = 0
 
         // Warm the decoder before the target packet (MP3 uses a bit reservoir).
-        if target > 0, entry.canSeek, entry.packetDuration > 0,
-           entry.audioStreamFormat.mFormatID != kAudioFormatLinearPCM {
-            let packet = max(Int64(floor((target + priming) / entry.packetDuration)) - 10, 0)
+        let packetDuration = entry.packetDuration
+        if target > 0, entry.canSeek, packetDuration.isFinite, packetDuration > 0,
+           entry.audioStreamFormat.mFormatID != kAudioFormatLinearPCM,
+           let targetPacket = Int64(exactly: floor((target + priming) / packetDuration)), targetPacket > 10 {
+            let packet = targetPacket - 10
             var flags = AudioFileStreamSeekFlags()
             var offset: Int64 = 0
             if AudioFileStreamSeek(stream, packet, &offset, &flags) == noErr,
-               !flags.contains(.offsetIsEstimated), packet > 0 {
-                byteOffset = offset + Int64(entry.audioStreamState.dataOffset)
-                decodedStart = Double(packet) * entry.packetDuration
+               !flags.contains(.offsetIsEstimated), offset >= 0,
+               let dataOffset = Int64(exactly: entry.audioStreamState.dataOffset),
+               let decodedFrame = Int(exactly: (Double(packet) * packetDuration * outputSampleRate).rounded()) {
+                let (absoluteOffset, overflow) = offset.addingReportingOverflow(dataOffset)
+                if !overflow, absoluteOffset > 0, let exactOffset = Int(exactly: absoluteOffset) {
+                    byteOffset = exactOffset
+                    startFrame = decodedFrame
+                }
             }
         }
 
@@ -147,9 +164,6 @@ final class AudioFileStreamProcessor {
         }
         if let converter = audioConverter { AudioConverterReset(converter) }
         discontinuous = byteOffset > 0
-        let targetFrame = Int((target * outputAudioFormat.mSampleRate).rounded())
-            + Int((priming * outputAudioFormat.mSampleRate).rounded())
-        let startFrame = Int((decodedStart * outputAudioFormat.mSampleRate).rounded())
         seekFramesToDiscard = max(targetFrame - startFrame, 0)
         prepareSeekDiscardBuffer()
         rendererContext.resetBuffers {
@@ -158,7 +172,7 @@ final class AudioFileStreamProcessor {
         }
         rendererContext.waitingForDataAfterSeekFrameCount.write { $0 = 0 }
         playerContext.setInternalState(to: .waitingForDataAfterSeek)
-        entry.seek(at: Int(byteOffset))
+        entry.seek(at: byteOffset)
     }
 
     /// Creates an `AudioConverter` instance to be used for converting the remote audio data to the canonical audio format

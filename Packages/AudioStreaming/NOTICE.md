@@ -24,4 +24,5 @@ NeoMusic changes in `Sources/AudioStreaming/Streaming` and tests in `Tests/Audio
 - The source cancels its header probe with the current request, reports probe failures, and restarts incomplete non-range streams from byte zero without replaying the partial prefix.
 - URLSession transfer pauses with source consumption and when the compressed data waiting for the decoder exceeds a high-water mark.
 - A pending seek keeps reading until the stream parser can resolve the target position.
+- Seek positions that cannot be represented by the decoded sample counter restart from the beginning.
 - Expose the duration of decoded frames waiting for render so the host can prepare the next stream silently.

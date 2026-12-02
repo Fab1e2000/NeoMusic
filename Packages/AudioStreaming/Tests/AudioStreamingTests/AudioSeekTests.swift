@@ -272,6 +272,27 @@ final class AudioSeekTests: XCTestCase {
         XCTAssertGreaterThan(decoder.entry.progress, 3.125)
     }
 
+    func testUnrepresentableSeekRestartsAtBeginning() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
+        let data = try Data(contentsOf: url)
+        let baseline = try Decoder(data: data, hint: kAudioFileMP3Type)
+        try baseline.feed(data)
+        let expected = Array(baseline.samples.prefix(4096))
+        XCTAssertEqual(expected.count, 4096)
+
+        let overflowingSampleTime = Double(Int.max) / 44_100
+        for target in [Double.greatestFiniteMagnitude, overflowingSampleTime, .infinity, .nan] {
+            let decoder = try Decoder(data: data, hint: kAudioFileMP3Type)
+            try decoder.feed(data.prefix(8192), final: false)
+            decoder.entry.seekRequest.time = target
+            decoder.processor.processSeek()
+            XCTAssertEqual(decoder.source.position, 0)
+            XCTAssertEqual(decoder.entry.progress, 0)
+            try decoder.feed(data)
+            XCTAssertEqual(Array(decoder.samples.prefix(4096)), expected)
+        }
+    }
+
     func testNonSeekableSourceRestartsFromBeginningAndDiscardsToTarget() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "cbr", withExtension: "mp3", subdirectory: "Fixtures"))
         let data = try Data(contentsOf: url)
