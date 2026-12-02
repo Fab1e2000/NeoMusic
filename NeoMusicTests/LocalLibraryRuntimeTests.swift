@@ -229,6 +229,48 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(LocalLibrary.songLibrary.songs, appSongs)
     }
 
+    func testCachedMetadataOutsideSupportedRangeDoesNotPreventLibraryRestore() async throws {
+        let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let store = documents.appending(path: "state")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        let cacheURL = store.appending(path: "tracks.json")
+        let validDate = Date(timeIntervalSince1970: 1_800_000_000.75)
+        let tracks = [
+            LocalTrack(id: "duration.wav", title: "Oversized duration", artist: "Artist", album: "Album",
+                albumArtist: "Artist", trackNumber: 1, duration: 1e30, artworkData: nil, addedDate: validDate),
+            LocalTrack(id: "date.wav", title: "Oversized date", artist: "Artist", album: "Album",
+                albumArtist: "Artist", trackNumber: 2, duration: 1_200.75, artworkData: nil,
+                addedDate: Date(timeIntervalSince1970: -1e30)),
+            LocalTrack(id: "total.wav", title: "Overflowing total", artist: "Artist", album: "Album",
+                albumArtist: "Artist", trackNumber: 3, duration: Double(Int.max).nextDown, artworkData: nil,
+                addedDate: validDate),
+        ]
+        let snapshot = try JSONEncoder().encode(tracks)
+        try snapshot.write(to: cacheURL)
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = LocalLibraryRuntime(documents: documents, store: store,
+            songLibrary: SongLibrary(songs: []), playlistLibrary: PlaylistLibrary(playlists: []), player: player,
+            favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
+            deletedAlbums: LibrarySelectionSet(ids: []), onLocalSongsApplied: { _ in })
+
+        await runtime.restoreCachedState()
+
+        XCTAssertTrue(runtime.isInitialLibraryReady)
+        XCTAssertEqual(Set(runtime.localSongs.map(\.id)), Set(tracks.map(\.id)))
+        let duration = try XCTUnwrap(runtime.visibleSong(id: tracks[0].id))
+        XCTAssertEqual(duration.duration, 0)
+        XCTAssertEqual(duration.addedOrder, 1_800_000_000)
+        let date = try XCTUnwrap(runtime.visibleSong(id: tracks[1].id))
+        XCTAssertEqual(date.duration, 1_200)
+        XCTAssertEqual(date.addedOrder, 0)
+        let largeDuration = try XCTUnwrap(runtime.visibleSong(id: tracks[2].id)).duration
+        guard largeDuration == 0 else { return XCTFail("Unbounded duration would overflow the playlist total") }
+        XCTAssertEqual(TrackFilterProjection.fastPath(.init(tracks: runtime.localSongs, query: ""))?.totalDuration, 1_200)
+        XCTAssertEqual(try Data(contentsOf: cacheURL), snapshot)
+    }
+
     func testUnreadablePlaybackDoesNotBlockScansOrOverwriteAndCanRestoreOnRetry() async throws {
         let documents = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let previous = LocalLibrary.songLibrary.songs

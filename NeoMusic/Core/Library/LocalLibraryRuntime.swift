@@ -351,11 +351,13 @@ final class LocalLibraryRuntime {
             let url = track.artworkKey.map { artworkDirectory.appending(path: $0 + ".image") }
             let artwork = track.artworkData.flatMap { UIImage(data: $0) }.map { Artwork.image(Image(uiImage: $0)) }
                 ?? url.map(Artwork.file) ?? .missing
+            let duration = UInt32(exactly: track.duration.rounded(.towardZero)) ?? 0
+            let addedOrder = Int(exactly: track.addedDate.timeIntervalSince1970.rounded(.towardZero)) ?? 0
             return LibrarySongItem(id: track.id, title: track.title, artist: track.artist, album: track.album,
                 albumArtist: track.albumArtist, trackNumber: track.trackNumber, artwork: artwork,
                 albumDirectory: track.albumDirectory, discNumber: track.discNumber ?? 1, artworkData: track.artworkData, artworkURL: url,
-                artworkBackdrop: track.artworkBackdrop, duration: Int(track.duration), isPinned: pins.contains(track.id),
-                addedOrder: Int(track.addedDate.timeIntervalSince1970), isFavorite: favorites.contains(track.id), year: track.year)
+                artworkBackdrop: track.artworkBackdrop, duration: Int(duration), isPinned: pins.contains(track.id),
+                addedOrder: addedOrder, isFavorite: favorites.contains(track.id), year: track.year)
         })
         onLocalSongsApplied(localSongs)
         onLibraryPublished?()
