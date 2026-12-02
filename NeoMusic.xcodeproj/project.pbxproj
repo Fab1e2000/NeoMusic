@@ -68,7 +68,6 @@
 		31FC0DB6DB179F118904323E /* LibraryCatalogRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B1D22C0B178CE248000C7AA /* LibraryCatalogRoutes.swift */; };
 		323DA23E7CC0DD1705C3C53C /* PlaylistLocalTracks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0EEE43CE5D2DA9B9D41C34B /* PlaylistLocalTracks.swift */; };
 		325BB83F41311F29343A4C4F /* LibrarySongSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50E9E45D1768147F315C4832 /* LibrarySongSource.swift */; };
-		3273B0877041F1B38C021DC1 /* FrontAMPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = C0EB1C170E73BAE0360775C5 /* FrontAMPlayer */; };
 		3545F71BAC8E83E594146095 /* AlbumArtworkBackdropPreparer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 437D7286C7FF7AB96198FF31 /* AlbumArtworkBackdropPreparer.swift */; };
 		35655ECE43C3D6FDD9E9A718 /* DownloadedAudioTags.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A58E4D5B3E7D11869927DB3 /* DownloadedAudioTags.swift */; };
 		3574C92FBF2E4BB59DADA753 /* NeteaseSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE3C788176947F6D1309EDA3 /* NeteaseSearchTests.swift */; };
@@ -556,14 +555,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				64D33FF1653162F33B045F3C /* FrontAMPlayer in Frameworks */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		CA0D68489F9650F8CF95946A /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				3273B0877041F1B38C021DC1 /* FrontAMPlayer in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1105,7 +1096,6 @@
 			buildPhases = (
 				86ACCE8751E834565A404D6F /* Sources */,
 				A6E55D372267177F30418D5B /* Resources */,
-				CA0D68489F9650F8CF95946A /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -1114,7 +1104,6 @@
 			);
 			name = NeoMusicTests;
 			packageProductDependencies = (
-				C0EB1C170E73BAE0360775C5 /* FrontAMPlayer */,
 			);
 			productName = NeoMusicTests;
 			productReference = 2EAFC6FDE40A0A611430F48A /* NeoMusicTests.xctest */;
@@ -1965,11 +1954,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = BD7435D2A47674B9E2D3B59B /* XCRemoteSwiftPackageReference "FrontAM" */;
 			productName = FrontAMNavigation;
-		};
-		C0EB1C170E73BAE0360775C5 /* FrontAMPlayer */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = BD7435D2A47674B9E2D3B59B /* XCRemoteSwiftPackageReference "FrontAM" */;
-			productName = FrontAMPlayer;
 		};
 		CB99D91A6E359DB1287593A9 /* FrontAMPlayer */ = {
 			isa = XCSwiftPackageProductDependency;

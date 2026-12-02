@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | `NeoMusic` | Application | `NeoMusic/` | `FrontAMCore`、`FrontAMPlayer`、`FrontAMPopup`、`FrontAMNavigation`、`FrontAMPages`、`AudioStreaming`、`AudioTags` (`AudioTagBridge`)、`Nuke` |
 | `FullScreenPlayerTests` | Unit Test | `FullScreenPlayerTests/` | `FrontAMPlayer` |
-| `NeoMusicTests` | Hosted Unit Test | `NeoMusicTests/` | `NeoMusic`、`FrontAMPlayer` |
+| `NeoMusicTests` | Hosted Unit Test | `NeoMusicTests/` | `NeoMusic`（测试宿主） |
 | `NeoMusicNavigationUITests` | UI Test | `NeoMusicNavigationUITests/` | `NeoMusic` |
 | `NeoMusicFunctionalParityTests` | UI Test | `NeoMusicFunctionalParityTests/` | `NeoMusic` |
 
@@ -256,7 +256,7 @@ NeoMusic 的 `PlayerPopup` 适配层保留资料库播放指示器，并注入�
 
 `FrontAMPopup` 负责「未在播放」占位、播放控制、VoiceOver 元数据和原有 UIKit 手势协调。标题横滑使用展开、点按和高亮手势的角色。包内的 `FrontAMPopupArtworkTransition` 为全屏封面接入共享转场。
 
-`NeoMusic` 直接链接 `FrontAMPopup`，由它单独引入 LNPopup 静态依赖。`NeoMusicTests` 通过 `BUNDLE_LOADER` 从宿主解析这条依赖链的符号。
+`NeoMusic` 直接链接 `FrontAMPopup`，由它单独引入 LNPopup 静态依赖。`NeoMusicTests` 通过 `BUNDLE_LOADER` 从宿主解析 FrontAM 符号。`FullScreenPlayerTests` 在独立测试进程中链接 `FrontAMPlayer`。
 
 迷你播放器展开或收起时，LNPopupUI 只在全屏端有已布局且可见的当前歌曲封面时匹配封面位置。队列封面滚出视口时，面板使用 LN 原有的无封面匹配转场。
 

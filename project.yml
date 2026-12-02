@@ -95,8 +95,6 @@ targets:
       - path: NeoMusicTests
     dependencies:
       - target: NeoMusic
-      - package: FrontAM
-        product: FrontAMPlayer
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
