@@ -593,9 +593,9 @@ open class AudioPlayer {
                 }
             case let .raiseError(error):
                 self.raiseUnexpected(error: error)
-                let failedEntry = self.playerContext.audioReadingEntry
+                let failedEntryID = self.playerContext.audioReadingEntry?.id
                 self.sourceQueue.async { [weak self] in
-                    guard let self, let failedEntry, self.playerContext.audioReadingEntry === failedEntry else { return }
+                    guard let self, let failedEntryID, self.playerContext.audioReadingEntry?.id == failedEntryID else { return }
                     self.releaseReadingEntry()
                 }
             }
