@@ -1079,12 +1079,21 @@ final class LibraryDetailNavigationTests: XCTestCase {
         window.makeKeyAndVisible()
         try await settle()
         try assertNativeToolbar(in: bridge.navigationController)
+        let container = AppContainer()
         let directBridge = LibraryDetailNavigation()
         window.rootViewController = UIHostingController(rootView: LibraryNavigationContainer(
-            navigation: directBridge, root: LocalLibraryHome(), destination: { _ in AnyView(EmptyView()) }).environment(account))
+            navigation: directBridge, root: LocalLibraryHome(container: container),
+            destination: { _ in AnyView(EmptyView()) }).environment(account))
         try await settle()
+        let loadingRoot = try XCTUnwrap(directBridge.navigationController?.topViewController)
+        XCTAssertTrue(loadingRoot.navigationItem.trailingItemGroups.isEmpty)
+        XCTAssertTrue(descendants(of: UIScrollView.self, in: loadingRoot.view).isEmpty)
+        container.runtime.completeInitialPresentation()
+        try await settle()
+        XCTAssertTrue(directBridge.navigationController?.topViewController === loadingRoot)
+        XCTAssertFalse(descendants(of: UIScrollView.self, in: loadingRoot.view).isEmpty)
         try assertNativeToolbar(in: directBridge.navigationController)
-        window.rootViewController = UIHostingController(rootView: LocalLibrary.app.environment(account))
+        window.rootViewController = UIHostingController(rootView: container.app.environment(account))
         try await settle()
         func inspect(_ vc: UIViewController) throws {
             if let tabs = vc as? UITabBarController {

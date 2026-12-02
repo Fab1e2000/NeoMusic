@@ -550,10 +550,14 @@ extension AppContainer {
 
     private func localArtistRoutes(for song: LibrarySongItem) -> [(name: String, route: LibraryRoute)] {
         guard !song.isOnline else { return [] }
+        // The navigation lookup already confirmed this track is visible in the local library.
+        // Its registered credits are sufficient when the artist catalog would use the same credits.
+        let usesLocalCredits = song.artistReferences.isEmpty
         var seen = Set<LibraryArtistIdentity>()
         return LibraryArtistPreferences.localCredits(for: song).compactMap { credit in
             guard let identity = artistPreferences.localIdentity(for: credit),
-                  seen.insert(identity).inserted, libraryArtist(identity) != nil else { return nil }
+                  seen.insert(identity).inserted,
+                  usesLocalCredits || libraryArtist(identity) != nil else { return nil }
             return (credit, .libraryArtist(identity))
         }
     }
@@ -896,7 +900,7 @@ extension AppContainer {
             LocalLibraryHome(container: self)
         }, detailDestination: { AnyView(LocalDestination(container: self, route: $0)) }, nowPlaying: player, playlistLibrary: playlistLibrary, toasts: toasts,
            referencePlayer: referencePlayer, referenceLibrary: referenceLibrary, makePlayerActions: playerActions,
-           isInitialContentReady: showRestoredTrack, libraryPath: launchPath,
+           isInitialContentReady: showRestoredTrack, libraryRuntime: runtime, libraryPath: launchPath,
            isPlayerPresented: ["nowplaying", "paused", "queue"].contains(launchPage),
            playlistEditorSongs: { self.allSongs })
         .environment(\.frontAMPlaylistEditorInitialText, playlistEditorInitialText)
@@ -1048,22 +1052,22 @@ extension AppContainer {
 struct LocalLibraryHome: View {
     var container: AppContainer = .shared
     var body: some View {
-        let ready = container.runtime.isInitialPresentationReady
-        LibraryHomeView(pinned: ready ? container.pinned : [], recentlyAdded: ready ? container.recentlyAdded : [],
-                        playlistLibrary: container.playlistLibrary,
-                        isContentReady: ready,
-                        reorderPinned: container.reorderPinned,
-                        playSong: container.playLibrarySong,
-                        songForMenu: container.songForMenu)
-            #if DEBUG
-            .navigationDiagnostics("library")
-            #endif
-            .safeAreaInset(edge: .bottom) {
-                if ready, let status = container.runtime.status { LibraryStatusMessage(message: status) }
-                if ready, let error = container.playlistLibrary.persistenceError {
-                    LibraryStatusMessage(message: error, title: "保存状态", isError: true)
+        LibraryStartupContent(runtime: container.runtime) {
+            LibraryHomeView(pinned: container.pinned, recentlyAdded: container.recentlyAdded,
+                            playlistLibrary: container.playlistLibrary,
+                            reorderPinned: container.reorderPinned,
+                            playSong: container.playLibrarySong,
+                            songForMenu: container.songForMenu)
+                #if DEBUG
+                .navigationDiagnostics("library")
+                #endif
+                .safeAreaInset(edge: .bottom) {
+                    if let status = container.runtime.status { LibraryStatusMessage(message: status) }
+                    if let error = container.playlistLibrary.persistenceError {
+                        LibraryStatusMessage(message: error, title: "保存状态", isError: true)
+                    }
                 }
-            }
+        }
     }
 }
 

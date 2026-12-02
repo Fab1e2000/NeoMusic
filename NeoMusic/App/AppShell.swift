@@ -19,6 +19,7 @@ struct AppShell<Library: View>: View {
     let referenceLibrary: ReferenceLibrary
     let makePlayerActions: (@escaping (LibraryRoute, LibraryNavigationPreview?) -> Void, (() -> Void)?) -> PlayerActions
     var isInitialContentReady = true
+    var libraryRuntime: LocalLibraryRuntime? = nil
     var searchContent: AnyView? = nil
     var searchDestination: ((LibraryRoute) -> AnyView)? = nil
     @State var selection = AppTab.library
@@ -57,7 +58,11 @@ struct AppShell<Library: View>: View {
                      openInCurrentTab: openInCurrentTab) { openFromPlayer, popupClosed in
             LibraryAppTabs(selection: $selection,
                 library: library.libraryToasts(toasts).playlistDeletionConfirmation(playlistLibrary),
-                destination: { AnyView((artists?.destination($0) ?? detailDestination($0)).libraryToasts(toasts)) },
+                destination: { route in
+                    AnyView(LibraryStartupContent(runtime: libraryRuntime) {
+                        (artists?.destination(route) ?? detailDestination(route)).libraryToasts(toasts)
+                    })
+                },
                 initialPath: libraryPath, colorScheme: chromeColorScheme,
                 homeContent: AnyView(HomeFeedView(model: home?.model ?? emptyHome).libraryToasts(toasts)),
                 homeDestination: { AnyView((artists?.destination($0) ?? home?.destination(for: $0) ?? detailDestination($0)).libraryToasts(toasts)) },
@@ -166,6 +171,15 @@ struct AppShell<Library: View>: View {
             return
         }
         tabNavigations.navigation(for: selection).open(route, preview: preview)
+    }
+}
+
+struct LibraryStartupContent<Content: View>: View {
+    let runtime: LocalLibraryRuntime?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if runtime?.isInitialPresentationReady != false { content() }
     }
 }
 

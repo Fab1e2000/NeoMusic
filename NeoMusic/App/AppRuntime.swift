@@ -29,6 +29,8 @@ final class AppRuntime {
         guard startupTask == nil else { return }
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }
+            let interval = PerformanceDiagnostics.begin("StartupRestore")
+            defer { PerformanceDiagnostics.end("StartupRestore", interval) }
             downloads.requestLogin = { [weak self] in self?.home.showsLogin = true }
             onlineLibrary.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
             search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
@@ -40,9 +42,9 @@ final class AppRuntime {
             onlineLibrary.connect()
             await onlineLibrary.connectLyrics()
             async let online: Void = restoreInitialOnlineContent()
-            await restoreInitialLocalPresentation()
+            await container.runtime.restoreCachedState()
             guard !Task.isCancelled else { return }
-            async let scan: Void = container.runtime.refresh()
+            async let scan: Void = container.runtime.refreshForInitialPresentation()
             await online
             guard !Task.isCancelled else { return }
             await onlineLibrary.finishPendingPublication()
@@ -51,6 +53,12 @@ final class AppRuntime {
             completeRestoredPlayback()
             await restoreRemainingOnlineContent()
             await scan
+            await onlineLibrary.finishPendingPublication()
+            await downloads.finishPendingMetadataPublication()
+            guard !Task.isCancelled else { return }
+            await prepareInitialLibraryArtwork()
+            guard !Task.isCancelled else { return }
+            container.runtime.completeInitialPresentation()
         }
     }
 
@@ -137,16 +145,6 @@ final class AppRuntime {
         await account.restoreCachedContent()
         guard !Task.isCancelled else { return }
         await account.restoreHomeCachedContent()
-    }
-
-    private func restoreInitialLocalPresentation() async {
-        let interval = PerformanceDiagnostics.begin("StartupRestore")
-        defer { PerformanceDiagnostics.end("StartupRestore", interval) }
-        await container.runtime.restoreCachedState()
-        guard !Task.isCancelled else { return }
-        await prepareInitialLibraryArtwork()
-        guard !Task.isCancelled else { return }
-        container.runtime.completeInitialPresentation()
     }
 
     private func prepareInitialLibraryArtwork() async {

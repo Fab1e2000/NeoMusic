@@ -1059,16 +1059,33 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.localSongs.map(\.id), [cached.id])
         XCTAssertEqual(try Data(contentsOf: cacheURL), cacheData)
         await runtime.refresh()
+
+        let ready = expectation(description: "Initial presentation waits for the follow-up scan")
+        let presentation = Task {
+            await runtime.refreshForInitialPresentation()
+            XCTAssertFalse(runtime.isScanning)
+            XCTAssertEqual(runtime.localSongs.map(\.id), ["new.wav"])
+            ready.fulfill()
+        }
+        let waiterStarted = expectation(description: "The second presentation request starts while scanning")
+        let waiterCancelled = expectation(description: "Cancellation releases that request before the scan completes")
+        let cancelledPresentation = Task {
+            waiterStarted.fulfill()
+            await runtime.refreshForInitialPresentation()
+            XCTAssertTrue(Task.isCancelled)
+            XCTAssertTrue(runtime.isScanning)
+            waiterCancelled.fulfill()
+        }
+        defer { presentation.cancel(); cancelledPresentation.cancel() }
+        await fulfillment(of: [waiterStarted], timeout: 5)
+        cancelledPresentation.cancel()
+        await fulfillment(of: [waiterCancelled], timeout: 5)
+
         first.cancel()
         release.signal()
         await first.value
 
-        await fulfillment(of: [published], timeout: 5)
-        if runtime.isScanning {
-            let idle = expectation(description: "Queued scan finished")
-            withObservationTracking { _ = runtime.isScanning } onChange: { idle.fulfill() }
-            await fulfillment(of: [idle], timeout: 5)
-        }
+        await fulfillment(of: [published, ready], timeout: 5)
         XCTAssertEqual(runtime.localSongs.map(\.id), ["new.wav"])
         XCTAssertEqual(try AtomicJSONStore.read([LocalTrack].self, from: cacheURL)?.map(\.id), ["new.wav"])
     }

@@ -139,24 +139,40 @@ import SwiftUI
         XCTAssertNil(container.playlistLibrary.pendingAddition)
     }
 
-    func testLocalSongMenuOpensItsLibraryArtist() throws {
+    func testLocalSongMenuUsesCurrentVisibleCreditsWithoutProjectingOtherSongs() throws {
         let preferenceKey = AppDefaultsKey.libraryArtistPreferences
         let previousPreferences = UserDefaults.standard.object(forKey: preferenceKey)
         defer { UserDefaults.standard.set(previousPreferences, forKey: preferenceKey) }
-        let container = AppContainer()
+        let suite = "ColdStartTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let container = AppContainer(albumDefaults: defaults)
         let song = LibrarySongItem(id: "local-artist.m4a", title: "Local song", artist: "Local artist",
-            album: "Local album", albumArtist: "Local artist", trackNumber: 1, artwork: .missing, duration: 10)
-        container.artistPreferences.registerLocalCredits(in: [song])
-        container.songLibrary.replace([song])
+            album: "Local album", albumArtist: "LOCAL ARTIST / Collaborator", trackNumber: 1, artwork: .missing, duration: 10)
+        let unrelated = LibrarySongItem(id: "unrelated.m4a", title: "Unrelated", artist: "Other artist",
+            album: "Other album", albumArtist: "Other artist", trackNumber: 1, artwork: .missing)
+        container.artistPreferences.registerLocalCredits(in: [song, unrelated])
+        container.songLibrary.replace([song, unrelated])
+        container.catalog.downloadedOnlineSongID = { id in
+            XCTAssertEqual(id, song.id, "The current track's menu must not scan other tracks.")
+            return nil
+        }
         let track = PlayerTrack(id: song.id, title: song.title, artists: song.artist,
             albumTitle: song.album, coverURL: nil, duration: Double(song.duration))
         let identity = try XCTUnwrap(container.artistPreferences.localIdentity(for: song.artist))
+        let collaborator = try XCTUnwrap(container.artistPreferences.localIdentity(for: "Collaborator"))
         var routes: [LibraryRoute] = []
         let actions = container.playerActions(navigate: { route, _ in routes.append(route) }, openAudioQualitySettings: nil)
 
-        XCTAssertEqual(actions.artistNames(for: track), [song.artist])
+        XCTAssertEqual(actions.artistNames(for: track), [song.artist, "Collaborator"])
         actions.openArtist(song.artist, track: track)
-        XCTAssertEqual(routes, [.libraryArtist(identity)])
+        actions.openArtist("Collaborator", track: track)
+        XCTAssertEqual(routes, [.libraryArtist(identity), .libraryArtist(collaborator)])
+
+        container.deletedAlbums.insert(song.albumID)
+        XCTAssertEqual(actions.artistNames(for: track), [])
+        actions.openArtist(song.artist, track: track)
+        XCTAssertEqual(routes, [.libraryArtist(identity), .libraryArtist(collaborator)])
     }
 
     func testMissingFileFailsFirstPlayWithoutCreatingTransportOrLosingQueue() async throws {

@@ -45,6 +45,7 @@ final class LocalLibraryRuntime {
     private(set) var isInitialPresentationReady = false
     private(set) var isInitialPlaybackReady = false
     private var refreshPending = false
+    @ObservationIgnored private var initialRefreshWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var pendingImports: Set<String> = []
     private var cacheWarning: String?
     private var hasRestoredTrackCache = false
@@ -157,11 +158,32 @@ final class LocalLibraryRuntime {
         PerformanceDiagnostics.restoration("player.ready current=\(player.hasCurrent) count=\(player.occurrences.count) signedIn=\(ownerID != nil)")
     }
 
+    func refreshForInitialPresentation() async {
+        guard !Task.isCancelled else { return }
+        guard isScanning else {
+            await refresh()
+            return
+        }
+        let id = UUID()
+        let (finished, completion) = AsyncStream<Void>.makeStream()
+        initialRefreshWaiters[id] = completion
+        defer { initialRefreshWaiters[id] = nil }
+        refreshPending = true
+        for await _ in finished {}
+    }
+
     func refresh() async {
         guard !isScanning else { refreshPending = true; return }
         isScanning = true
         defer {
             isScanning = false
+            if Task.isCancelled {
+                if !initialRefreshWaiters.isEmpty { refreshPending = true }
+            } else {
+                let waiters = initialRefreshWaiters.values
+                initialRefreshWaiters.removeAll()
+                for waiter in waiters { waiter.finish() }
+            }
             if refreshPending {
                 Task {
                     if refreshPending { await refresh() }

@@ -227,6 +227,10 @@ final class DownloadMusicIntegration {
 
     func publishMetadataAsync() async {
         scheduleMetadataPublication()
+        await finishPendingMetadataPublication()
+    }
+
+    func finishPendingMetadataPublication() async {
         while let task = metadataTask, !Task.isCancelled {
             await task.value
         }
