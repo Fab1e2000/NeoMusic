@@ -143,15 +143,18 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
     func testIncrementalFolderIdentityAndFailedFilePreservation() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
-        for path in ["a/Album", "b/Album"] {
+        for path in ["b/Album", "a/Album"] {
             let directory = root.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try writeWave(directory.appendingPathComponent("song.wav"))
         }
         let scanner = LocalMusicScanner()
         let first = try await scanner.scan(root: root)
-        XCTAssertEqual(Set(first.tracks.compactMap(\.albumDirectory)), ["a/Album", "b/Album"])
+        XCTAssertEqual(first.tracks.compactMap(\.albumDirectory), ["a/Album", "b/Album"])
         XCTAssertTrue(first.tracks.allSatisfy { $0.album == "Album" })
+        let selectedFiles = first.tracks.reversed().map { root.appending(path: $0.id) }
+        let selected = try await scanner.scan(root: root, files: selectedFiles)
+        XCTAssertEqual(selected.tracks.map(\.id), first.tracks.map(\.id))
         let second = try await scanner.scan(root: root, previousTracks: first.tracks)
         XCTAssertEqual(second.reusedCount, 2)
         try Data("bad cover".utf8).write(to: root.appendingPathComponent("a/Album/Cover.JPG"))

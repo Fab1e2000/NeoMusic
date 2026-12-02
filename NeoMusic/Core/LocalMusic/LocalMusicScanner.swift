@@ -145,7 +145,11 @@ actor LocalMusicScanner {
         }
         if let selectedFiles { listed = selectedFiles }
         else { try appendFiles(in: root) }
-        listed.sort { $0.path < $1.path }
+        if listed.count > 1 {
+            var filesByPath = listed.map { (url: $0, path: $0.path) }
+            filesByPath.sort { $0.path < $1.path }
+            listed = filesByPath.map(\.url)
+        }
         result.failedDirectoryPaths = unreadableDirectories.map { $0.pathComponents.dropFirst(rootComponents.count).joined(separator: "/") }
         result.issues = directoryIssues
         result.failures = listingFailures
