@@ -194,6 +194,21 @@ final class AudioSeekTests: XCTestCase {
         player.sourceQueue.sync {}
     }
 
+    func testPlaybackDelegateIsWeakAfterReplacement() {
+        let player = AudioPlayer(externalRenderOutput: true)
+        let previous = CompletionObserver { _, _, _ in }
+        player.delegate = previous
+        XCTAssertTrue(player.delegate === previous)
+
+        var replacement: CompletionObserver? = CompletionObserver { _, _, _ in }
+        player.delegate = replacement
+        XCTAssertNotNil(replacement)
+        XCTAssertTrue(player.delegate === replacement)
+        replacement = nil
+        XCTAssertNil(player.delegate)
+        withExtendedLifetime(previous) {}
+    }
+
     func testStoppingWithRetainedQueueReportsUserActionForPreviousEntry() throws {
         let (player, current, data) = try makePlayerAndSource()
         let decoded = expectation(description: "current source decoded")
@@ -202,6 +217,9 @@ final class AudioSeekTests: XCTestCase {
         let observer = CompletionObserver { entryID, reason, _ in
             XCTAssertEqual(entryID.id, "current")
             XCTAssertEqual(reason, .userAction)
+            XCTAssertTrue(Thread.isMainThread)
+            player.delegate = nil
+            XCTAssertNil(player.delegate)
             finished.fulfill()
         }
         player.delegate = observer

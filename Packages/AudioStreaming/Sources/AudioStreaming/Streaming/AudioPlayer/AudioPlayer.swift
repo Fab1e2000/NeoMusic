@@ -7,7 +7,14 @@ import AVFoundation
 import CoreAudio
 
 open class AudioPlayer {
-    public weak var delegate: AudioPlayerDelegate?
+    // Callers can set the delegate off the main queue. Only the weak storage is locked.
+    private let delegateLock = UnfairLock()
+    private weak var storedDelegate: AudioPlayerDelegate?
+
+    public var delegate: AudioPlayerDelegate? {
+        get { delegateLock.withLock { storedDelegate } }
+        set { delegateLock.withLock { storedDelegate = newValue } }
+    }
 
     public var muted: Bool {
         get { playerContext.muted.value }

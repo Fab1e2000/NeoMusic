@@ -1,5 +1,5 @@
 @preconcurrency import AVFoundation
-@preconcurrency import AudioStreaming
+import AudioStreaming
 import Foundation
 
 @PlaybackAudioActor final class StreamingPlaybackDeck: NSObject, AudioPlayerDelegate {
@@ -375,14 +375,13 @@ import Foundation
         for continuation in pending { continuation.resume(with: result) }
     }
     nonisolated func audioPlayerDidStartPlaying(player: AudioStreaming.AudioPlayer, with entryId: AudioEntryId) {
-        let playerBox = UncheckedSendableBox(value: player)
-        let entryBox = UncheckedSendableBox(value: entryId)
+        let origin = AudioPlayerCallbackOrigin(player)
         Task { @PlaybackAudioActor [weak self] in
-            self?.handleDidStartPlaying(player: playerBox.value, entryId: entryBox.value)
+            self?.handleDidStartPlaying(from: origin, entryId: entryId)
         }
     }
-    private func handleDidStartPlaying(player: AudioStreaming.AudioPlayer, entryId: AudioEntryId) {
-        guard player === audio, !usesAutoMixFile else { return }
+    private func handleDidStartPlaying(from origin: AudioPlayerCallbackOrigin, entryId: AudioEntryId) {
+        guard let player = audio, origin.matches(player), !usesAutoMixFile else { return }
         entryID = entryId
         guard let position = initialPosition else { return }
         initialPosition = nil
@@ -395,14 +394,13 @@ import Foundation
         }
     }
     nonisolated func audioPlayerStateChanged(player: AudioStreaming.AudioPlayer, with newState: AudioPlayerState, previous: AudioPlayerState) {
-        let playerBox = UncheckedSendableBox(value: player)
-        let stateBox = UncheckedSendableBox(value: newState)
+        let origin = AudioPlayerCallbackOrigin(player)
         Task { @PlaybackAudioActor [weak self] in
-            self?.handleStateChanged(player: playerBox.value, newState: stateBox.value)
+            self?.handleStateChanged(from: origin, newState: newState)
         }
     }
-    private func handleStateChanged(player: AudioStreaming.AudioPlayer, newState: AudioPlayerState) {
-        guard player === audio, !usesAutoMixFile, error == nil else { return }
+    private func handleStateChanged(from origin: AudioPlayerCallbackOrigin, newState: AudioPlayerState) {
+        guard let player = audio, origin.matches(player), !usesAutoMixFile, error == nil else { return }
         switch newState {
         case .playing:
             guard initialPosition == nil, !player.isSeeking, player.state == .playing else { return }
@@ -430,36 +428,32 @@ import Foundation
         onChange?()
     }
     nonisolated func audioPlayerDidFinishPlaying(player: AudioStreaming.AudioPlayer, entryId: AudioEntryId, stopReason: AudioPlayerStopReason, progress: Double, duration: Double) {
-        let playerBox = UncheckedSendableBox(value: player)
-        let entryBox = UncheckedSendableBox(value: entryId)
-        let reasonBox = UncheckedSendableBox(value: stopReason)
+        let origin = AudioPlayerCallbackOrigin(player)
         Task { @PlaybackAudioActor [weak self] in
-            self?.handleDidFinishPlaying(player: playerBox.value, entryId: entryBox.value, stopReason: reasonBox.value, progress: progress)
+            self?.handleDidFinishPlaying(from: origin, entryId: entryId, stopReason: stopReason, progress: progress)
         }
     }
-    private func handleDidFinishPlaying(player: AudioStreaming.AudioPlayer, entryId: AudioEntryId, stopReason: AudioPlayerStopReason, progress: Double) {
-        guard player === audio, !usesAutoMixFile, self.entryID == entryId, stopReason == .eof else { return }
+    private func handleDidFinishPlaying(from origin: AudioPlayerCallbackOrigin, entryId: AudioEntryId, stopReason: AudioPlayerStopReason, progress: Double) {
+        guard origin.matches(audio), !usesAutoMixFile, self.entryID == entryId, stopReason == .eof else { return }
         finishedPosition = progress; isLoading = false; wantsPlayback = false
         finishReadiness(.success(()))
         onChange?(); onEnded?()
     }
     nonisolated func audioPlayerUnexpectedError(player: AudioStreaming.AudioPlayer, error: AudioPlayerError) {
-        let playerBox = UncheckedSendableBox(value: player)
-        let errorBox = UncheckedSendableBox(value: error)
+        let origin = AudioPlayerCallbackOrigin(player)
         Task { @PlaybackAudioActor [weak self] in
-            self?.handleUnexpectedError(player: playerBox.value, error: errorBox.value)
+            self?.handleUnexpectedError(from: origin, error: error)
         }
     }
-    private func handleUnexpectedError(player: AudioStreaming.AudioPlayer, error: AudioPlayerError) {
-        guard player === audio, !usesAutoMixFile else { return }
+    private func handleUnexpectedError(from origin: AudioPlayerCallbackOrigin, error: AudioPlayerError) {
+        guard origin.matches(audio), !usesAutoMixFile else { return }
         AppLogger.failure(AppLogger.playback, "deck.stream.failed", error: error)
         failPreparation(error)
     }
     nonisolated func audioPlayerDidFinishBuffering(player: AudioStreaming.AudioPlayer, with entryId: AudioEntryId) {
-        let playerBox = UncheckedSendableBox(value: player)
-        let entryBox = UncheckedSendableBox(value: entryId)
+        let origin = AudioPlayerCallbackOrigin(player)
         Task { @PlaybackAudioActor [weak self] in
-            guard let self, self.audio === playerBox.value, self.entryID == entryBox.value else { return }
+            guard let self, origin.matches(self.audio), self.entryID == entryId else { return }
             self.finishStandbyIfReady()
         }
     }
@@ -480,8 +474,16 @@ private final class StandbyBufferNotification: @unchecked Sendable {
     }
 }
 
-private struct UncheckedSendableBox<Value>: @unchecked Sendable {
-    let value: Value
+private struct AudioPlayerCallbackOrigin: @unchecked Sendable {
+    // Keep the callback's player alive for the identity check. Playback operations
+    // use the deck's actor-isolated player after the two references match.
+    private let player: AudioStreaming.AudioPlayer
+
+    init(_ player: AudioStreaming.AudioPlayer) { self.player = player }
+
+    @PlaybackAudioActor func matches(_ current: AudioStreaming.AudioPlayer?) -> Bool {
+        player === current
+    }
 }
 
 final class StreamRenderGate: @unchecked Sendable {
