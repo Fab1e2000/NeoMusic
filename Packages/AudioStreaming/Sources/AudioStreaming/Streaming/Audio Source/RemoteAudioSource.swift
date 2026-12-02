@@ -316,10 +316,14 @@ public class RemoteAudioSource: AudioStreamSource {
             self.source = source
         }
 
-        func scheduleRetry() {
+        func scheduleRetry(for expectedGeneration: Int? = nil) {
             guard let source else { return }
-            let generation = source.requestLock.withLock {
-                source.waitingForNetwork ? source.activeStreamGeneration : nil
+            let generation = source.requestLock.withLock { () -> Int? in
+                let generation = source.activeStreamGeneration
+                guard source.waitingForNetwork, expectedGeneration == nil || expectedGeneration == generation else {
+                    return nil
+                }
+                return generation
             }
             guard let generation else { return }
             source.underlyingQueue.async { self.retryIfCurrent(generation: generation) }
@@ -632,6 +636,10 @@ public class RemoteAudioSource: AudioStreamSource {
             }
         }
         if exhausted, isCurrent(generation) { delegate?.errorOccurred(source: self, error: error) }
+        // A path update can arrive before waitingForNetwork is registered.
+        if !connected, netStatusService.isConnected {
+            NetworkRecovery(source: self).scheduleRetry(for: generation)
+        }
     }
 
     /// Processing audio data, extracting metadata if needed.

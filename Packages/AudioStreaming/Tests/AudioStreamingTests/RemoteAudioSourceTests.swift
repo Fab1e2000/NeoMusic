@@ -55,9 +55,18 @@ final class RemoteAudioSourceTests: XCTestCase {
     }
 
     func testNetworkPathRecoveryRetriesDisconnectedTransfer() {
+        assertNetworkPathRecoveryRetriesDisconnectedTransfer(recoversDuringFirstOfflineRead: false)
+    }
+
+    func testNetworkPathRecoveryWhileRegisteringFailureStillRetries() {
+        assertNetworkPathRecoveryRetriesDisconnectedTransfer(recoversDuringFirstOfflineRead: true)
+    }
+
+    private func assertNetworkPathRecoveryRetriesDisconnectedTransfer(recoversDuringFirstOfflineRead: Bool) {
         let checkedOfflinePath = expectation(description: "stream failure checks the offline path")
         let complete = expectation(description: "recovered stream completes")
-        let network = RecoveringNetwork(checkedOfflinePath: checkedOfflinePath)
+        let network = RecoveringNetwork(checkedOfflinePath: checkedOfflinePath,
+                                        recoversDuringFirstOfflineRead: recoversDuringFirstOfflineRead)
         let transfers = Atomic(0)
         let audio = Data([1, 2, 3, 4])
         let (source, networking) = makeSource(onStart: { request in
@@ -87,8 +96,10 @@ final class RemoteAudioSourceTests: XCTestCase {
         source.delegate = delegate
         source.seek(at: 0)
         wait(for: [checkedOfflinePath], timeout: 3)
-        networking.networkQueue.sync {} // Wait for the failure handler to record the pending retry.
-        network.recover()
+        if !recoversDuringFirstOfflineRead {
+            networking.networkQueue.sync {} // Wait for the failure handler to record the pending retry.
+            network.recover()
+        }
         wait(for: [complete], timeout: 3)
         XCTAssertEqual(transfers.value, 2)
         withExtendedLifetime(delegate) {}
@@ -389,16 +400,25 @@ private final class ConnectedNetwork: NetStatusProvider {
 
 private final class RecoveringNetwork: NetStatusProvider {
     private let checkedOfflinePath: XCTestExpectation
+    private let recoversDuringFirstOfflineRead: Bool
     private let callback = Atomic<(@Sendable (NetConnectionType) -> Void)?>(nil)
     private let connected = Atomic(false)
+    private let reportedOfflineRead = Atomic(false)
 
-    init(checkedOfflinePath: XCTestExpectation) {
+    init(checkedOfflinePath: XCTestExpectation, recoversDuringFirstOfflineRead: Bool) {
         self.checkedOfflinePath = checkedOfflinePath
+        self.recoversDuringFirstOfflineRead = recoversDuringFirstOfflineRead
     }
 
     var isConnected: Bool {
         let value = connected.value
-        if !value { checkedOfflinePath.fulfill() }
+        if !value, reportedOfflineRead.write({ reported in
+            defer { reported = true }
+            return !reported
+        }) {
+            if recoversDuringFirstOfflineRead { recover() }
+            checkedOfflinePath.fulfill()
+        }
         return value
     }
 
