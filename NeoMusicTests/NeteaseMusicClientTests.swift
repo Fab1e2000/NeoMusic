@@ -1,5 +1,6 @@
 import CommonCrypto
 import Foundation
+import Observation
 import Synchronization
 import XCTest
 @testable import NeoMusic
@@ -759,6 +760,43 @@ final class NeteaseMusicClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.playlistTracks[2]?.count, 100)
         XCTAssertEqual(store.playlistTotalCount(id: 2), 101)
         XCTAssertTrue(store.hasMorePlaylist(id: 2))
+        XCTAssertTrue(MusicFixtureProtocol.paths.withLock { $0.isEmpty })
+        await store.invalidate()
+    }
+
+    @MainActor func testCancelledFavoritesPreviewRestorationRemainsRetryableForSameAccount() async throws {
+        struct LegacySummary: Encodable, Sendable {
+            let playlists: [NeteaseMusicPlaylist]
+            let liked: Set<Int64>
+            let times: [Int64: Date]
+        }
+        let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let favorites = NeteaseMusicPlaylist(id: 2, title: "Favorites", creator: "User", creatorID: 1,
+                                             artworkURL: nil, trackCount: 1, isFavorites: true)
+        let song = NeteaseMusicSong(id: 8, title: "Song", artist: "Artist", album: "Album",
+                                    artworkURL: nil, duration: 60)
+        let cache = NeteasePageCache(directory: folder)
+        try await cache.save(LegacySummary(playlists: [favorites], liked: [song.id], times: [:]),
+                             scope: "1", key: "library")
+        try await cache.save(NeteasePlaylistDetail(playlist: favorites, songs: [song], addedTimes: [:]),
+                             scope: "1", key: "playlist:2")
+        let store = NeteaseMusicStore(client: makeClient([]), directory: folder)
+        let saved = try NeteaseSavedSession(profile: .init(userID: 1, nickname: "User", avatarURL: nil),
+                                            credential: credential())
+
+        withObservationTracking { _ = store.playlists } onChange: {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let activation = Task { await store.activate(saved, refresh: false) }
+        await activation.value
+        XCTAssertTrue(activation.isCancelled)
+        XCTAssertEqual(store.playlists.map(\.id), [favorites.id])
+        XCTAssertNil(store.playlistTracks[favorites.id])
+
+        await store.activate(saved, refresh: false)
+        XCTAssertEqual(store.playlistTracks[favorites.id], [song.id])
+        XCTAssertEqual(store.songs[song.id], song)
         XCTAssertTrue(MusicFixtureProtocol.paths.withLock { $0.isEmpty })
         await store.invalidate()
     }

@@ -118,7 +118,7 @@ final class NeteaseMusicStore {
             let scope = String(session.profile.userID)
             let summary = try? await pages.load(Summary.self, scope: scope, key: "library")
             guard revision == generation, !Task.isCancelled else { return }
-            restored = true
+            var backfillFavoritesPreview = false
             if let summary {
                 playlists = summary.playlists
                 confirmedLikes = summary.liked
@@ -136,10 +136,12 @@ final class NeteaseMusicStore {
                     if let preview, preview.playlist.id == favorites.id, !restoredPlaylists.contains(favorites.id) {
                         apply(Self.firstPage(preview), persist: false, favoriteRead: read)
                     }
-                    if summary.favoritesPreview == nil { saveSummary() }
+                    backfillFavoritesPreview = summary.favoritesPreview == nil
                 }
             }
             guard generation == revision, !Task.isCancelled else { return }
+            restored = true
+            if backfillFavoritesPreview { saveSummary() }
             onChange?()
         }
         if refresh { await self.refresh() }
