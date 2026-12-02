@@ -1359,6 +1359,54 @@ import Synchronization
         await store.activate(nil, refresh: false)
     }
 
+    func testCachedQueueMetadataStopsReadingAfterMatchesAndKeepsSourcePrecedence() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func song(_ id: Int64, _ title: String) -> NeteaseMusicSong {
+            .init(id: id, title: title, artist: "Artist", album: "Album", artworkURL: nil, duration: 10)
+        }
+        let scope = "42"
+        let pages = NeteasePageCache(directory: root)
+        let playlist = NeteaseMusicPlaylist(id: 12, title: "Saved", creator: "Creator", creatorID: 42,
+                                           artworkURL: nil, trackCount: 1, isFavorites: false)
+        try await pages.save("Invalid playlist", scope: scope, key: "playlist:0")
+        try await pages.save(NeteasePlaylistDetail(playlist: playlist,
+            songs: [song(7, "From playlist"), song(7, "Repeated")], addedTimes: [:]), scope: scope, key: "playlist:12")
+        let laterPlaylist = NeteaseMusicPlaylist(id: 13, title: "Also saved", creator: "Creator", creatorID: 42,
+                                                artworkURL: nil, trackCount: 1, isFavorites: false)
+        try await pages.save(NeteasePlaylistDetail(playlist: laterPlaylist,
+            songs: [song(7, "From another playlist")], addedTimes: [:]), scope: scope, key: "playlist:13")
+        try await pages.save("Later playlist", scope: scope, key: "playlist:99")
+        try await pages.save(NeteaseDailySnapshot(date: "2024-02-03", songs: [song(8, "Wrong day")]),
+                             scope: scope, key: "daily:2024-02-01")
+        try await pages.save("Invalid daily page", scope: scope, key: "daily:2024-02-02")
+        try await pages.save(NeteaseDailySnapshot(date: "2024-02-03", songs: [song(7, "From both"), song(8, "From daily")]),
+                             scope: scope, key: "daily:2024-02-03")
+        try await pages.save("Later daily page", scope: scope, key: "daily:2024-02-04")
+
+        let store = NeteaseHomeStore(directory: root, now: { Date(timeIntervalSince1970: 0) })
+        await store.activate(try savedSession(), refresh: false)
+        let playlistSongs = await store.restoreCachedSongs(ids: [7])
+        let visitedPlaylist = try await pages.load(String.self, scope: scope, key: "playlist:0")
+        let unvisitedPlaylist = try await pages.load(String.self, scope: scope, key: "playlist:99")
+        XCTAssertEqual(playlistSongs.map(\.title), ["From playlist"])
+        XCTAssertNil(visitedPlaylist)
+        XCTAssertEqual(unvisitedPlaylist, "Later playlist")
+
+        let recovered = await store.restoreCachedSongs(ids: [7, 8])
+        let visitedDaily = try await pages.load(String.self, scope: scope, key: "daily:2024-02-02")
+        let unvisitedDaily = try await pages.load(String.self, scope: scope, key: "daily:2024-02-04")
+        XCTAssertEqual(recovered.map(\.title), ["From playlist", "From daily"])
+        XCTAssertNil(visitedDaily)
+        XCTAssertEqual(unvisitedDaily, "Later daily page")
+
+        let cancelled = Task { await store.restoreCachedSongs(ids: [7, 8]) }
+        cancelled.cancel()
+        let cancelledSongs = await cancelled.value
+        XCTAssertTrue(cancelledSongs.isEmpty)
+        await store.activate(nil, refresh: false)
+    }
+
     func testLibraryPlaylistRestoresItsFirstSongCoverBeforeHomeActivation() async throws {
         let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -700,36 +700,48 @@ import Observation
         guard revision == generation, !Task.isCancelled else { return [] }
         return loaded + recovered
     }
+
+    private struct CachedSongLookup: Sendable {
+        var remaining: Set<Int64>
+        var songs: [NeteaseMusicSong] = []
+
+        mutating func appendMatches(from songs: [NeteaseMusicSong]) {
+            for song in songs where remaining.remove(song.id) != nil {
+                self.songs.append(song)
+                if remaining.isEmpty { break }
+            }
+        }
+    }
+
     @concurrent private static func readCachedSongs(ids: Set<Int64>, scope: String, dailyHistoryDirectory: URL,
                                                    pageCache: NeteasePageCache) async throws -> [NeteaseMusicSong] {
-        var missing = ids
-        var found: [NeteaseMusicSong] = []
-        func collect(_ songs: [NeteaseMusicSong]) {
-            for song in songs where missing.remove(song.id) != nil { found.append(song) }
-        }
-        let playlists = (try? await pageCache.entries(NeteasePlaylistDetail.self, scope: scope, prefix: "playlist:")) ?? [:]
-        for detail in playlists.values {
-            try Task.checkCancellation()
-            collect(detail.songs)
-            if missing.isEmpty { return found }
-        }
-        let snapshots = (try? await pageCache.entries(NeteaseDailySnapshot.self, scope: scope, prefix: "daily:")) ?? [:]
-        for (key, snapshot) in snapshots where matches(snapshot, key: String(key.dropFirst("daily:".count))) {
-            try Task.checkCancellation()
-            collect(snapshot.songs)
-            if missing.isEmpty { return found }
-        }
+        var lookup = CachedSongLookup(remaining: ids)
+        lookup = (try? await pageCache.reduceEntries(NeteasePlaylistDetail.self, scope: scope, prefix: "playlist:",
+                                                     into: lookup) { lookup, _, detail in
+            lookup.appendMatches(from: detail.songs)
+            return !lookup.remaining.isEmpty
+        }) ?? lookup
+        if lookup.remaining.isEmpty { return lookup.songs }
+        lookup = (try? await pageCache.reduceEntries(NeteaseDailySnapshot.self, scope: scope, prefix: "daily:",
+                                                     into: lookup) { lookup, key, snapshot in
+            if matches(snapshot, key: String(key.dropFirst("daily:".count))) {
+                lookup.appendMatches(from: snapshot.songs)
+            }
+            return !lookup.remaining.isEmpty
+        }) ?? lookup
+        if lookup.remaining.isEmpty { return lookup.songs }
+        try Task.checkCancellation()
         let history = dailyHistoryDirectory.appendingPathComponent(scope, isDirectory: true)
         let files = (try? FileManager.default.contentsOfDirectory(at: history, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         for file in files where file.pathExtension == "json" {
             try Task.checkCancellation()
             let key = file.deletingPathExtension().lastPathComponent
             if let snapshot = try? readDailyArchive(key: key, root: dailyHistoryDirectory, scope: scope) {
-                collect(snapshot.songs)
+                lookup.appendMatches(from: snapshot.songs)
             }
-            if missing.isEmpty { return found }
+            if lookup.remaining.isEmpty { break }
         }
-        return found
+        return lookup.songs
     }
     private func rebuildSongCatalog() {
         let songs = cache.details.values.flatMap(\.songs) + cache.snapshots.values.flatMap(\.songs)
