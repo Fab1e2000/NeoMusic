@@ -17,13 +17,19 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
         let online = root.appending(path: "online-playlist-preferences-2.json")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var files: [URL] = []
-        for byte in UInt8(1)...UInt8(6) {
+        for byte in UInt8(1)...UInt8(7) {
             let key = try LocalMusicScanner.storeArtwork(Data([byte]), in: directory)
             files.append(directory.appending(path: key + ".image"))
         }
         let track = LocalTrack(id: "track.flac", title: "Track", artist: "Artist", album: "Album",
             albumArtist: "Artist", trackNumber: 1, duration: 60, artworkData: nil, addedDate: Date(),
             artworkKey: files[0].deletingPathExtension().lastPathComponent)
+        var previousTrack = track
+        previousTrack.artworkKey = files[5].deletingPathExtension().lastPathComponent
+        let link = directory.appending(path: String(repeating: "a", count: 64) + ".image")
+        let outside = root.appending(path: "outside.image")
+        try Data([42]).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
         try AtomicJSONStore.write([track], to: tracks)
         func song(_ file: URL) -> PlaybackSongSnapshot {
             PlaybackSongSnapshot(LibrarySongItem(id: "netease:2:3", title: "Song", artist: "", album: "", albumArtist: "",
@@ -35,15 +41,17 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
             nextOrder: 0, onlineSongs: ["netease:2:3": song(files[2])]), to: playlists)
         try Data("invalid online preferences".utf8).write(to: online)
         let cache = LocalLibraryTrackCache()
-        try await cache.reclaimOrphanedArtwork(at: tracks, retaining: [files[4]])
+        try await cache.reclaimOrphanedArtwork(at: tracks, previousTracks: [previousTrack], retaining: [files[4]])
         XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
 
         let preference = PlaylistLibrary.OnlinePreference(favorite: false, pinned: false, folder: nil, firstSeen: nil,
             lastPlayed: nil, retained: .init(title: "Cover", subtitle: nil, artworkFile: files[3], songIDs: []))
         try AtomicJSONStore.write(["netease-playlist:2:1": preference], to: online)
-        try await cache.reclaimOrphanedArtwork(at: tracks, retaining: [files[4]])
+        try await cache.reclaimOrphanedArtwork(at: tracks, previousTracks: [previousTrack], retaining: [files[4]])
         XCTAssertTrue(files.dropLast().allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
-        XCTAssertFalse(FileManager.default.fileExists(atPath: files[5].path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[6].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: link.path))
+        XCTAssertEqual(try Data(contentsOf: outside), Data([42]))
     }
 
     func testAlbumShelfPreservesOrderArtworkCreditsAndVisibility() throws {

@@ -451,8 +451,15 @@ actor LocalLibraryTrackCache {
         do {
             let directoryValues = try directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
             guard directoryValues.isSymbolicLink == false, directoryValues.isDirectory == true else { return }
+            let previousKeys = Set(previousTracks.lazy.compactMap(\.artworkKey))
             let candidates = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(properties),
-                                                               options: .skipsHiddenFiles)
+                                                               options: .skipsHiddenFiles).filter { file in
+                guard file.pathExtension == "image" else { return false }
+                let name = file.deletingPathExtension().lastPathComponent
+                return !previousKeys.contains(name) && name.utf8.count == 64
+                    && name.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            }
+            guard !candidates.isEmpty else { return }
             let store = trackIndex.deletingLastPathComponent()
             guard let tracks = try AtomicJSONStore.read([LocalTrack].self, from: trackIndex) else { return }
             let playlist = try AtomicJSONStore.read(PlaylistLibrary.Snapshot.self, from: store.appending(path: "playlists.json"))
@@ -473,10 +480,7 @@ actor LocalLibraryTrackCache {
                 [$0.standardizedFileURL.path, $0.resolvingSymlinksInPath().path]
             })
             let unreferenced = try candidates.filter { file in
-                let name = file.deletingPathExtension().lastPathComponent
-                guard file.pathExtension == "image", name.utf8.count == 64,
-                      name.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                      !retained.contains(file.standardizedFileURL.path),
+                guard !retained.contains(file.standardizedFileURL.path),
                       !retained.contains(file.resolvingSymlinksInPath().path) else { return false }
                 let values = try file.resourceValues(forKeys: properties)
                 return values.isRegularFile == true && values.isSymbolicLink == false
