@@ -137,10 +137,16 @@ final class PlayerInteractionTests: XCTestCase {
     }
 
     @MainActor func testOffscreenQueueHeaderReturnsAtLyricsPosition() throws {
+        continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-frontendReviewPreview", "player-performance"]
         app.launch()
         defer { app.terminate() }
+        let pause = app.buttons["暂停"].firstMatch
+        XCTAssertTrue(pause.waitForExistence(timeout: 15))
+        XCTAssertTrue(pause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        pause.tap()
+        XCTAssertTrue(app.buttons["播放"].firstMatch.waitForExistence(timeout: 5))
         let queue = app.buttons["继续播放"].firstMatch
         let lyrics = app.buttons["歌词"].firstMatch
         XCTAssertTrue(queue.waitForExistence(timeout: 15))
