@@ -35,6 +35,65 @@ final class RemoteAudioSourceTests: XCTestCase {
         withExtendedLifetime(delegate) {}
     }
 
+    func testNewSeekDiscardsProbeErrorQueuedByOldRequest() throws {
+        let started = expectation(description: "first header probe started")
+        let completed = expectation(description: "replacement stream completed")
+        let audio = Data([1, 2, 3, 4])
+        let probes = Atomic(0)
+        let (source, networking) = makeSource { request in
+            if request.request.value(forHTTPHeaderField: "Range") != nil {
+                let attempt = probes.write { count in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    started.fulfill()
+                } else {
+                    request.respond(length: audio.count)
+                }
+                return
+            }
+            request.respond(length: audio.count)
+            request.client?.urlProtocol(request, didLoad: audio)
+            request.client?.urlProtocolDidFinishLoading(request)
+        }
+        defer { source.close(); networking.session.invalidateAndCancel() }
+
+        var delivered = Data()
+        let delegate = SourceDelegate(onData: { delivered.append($0) }, onError: { error in
+            XCTFail("Replacement seek received obsolete probe error: \(error)")
+        }, onEOF: {
+            XCTAssertEqual(delivered, audio)
+            completed.fulfill()
+        })
+        source.delegate = delegate
+        source.seek(at: 0)
+        wait(for: [started], timeout: 3)
+
+        let fetched = expectation(description: "in-flight probe task fetched")
+        let taskSlot = Atomic<URLSessionTask?>(nil)
+        networking.session.getAllTasks { tasks in
+            taskSlot.write { $0 = tasks.first }
+            fetched.fulfill()
+        }
+        wait(for: [fetched], timeout: 3)
+        let task = try XCTUnwrap(taskSlot.value)
+        let networkDelegate = try XCTUnwrap(networking.delegate)
+
+        source.underlyingQueue.sync {
+            // Deliver the old transport completion before the new seek yields its source queue.
+            networking.networkQueue.sync {
+                networkDelegate.urlSession(networking.session, task: task,
+                                           didCompleteWithError: URLError(.cannotConnectToHost))
+            }
+            source.seek(at: 0)
+        }
+
+        wait(for: [completed], timeout: 3)
+        XCTAssertEqual(probes.value, 2)
+        withExtendedLifetime(delegate) {}
+    }
+
     func testCloseCancelsInFlightProbe() {
         let started = expectation(description: "probe started")
         let stopped = expectation(description: "probe cancelled by close")

@@ -227,10 +227,17 @@ public class RemoteAudioSource: AudioStreamSource {
 
     public func seek(at offset: Int) {
         guard let generation = resetRequests() else { return }
+        onSourceQueue { $0.beginSeek(at: offset, generation: generation) }
+    }
+
+    private func onSourceQueue(_ operation: @escaping @Sendable (RemoteAudioSource) -> Void) {
         if DispatchQueue.getSpecific(key: queueKey) == true {
-            beginSeek(at: offset, generation: generation)
+            operation(self)
         } else {
-            underlyingQueue.async { [weak self] in self?.beginSeek(at: offset, generation: generation) }
+            underlyingQueue.async { [weak self] in
+                guard let self else { return }
+                operation(self)
+            }
         }
     }
 
@@ -441,9 +448,9 @@ public class RemoteAudioSource: AudioStreamSource {
                     if response.map({ $0.statusCode < 300 }) ?? true { completion() }
                 }
             case let .stream(.failure(error)):
-                self.delegate?.errorOccurred(source: self, error: error)
+                self.reportTransportFailure(error, generation: generation)
             case .complete:
-                self.delegate?.errorOccurred(source: self, error: NetworkError.missingData)
+                self.reportTransportFailure(NetworkError.missingData, generation: generation)
             case .stream(.success):
                 break
             }
@@ -497,7 +504,7 @@ public class RemoteAudioSource: AudioStreamSource {
             handleFailedStreamEvent(error: error, generation: generation)
         case let .complete(event):
             if let error = event.error {
-                delegate?.errorOccurred(source: self, error: error)
+                reportTransportFailure(error, generation: generation)
             } else {
                 addCompletionOperation { [weak self] in
                     guard let self, self.isCurrent(generation) else { return }
@@ -562,9 +569,16 @@ public class RemoteAudioSource: AudioStreamSource {
         delegate?.errorOccurred(source: self, error: error)
     }
 
+    private func reportTransportFailure(_ error: Error, generation: Int) {
+        onSourceQueue { source in
+            guard source.isCurrent(generation) else { return }
+            source.delegate?.errorOccurred(source: source, error: error)
+        }
+    }
+
     private func handleSuccessfulStreamEvent(response: NetworkDataStream.Response, generation: Int) {
         guard let audioData = response.data else {
-            delegate?.errorOccurred(source: self, error: NetworkError.missingData)
+            reportTransportFailure(NetworkError.missingData, generation: generation)
             return
         }
         requestLock.withLock {
@@ -635,7 +649,7 @@ public class RemoteAudioSource: AudioStreamSource {
                 self.retryTransfer(generation: generation)
             }
         }
-        if exhausted, isCurrent(generation) { delegate?.errorOccurred(source: self, error: error) }
+        if exhausted { reportTransportFailure(error, generation: generation) }
         // A path update can arrive before waitingForNetwork is registered.
         if !connected, netStatusService.isConnected {
             NetworkRecovery(source: self).scheduleRetry(for: generation)
