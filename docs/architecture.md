@@ -32,7 +32,7 @@
 | 依赖 | 来源 / 版本 | 路径 |
 | --- | --- | --- |
 | `FrontAM` | 远程 SPM 包（`0.2.1+`，Swift tools 6.2、Swift 6 语言模式、iOS 27.0+，内含 vendored `LNPopupUI` / `LNPopupController`） | `https://github.com/Fab1e2000/FrontAM.git` |
-| `AudioStreaming` | 本地包 | `Packages/AudioStreaming` |
+| `AudioStreaming` | 本地包（Swift tools 6.0、Swift 6 语言模式） | `Packages/AudioStreaming` |
 | `AudioTags`（TagLib 封装） | 本地包 | `Packages/AudioTags` |
 | `Nuke` | SPM `13.2.0` | 远程包 |
 | `LNSwiftUIUtils` | SPM `1.1.5`（FrontAM 使用，宿主工程也声明精确版本） | 远程包 |
