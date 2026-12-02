@@ -150,7 +150,7 @@ final class NeteaseSearchStore {
             }
         }
         categoriesTask = work
-        await work.value
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if self.generation == generation { categoriesTask = nil }
     }
 

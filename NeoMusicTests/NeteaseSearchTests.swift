@@ -187,6 +187,41 @@ import XCTest
         XCTAssertTrue(store.categories.isEmpty); XCTAssertNil(store.categoryPage); XCTAssertNil(store.category)
     }
 
+    func testCancellingSearchCatalogueRefreshKeepsCategoriesAndAllowsRetry() async throws {
+        let path = "/eapi/playlist/catalogue"
+        let (client, network) = client(responses: [path: [
+            Data(#"{"code":200,"sub":[{"name":"Original","category":0}]}"#.utf8),
+            Data(#"{"code":200,"sub":[{"name":"Cancelled","category":0}]}"#.utf8),
+            Data(#"{"code":503}"#.utf8),
+            Data(#"{"code":200,"sub":[{"name":"Refreshed","category":0}]}"#.utf8)
+        ]])
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseSearchStore(client: client)
+        await store.loadCategories()
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, search: store)
+        let integration = SearchMusicIntegration(account: account, container: AppContainer())
+        integration.connect()
+        let refresh = try XCTUnwrap(integration.model.onRefresh)
+        XCTAssertEqual(integration.model.categories.map(\.title), ["Original"])
+
+        for _ in 0..<2 {
+            let request = Task { await refresh() }
+            SearchFixtureProtocol.state.withLock { $0.beforeResponse = { request.cancel() } }
+            await request.value
+
+            XCTAssertTrue(request.isCancelled)
+            XCTAssertEqual(store.categories.map(\.name), ["Original"])
+            XCTAssertNil(store.categoriesError)
+            XCTAssertFalse(store.isLoadingCategories)
+        }
+
+        await refresh()
+        try await waitForPublication { integration.model.categories.map(\.title) == ["Refreshed"] }
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 4)
+    }
+
     func testCancellingCategoryRefreshKeepsPreviousPageAndCache() async {
         let path = "/eapi/playlist/list"
         let (client, network) = client(responses: [path: [
