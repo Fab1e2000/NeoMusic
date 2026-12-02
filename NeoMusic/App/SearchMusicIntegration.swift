@@ -141,8 +141,9 @@ final class SearchMusicIntegration {
         publish()
     }
 
-    private func runQuery(force: Bool = false) {
-        guard let store, isCurrentSession else { return }
+    @discardableResult
+    private func runQuery(force: Bool = false) -> Task<Void, Never>? {
+        guard let store, isCurrentSession else { return nil }
         queryTask?.cancel()
         let id = UUID(); queryID = id
         let query = model.query, kind = model.kind, submitted = model.submitted
@@ -163,7 +164,13 @@ final class SearchMusicIntegration {
         if !submitted { model.keywords = []; model.suggestions = [] }
         model.isLoading = !query.isEmpty
         let revision = store.sessionScope.revision
-        queryTask = Task {
+        let task = Task {
+            defer {
+                if Task.isCancelled, store.sessionScope.revision == revision, queryID == id, isCurrentSession {
+                    publishStatus(store)
+                    model.isLoading = false
+                }
+            }
             guard store.sessionScope.isCurrent(revision), queryID == id, isCurrentSession else { return }
             await store.cancelQuery()
             guard store.sessionScope.isCurrent(revision), queryID == id, isCurrentSession else { return }
@@ -176,14 +183,16 @@ final class SearchMusicIntegration {
             guard store.sessionScope.isCurrent(revision), queryID == id, isCurrentSession else { return }
             model.isLoading = false; publish()
         }
+        queryTask = task
+        return task
     }
 
     private func refresh() async {
         if !model.isSearching && !model.submitted {
             await store?.loadCategories(force: true)
         } else {
-            runQuery(force: true)
-            await queryTask?.value
+            guard !Task.isCancelled, let task = runQuery(force: true) else { return }
+            await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         }
     }
 

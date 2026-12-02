@@ -222,6 +222,61 @@ import XCTest
         XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 4)
     }
 
+    func testCancellingSubmittedSearchRefreshKeepsResultsAndAllowsRetry() async throws {
+        let path = "/eapi/search/get"
+        let (client, network) = client(responses: [
+            path: [
+                Data(#"{"code":200,"result":{"artists":[{"id":1,"name":"Original"}],"artistCount":2}}"#.utf8),
+                Data(#"{"code":200,"result":{"artists":[{"id":2,"name":"Cancelled"}],"artistCount":1}}"#.utf8),
+                Data(#"{"code":503}"#.utf8),
+                Data(#"{"code":200,"result":{"artists":[{"id":3,"name":"Refreshed"}],"artistCount":1}}"#.utf8)
+            ],
+            "/eapi/playlist/catalogue": [Data(#"{"code":200,"sub":[]}"#.utf8)]
+        ])
+        defer { network.invalidateAndCancel() }
+        let suite = "search-refresh-cancellation-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = NeteaseSearchStore(client: client, defaults: defaults)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, search: store)
+        let integration = SearchMusicIntegration(account: account, container: AppContainer())
+        integration.connect()
+        await store.loadCategories()
+        let model = integration.model
+        model.kind = .artist
+        model.submit("Artist")
+        try await waitForPublication { model.groups.first?.items.first?.id == "100:1" && !model.isLoading }
+        let refresh = try XCTUnwrap(model.onRefresh)
+
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await refresh()
+        }.value
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 1)
+
+        for _ in 0..<2 {
+            let request = Task { await refresh() }
+            SearchFixtureProtocol.state.withLock { $0.beforeResponse = { request.cancel() } }
+            await request.value
+
+            XCTAssertTrue(request.isCancelled)
+            XCTAssertEqual(store.page?.groups.first?.items.map(\.resourceID), [1])
+            XCTAssertEqual(model.groups.first?.items.map(\.id), ["100:1"])
+            XCTAssertEqual(model.cachedGroups[.artist]?.first?.items.map(\.id), ["100:1"])
+            XCTAssertNil(store.error)
+            XCTAssertNil(model.error)
+            XCTAssertFalse(store.isLoading)
+            XCTAssertFalse(model.isLoading)
+            XCTAssertTrue(model.hasMore)
+        }
+
+        await refresh()
+        try await waitForPublication { model.groups.first?.items.first?.id == "100:3" && !model.isLoading }
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 4)
+    }
+
     func testCancellingCategoryRefreshKeepsPreviousPageAndCache() async {
         let path = "/eapi/playlist/list"
         let (client, network) = client(responses: [path: [
