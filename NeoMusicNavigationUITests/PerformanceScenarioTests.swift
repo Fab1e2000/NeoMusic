@@ -387,7 +387,7 @@ final class PerformanceScenarioTests: XCTestCase {
         XCTAssertEqual(mini.label, "播放")
     }
 
-    func testPlayerPagesWithTimedLyrics() throws {
+    func testPlayerPagesWithTimedLyrics() async throws {
         guard ProcessInfo.processInfo.environment["NEOMUSIC_PERFORMANCE_LYRICS"] == "1" else {
             throw XCTSkip("Requires the separate timed-lyrics smoke fixture")
         }
@@ -399,10 +399,29 @@ final class PerformanceScenarioTests: XCTestCase {
         title.tap()
         XCTAssertTrue(app.buttons["收起播放器"].waitForExistence(timeout: 5))
         screenshot("player-artwork", app)
-        try XCTUnwrap(app.buttons.matching(identifier: "歌词").allElementsBoundByIndex.first { $0.isHittable }).tap()
+        let lyrics = try XCTUnwrap(app.buttons.matching(identifier: "歌词").allElementsBoundByIndex.first { $0.isHittable })
+        let lyricsFrame = lyrics.frame
+        let appFrame = app.frame
+        let revealControls = app.coordinate(withNormalizedOffset: CGVector(
+            dx: (lyricsFrame.midX - appFrame.minX) / appFrame.width,
+            dy: (lyricsFrame.midY - appFrame.minY) / appFrame.height
+        ))
+        lyrics.tap()
         XCTAssertTrue(app.buttons["Performance lyric one"].firstMatch.waitForExistence(timeout: 5))
         screenshot("player-lyrics", app)
-        showQueue(app)
+        let queue = app.buttons["继续播放"].firstMatch
+        let controlsHidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            MainActor.assumeIsolated {
+                guard queue.exists else { return true }
+                let frame = queue.frame
+                return !appFrame.contains(CGPoint(x: frame.midX, y: frame.midY))
+            }
+        }, object: nil)
+        await fulfillment(of: [controlsHidden], timeout: 8)
+        revealControls.tap()
+        XCTAssertTrue(queue.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        queue.tap()
+        XCTAssertTrue(app.staticTexts["Track 002"].firstMatch.waitForExistence(timeout: 5))
         screenshot("player-queue", app)
         app.buttons["收起播放器"].tap()
         XCTAssertTrue(mini.waitForExistence(timeout: 5))
