@@ -112,6 +112,38 @@ import XCTest
         XCTAssertFalse(model.hasMore)
     }
 
+    func testCancellingSearchPaginationKeepsPreviousPageAndCache() async {
+        let path = "/eapi/search/get"
+        let (client, network) = client(responses: [path: [
+            Data(#"{"code":200,"result":{"artists":[{"id":1,"name":"Original"}],"artistCount":2}}"#.utf8),
+            Data(#"{"code":200,"result":{"artists":[{"id":2,"name":"Cancelled"}],"artistCount":3}}"#.utf8),
+            Data(#"{"code":503}"#.utf8),
+            Data(#"{"code":200,"result":{"artists":[{"id":3,"name":"Last"}],"artistCount":2}}"#.utf8)
+        ]])
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseSearchStore(client: client)
+        await store.search("Artist", kind: .artist)
+
+        for _ in 0..<2 {
+            let request = Task { await store.loadMore() }
+            SearchFixtureProtocol.state.withLock { $0.beforeResponse = { request.cancel() } }
+            await request.value
+
+            XCTAssertTrue(request.isCancelled)
+            XCTAssertEqual(store.page?.groups.first?.items.map(\.resourceID), [1])
+            XCTAssertEqual(store.page?.nextOffset, 1)
+            XCTAssertNil(store.moreError)
+            XCTAssertFalse(store.isLoadingMore)
+        }
+
+        await store.search("Artist", kind: .artist)
+        XCTAssertEqual(store.page?.groups.first?.items.map(\.resourceID), [1])
+        await store.loadMore()
+        XCTAssertEqual(store.page?.groups.first?.items.map(\.resourceID), [1, 3])
+        XCTAssertFalse(store.page?.hasMore ?? true)
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 4)
+    }
+
     func testGuestRequestsUseSearchProfileWithoutCredentials() throws {
         let transport = NeteaseAccountClient()
         let request = try transport.makeRequest(credential: nil, path: "/api/search/get", fields: ["s": "test"], profile: .search)
@@ -185,6 +217,40 @@ import XCTest
         XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1, 2, 3])
         await store.setSession(owner: 2, credential: nil)
         XCTAssertTrue(store.categories.isEmpty); XCTAssertNil(store.categoryPage); XCTAssertNil(store.category)
+    }
+
+    func testCancellingCategoryPaginationKeepsPreviousPageAndCache() async {
+        let path = "/eapi/playlist/list"
+        let (client, network) = client(responses: [path: [
+            Data(#"{"code":200,"more":true,"playlists":[{"id":1,"name":"Original"}]}"#.utf8),
+            Data(#"{"code":200,"more":true,"playlists":[{"id":2,"name":"Cancelled"}]}"#.utf8),
+            Data(#"{"code":503}"#.utf8),
+            Data(#"{"code":200,"more":false,"playlists":[{"id":3,"name":"Other category"}]}"#.utf8),
+            Data(#"{"code":200,"more":false,"playlists":[{"id":4,"name":"Last"}]}"#.utf8)
+        ]])
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseSearchStore(client: client)
+        await store.openCategory("流行")
+
+        for _ in 0..<2 {
+            let request = Task { await store.loadMoreCategory() }
+            SearchFixtureProtocol.state.withLock { $0.beforeResponse = { request.cancel() } }
+            await request.value
+
+            XCTAssertTrue(request.isCancelled)
+            XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1])
+            XCTAssertEqual(store.categoryPage?.nextOffset, 1)
+            XCTAssertNil(store.categoryMoreError)
+            XCTAssertFalse(store.isLoadingMoreCategory)
+        }
+
+        await store.openCategory("民谣")
+        await store.openCategory("流行")
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1])
+        await store.loadMoreCategory()
+        XCTAssertEqual(store.categoryPage?.groups.first?.items.map(\.resourceID), [1, 4])
+        XCTAssertFalse(store.categoryPage?.hasMore ?? true)
+        XCTAssertEqual(SearchFixtureProtocol.state.withLock { $0.counts[path] }, 5)
     }
 
     func testCancellingSearchCatalogueRefreshKeepsCategoriesAndAllowsRetry() async throws {

@@ -211,7 +211,7 @@ final class NeteaseSearchStore {
             }
         }
         categoryTask = work
-        await work.value
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if categoryID == id { categoryTask = nil }
     }
 
@@ -305,7 +305,7 @@ final class NeteaseSearchStore {
             }
         }
         searchTask = work
-        await work.value
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if searchID == id { searchTask = nil }
     }
     static func merging(_ old: NeteaseSearchPage, _ incoming: NeteaseSearchPage) -> NeteaseSearchPage {
