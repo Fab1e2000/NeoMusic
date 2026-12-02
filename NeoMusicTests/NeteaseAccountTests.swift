@@ -16,16 +16,16 @@ final class NeteaseAccountTests: XCTestCase {
 
     func testFailedLoginCandidatesReleaseOnlyTheirOwnCookieStorage() async throws {
         let active = try credential("active")
+        let storage = AccountTestStorage()
         var removed: [String] = []
-        var allowLogin = true
         let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
             validateCredential: { _ in
-                guard allowLogin else { throw NeteaseAccountError.authenticationRequired }
+                if let error = storage.validationError { throw error }
                 return self.first
             }, cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
             clearSessionCookies: { removed.append($0.musicU) })
         try await account.completeLogin(credential: active)
-        allowLogin = false
+        storage.validationError = NeteaseAccountError.authenticationRequired
         for value in ["invalid-a", "invalid-b", "active"] {
             do { try await account.completeLogin(credential: credential(value)); XCTFail("Invalid login accepted") }
             catch { XCTAssertEqual(account.profile?.userID, first.userID) }

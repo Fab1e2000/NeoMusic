@@ -793,13 +793,14 @@ import XCTest
         let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
         let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
-        var available = false
+        let available = Atomic(false)
         var requests = 0
         model.configurePlayback(resolveResource: { _ in
             requests += 1
-            return PlaybackResource(url: available ? file : remote, quality: available ? "local" : "remote")
+            let isAvailable = available.load(ordering: .relaxed)
+            return PlaybackResource(url: isAvailable ? file : remote, quality: isAvailable ? "local" : "remote")
         }, persistenceURL: state)
-        model.configureOfflineSongs { _ in available ? song : nil }
+        model.configureOfflineSongs { _ in available.load(ordering: .relaxed) ? song : nil }
         model.restoreOnlineIdentity(ownerID: "12")
         model.repeatMode = .off
         model.startCurrent(at: 2.5)
@@ -810,7 +811,7 @@ import XCTest
         XCTAssertEqual(try XCTUnwrap(before.currentPlaybackTime), 2.5, accuracy: 0.12)
         let entryIDs = model.entryIDs
 
-        available = true
+        available.store(true, ordering: .relaxed)
         model.reconcileOfflineAvailability()
         await model.waitForResourceResolution()
         let after = await engine.debugBackendState()
@@ -823,9 +824,9 @@ import XCTest
         XCTAssertEqual(model.actualQuality, "local")
         XCTAssertEqual(requests, 2)
 
-        available = false
+        available.store(false, ordering: .relaxed)
         model.reconcileOfflineAvailability()
-        available = true
+        available.store(true, ordering: .relaxed)
         model.reconcileOfflineAvailability()
         await model.waitForResourceResolution()
         let retained = await engine.debugBackendState()

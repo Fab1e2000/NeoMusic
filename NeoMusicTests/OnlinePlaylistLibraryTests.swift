@@ -36,44 +36,47 @@ import XCTest
     }
 
     func testPickerSelectAllWaitsForCloudPagesAndRejectsFailureAndAccountChange() async {
+        @MainActor final class CompletionState {
+            enum Outcome { case failure, success, accountChanged }
+            var outcome = Outcome.failure
+            var revision = UUID()
+            var calls: [String] = []
+        }
         let host = AppContainer()
         let library = host.playlistLibrary
         let source = host.musicPickerSource
-        var revision = UUID()
-        host.catalog.activeArtistSession = { revision }
+        let state = CompletionState()
+        host.catalog.activeArtistSession = { state.revision }
         let item = LibraryPlaylistItem(id: "cloud:1:42", title: "Cloud", artwork: .playlist, sourceOwnerID: "1")
         let local = LibraryPlaylistItem(id: "local", title: "Local", artwork: .playlist)
         let first = LibrarySongItem.unavailable("first"), last = LibrarySongItem.unavailable("last")
         library.setExternalCollection(item: local, songs: [last])
         library.replaceOnlinePlaylists(items: [item], songs: [:], ownerID: "1")
-        var calls: [String] = []
         library.loadOnlinePlaylist = { id in
-            calls.append("first")
+            state.calls.append("first")
             library.setPlaylistDetailReceived(true, for: id)
             library.contents[id] = [first]
             library.setOnlineHasMore(id, true, totalCount: 2)
         }
-        var switchAccount = false
-        var succeeding = false
         library.completeOnlinePlaylist = { id in
-            calls.append("next")
-            guard succeeding else { return false }
-            if switchAccount { revision = UUID() }
+            state.calls.append("next")
+            guard state.outcome != .failure else { return false }
+            if state.outcome == .accountChanged { state.revision = UUID() }
             library.contents[id] = [first, last]
             library.setOnlineHasMore(id, false, totalCount: 2)
             return true
         }
         let localTracks = await source.completePlaylistTracks(local) { [] }
         XCTAssertEqual(localTracks?.map(\.id), [last.id])
-        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(state.calls.isEmpty)
         let partial = await source.completePlaylistTracks(item) { [first] }
         XCTAssertNil(partial)
-        XCTAssertEqual(calls, ["first", "next"])
-        succeeding = true
+        XCTAssertEqual(state.calls, ["first", "next"])
+        state.outcome = .success
         let complete = await source.completePlaylistTracks(item) { [first] }
         XCTAssertEqual(complete?.map(\.id), [first.id, last.id])
-        XCTAssertEqual(calls, ["first", "next", "next"])
-        switchAccount = true
+        XCTAssertEqual(state.calls, ["first", "next", "next"])
+        state.outcome = .accountChanged
         library.setOnlineHasMore(item.id, true)
         let stale = await source.completePlaylistTracks(item) { [first] }
         XCTAssertNil(stale)
