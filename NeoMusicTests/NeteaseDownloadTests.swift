@@ -5,7 +5,7 @@ import XCTest
 @testable import NeoMusic
 
 final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
-    private struct Saved: Encodable {
+    private struct Saved: Codable {
         var records: [NeteaseDownloadRecord] = []
         var collections: [NeteaseDownloadCollection] = []
         var jobs: [NeteaseDownloadJob] = []
@@ -954,6 +954,102 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await Task.yield(); await gate.open(); await stop.value
         XCTAssertNil(store.records[12]); XCTAssertEqual(store.records[99], record)
         XCTAssertEqual(try Data(contentsOf: existingURL), Data("existing".utf8))
+    }
+
+    @MainActor func testStoppingAnOldAttemptPreservesReplacementDownloadState() async throws {
+        let root = try directory(), oldJob = try stage(root), gate = DownloadProcessingGate()
+        try persist(Saved(jobs: [oldJob]), root: root)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PendingDownloadProtocol.self]
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: configuration)
+        let cancelled = expectation(description: "old processor cancelled")
+        let replacementStarted = expectation(description: "replacement transfer started")
+        let store = store(root, transport: transport, responses: [
+            #"{"code":200}"#,
+            #"{"code":200,"songs":[{"id":12,"name":"Song","ar":[{"name":"Artist"}],"al":{"id":3,"name":"Album"},"dt":60000}]}"#,
+            #"{"code":200,"album":{"id":3,"name":"Album","size":0},"songs":[]}"#,
+            #"{"code":200,"data":{"id":12,"url":"https://download.invalid/pending","type":"flac","level":"lossless"}}"#
+        ], processor: { _, _, _, _ in
+            await withTaskCancellationHandler { await gate.pause() } onCancel: { cancelled.fulfill() }
+            throw CancellationError()
+        })
+        await store.activate(try saved())
+        await gate.waitUntilStarted()
+        store.onProgressChanged = { [weak store] id in
+            if id == 12, store?.states[id] == .downloading(0) { replacementStarted.fulfill() }
+        }
+
+        let stop = Task { await store.stop(songIDs: [12]) }
+        await fulfillment(of: [cancelled], timeout: 2)
+        let replacement = await Task { try await store.enqueue(songIDs: [12]) }.result
+        if case .success = replacement { await fulfillment(of: [replacementStarted], timeout: 2) }
+        await gate.open()
+        await stop.value
+        try replacement.get()
+
+        XCTAssertEqual(store.states[12], .downloading(0))
+        let indexURL = root.appending(path: "index.json")
+        let index = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: indexURL))
+        XCTAssertEqual(index.jobs.count, 1)
+        let replacementJob = try XCTUnwrap(index.jobs.first)
+        XCTAssertNotEqual(replacementJob.id, oldJob.id)
+        XCTAssertFalse(replacementJob.cancelled)
+        XCTAssertNil(store.resource(songID: 12))
+
+        await store.stop(songIDs: [12])
+        XCTAssertNil(store.states[12])
+        XCTAssertTrue(try JSONDecoder().decode(Saved.self, from: Data(contentsOf: indexURL)).jobs.isEmpty)
+    }
+
+    @MainActor func testFailedReplacementDoesNotRestoreTheStoppedDownload() async throws {
+        let root = try directory(), oldJob = try stage(root)
+        var otherJob = NeteaseDownloadJob(id: UUID(), ownerID: 1, metadata: song(99), requestedQuality: .lossless)
+        otherJob.error = "Previous transfer failed"
+        try persist(Saved(jobs: [oldJob, otherJob]), root: root)
+        let processor = DownloadProcessingGate(), indexWrite = DownloadProcessingGate()
+        let cancelled = expectation(description: "old processor cancelled")
+        let hasFailedWrite = Mutex(false)
+        let store = store(root, responses: [
+            #"{"code":200}"#,
+            #"{"code":200,"songs":[{"id":12,"name":"Song","ar":[{"name":"Artist"}],"al":{"id":3,"name":"Album"},"dt":60000}]}"#,
+            #"{"code":200,"album":{"id":3,"name":"Album","size":0},"songs":[]}"#
+        ], processor: { _, _, _, _ in
+            await withTaskCancellationHandler { await processor.pause() } onCancel: { cancelled.fulfill() }
+            throw CancellationError()
+        }, writer: { data, url in
+            let snapshot = try JSONDecoder().decode(Saved.self, from: data)
+            let includesReplacement = snapshot.jobs.contains { $0.metadata.song.id == 12 && $0.id != oldJob.id }
+            if includesReplacement, hasFailedWrite.withLock({ value in
+                if value { return false }
+                value = true
+                return true
+            }) {
+                await indexWrite.pause()
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try await NeteaseDownloadStore.writeIndexFile(data, url)
+        })
+        await store.activate(try saved())
+        await processor.waitUntilStarted()
+
+        let stop = Task { await store.stop(songIDs: [12, 99]) }
+        await fulfillment(of: [cancelled], timeout: 2)
+        let replacement = Task { try await store.enqueue(songIDs: [12]) }
+        await indexWrite.waitUntilStarted()
+        await processor.open()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.states[99] != nil, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertNil(store.states[99])
+
+        await indexWrite.open()
+        if case .success = await replacement.result { XCTFail("Expected the replacement index write to fail") }
+        await stop.value
+
+        XCTAssertNil(store.states[12])
+        XCTAssertNil(store.resource(songID: 12))
+        let index = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: root.appending(path: "index.json")))
+        XCTAssertTrue(index.jobs.isEmpty)
+        XCTAssertFalse(NeteaseReplySequenceProtocol.state.withLock { $0.paths.contains { $0.contains("/download/") } })
     }
 }
 

@@ -51,6 +51,8 @@ final class NeteaseDownloadStore {
     @ObservationIgnored private var workers: [UUID: Task<Void, Never>] = [:]
     private struct PlanningTask { let id: UUID; let task: Task<Void, Error> }
     @ObservationIgnored private var plans: [String: PlanningTask] = [:]
+    // Another worker can call pump() while a plan is writing its initial snapshot.
+    @ObservationIgnored private var unpersistedJobIDs: Set<UUID> = []
     // A restored task without a verifiable request policy must go through reconciliation.
     @ObservationIgnored private var transferring: [UUID: Bool?] = [:]
     @ObservationIgnored private var eventsBeforeRestore: [NeteaseDownloadTransport.Event] = []
@@ -269,7 +271,8 @@ final class NeteaseDownloadStore {
             guard self.sessionRevision == revision else { throw NeteaseDownloadError.accountChanged }
             let oldCollection = collection.flatMap { self.collections[$0.key] }
             var replacedJobs: [UUID: NeteaseDownloadJob] = [:]
-            var addedJobs: [UUID: NeteaseDownloadJob] = [:]
+            var addedJobs: [Int64: NeteaseDownloadJob] = [:]
+            var songsWithStoppingJobs = Set<Int64>()
             var oldStates: [Int64: NeteaseDownloadState] = [:]
             var submittedStates: [Int64: NeteaseDownloadState] = [:]
             if let collection { self.collections[collection.key] = collection }
@@ -283,13 +286,14 @@ final class NeteaseDownloadStore {
                 } else {
                     let previousJobs = self.jobIDsBySong[songID, default: []].compactMap { self.jobs[$0] }
                     if previousJobs.contains(where: { !$0.cancelled && $0.error == nil }) { continue }
-                    for previous in previousJobs {
+                    if previousJobs.contains(where: \.cancelled) { songsWithStoppingJobs.insert(songID) }
+                    for previous in previousJobs where !previous.cancelled {
                         replacedJobs[previous.id] = previous
                         self.updateJob(previous.id, to: nil)
                     }
                     let job = NeteaseDownloadJob(id: UUID(), ownerID: saved.profile.userID, metadata: metadata,
                                                 requestedQuality: selectedQuality)
-                    addedJobs[job.id] = job
+                    addedJobs[songID] = job
                     self.updateJob(job.id, to: job)
                     nextState = .queued
                 }
@@ -297,17 +301,34 @@ final class NeteaseDownloadStore {
                 submittedStates[songID] = nextState
                 self.states[songID] = nextState
             }
-            do { try await self.persist() }
-            catch {
+            let newJobIDs = addedJobs.values.map(\.id)
+            self.unpersistedJobIDs.formUnion(newJobIDs)
+            do {
+                defer { self.unpersistedJobIDs.subtract(newJobIDs) }
+                try await self.persist()
+            } catch {
                 if let collection, self.collections[collection.key] == collection {
                     self.collections[collection.key] = oldCollection
                 }
-                for (id, job) in addedJobs where self.jobs[id] == job { self.updateJob(id, to: nil) }
-                for (id, job) in replacedJobs where self.jobs[id] == nil {
+                let rolledBackSongs = Set(addedJobs.compactMap { songID, job -> Int64? in
+                    guard self.jobs[job.id] == job else { return nil }
+                    self.updateJob(job.id, to: nil)
+                    return songID
+                })
+                for (id, job) in replacedJobs where rolledBackSongs.contains(job.metadata.song.id) && self.jobs[id] == nil {
                     self.updateJob(id, to: job)
                 }
                 for (id, state) in submittedStates where self.states[id] == state {
-                    self.states[id] = oldStates[id]
+                    guard addedJobs[id] == nil || rolledBackSongs.contains(id) else { continue }
+                    if songsWithStoppingJobs.contains(id), self.jobIDsBySong[id] == nil {
+                        self.states.removeValue(forKey: id)
+                    } else {
+                        self.states[id] = oldStates[id]
+                    }
+                }
+                if !songsWithStoppingJobs.isDisjoint(with: rolledBackSongs) {
+                    // A stop may have queued its snapshot while these jobs were still present.
+                    try? await self.persist()
                 }
                 throw error
             }
@@ -364,7 +385,10 @@ final class NeteaseDownloadStore {
             updateJob(id, to: nil)
         }
         for id in ids { transferring.removeValue(forKey: id) }
-        for id in songs where !availableFileIDs.contains(id) { states.removeValue(forKey: id) }
+        for songID in songs where !availableFileIDs.contains(songID) {
+            let hasCurrentJob = jobIDsBySong[songID, default: []].contains { jobs[$0]?.cancelled == false }
+            if !hasCurrentJob { states.removeValue(forKey: songID) }
+        }
         do { try await persist() } catch { self.error = error.localizedDescription }
         onChange?(); pump()
     }
@@ -469,6 +493,7 @@ final class NeteaseDownloadStore {
             let occupied = workers.count + (job.stagedFilename == nil ? transferring.count : 0)
             guard backgroundIDs != nil || occupied < 3 else { break }
             guard !job.cancelled, job.error == nil, job.ownerID == saved.profile.userID,
+                  !unpersistedJobIDs.contains(job.id),
                   workers[job.id] == nil, transferring[job.id] == nil else { continue }
             let revision = sessionRevision
             workers[job.id] = sessionScope.task { [weak self] in
