@@ -121,7 +121,7 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
 
 @MainActor
 final class LocalLibraryRuntimeTests: XCTestCase {
-    func testColdQueueRestorationUsesFirstVisibleLocalDuplicateAndPreservesOccurrences() async throws {
+    func testColdPlaylistsAndQueueUseFirstVisibleLocalDuplicateAndPreserveOccurrences() async throws {
         for hidesAlbum in [false, true] {
             let documents = URL.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: documents) }
@@ -156,13 +156,20 @@ final class LocalLibraryRuntimeTests: XCTestCase {
                 shuffled: false, source: nil, entryIDs: entryIDs, songs: [PlaybackSongSnapshot(snapshot)])
             try AtomicJSONStore.write(queue, to: store.appending(path: "playback.json"))
 
+            let savedPlaylist = PlaylistLibrary.SavedPlaylist(id: "saved", title: "Saved", description: "",
+                showsOnProfile: false, isFavorite: false, isPinned: false, isSystem: false,
+                addedOrder: 0, lastPlayedOrder: 0, updatedOrder: 0, artworkData: nil, songs: [duplicate, hidden, missing])
+            try AtomicJSONStore.write(PlaylistLibrary.Snapshot(playlists: [savedPlaylist], folders: [],
+                placement: [:], nextOrder: 0), to: store.appending(path: "playlists.json"))
+
             let songs = SongLibrary(songs: [], defaults: defaults)
             songs.replaceOnline([online])
+            let playlistLibrary = PlaylistLibrary(playlists: [])
             let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
             defer { player.shutdownPlayback() }
             player.restoreOnlineIdentity(ownerID: "42")
             let runtime = LocalLibraryRuntime(documents: documents, store: store, songLibrary: songs,
-                playlistLibrary: PlaylistLibrary(playlists: []), player: player,
+                playlistLibrary: playlistLibrary, player: player,
                 favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
                 deletedAlbums: LibrarySelectionSet(ids: hidesAlbum ? ["folder:Hidden"] : []),
                 defaults: defaults, onLocalSongsApplied: { _ in })
@@ -176,6 +183,11 @@ final class LocalLibraryRuntimeTests: XCTestCase {
             XCTAssertEqual(player.repeatMode, .one)
             XCTAssertFalse(player.isPlaying)
             let expectedTitle = hidesAlbum ? "Second" : "First"
+            let playlistSongs = playlistLibrary.songs(in: savedPlaylist.id)
+            XCTAssertEqual(playlistSongs.map(\.id), savedPlaylist.songs)
+            XCTAssertEqual(playlistSongs.first?.title, expectedTitle)
+            XCTAssertEqual(playlistSongs.filter { $0.unavailabilityReason != nil }.map(\.id),
+                           hidesAlbum ? [hidden, missing] : [missing])
             XCTAssertEqual(player.queue.prefix(2).map(\.title), [expectedTitle, expectedTitle])
             XCTAssertEqual(player.queue.first { $0.id == snapshot.id }?.title, snapshot.title)
             var unavailable: Set<String> = [online.id, missing]

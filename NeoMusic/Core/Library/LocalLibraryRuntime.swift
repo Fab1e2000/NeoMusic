@@ -100,6 +100,11 @@ final class LocalLibraryRuntime {
         return songLibrary.allSongs.filter { $0.isOnline || !hidden.contains($0.albumID) }
     }
 
+    private func localSongLookup() -> @MainActor (String) -> LibrarySongItem? {
+        if deletedAlbums.ids.isEmpty { return songLibrary.localSong(id:) }
+        return PlaylistLibrary.firstSongLookup(localSongs)
+    }
+
     func visibleSong(id: String) -> LibrarySongItem? {
         guard let song = songLibrary.visibleSong(id: id),
               song.isOnline || !deletedAlbums.ids.contains(song.albumID) else { return nil }
@@ -214,7 +219,7 @@ final class LocalLibraryRuntime {
             failedIDs.subtract(imported.union(absent))
             failedIDs.formUnion(result.failures)
             if tracks != cachedTracks { apply(tracks) }
-            playlistLibrary.reconcileSongs(localSongs, failedIDs: failedIDs, checkingLocalIDs: paths)
+            playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failedIDs, checkingLocalIDs: paths)
             player.reconcileAvailability(songs: allSongs.filter { !failedIDs.contains($0.id) })
             if !result.issues.isEmpty { status = result.issues.joined(separator: "\n") }
             shouldDrainPendingImports = true
@@ -277,7 +282,8 @@ final class LocalLibraryRuntime {
         let tracks = try await cache.write(result.tracks, to: trackIndexURL)
         failedIDs = failed
         if tracks != cachedTracks { apply(tracks) }
-        playlistLibrary.reconcileSongs(localSongs, failedIDs: failed, failedDirectories: result.failedDirectoryPaths)
+        playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failed,
+                                       failedDirectories: result.failedDirectoryPaths)
         player.reconcileAvailability(songs: allSongs.filter { !failed.contains($0.id) })
         var messages = result.issues
         if result.unsupportedCount > 0 { messages.insert("跳过 \(result.unsupportedCount) 个不支持的音频文件。", at: 0) }
@@ -331,20 +337,17 @@ final class LocalLibraryRuntime {
             ? await cache.restoreQueue(from: queueURL) : nil
         let (playlists, queue) = await (savedPlaylists, savedQueue)
         try Task.checkCancellation()
-        let hasHiddenAlbums = !deletedAlbums.ids.isEmpty
-        let songs = localSongs
+        let songForID = localSongLookup()
         if let playlists {
-            hasRestoredPlaylists = playlistLibrary.configurePersistence(url: playlistURL, songs: songs, restoredState: playlists)
+            hasRestoredPlaylists = playlistLibrary.configurePersistence(url: playlistURL, songForID: songForID, restoredState: playlists)
         }
         if let queue {
             configurePlayer()
             let keepsChosenQueue = player.hasCurrent
             if keepsChosenQueue {
                 hasRestoredPlayback = true
-            } else if hasHiddenAlbums {
-                hasRestoredPlayback = player.restoreQueue(songs: songs, restoredState: queue)
             } else {
-                hasRestoredPlayback = player.restoreQueue(songForID: songLibrary.localSong(id:), restoredState: queue)
+                hasRestoredPlayback = player.restoreQueue(songForID: { songForID($0) }, restoredState: queue)
             }
             if hasRestoredPlayback {
                 PerformanceDiagnostics.restoration("queue.ready current=\(player.hasCurrent) count=\(player.occurrences.count) keptChosenQueue=\(keepsChosenQueue)")

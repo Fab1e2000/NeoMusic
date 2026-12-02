@@ -189,8 +189,24 @@ final class PlaylistLibrary {
         var downloadedPreferences: [String: DownloadedPreference]? = nil
     }
 
+    static func firstSongLookup(_ songs: [LibrarySongItem]) -> @MainActor (String) -> LibrarySongItem? {
+        var songsByID: [String: LibrarySongItem]?
+        return { id in
+            if songsByID == nil {
+                songsByID = Dictionary(songs.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+            return songsByID?[id]
+        }
+    }
+
     @discardableResult
     func configurePersistence(url: URL, songs: [LibrarySongItem], restoredState: Result<Snapshot?, Error>? = nil) -> Bool {
+        configurePersistence(url: url, songForID: Self.firstSongLookup(songs), restoredState: restoredState)
+    }
+
+    @discardableResult
+    func configurePersistence(url: URL, songForID: @MainActor (String) -> LibrarySongItem?,
+                              restoredState: Result<Snapshot?, Error>? = nil) -> Bool {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         return withTransaction(transaction) {
@@ -211,7 +227,6 @@ final class PlaylistLibrary {
                     let onlineItems = playlists.filter { $0.sourceOwnerID != nil }
                     let onlineIDs = Set(onlineItems.map(\.id))
                     let onlineContents = contents.filter { onlineIDs.contains($0.key) }
-                    let lookup = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     var restoredArtwork: [String: (image: Image, data: Data)] = [:]
                     playlists = saved.playlists.map { item in
                         let artwork: Artwork
@@ -240,10 +255,11 @@ final class PlaylistLibrary {
                     contents = Dictionary(saved.playlists.map { item in
                         (item.id, item.songs.map { id in
                             if let offline = offlineSong?(id) { return offline }
-                            let song = lookup[id] ?? LibrarySongItem.unavailable(id)
+                            let matched = songForID(id)
+                            let song = matched ?? LibrarySongItem.unavailable(id)
                             guard song.isOnline else { return song }
                             guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(id) }
-                            return lookup[id] ?? savedOnlineSongs[id]?.song ?? song
+                            return matched ?? savedOnlineSongs[id]?.song ?? song
                         })
                     }, uniquingKeysWith: { first, _ in first })
                     playlists.append(contentsOf: onlineItems)
@@ -274,10 +290,15 @@ final class PlaylistLibrary {
 
     func reconcileSongs(_ songs: [LibrarySongItem], failedIDs: Set<String> = [], failedDirectories: [String] = [],
                         checkingLocalIDs: Set<String>? = nil) {
+        reconcileSongs(songForID: Self.firstSongLookup(songs), failedIDs: failedIDs,
+                       failedDirectories: failedDirectories, checkingLocalIDs: checkingLocalIDs)
+    }
+
+    func reconcileSongs(songForID: @MainActor (String) -> LibrarySongItem?, failedIDs: Set<String> = [],
+                        failedDirectories: [String] = [], checkingLocalIDs: Set<String>? = nil) {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            let lookup = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var removedReferences = false
             for id in contents.keys {
                 let previous = contents[id, default: []]
@@ -285,10 +306,10 @@ final class PlaylistLibrary {
                     if let offline = offlineSong?(song.id) { return offline }
                     if song.isOnline {
                         guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
-                        return lookup[song.id] ?? song
+                        return songForID(song.id) ?? song
                     }
                     let outsideScan = checkingLocalIDs?.contains(song.id) == false
-                    return lookup[song.id] ?? (outsideScan || failedIDs.contains(song.id) || failedDirectories.contains {
+                    return songForID(song.id) ?? (outsideScan || failedIDs.contains(song.id) || failedDirectories.contains {
                         $0.isEmpty || song.id.hasPrefix($0 + "/")
                     } ? song : nil)
                 }
