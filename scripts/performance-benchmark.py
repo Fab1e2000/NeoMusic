@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import statistics
 import sys
@@ -128,6 +129,37 @@ def prepare_output(output):
         raise SystemExit(f'Use a new output directory for each run: {output}')
 
 
+def ensure_fixture_app(simulator, xctestrun):
+    container_command = ('xcrun', 'simctl', 'get_app_container', simulator, BUNDLE, 'data')
+    if run(*container_command, check=False).returncode == 0:
+        return
+
+    with xctestrun.open('rb') as file:
+        plan = plistlib.load(file)
+    if 'TestConfigurations' in plan:
+        targets = (target for configuration in plan['TestConfigurations']
+                   if configuration.get('IsEnabled', True)
+                   for target in configuration['TestTargets']
+                   if target.get('BlueprintName') == UI_TARGET)
+    else:
+        targets = [plan.get(UI_TARGET, {})]
+    paths = {Path(path.replace('__TESTROOT__', str(xctestrun.parent)))
+             for target in targets if (path := target.get('UITargetAppPath'))}
+    if len(paths) != 1:
+        raise SystemExit(f'{xctestrun} must reference one UI target app for {UI_TARGET}.')
+    app, = paths
+    info = app / 'Info.plist'
+    if not info.is_file():
+        raise SystemExit(f'The UI target app from {xctestrun} is missing: {app}')
+    with info.open('rb') as file:
+        if plistlib.load(file).get('CFBundleIdentifier') != BUNDLE:
+            raise SystemExit(f'The UI target app at {app} must have bundle identifier {BUNDLE}.')
+
+    # The fixture server needs the data container before the first XCTest app.launch().
+    run('xcrun', 'simctl', 'install', simulator, str(app))
+    run(*container_command)
+
+
 def run_ui(args):
     validate_fixture_simulator(args.simulator)
     xctestrun = args.xctestrun.resolve(strict=True)
@@ -155,6 +187,7 @@ def run_ui(args):
     if args.player_preview:
         return run_tests()
 
+    ensure_fixture_app(args.simulator, xctestrun)
     with tempfile.TemporaryDirectory(prefix='neomusic-performance-') as temporary:
         sources = audio_fixtures(Path(temporary), args.count, args.artwork, args.sample_rate)
 
