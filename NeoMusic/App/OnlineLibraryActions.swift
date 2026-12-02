@@ -80,12 +80,14 @@ enum OnlineFavoriteAction {
             guard !Task.isCancelled, revision == music.sessionRevision, isCurrent() else { return }
             do {
                 try await music.setLiked(songID: songID, liked: liked)
+                try Task.checkCancellation()
                 await beforeConfirmation?()
-                guard revision == music.sessionRevision, isCurrent(), music.knownFavorite(songID: songID) == liked else { return }
+                guard !Task.isCancelled, revision == music.sessionRevision, isCurrent(),
+                      music.knownFavorite(songID: songID) == liked else { return }
                 toasts.show(liked ? .favorited : .unfavorited)
             } catch is CancellationError {
             } catch {
-                guard revision == music.sessionRevision, isCurrent() else { return }
+                guard !Task.isCancelled, revision == music.sessionRevision, isCurrent() else { return }
                 toasts.show(.error(error.localizedDescription))
             }
         }

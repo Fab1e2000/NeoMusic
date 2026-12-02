@@ -539,6 +539,29 @@ import SwiftUI
         await store.invalidate()
     }
 
+    func testCancellingFavoriteActionDuringConfirmationSuppressesToastAfterCommittedWrite() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let network = network(try playlistFixtures(count: 3, favorites: true))
+        defer { network.invalidateAndCancel() }
+        let store = NeteaseMusicStore(client: client(network), directory: root, artworkSession: network)
+        await store.activate(try session())
+        let toasts = LibraryToastCenter()
+        let available = LibraryNetworkAccess(isOffline: { false }, reportOffline: { XCTFail() })
+        let task = try XCTUnwrap(LibraryNetworkAccess.$override.withValue(available) {
+            OnlineFavoriteAction.perform(music: store, revision: store.sessionRevision, songID: 1, liked: false,
+                toasts: toasts, beforeConfirmation: {
+                    XCTAssertEqual(store.knownFavorite(songID: 1), false)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }, isCurrent: { true })
+        })
+        await task.value
+        XCTAssertTrue(task.isCancelled)
+        XCTAssertEqual(store.knownFavorite(songID: 1), false)
+        XCTAssertNil(toasts.current)
+        await store.invalidate()
+    }
+
     func testUnlikingSongUpdatesFavoritesWithoutReloadingWholePlaylist() async throws {
         let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
