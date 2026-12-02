@@ -64,11 +64,17 @@ final class AutoMixPlaybackTests: XCTestCase {
                 let count = await cache.pendingWaiterCount
                 XCTAssertEqual(count, number)
             }
-            let first = Task { try await cache.song(id: "shared", url: audio) }
+            let firstFinished = expectation(description: "Cancelled analysis consumer returned")
+            let first = Task {
+                defer { firstFinished.fulfill() }
+                return try await cache.song(id: "shared", url: audio)
+            }
             let second = Task { try await cache.song(id: "shared", url: audio) }
             await awaitWaiters(2)
             first.cancel()
+            await fulfillment(of: [firstFinished], timeout: 2)
             await awaitWaiters(1)
+            XCTAssertEqual(predictions.load(ordering: .relaxed), 0)
             if cancelBoth {
                 second.cancel()
                 await awaitWaiters(0)

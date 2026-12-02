@@ -22,8 +22,8 @@ actor AutoMixAnalysisCache {
     private struct Job {
         let token: UUID
         let file: URL
-        let task: Task<AnalyzedSong, Error>
-        var waiters: Set<UUID>
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<AnalyzedSong, Error>]
     }
     private var pending: [Key: Job] = [:]
     var pendingWaiterCount: Int { pending.values.reduce(0) { $0 + $1.waiters.count } }
@@ -86,49 +86,64 @@ actor AutoMixAnalysisCache {
         }
 
         let waiter = UUID()
-        let job: Job
-        if var existing = pending[key] {
-            existing.waiters.insert(waiter)
-            job = existing
-        } else {
-            let token = UUID()
-            let task = Task {
-                let song = try await analyze(url)
-                try Task.checkCancellation()
-                guard pending[key]?.token == token else { throw CancellationError() }
-                if let expected = key.signature, try signature(url) != expected { throw CancellationError() }
-                do {
-                    let data = try PropertyListEncoder().encode(Entry(signature: key.signature, version: key.version, song: song))
-                    let budget = lease == nil ? localBudget : onlineBudget
-                    let write = {
-                        let size = Int64(data.count)
-                        guard budget.entries > 0, size <= budget.bytes,
-                              try self.prune(in: key.directory, keeping: file, budget: budget, reserving: size) else { return }
-                        try FileManager.default.createDirectory(at: key.directory, withIntermediateDirectories: true)
-                        try data.write(to: file, options: .atomic)
+        let song: AnalyzedSong = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if var job = pending[key] {
+                    job.waiters[waiter] = continuation
+                    job.task.escalatePriority(to: Task.currentPriority)
+                    pending[key] = job
+                    return
+                }
+                let token = UUID()
+                let task = Task {
+                    let result: Result<AnalyzedSong, Error>
+                    do {
+                        let analyzed = try await analyzeAndCache(url, lease: lease, key: key, file: file, token: token)
+                        result = .success(analyzed)
+                    } catch {
+                        result = .failure(error)
                     }
-                    if let lease {
-                        try lease.access.whileValid(write)
-                    } else {
-                        try write()
-                    }
-                } catch is CancellationError { throw CancellationError() }
-                catch { AppLogger.failure(AppLogger.playback, "automix.cache.write", error: error) }
-                if lease == nil { rememberLocal(song, key: key) }
-                return song
+                    finish(key, token: token, result: result)
+                }
+                pending[key] = Job(token: token, file: file, task: task, waiters: [waiter: continuation])
             }
-            job = Job(token: token, file: file, task: task, waiters: [waiter])
-        }
-        pending[key] = job
-        defer { leave(key, token: job.token, waiter: waiter) }
-        return try await withTaskCancellationHandler {
-            let value = try await job.task.value
-            try Task.checkCancellation()
-            if let lease, !lease.access.isValid { throw CancellationError() }
-            return value
         } onCancel: {
-            Task { await self.leave(key, token: job.token, waiter: waiter) }
+            Task { await self.cancel(key, waiter: waiter) }
         }
+        try Task.checkCancellation()
+        if let lease, !lease.access.isValid { throw CancellationError() }
+        return song
+    }
+
+    private func analyzeAndCache(_ url: URL, lease: AutoMixFileLease?, key: Key,
+                                 file: URL, token: UUID) async throws -> AnalyzedSong {
+        let song = try await analyze(url)
+        try Task.checkCancellation()
+        guard pending[key]?.token == token else { throw CancellationError() }
+        if let expected = key.signature, try signature(url) != expected { throw CancellationError() }
+        do {
+            let data = try PropertyListEncoder().encode(Entry(signature: key.signature, version: key.version, song: song))
+            let budget = lease == nil ? localBudget : onlineBudget
+            let write = {
+                let size = Int64(data.count)
+                guard budget.entries > 0, size <= budget.bytes,
+                      try self.prune(in: key.directory, keeping: file, budget: budget, reserving: size) else { return }
+                try FileManager.default.createDirectory(at: key.directory, withIntermediateDirectories: true)
+                try data.write(to: file, options: .atomic)
+            }
+            if let lease {
+                try lease.access.whileValid(write)
+            } else {
+                try write()
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { AppLogger.failure(AppLogger.playback, "automix.cache.write", error: error) }
+        if lease == nil { rememberLocal(song, key: key) }
+        return song
     }
 
     @discardableResult
@@ -167,12 +182,21 @@ actor AutoMixAnalysisCache {
         if recentLocal.count > 3 { recentLocal.removeFirst() }
     }
 
-    private func leave(_ key: Key, token: UUID, waiter: UUID) {
-        guard var job = pending[key], job.token == token else { return }
-        job.waiters.remove(waiter)
+    private func cancel(_ key: Key, waiter: UUID) {
+        guard var job = pending[key],
+              let continuation = job.waiters.removeValue(forKey: waiter) else { return }
         if job.waiters.isEmpty {
-            job.task.cancel()
             pending.removeValue(forKey: key)
-        } else { pending[key] = job }
+            job.task.cancel()
+        } else {
+            pending[key] = job
+        }
+        continuation.resume(throwing: CancellationError())
+    }
+
+    private func finish(_ key: Key, token: UUID, result: Result<AnalyzedSong, Error>) {
+        guard let job = pending[key], job.token == token else { return }
+        pending.removeValue(forKey: key)
+        for continuation in job.waiters.values { continuation.resume(with: result) }
     }
 }
