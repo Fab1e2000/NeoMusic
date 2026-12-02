@@ -402,7 +402,7 @@ open class AudioPlayer {
             guard let self = self else { return }
             self.releaseReadingEntry()
             if let playingEntry = self.playerContext.audioPlayingEntry {
-                self.processFinishPlaying(entry: playingEntry, with: nil)
+                self.processFinishPlaying(entry: playingEntry, with: nil, reason: .userAction)
             }
 
             if clearQueue {
@@ -776,7 +776,8 @@ open class AudioPlayer {
         fileStreamProcessor.releaseResources()
     }
 
-    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?) {
+    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?,
+                                      reason explicitReason: AudioPlayerStopReason? = nil) {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         guard entry == playingEntry else { return }
 
@@ -799,12 +800,13 @@ open class AudioPlayer {
                 let progressInFrames = entry.progressInFrames()
                 let progress = Double(progressInFrames) / outputAudioFormat.basicStreamDescription.mSampleRate
                 let duration = entry.duration()
+                let reason = explicitReason ?? stopReason
                 asyncOnMain { [weak self] in
                     guard let self else { return }
                     self.delegate?.audioPlayerDidFinishPlaying(
                         player: self,
                         entryId: entryId,
-                        stopReason: self.stopReason,
+                        stopReason: reason,
                         progress: progress,
                         duration: duration
                     )
@@ -831,11 +833,12 @@ open class AudioPlayer {
                 sourceQueue.async { [weak self] in
                     guard let self else { return }
                     self.processSource()
+                    let reason = explicitReason ?? self.stopReason
                     asyncOnMain {
                         self.delegate?.audioPlayerDidFinishPlaying(
                             player: self,
                             entryId: entryId,
-                            stopReason: self.stopReason,
+                            stopReason: reason,
                             progress: progress,
                             duration: duration
                         )

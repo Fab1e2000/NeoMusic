@@ -194,6 +194,41 @@ final class AudioSeekTests: XCTestCase {
         player.sourceQueue.sync {}
     }
 
+    func testStoppingWithRetainedQueueReportsUserActionForPreviousEntry() throws {
+        let (player, current, data) = try makePlayerAndSource()
+        let decoded = expectation(description: "current source decoded")
+        let openedNext = expectation(description: "retained source opened")
+        let finished = expectation(description: "previous entry reported its stop reason")
+        let observer = CompletionObserver { entryID, reason in
+            XCTAssertEqual(entryID.id, "current")
+            XCTAssertEqual(reason, .userAction)
+            finished.fulfill()
+        }
+        player.delegate = observer
+        defer {
+            player.delegate = nil
+            player.stop()
+            player.sourceQueue.sync {}
+            withExtendedLifetime(observer) {}
+        }
+        current.onOpen = { source in
+            source.delegate?.dataAvailable(source: source, data: data.prefix(8192))
+            decoded.fulfill()
+        }
+        player.play(source: current, entryId: "current", format: player.renderAudioFormat)
+        wait(for: [decoded], timeout: 3)
+
+        let next = MemorySource(length: data.count, hint: kAudioFileMP3Type)
+        next.onOpen = { _ in openedNext.fulfill() }
+        player.queue(source: next, entryId: "next", format: player.renderAudioFormat)
+        player.sourceQueue.sync {}
+
+        player.stop(clearQueue: false)
+
+        wait(for: [openedNext, finished], timeout: 3, enforceOrder: true)
+        XCTAssertEqual(player.stopReason, AudioPlayerStopReason.none)
+    }
+
     func testPlayerReleasesDecoderAfterFormatFailure() throws {
         let (player, _, _) = try makePlayerAndSource()
         let source = MemorySource(length: 6, hint: kAudioFileWAVEType)
@@ -511,6 +546,25 @@ final class AudioSeekTests: XCTestCase {
             }
         }
     }
+}
+
+private final class CompletionObserver: AudioPlayerDelegate {
+    private let onFinish: (AudioEntryId, AudioPlayerStopReason) -> Void
+
+    init(onFinish: @escaping (AudioEntryId, AudioPlayerStopReason) -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func audioPlayerDidStartPlaying(player: AudioPlayer, with entryId: AudioEntryId) {}
+    func audioPlayerDidFinishBuffering(player: AudioPlayer, with entryId: AudioEntryId) {}
+    func audioPlayerStateChanged(player: AudioPlayer, with newState: AudioPlayerState, previous: AudioPlayerState) {}
+    func audioPlayerDidFinishPlaying(player: AudioPlayer, entryId: AudioEntryId, stopReason: AudioPlayerStopReason,
+                                     progress: Double, duration: Double) {
+        onFinish(entryId, stopReason)
+    }
+    func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError) {}
+    func audioPlayerDidCancel(player: AudioPlayer, queuedItems: [AudioEntryId]) {}
+    func audioPlayerDidReadMetadata(player: AudioPlayer, metadata: [String: String]) {}
 }
 
 private final class MemorySource: CoreAudioStreamSource {
