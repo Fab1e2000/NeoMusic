@@ -4,6 +4,11 @@ import SwiftUI
 final class LocalLibraryRuntime {
     private(set) var isScanning = false
     private(set) var status: String?
+    private var acknowledgedStatus: String?
+    /// The status still to be shown. Rescans that report the same text don't ask again until relaunch.
+    var pendingStatus: String? { status == acknowledgedStatus ? nil : status }
+
+    func acknowledgeStatus() { acknowledgedStatus = status }
     private(set) var hasRestoredPlayback = false
     @ObservationIgnored private var onlineResolver: (@MainActor (String) async throws -> PlaybackResource)?
     @ObservationIgnored private var offlineResolver: (@MainActor (String) -> PlaybackResource?)?

@@ -271,6 +271,33 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         XCTAssertEqual(player.unavailableIDs, [broken], "Completing startup after a scan must respect local scan failures")
     }
 
+    func testAcknowledgedScanStatusDoesNotAskAgainOnRescan() async throws {
+        let documents = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let music = AppStoragePaths.musicDirectory(in: documents)
+        try FileManager.default.createDirectory(at: music, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: music.appendingPathComponent("old.ogg"))
+        let suite = "scan-status-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { player.shutdownPlayback() }
+        let runtime = LocalLibraryRuntime(documents: documents, store: documents.appendingPathComponent("state"),
+            songLibrary: SongLibrary(songs: [], defaults: defaults), playlistLibrary: PlaylistLibrary(playlists: []),
+            player: player, favoriteAlbums: LibrarySelectionSet(ids: []), pinnedAlbums: LibrarySelectionSet(ids: []),
+            deletedAlbums: LibrarySelectionSet(ids: []), defaults: defaults, onLocalSongsApplied: { _ in })
+
+        await runtime.refresh()
+        XCTAssertEqual(runtime.pendingStatus, "跳过 1 个不支持的音频文件。")
+        runtime.acknowledgeStatus()
+        await runtime.refresh()
+        XCTAssertNil(runtime.pendingStatus)
+
+        try Data("x".utf8).write(to: music.appendingPathComponent("another.ogg"))
+        await runtime.refresh()
+        XCTAssertEqual(runtime.pendingStatus, "跳过 2 个不支持的音频文件。")
+    }
+
     func testColdRestoreUsesPersistedPaletteAndRefreshUpdatesIt() async throws {
         let documents = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: documents) }

@@ -1066,8 +1066,15 @@ struct LocalLibraryHome: View {
                 #if DEBUG
                 .navigationDiagnostics("library")
                 #endif
+                .alert("资料库状态", isPresented: Binding(
+                    get: { container.runtime.pendingStatus != nil },
+                    set: { if !$0 { container.runtime.acknowledgeStatus() } }
+                ), presenting: container.runtime.pendingStatus) { _ in
+                    Button("好", role: .cancel) {}
+                } message: { status in
+                    Text(status)
+                }
                 .safeAreaInset(edge: .bottom) {
-                    if let status = container.runtime.status { LibraryStatusMessage(message: status) }
                     if let error = container.playlistLibrary.persistenceError {
                         LibraryStatusMessage(message: error, title: "保存状态", isError: true)
                     }
