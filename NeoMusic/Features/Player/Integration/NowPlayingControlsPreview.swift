@@ -33,7 +33,7 @@ private struct NowPlayingControlsFeedbackPreview: View {
             addToPlaylist: { _ in },
             openAlbum: { _ in },
             openArtist: { _ in },
-            audioQuality: { _ in PlayerAudioQuality(title: "无损") }
+            audioQuality: { _ in PlayerAudioQuality(title: "无损", kind: .lossless) }
         )
     }
 

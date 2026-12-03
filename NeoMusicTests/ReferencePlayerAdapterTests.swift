@@ -49,7 +49,7 @@ import AVFoundation
         var qualityReads = 0
         let actions = PlayerActions(isFavorite: { _ in false }, toggleFavorite: { _ in },
             addToPlaylist: { _ in }, openAlbum: { _ in }, openArtist: { _ in },
-            audioQuality: { _ in qualityReads += 1; return PlayerAudioQuality(title: "Lossless") })
+            audioQuality: { _ in qualityReads += 1; return PlayerAudioQuality(title: "Lossless", kind: .lossless) })
         let window = UIWindow(windowScene: try await applicationWindowScene())
         window.rootViewController = UIHostingController(rootView:
             NowPlayingProgressControl(song: try XCTUnwrap(player.currentTrack))
@@ -123,7 +123,7 @@ import AVFoundation
             openArtist: { _ in },
             audioQuality: { _ in
                 qualityReads += 1
-                return PlayerAudioQuality(title: "无损")
+                return PlayerAudioQuality(title: "无损", kind: .lossless)
             }
         )
         let window = UIWindow(windowScene: try await applicationWindowScene())
@@ -328,7 +328,7 @@ private struct HitTarget: UIViewRepresentable {
             let value = PlayerAudioQuality.localFile(URL(fileURLWithPath: "/music/track.\(ext.uppercased())"))
             XCTAssertEqual(value?.title, ext.uppercased())
             XCTAssertEqual(value?.isLocalFormat, true)
-            XCTAssertEqual(value?.isLossless, false)
+            XCTAssertEqual(value?.kind, .localFile)
         }
         XCTAssertEqual(PlayerAudioQuality.localFile(URL(fileURLWithPath: "/music/track.aif"))?.title, "AIFF")
         XCTAssertNil(PlayerAudioQuality.localFile(URL(fileURLWithPath: "/music/track.txt")))
@@ -336,7 +336,7 @@ private struct HitTarget: UIViewRepresentable {
 
     func testAudioQualityLookupUsesCurrentTrackAndInjectedSettingsAction() {
         var resourceTrackID = "a"
-        var resolvedQuality = PlayerAudioQuality(title: "无损", detail: "24 位 / 48 kHz", isLossless: true)
+        var resolvedQuality = PlayerAudioQuality(title: "无损", detail: "24 位 / 48 kHz", kind: .lossless)
         var settingsRequests = 0
         let actions = PlayerActions(isFavorite: { _ in false }, toggleFavorite: { _ in },
             addToPlaylist: { _ in }, openAlbum: { _ in }, openArtist: { _ in },
@@ -345,7 +345,7 @@ private struct HitTarget: UIViewRepresentable {
         XCTAssertEqual(actions.audioQuality(for: track("a")), resolvedQuality)
         XCTAssertNil(actions.audioQuality(for: track("b")))
         resourceTrackID = "b"
-        resolvedQuality = PlayerAudioQuality(title: "高品质")
+        resolvedQuality = PlayerAudioQuality(title: "高品质", kind: .high)
         XCTAssertNil(actions.audioQuality(for: track("a")))
         XCTAssertEqual(actions.audioQuality(for: track("b")), resolvedQuality)
         XCTAssertTrue(actions.canOpenAudioQualitySettings)

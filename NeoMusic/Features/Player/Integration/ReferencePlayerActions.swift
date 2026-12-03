@@ -5,7 +5,7 @@ extension PlayerAudioQuality {
     static func localFile(_ url: URL) -> Self? {
         let ext = url.pathExtension.lowercased()
         guard ["mp3", "wav", "flac", "aac", "alac", "aiff", "aif", "m4a"].contains(ext) else { return nil }
-        return Self(title: ext == "aif" ? "AIFF" : ext.uppercased(), isLocalFormat: true)
+        return Self(title: ext == "aif" ? "AIFF" : ext.uppercased(), kind: .localFile)
     }
 }
 

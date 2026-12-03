@@ -615,8 +615,13 @@ extension AppContainer {
                 }
                 guard let value = self.player.actualQuality,
                       let quality = NeteaseMusicQuality(rawValue: value) else { return nil }
-                return PlayerAudioQuality(title: quality.title,
-                    isLossless: quality == .lossless || quality == .hiRes)
+                let kind: PlayerAudioQuality.Kind = switch quality {
+                    case .standard: .standard
+                    case .high: .high
+                    case .lossless: .lossless
+                    case .hiRes: .hiRes
+                }
+                return PlayerAudioQuality(title: quality.title, kind: kind)
             }, openAudioQualitySettings: openAudioQualitySettings)
     }
 

@@ -184,7 +184,7 @@ final class PlayerVisibilityTests: XCTestCase {
         await library.reader.configureRemoteLyrics { _ in lyrics }
         let actions = PlayerActions(isFavorite: { _ in true }, toggleFavorite: { _ in },
             addToPlaylist: { _ in }, openAlbum: { _ in }, openArtist: { _ in },
-            audioQuality: { _ in PlayerAudioQuality(title: "无损", isLossless: true) })
+            audioQuality: { _ in PlayerAudioQuality(title: "无损", kind: .lossless) })
         for (page, name) in [(NowPlayingPage.artwork, "artwork"), (.lyrics, "lyrics"), (.queue, "queue")] {
             let content = ReferenceNowPlayingView(initialPage: page)
                 .environment(player).environment(library).environment(actions)

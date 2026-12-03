@@ -17,7 +17,7 @@ struct PlayerAudioQualityPreview: View {
                         addToPlaylist: { _ in }, openAlbum: { _ in }, openArtist: { _ in },
                         audioQuality: { id in
                             id == content.owner.current.id
-                                ? PlayerAudioQuality(title: "无损", isLossless: true) : nil
+                                ? PlayerAudioQuality(title: "无损", kind: .lossless) : nil
                         }, openAudioQualitySettings: openAudioQualitySettings))
                     .overlay(alignment: .topLeading) {
                         Text("示例数据 · 暂停资源")
