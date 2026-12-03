@@ -26,15 +26,27 @@ final class AppContainer {
     var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)?
     var playbackAccountID: String?
 
-    init(albumDefaults: UserDefaults = .standard) {
+    private let documentsDirectory: URL
+    private let libraryStoreDirectory: URL
+    private let backdropPreparer: AlbumArtworkBackdropPreparer
+
+    init(albumDefaults: UserDefaults = .standard,
+         documents: URL = .documentsDirectory,
+         store: URL = AppStoragePaths.library,
+         backdropPreparer: AlbumArtworkBackdropPreparer = .shared) {
+        self.documentsDirectory = documents
+        self.libraryStoreDirectory = store
+        self.backdropPreparer = backdropPreparer
         pinnedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.pinnedAlbums, defaults: albumDefaults)
         favoriteAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteAlbums, defaults: albumDefaults)
         deletedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.deletedAlbums, defaults: albumDefaults)
     }
 
     private(set) lazy var runtime = LocalLibraryRuntime(
+        documents: documentsDirectory, store: libraryStoreDirectory,
         songLibrary: songLibrary, playlistLibrary: playlistLibrary, player: player,
         favoriteAlbums: favoriteAlbums, pinnedAlbums: pinnedAlbums, deletedAlbums: deletedAlbums,
+        backdropPreparer: backdropPreparer,
         onLocalSongsApplied: { [artistPreferences, downloads] in
             artistPreferences.registerLocalCredits(in: $0)
             downloads.setLocalSongs($0)

@@ -651,8 +651,8 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         integration.scheduleMetadataPublication(revalidateFiles: true)
         await integration.restore()
         XCTAssertEqual(app.songLibrary.localSongs.map(\.id), [unrelated])
-        let updated = try JSONDecoder().decode([LocalTrack].self, from: Data(contentsOf: cache))
-        XCTAssertEqual(updated.map(\.id), [unrelated])
+        let updated = try await LocalLibraryTrackCache().read(from: localStore.appending(path: "tracks.sqlite"))
+        XCTAssertEqual(updated?.map(\.id), [unrelated])
     }
 
     @MainActor func testStopCollectionCancelsMetadataPlanningBeforeJobsPublish() async throws {

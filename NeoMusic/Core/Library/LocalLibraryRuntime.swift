@@ -55,8 +55,8 @@ final class LocalLibraryRuntime {
     let root: URL
     private let store: URL
     private let documents: URL
-    private var trackIndexURL: URL { store.appending(path: "tracks.json") }
-    private var artworkDirectory: URL { trackIndexURL.appendingPathExtension("startup") }
+    private var trackIndexURL: URL { store.appending(path: "tracks.sqlite") }
+    private var artworkDirectory: URL { LocalLibraryTrackCache.artworkDirectory(for: trackIndexURL) }
     private var failedIDs: Set<String> = []
     private let songLibrary: SongLibrary
     private let playlistLibrary: PlaylistLibrary
@@ -405,9 +405,22 @@ final class LocalLibraryRuntime {
 actor LocalLibraryTrackCache {
     private var saved: (url: URL, tracks: [LocalTrack])?
     private let backdropPreparer: AlbumArtworkBackdropPreparer
+    private let sqliteStore = LocalTrackSQLiteStore()
 
     init(backdropPreparer: AlbumArtworkBackdropPreparer = AlbumArtworkBackdropPreparer()) {
         self.backdropPreparer = backdropPreparer
+    }
+
+    static func artworkDirectory(for trackIndex: URL) -> URL {
+        if trackIndex.lastPathComponent == "tracks.sqlite" {
+            return trackIndex.deletingLastPathComponent().appending(path: "tracks.json.startup")
+        }
+        return trackIndex.appendingPathExtension("startup")
+    }
+
+    static func legacyJSONURL(for trackIndex: URL) -> URL? {
+        guard trackIndex.lastPathComponent == "tracks.sqlite" else { return nil }
+        return trackIndex.deletingLastPathComponent().appending(path: "tracks.json")
     }
 
     func restoreQueue(from url: URL) -> Result<NowPlayingModel.SavedQueue?, Error> {
@@ -427,13 +440,19 @@ actor LocalLibraryTrackCache {
     func read(from url: URL) throws -> [LocalTrack]? {
         try Task.checkCancellation()
         saved = nil
-        guard let tracks = try AtomicJSONStore.read([LocalTrack].self, from: url) else { return nil }
-        saved = (url, tracks)
-        return tracks
+        if let tracks = try sqliteStore.readAll(at: url) {
+            saved = (url, tracks)
+            return tracks
+        }
+        if let legacyURL = Self.legacyJSONURL(for: url),
+           FileManager.default.fileExists(atPath: legacyURL.path) {
+            return try AtomicJSONStore.read([LocalTrack].self, from: legacyURL)
+        }
+        return nil
     }
 
     func reusableTracks(_ tracks: [LocalTrack], at url: URL) -> [LocalTrack] {
-        let directory = url.appendingPathExtension("startup")
+        let directory = Self.artworkDirectory(for: url)
         var available: [String: Bool] = [:]
         return tracks.map { track in
             guard let key = track.artworkKey else { return track }
@@ -449,16 +468,19 @@ actor LocalLibraryTrackCache {
     func write(_ tracks: [LocalTrack], to url: URL) async throws -> [LocalTrack] {
         let normalized = try await externalizeArtwork(tracks, at: url)
         try Task.checkCancellation()
-        if saved?.url != url || saved?.tracks != normalized {
-            try AtomicJSONStore.write(normalized, to: url)
-            saved = (url, normalized)
+        let previous = saved?.url == url ? saved?.tracks : nil
+        _ = try sqliteStore.applyDiff(previous: previous, next: normalized, at: url)
+        if let legacyURL = Self.legacyJSONURL(for: url),
+           FileManager.default.fileExists(atPath: legacyURL.path) {
+            try? FileManager.default.removeItem(at: legacyURL)
         }
+        saved = (url, normalized)
         return normalized
     }
 
     func reclaimOrphanedArtwork(at trackIndex: URL, previousTracks: [LocalTrack] = [], retaining live: [URL] = []) throws {
         try Task.checkCancellation()
-        let directory = trackIndex.appendingPathExtension("startup")
+        let directory = Self.artworkDirectory(for: trackIndex)
         let properties: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         let manager = FileManager.default
         guard manager.fileExists(atPath: directory.path) else { return }
@@ -475,11 +497,11 @@ actor LocalLibraryTrackCache {
             }
             guard !candidates.isEmpty else { return }
             let store = trackIndex.deletingLastPathComponent()
-            guard let tracks = try AtomicJSONStore.read([LocalTrack].self, from: trackIndex) else { return }
+            guard let activeKeys = try sqliteStore.distinctArtworkKeys(at: trackIndex) else { return }
             let playlist = try AtomicJSONStore.read(PlaylistLibrary.Snapshot.self, from: store.appending(path: "playlists.json"))
             let queue = try AtomicJSONStore.read(NowPlayingModel.SavedQueue.self, from: store.appending(path: "playback.json"))
             var references = live
-            references += (previousTracks + tracks).compactMap(\.artworkKey).map { directory.appending(path: $0 + ".image") }
+            references += previousKeys.union(activeKeys).map { directory.appending(path: $0 + ".image") }
             references += playlist?.onlineSongs?.values.compactMap(\.artworkURL) ?? []
             references += queue?.songs?.compactMap(\.artworkURL) ?? []
             let preferenceFiles = try manager.contentsOfDirectory(at: store, includingPropertiesForKeys: nil)
@@ -512,7 +534,7 @@ actor LocalLibraryTrackCache {
 
     private func externalizeArtwork(_ tracks: [LocalTrack], at url: URL) async throws -> [LocalTrack] {
         try Task.checkCancellation()
-        let directory = url.appendingPathExtension("startup")
+        let directory = Self.artworkDirectory(for: url)
         var normalized = tracks
         for index in normalized.indices {
             try Task.checkCancellation()

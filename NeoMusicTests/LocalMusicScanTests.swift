@@ -299,17 +299,17 @@ final class LocalLibraryTrackCacheTests: XCTestCase, @unchecked Sendable {
     func testMetadataIndexSharesArtworkWithoutEmbeddingImageBytes() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("tracks.json")
+        let url = directory.appendingPathComponent("tracks.sqlite")
         let original = tracks()
         let cache = LocalLibraryTrackCache()
         try await cache.prepare(documents: directory, store: directory)
         let saved = try await cache.write(original, to: url)
-        let artworkDirectory = url.appendingPathExtension("startup")
+        let artworkDirectory = LocalLibraryTrackCache.artworkDirectory(for: url)
         let files = try FileManager.default.contentsOfDirectory(at: artworkDirectory, includingPropertiesForKeys: nil)
         XCTAssertEqual(files.filter { $0.pathExtension == "image" }.count, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: artworkDirectory.appendingPathComponent("snapshot.json").path))
         let index = try Data(contentsOf: url)
-        XCTAssertLessThan(index.count, 4_000)
+        XCTAssertLessThan(index.count, 32_000)
         XCTAssertTrue(saved.allSatisfy { $0.artworkData == nil })
         XCTAssertEqual(saved[0].artworkKey, saved[1].artworkKey)
         for (input, output) in zip(original, saved) {
@@ -323,7 +323,6 @@ final class LocalLibraryTrackCacheTests: XCTestCase, @unchecked Sendable {
         }
         let restored = try await LocalLibraryTrackCache().read(from: url)
         XCTAssertEqual(restored, saved)
-        XCTAssertEqual(try JSONDecoder().decode([LocalTrack].self, from: index), saved)
         try FileManager.default.removeItem(at: url)
         let missing = try await cache.read(from: url)
         XCTAssertNil(missing)
@@ -332,12 +331,13 @@ final class LocalLibraryTrackCacheTests: XCTestCase, @unchecked Sendable {
     func testMissingImageDoesNotBlockMetadataRestoreAndIsRepairedByScan() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("tracks.json")
+        let url = directory.appendingPathComponent("tracks.sqlite")
         let cache = LocalLibraryTrackCache()
         try await cache.prepare(documents: directory, store: directory)
         let saved = try await cache.write(tracks(), to: url)
         let key = try XCTUnwrap(saved[0].artworkKey)
-        try FileManager.default.removeItem(at: url.appendingPathExtension("startup").appendingPathComponent(key + ".image"))
+        let artworkDirectory = LocalLibraryTrackCache.artworkDirectory(for: url)
+        try FileManager.default.removeItem(at: artworkDirectory.appendingPathComponent(key + ".image"))
         let restored = try await LocalLibraryTrackCache().read(from: url)
         XCTAssertEqual(restored, saved, "Startup must read metadata independently of image availability")
         let reusable = await cache.reusableTracks(saved, at: url)
@@ -346,24 +346,25 @@ final class LocalLibraryTrackCacheTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(reusable[2].fingerprint, saved[2].fingerprint)
         let repaired = try await cache.write(tracks(), to: url)
         XCTAssertEqual(repaired, saved)
-        XCTAssertEqual(try Data(contentsOf: url.appendingPathExtension("startup").appendingPathComponent(key + ".image")), tracks()[0].artworkData)
+        XCTAssertEqual(try Data(contentsOf: artworkDirectory.appendingPathComponent(key + ".image")), tracks()[0].artworkData)
     }
 
     func testCorruptIndexAndUnwritableArtworkReportFailureWithoutReplacingMetadata() async throws {
         let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: documents) }
-        let url = documents.appendingPathComponent("tracks.json")
+        let url = documents.appendingPathComponent("tracks.sqlite")
+        let artworkDirectory = LocalLibraryTrackCache.artworkDirectory(for: url)
         let cache = LocalLibraryTrackCache()
         try await cache.prepare(documents: documents, store: documents)
         let original = Data("broken index".utf8)
         try original.write(to: url)
         do { _ = try await cache.read(from: url); XCTFail("Corrupt index must report failure") }
-        catch is DecodingError {} catch { XCTFail("Unexpected error: \(error)") }
-        try Data().write(to: url.appendingPathExtension("startup"))
+        catch is LocalTrackSQLiteStore.StoreError {} catch { XCTFail("Unexpected error: \(error)") }
+        try Data().write(to: artworkDirectory)
         do { try await cache.write(tracks(), to: url); XCTFail("Artwork failure must propagate") }
         catch {}
         XCTAssertEqual(try Data(contentsOf: url), original)
-        try FileManager.default.removeItem(at: url.appendingPathExtension("startup"))
+        try FileManager.default.removeItem(at: artworkDirectory)
         let written = try await cache.write(tracks(), to: url)
         let restored = try await cache.read(from: url)
         XCTAssertEqual(restored, written)
@@ -374,7 +375,7 @@ final class LocalLibraryTrackCacheTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: documents) }
         let cache = LocalLibraryTrackCache()
         try await cache.prepare(documents: documents, store: documents)
-        let url = documents.appendingPathComponent("tracks.json")
+        let url = documents.appendingPathComponent("tracks.sqlite")
         let original = Data("original bytes".utf8)
         try original.write(to: url)
         let write = Task {
@@ -390,5 +391,61 @@ final class LocalLibraryTrackCacheTests: XCTestCase, @unchecked Sendable {
         }
         do { _ = try await read.value; XCTFail("Cancellation must propagate before decode") }
         catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
+    }
+
+    func testLegacyTracksJSONMigratesToSQLiteAndRemovesOldFile() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacyURL = directory.appendingPathComponent("tracks.json")
+        let sqliteURL = directory.appendingPathComponent("tracks.sqlite")
+        let original = tracks()
+        try JSONEncoder().encode(original).write(to: legacyURL)
+
+        let cache = LocalLibraryTrackCache()
+        let legacyRead = try await cache.read(from: sqliteURL)
+        let restoredFromLegacy = try XCTUnwrap(legacyRead)
+        XCTAssertEqual(restoredFromLegacy.map(\.id), original.map(\.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path))
+        let migrated = try await cache.write(restoredFromLegacy, to: sqliteURL)
+        XCTAssertTrue(migrated.allSatisfy { $0.artworkData == nil })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sqliteURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+        let reloaded = try await LocalLibraryTrackCache().read(from: sqliteURL)
+        XCTAssertEqual(reloaded, migrated)
+    }
+
+    func testIncrementalSQLiteDiffUpsertsAndDeletesOnlyChangedTracks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("tracks.sqlite")
+        let cache = LocalLibraryTrackCache()
+        let initial = tracks()
+        let saved = try await cache.write(initial, to: url)
+
+        var modified = saved
+        modified[1] = LocalTrack(
+            id: saved[1].id, title: "Updated Song 1", artist: saved[1].artist, album: saved[1].album,
+            albumArtist: saved[1].albumArtist, trackNumber: saved[1].trackNumber, duration: 456,
+            artworkData: nil, addedDate: saved[1].addedDate, albumDirectory: saved[1].albumDirectory,
+            discNumber: saved[1].discNumber, fingerprint: saved[1].fingerprint,
+            artworkKey: saved[1].artworkKey, artworkBackdrop: saved[1].artworkBackdrop, year: 2025
+        )
+        modified.remove(at: 2)
+        modified.append(LocalTrack(
+            id: "album/3.flac", title: "Song 3", artist: "Artist", album: "Album",
+            albumArtist: "Album artist", trackNumber: 4, duration: 200, artworkData: nil,
+            addedDate: Date(timeIntervalSince1970: 200), albumDirectory: "album", discNumber: 1,
+            fingerprint: nil, artworkKey: nil, artworkBackdrop: nil, year: 2026
+        ))
+
+        let persisted = try await cache.write(modified, to: url)
+        let restored = try await LocalLibraryTrackCache().read(from: url)
+        XCTAssertEqual(restored, persisted)
+        XCTAssertEqual(restored?.map(\.id), ["album/0.flac", "album/1.flac", "album/3.flac"])
+        XCTAssertEqual(restored?[1].title, "Updated Song 1")
+        XCTAssertEqual(restored?[1].year, 2025)
+        XCTAssertEqual(restored?[2].title, "Song 3")
     }
 }

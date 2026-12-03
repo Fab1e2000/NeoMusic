@@ -44,21 +44,23 @@ final class AppRuntime {
             async let online: Void = restoreInitialOnlineContent()
             await container.runtime.restoreCachedState()
             guard !Task.isCancelled else { return }
-            async let scan: Void = container.runtime.refreshForInitialPresentation()
             await online
             guard !Task.isCancelled else { return }
             await onlineLibrary.finishPendingPublication()
             await downloads.publishMetadataAsync()
             guard !Task.isCancelled else { return }
             completeRestoredPlayback()
-            await restoreRemainingOnlineContent()
-            await scan
-            await onlineLibrary.finishPendingPublication()
-            await downloads.finishPendingMetadataPublication()
-            guard !Task.isCancelled else { return }
             await prepareInitialLibraryArtwork()
             guard !Task.isCancelled else { return }
             container.runtime.completeInitialPresentation()
+
+            async let scan: Void = container.runtime.refreshForInitialPresentation()
+            async let remainingOnline: Void = restoreRemainingOnlineContent()
+            await scan
+            await remainingOnline
+            guard !Task.isCancelled else { return }
+            await onlineLibrary.finishPendingPublication()
+            await downloads.finishPendingMetadataPublication()
         }
     }
 

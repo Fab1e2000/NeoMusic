@@ -544,7 +544,9 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         }
         XCTAssertTrue(runtime.isScanning)
         XCTAssertTrue(runtime.localSongs.isEmpty)
-        XCTAssertNil(try AtomicJSONStore.read([LocalTrack].self, from: cacheURL))
+        let sqliteURL = store.appending(path: "tracks.sqlite")
+        let beforeImport = try await LocalLibraryTrackCache().read(from: sqliteURL)
+        XCTAssertNil(beforeImport)
         await runtime.importFile(queuedID)
         first.cancel()
         release.signal()
@@ -552,7 +554,8 @@ final class LocalLibraryRuntimeTests: XCTestCase {
 
         await fulfillment(of: [published], timeout: 5)
         XCTAssertEqual(Set(runtime.localSongs.map(\.id)), expectedIDs)
-        let tracks = try XCTUnwrap(AtomicJSONStore.read([LocalTrack].self, from: cacheURL))
+        let savedAfterImport = try await LocalLibraryTrackCache().read(from: sqliteURL)
+        let tracks = try XCTUnwrap(savedAfterImport)
         XCTAssertEqual(Set(tracks.map(\.id)), expectedIDs)
     }
 
@@ -560,7 +563,7 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         let documents = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: documents) }
         let store = documents.appending(path: "state", directoryHint: .isDirectory)
-        let tracksURL = store.appending(path: "tracks.json")
+        let tracksURL = store.appending(path: "tracks.sqlite")
         let playlistsURL = store.appending(path: "playlists.json")
         let suite = "MissingFileBatchTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1087,7 +1090,8 @@ final class LocalLibraryRuntimeTests: XCTestCase {
 
         await fulfillment(of: [published, ready], timeout: 5)
         XCTAssertEqual(runtime.localSongs.map(\.id), ["new.wav"])
-        XCTAssertEqual(try AtomicJSONStore.read([LocalTrack].self, from: cacheURL)?.map(\.id), ["new.wav"])
+        let persisted = try await LocalLibraryTrackCache().read(from: store.appending(path: "tracks.sqlite"))
+        XCTAssertEqual(persisted?.map(\.id), ["new.wav"])
     }
 
     func testIncompleteQueueRestoresReferencesWithoutPreparingAudioOrRewritingState() async throws {
@@ -1118,22 +1122,22 @@ final class LocalLibraryRuntimeTests: XCTestCase {
     }
 
     func testUnchangedTrackCacheDoesNotRewriteAndChangedCachePersists() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer {
-            try? FileManager.default.removeItem(at: url)
-            try? FileManager.default.removeItem(at: url.appendingPathExtension("startup"))
-        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("tracks.sqlite")
         let track = LocalTrack(id: "song.wav", title: "Song", artist: "A", album: "B", albumArtist: "A",
                               trackNumber: 1, duration: 1, artworkData: nil, addedDate: .distantPast)
-        try JSONEncoder().encode([track]).write(to: url)
+        let cache = LocalLibraryTrackCache()
+        _ = try await cache.write([track], to: url)
         let sentinel = Date(timeIntervalSince1970: 1_000)
         try FileManager.default.setAttributes([.modificationDate: sentinel], ofItemAtPath: url.path)
-        let cache = LocalLibraryTrackCache()
         _ = try await cache.read(from: url)
         try await cache.write([track], to: url)
         XCTAssertEqual(try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, sentinel)
         try await cache.write([], to: url)
-        XCTAssertEqual(try JSONDecoder().decode([LocalTrack].self, from: Data(contentsOf: url)), [])
+        let cleared = try await LocalLibraryTrackCache().read(from: url)
+        XCTAssertEqual(cleared, [])
     }
 
     func testCancelledInitialRestoreDoesNotPublishCacheOrReady() async throws {
@@ -1236,8 +1240,10 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         expected.artworkData = nil
         expected.artworkKey = song.artworkURL?.deletingPathExtension().lastPathComponent
         expected.artworkBackdrop = expectedBackdrop
-        let saved = try Data(contentsOf: cache)
-        XCTAssertEqual(try JSONDecoder().decode([LocalTrack].self, from: saved), [expected])
+        let sqliteURL = store.appendingPathComponent("tracks.sqlite")
+        let saved = try Data(contentsOf: sqliteURL)
+        let restoredAfterRefresh = try await LocalLibraryTrackCache().read(from: sqliteURL)
+        XCTAssertEqual(restoredAfterRefresh, [expected])
         XCTAssertTrue(runtime.status?.contains("broken.mp3") == true)
         try FileManager.default.removeItem(at: root.appendingPathComponent(track.id))
         let cancelled = Task { @MainActor in
@@ -1246,10 +1252,11 @@ final class LocalLibraryRuntimeTests: XCTestCase {
         }
         await cancelled.value
         XCTAssertEqual(LocalLibrary.songs.first?.artworkBackdrop, expectedBackdrop)
-        XCTAssertEqual(try Data(contentsOf: cache), saved)
+        XCTAssertEqual(try Data(contentsOf: sqliteURL), saved)
         await runtime.refresh()
         XCTAssertTrue(LocalLibrary.songs.isEmpty)
-        XCTAssertEqual(try JSONDecoder().decode([LocalTrack].self, from: Data(contentsOf: cache)), [])
+        let restoredAfterRemoval = try await LocalLibraryTrackCache().read(from: sqliteURL)
+        XCTAssertEqual(restoredAfterRemoval, [])
     }
 
     func testInitialFailureReleasesShelfAndReportsError() async throws {
