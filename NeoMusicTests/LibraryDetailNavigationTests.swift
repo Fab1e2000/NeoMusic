@@ -77,6 +77,15 @@ private final class NativeDisplayFrameSampler: NSObject {
 
 @MainActor
 final class LibraryDetailNavigationTests: XCTestCase {
+    func testFavoritesUpdatedCaptionUsesTheNewestSourceAndHidesWithoutOne() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = now.addingTimeInterval(-3 * 86_400)
+        XCTAssertNil(LocalFavoritesDetail.updatedCaption(local: nil, online: nil, now: now))
+        XCTAssertEqual(LocalFavoritesDetail.updatedCaption(local: old, online: now.addingTimeInterval(-60), now: now), "刚刚更新")
+        XCTAssertEqual(LocalFavoritesDetail.updatedCaption(local: nil, online: old, now: now), "3天前更新")
+        XCTAssertEqual(LocalFavoritesDetail.updatedCaption(local: old, online: nil, now: now), "3天前更新")
+    }
+
     private lazy var account: NeteaseAccount = {
         let storage = NavigationAccountStorage()
         return NeteaseAccount(readSession: { storage.session },

@@ -1121,8 +1121,27 @@ struct LocalFavoritesDetail: View {
         return LoadRequest(revision: music.sessionRevision, playlistID: favorites.id)
     }
 
+    /// 取本地最近一次加星与网易云喜欢歌单更新时间中较新者;两者都没有时返回 nil。
+    static func updatedCaption(local: Date?, online: Date?, now: Date = .now) -> String? {
+        guard let latest = [local, online].compactMap({ $0 }).max() else { return nil }
+        guard now.timeIntervalSince(latest) >= 3600 else { return "刚刚更新" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh-Hans")
+        formatter.dateTimeStyle = .named
+        return formatter.localizedString(for: latest, relativeTo: now) + "更新"
+    }
+
+    private func headed(_ detail: CollectionDetail) -> CollectionDetail {
+        var detail = detail
+        detail.subtitle = account.profile?.nickname ?? "我"
+        detail.caption = Self.updatedCaption(
+            local: container.songLibrary.favoriteSongs.first?.favoriteAddedAt,
+            online: account.music?.playlists.first(where: \.isFavorites)?.updateTime)
+        return detail
+    }
+
     var body: some View {
-        if let detail = container.playlistDetail("favorites") {
+        if let detail = container.playlistDetail("favorites").map(headed) {
             let library = container.playlistLibrary
             let request = loadRequest
             let awaitingOnlineDetail = request.map { request in
