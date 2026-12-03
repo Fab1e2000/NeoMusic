@@ -13,7 +13,7 @@ NeoMusic 是面向 iPhone 的网易云音乐第三方客户端，采用 SwiftUI 
 
 ## 从源码构建
 
-开发工作区从相邻的 `../FrontAM` 加载界面包。NeoMusic 提交 `39cf2c3` 对应的 FrontAM 提交为 `6489709`。准备好配套源码后，在 NeoMusic 根目录运行下列命令。
+开发工作区从相邻的 `../FrontAM` 加载界面包。NeoMusic 0.2.0 对应 FrontAM 0.3.0。准备好配套源码后，在 NeoMusic 根目录运行下列命令。只构建本仓库时可改用 `NeoMusic.xcodeproj`，它按锁文件从远程获取界面包。
 
 ```sh
 brew install xcodegen
@@ -44,7 +44,7 @@ scripts/                        # 边界检查、本机 CI、推送门禁与打�
 
 代码改动运行 `python3 scripts/check-module-boundaries.py`，再通过开发工作区运行受影响的测试。命令见[架构说明的构建与检查一节](docs/architecture.md#7-构建与检查命令)。
 
-推送代码前的本机门禁 `bash scripts/ci.sh` 会检查脚本、模块边界与第三方来源，运行 AudioStreaming 测试，再生成独立工程并在模拟器运行两个 Release 单元测试目标。门禁和未签名打包脚本均使用 `NeoMusic.xcodeproj`。独立工程锁定的 FrontAM 0.2.1 缺少当前宿主使用的接口，独立构建需要先对齐依赖。
+推送代码前的本机门禁 `bash scripts/ci.sh` 会检查脚本、模块边界与第三方来源，运行 AudioStreaming 测试，再生成独立工程并在模拟器运行两个 Release 单元测试目标。门禁和未签名打包脚本均使用 `NeoMusic.xcodeproj`。独立工程锁定 FrontAM 0.3.0。
 
 ## 文档
 

@@ -10,8 +10,8 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
     func testDerivedArtworkReclamationKeepsExactSnapshotReferencesAndUnreadableStores() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
-        let tracks = root.appending(path: "tracks.json")
-        let directory = tracks.appendingPathExtension("startup")
+        let tracks = root.appending(path: "tracks.sqlite")
+        let directory = LocalLibraryTrackCache.artworkDirectory(for: tracks)
         let queue = root.appending(path: "playback.json")
         let playlists = root.appending(path: "playlists.json")
         let online = root.appending(path: "online-playlist-preferences-2.json")
@@ -30,7 +30,8 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
         let outside = root.appending(path: "outside.image")
         try Data([42]).write(to: outside)
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
-        try AtomicJSONStore.write([track], to: tracks)
+        let cache = LocalLibraryTrackCache()
+        try await cache.write([track], to: tracks)
         func song(_ file: URL) -> PlaybackSongSnapshot {
             PlaybackSongSnapshot(LibrarySongItem(id: "netease:2:3", title: "Song", artist: "", album: "", albumArtist: "",
                 trackNumber: 1, artwork: .file(file)))
@@ -40,7 +41,6 @@ final class LocalLibraryAlbumProjectionTests: XCTestCase {
         try AtomicJSONStore.write(PlaylistLibrary.Snapshot(playlists: [], folders: [], placement: [:],
             nextOrder: 0, onlineSongs: ["netease:2:3": song(files[2])]), to: playlists)
         try Data("invalid online preferences".utf8).write(to: online)
-        let cache = LocalLibraryTrackCache()
         try await cache.reclaimOrphanedArtwork(at: tracks, previousTracks: [previousTrack], retaining: [files[4]])
         XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
 

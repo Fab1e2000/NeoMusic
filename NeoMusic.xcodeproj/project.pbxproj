@@ -1696,7 +1696,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "NeoMusic/NeoMusic-Bridging-Header.h";
@@ -1794,7 +1794,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "NeoMusic/NeoMusic-Bridging-Header.h";
@@ -1911,7 +1911,7 @@
 			repositoryURL = "https://github.com/Fab1e2000/FrontAM.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 0.2.1;
+				minimumVersion = 0.3.0;
 			};
 		};
 		C02C17E386CF78EC7B5B3295 /* XCRemoteSwiftPackageReference "LNSwiftUIUtils" */ = {

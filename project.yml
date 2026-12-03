@@ -13,7 +13,7 @@ settings:
 packages:
   FrontAM:
     url: https://github.com/Fab1e2000/FrontAM.git
-    from: "0.2.1"
+    from: "0.3.0"
   AudioStreaming:
     path: Packages/AudioStreaming
   AudioTags:
@@ -69,7 +69,7 @@ targets:
         INFOPLIST_KEY_NSCameraUsageDescription: 拍摄照片作为播放列表封面。
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        MARKETING_VERSION: 0.1.0
+        MARKETING_VERSION: 0.2.0
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_OBJC_BRIDGING_HEADER: NeoMusic/NeoMusic-Bridging-Header.h

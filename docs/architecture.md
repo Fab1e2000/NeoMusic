@@ -31,14 +31,14 @@
 
 | 依赖 | 来源 / 版本 | 路径 |
 | --- | --- | --- |
-| `FrontAM` | 远程 SPM 包（`0.2.1+`，Swift tools 6.2、Swift 6 语言模式、iOS 27.0+，内含 vendored `LNPopupUI` / `LNPopupController`） | `https://github.com/Fab1e2000/FrontAM.git` |
+| `FrontAM` | 远程 SPM 包（`0.3.0+`，Swift tools 6.2、Swift 6 语言模式、iOS 27.0+，内含 vendored `LNPopupUI` / `LNPopupController`） | `https://github.com/Fab1e2000/FrontAM.git` |
 | `AudioStreaming` | 本地包（Swift tools 6.0、Swift 6 语言模式） | `Packages/AudioStreaming` |
 | `AudioTags`（TagLib 封装） | 本地包 | `Packages/AudioTags` |
 | `Nuke` | SPM `13.2.0` | 远程包 |
 | `LNSwiftUIUtils` | SPM `1.1.5`（FrontAM 使用，宿主工程也声明精确版本） | 远程包 |
 | `LNSystemMarqueeLabel` | SPM `0.1.2`（FrontAM 使用，宿主工程也声明精确版本） | 远程包 |
 
-独立工程的 `Package.resolved` 锁定 FrontAM `0.2.1`。当前开发版通过 `NeoMusic-Development.xcworkspace` 使用相邻的 FrontAM 源码，依赖其中的播放器画面交接和宿主专辑身份接口。
+独立工程的 `Package.resolved` 锁定 FrontAM `0.3.0`。日常开发通过 `NeoMusic-Development.xcworkspace` 使用相邻的 FrontAM 源码。
 
 ---
 
@@ -313,7 +313,7 @@ xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic -configu
   -only-testing:NeoMusicTests -only-testing:FullScreenPlayerTests test
 ```
 
-以下两个脚本使用独立工程。独立工程的锁文件指定 FrontAM 0.2.1，缺少开发工作区所需的接口。对齐独立依赖后，可分别执行推送前门禁和未签名打包。
+以下两个脚本使用独立工程，分别执行推送前门禁和未签名打包。
 
 ```sh
 bash scripts/ci.sh
