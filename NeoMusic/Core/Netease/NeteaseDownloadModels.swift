@@ -56,6 +56,7 @@ struct NeteaseDownloadJob: Codable, Sendable, Equatable {
     var destinationRelativePath: String?
     var error: String?
     var cancelled = false
+    var isSongSelection: Bool?
 }
 
 enum NeteaseDownloadError: LocalizedError {

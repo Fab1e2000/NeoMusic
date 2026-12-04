@@ -124,6 +124,24 @@ final class DownloadedLibraryTests: XCTestCase {
             .playlists.contains { $0.id == id })
     }
 
+    func testIndividualDownloadDoesNotActivateCollectionButton() {
+        let track = song("netease:7:12")
+        let downloads = LibraryDownloads()
+        downloads.publish(states: [track.id: .downloading(0.4)], managedSongIDs: [track.id], individualSongIDs: [track.id])
+        XCTAssertEqual(downloads.state(of: track.id), .downloading(0.4))
+        XCTAssertFalse(downloads.isDownloading([track]))
+        XCTAssertEqual(downloads.progress(of: [track]), 0)
+
+        downloads.publish(states: [track.id: .downloading(0.4)], managedSongIDs: [track.id])
+        XCTAssertTrue(downloads.isDownloading([track]))
+        XCTAssertEqual(downloads.progress(of: [track]), 0.4)
+    }
+
+    func testProcessingShowsDownloadedStyleAndCanStillReportFailure() {
+        XCTAssertEqual(DownloadMusicIntegration.projectedState(.processing), .downloaded)
+        XCTAssertEqual(DownloadMusicIntegration.projectedState(.failed("写入失败")), .failed("写入失败"))
+    }
+
     func testProgressDeltasUpdateEveryOverlappingCollectionIncludingDuplicates() {
         let album = LibraryRoute.album("album"), playlist = LibraryRoute.playlist("list")
         let unrelated = LibraryRoute.playlist("other")

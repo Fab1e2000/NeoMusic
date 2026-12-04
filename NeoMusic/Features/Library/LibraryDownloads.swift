@@ -8,6 +8,7 @@ final class LibraryDownloads {
     @ObservationIgnored private var collectionValues: [LibraryRoute: CollectionState] = [:]
     @ObservationIgnored private var localIDs: Set<String> = []
     @ObservationIgnored private var remoteStates: [String: SongState] = [:]
+    private var individualSongIDs: Set<String> = []
     private(set) var managedSongIDs: Set<String> = []
     private(set) var pendingRemoval: [LibrarySongItem] = []
     var storageRestoreError: String?
@@ -49,7 +50,8 @@ final class LibraryDownloads {
         withMutation(keyPath: \.[collection: route]) { collectionValues[route] = value }
     }
 
-    func publish(states: [String: SongState], managedSongIDs: Set<String>) {
+    func publish(states: [String: SongState], managedSongIDs: Set<String>, individualSongIDs: Set<String> = []) {
+        if self.individualSongIDs != individualSongIDs { self.individualSongIDs = individualSongIDs }
         let changed = Set(remoteStates.keys).union(states.keys).union(self.managedSongIDs).union(managedSongIDs)
         remoteStates = states
         if self.managedSongIDs != managedSongIDs { self.managedSongIDs = managedSongIDs }
@@ -79,13 +81,16 @@ final class LibraryDownloads {
     func isDownloaded(_ songs: [LibrarySongItem]) -> Bool {
         !songs.isEmpty && songs.allSatisfy { state(of: $0.id) == .downloaded }
     }
-    func isDownloading(_ songs: [LibrarySongItem]) -> Bool { songs.contains { state(of: $0.id)?.isActive == true } }
+    func isDownloading(_ songs: [LibrarySongItem]) -> Bool {
+        songs.contains { !individualSongIDs.contains($0.id) && state(of: $0.id)?.isActive == true }
+    }
     func progress(of songs: [LibrarySongItem]) -> Double {
         guard !songs.isEmpty else { return 0 }
         return songs.reduce(0) { total, song in
             switch state(of: song.id) {
             case .downloaded, .finishing: return total + 1
-            case .downloading(let progress): return total + min(1, max(0, progress))
+            case .downloading(let progress) where !individualSongIDs.contains(song.id):
+                return total + min(1, max(0, progress))
             default: return total
             }
         } / Double(songs.count)

@@ -203,16 +203,23 @@ final class NeteaseDownloadStore {
         await restartTransfersForNetworkPolicy()
     }
 
-    func enqueue(songIDs: [Int64]) async throws {
+    func enqueue(songIDs: [Int64], forLocalPlaylist: Bool = false) async throws {
         let ids = Array(Set(songIDs)).sorted()
-        try await plan(key: Self.songPlanKey(ids)) { saved in
+        try await plan(key: Self.songPlanKey(ids, forLocalPlaylist: forLocalPlaylist), isSongSelection: !forLocalPlaylist) { saved in
             let values = try await self.downloadSongs(ids: ids, credential: saved.credential)
             return (values, nil)
         }
     }
 
-    private static func songPlanKey(_ sortedIDs: [Int64]) -> String {
-        "songs:" + sortedIDs.map(String.init).joined(separator: ",")
+    func isSongSelection(_ songID: Int64) -> Bool {
+        jobIDsBySong[songID]?.contains { id in
+            guard let job = jobs[id] else { return false }
+            return !job.cancelled && job.isSongSelection == true
+        } == true
+    }
+
+    private static func songPlanKey(_ sortedIDs: [Int64], forLocalPlaylist: Bool) -> String {
+        (forLocalPlaylist ? "playlist-songs:" : "songs:") + sortedIDs.map(String.init).joined(separator: ",")
     }
 
     func enqueueAlbum(id: Int64) async throws {
@@ -242,7 +249,7 @@ final class NeteaseDownloadStore {
             onAuthenticationRequired: sessionScope.authenticationHandler(signedIn: true))
     }
 
-    private func plan(key: String, build: @escaping @MainActor (NeteaseSavedSession) async throws -> ([NeteaseDownloadSong], NeteaseDownloadCollection?)) async throws {
+    private func plan(key: String, isSongSelection: Bool = false, build: @escaping @MainActor (NeteaseSavedSession) async throws -> ([NeteaseDownloadSong], NeteaseDownloadCollection?)) async throws {
         try Task.checkCancellation()
         if let plan = plans[key] { return try await plan.task.value }
         guard let saved = session, !changingSession else { throw NeteaseAccountError.authenticationRequired }
@@ -270,6 +277,7 @@ final class NeteaseDownloadStore {
             try Task.checkCancellation()
             guard self.sessionRevision == revision else { throw NeteaseDownloadError.accountChanged }
             let oldCollection = collection.flatMap { self.collections[$0.key] }
+            var adoptedJobs: [UUID] = []
             var replacedJobs: [UUID: NeteaseDownloadJob] = [:]
             var addedJobs: [Int64: NeteaseDownloadJob] = [:]
             var songsWithStoppingJobs = Set<Int64>()
@@ -285,14 +293,20 @@ final class NeteaseDownloadStore {
                     nextState = .downloaded
                 } else {
                     let previousJobs = self.jobIDsBySong[songID, default: []].compactMap { self.jobs[$0] }
-                    if previousJobs.contains(where: { !$0.cancelled && $0.error == nil }) { continue }
+                    if let active = previousJobs.first(where: { !$0.cancelled && $0.error == nil }) {
+                        if !isSongSelection, active.isSongSelection == true {
+                            self.jobs[active.id]?.isSongSelection = false
+                            adoptedJobs.append(active.id)
+                        }
+                        continue
+                    }
                     if previousJobs.contains(where: \.cancelled) { songsWithStoppingJobs.insert(songID) }
                     for previous in previousJobs where !previous.cancelled {
                         replacedJobs[previous.id] = previous
                         self.updateJob(previous.id, to: nil)
                     }
                     let job = NeteaseDownloadJob(id: UUID(), ownerID: saved.profile.userID, metadata: metadata,
-                                                requestedQuality: selectedQuality)
+                                                requestedQuality: selectedQuality, isSongSelection: isSongSelection)
                     addedJobs[songID] = job
                     self.updateJob(job.id, to: job)
                     nextState = .queued
@@ -308,6 +322,7 @@ final class NeteaseDownloadStore {
                 defer { self.unpersistedJobIDs.subtract(newJobIDs) }
                 try await write.value
             } catch {
+                for id in adoptedJobs { self.jobs[id]?.isSongSelection = true }
                 var restoredCollection = false
                 if let collection, self.collections[collection.key] == collection {
                     self.collections[collection.key] = oldCollection
@@ -329,7 +344,7 @@ final class NeteaseDownloadStore {
                         self.states[id] = oldStates[id]
                     }
                 }
-                if self.persistenceTask != write, restoredCollection || !rolledBackSongs.isEmpty {
+                if self.persistenceTask != write, restoredCollection || !rolledBackSongs.isEmpty || !adoptedJobs.isEmpty {
                     // A newer write may still contain changes from this failed plan.
                     try? await self.persist()
                 }
@@ -387,9 +402,10 @@ final class NeteaseDownloadStore {
         await stop(songIDs: removed.orderedSongIDs.filter { !shared.contains($0) })
     }
 
-    func stopSongSelection(songIDs: [Int64]) async {
+    func stopSongSelection(songIDs: [Int64], forLocalPlaylist: Bool = false) async {
         let revision = sessionRevision
-        await cancelPlan(key: Self.songPlanKey(Array(Set(songIDs)).sorted()))
+        let ids = Array(Set(songIDs)).sorted()
+        await cancelPlan(key: Self.songPlanKey(ids, forLocalPlaylist: forLocalPlaylist))
         guard sessionRevision == revision else { return }
         await stop(songIDs: songIDs)
     }
@@ -555,6 +571,8 @@ final class NeteaseDownloadStore {
         guard isRestored else { eventsBeforeRestore.append(event); return }
         switch event {
         case let .progress(id, progress):
+            // The staged-file event owns the transition from the ring to the downloaded badge.
+            guard progress < 1 else { return }
             guard let job = jobs[id], !job.cancelled, job.stagedFilename == nil else { return }
             set(.downloading((progress * 100).rounded(.down) / 100), for: job.metadata.song.id)
         case let .waiting(id):
@@ -567,6 +585,7 @@ final class NeteaseDownloadStore {
                 return
             }
             jobs[id]?.stagedFilename = file.lastPathComponent
+            set(.processing, for: job.metadata.song.id)
             let revision = sessionRevision
             let write = enqueuePersistence()
             workers[id] = sessionScope.task { [weak self] in
