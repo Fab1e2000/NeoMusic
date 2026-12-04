@@ -1,0 +1,19 @@
+name: Module boundaries and vendor notices
+on:
+  pull_request:
+    paths:
+      - 'NeoMusic/**'
+      - 'Packages/**'
+      - 'scripts/check-*.py'
+      - '.github/workflows/boundaries.yml'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-module-boundaries.py
+      - run: python3 scripts/check-vendor-notices.py

@@ -23,28 +23,26 @@ open NeoMusic-Development.xcworkspace
 
 `project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行。真机 Debug 使用本机开发团队。在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 并运行。Git 会忽略该本机配置。
 
-## 仓库结构
-
-```text
-NeoMusic/
-  App/                          # 应用入口、运行时容器、标签导航与领域装配
-  Core/                         # 本地资料库、扫描、歌词、播放引擎与网易云业务
-  Features/                     # 主页、资料库、搜索、账户与播放器宿主
-  Resources/                    # 图标、资源与来源声明
-Packages/                       # 本地 Swift 包 AudioStreaming 和 AudioTags
-NeoMusicTests/                  # 核心逻辑单元测试
-docs/architecture.md            # 项目架构说明
-scripts/                        # 边界与来源检查、打包脚本
-```
-
 ## 本机验证
 
-确认改动能编译即可。改到播放、持久化、扫描导入、下载或账号时运行对应的单元测试，命令见[架构说明的构建与检查一节](docs/architecture.md#7-构建与检查命令)。独立工程 `NeoMusic.xcodeproj` 锁定 FrontAM 0.3.0。
+使用开发工作区构建受影响的 target。核心逻辑改动可在 Xcode Test Navigator 运行对应的 `NeoMusicTests` 测试类，或指定模拟器进行定向测试，例如：
+
+```sh
+xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic \
+  -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+  -only-testing:NeoMusicTests/LocalMusicScanTests test
+```
+
+模块边界与第三方来源检查也可在本地运行：
+
+```sh
+python3 scripts/check-module-boundaries.py
+python3 scripts/check-vendor-notices.py
+```
 
 ## 文档
 
-- [架构说明](docs/architecture.md)
-- [Uneed2no · 标签栏与迷你播放器配色同步的排查经验](docs/Uneed2no.md)
+- [歌单封面缩放时的底栏配色记录](docs/Uneed2no.md)
 - [项目规范](AGENTS.md)
 
 ## 免责声明与许可

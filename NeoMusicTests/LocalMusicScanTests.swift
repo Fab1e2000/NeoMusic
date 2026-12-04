@@ -37,6 +37,18 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(imported?.lines, expected)
     }
 
+    func testImportedUTF16LyricsWithoutBOMKeepTimestampAndText() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "song.lrc")
+        let bytes = try XCTUnwrap("[00:01.25]词".data(using: .utf16BigEndian))
+        try bytes.write(to: file)
+        let reader = LyricsReader(storageDirectory: root.appending(path: "imports"))
+        try await reader.importFile(file, songID: "song")
+        let imported = try await reader.loadImported(songID: "song")
+        XCTAssertEqual(imported?.lines, [LyricsLine(id: 0, time: 1.25, text: "词")])
+    }
+
     func testKnownFileScanDoesNotReadOtherAudioFiles() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
