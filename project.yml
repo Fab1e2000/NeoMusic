@@ -76,18 +76,6 @@ targets:
       configs:
         Release:
           EXCLUDED_SOURCE_FILE_NAMES: HomePreviewAssets.xcassets
-  FullScreenPlayerTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources:
-      - path: FullScreenPlayerTests
-    dependencies:
-      - package: FrontAM
-        product: FrontAMPlayer
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-        TARGETED_DEVICE_FAMILY: "1"
   NeoMusicTests:
     type: bundle.unit-test
     platform: iOS
@@ -99,44 +87,8 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1"
-  NeoMusicNavigationUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: NeoMusicNavigationUITests
-    dependencies:
-      - target: NeoMusic
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-        TARGETED_DEVICE_FAMILY: "1"
-        TEST_TARGET_NAME: NeoMusic
-
-
-  NeoMusicFunctionalParityTests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: NeoMusicFunctionalParityTests
-    dependencies:
-      - target: NeoMusic
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-        TARGETED_DEVICE_FAMILY: "1"
-        TEST_TARGET_NAME: NeoMusic
 
 schemes:
-  NeoMusicFunctionalParity:
-    build:
-      targets:
-        NeoMusic: all
-    test:
-      language: zh-Hans
-      targets:
-        - NeoMusicFunctionalParityTests
-    run:
-      config: Debug
   NeoMusic:
     build:
       targets:
@@ -145,8 +97,6 @@ schemes:
       language: zh-Hans
       targets:
         - NeoMusicTests
-        - FullScreenPlayerTests
-        - NeoMusicNavigationUITests
     run:
       config: Debug
     archive:

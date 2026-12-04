@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 scripts/check-module-boundaries.py
+python3 scripts/check-vendor-notices.py
 version=$(awk '$1 == "MARKETING_VERSION:" {print $2}' project.yml)
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "project.yml 的 MARKETING_VERSION 必须为 X.Y.Z" >&2

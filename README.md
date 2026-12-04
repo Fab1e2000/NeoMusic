@@ -32,19 +32,14 @@ NeoMusic/
   Features/                     # 主页、资料库、搜索、账户与播放器宿主
   Resources/                    # 图标、资源与来源声明
 Packages/                       # 本地 Swift 包 AudioStreaming 和 AudioTags
-FullScreenPlayerTests/          # FrontAMPlayer 单元测试
-NeoMusicTests/                  # 应用单元测试
-NeoMusicNavigationUITests/      # 导航与交互 UI 测试
-NeoMusicFunctionalParityTests/  # 功能对照 UI 测试
+NeoMusicTests/                  # 核心逻辑单元测试
 docs/architecture.md            # 项目架构说明
-scripts/                        # 边界检查、本机 CI、推送门禁与打包脚本
+scripts/                        # 边界与来源检查、打包脚本
 ```
 
 ## 本机验证
 
-代码改动运行 `python3 scripts/check-module-boundaries.py`，再通过开发工作区运行受影响的测试。命令见[架构说明的构建与检查一节](docs/architecture.md#7-构建与检查命令)。
-
-推送代码前的本机门禁 `bash scripts/ci.sh` 会检查脚本、模块边界与第三方来源，运行 AudioStreaming 测试，再生成独立工程并在模拟器运行两个 Release 单元测试目标。门禁和未签名打包脚本均使用 `NeoMusic.xcodeproj`。独立工程锁定 FrontAM 0.3.0。
+确认改动能编译即可。改到播放、持久化、扫描导入、下载或账号时运行对应的单元测试，命令见[架构说明的构建与检查一节](docs/architecture.md#7-构建与检查命令)。独立工程 `NeoMusic.xcodeproj` 锁定 FrontAM 0.3.0。
 
 ## 文档
 

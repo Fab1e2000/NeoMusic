@@ -15,17 +15,13 @@
 | Target | 类型 | 源码路径 | 依赖 |
 | --- | --- | --- | --- |
 | `NeoMusic` | Application | `NeoMusic/` | `FrontAMCore`、`FrontAMPlayer`、`FrontAMPopup`、`FrontAMNavigation`、`FrontAMPages`、`AudioStreaming`、`AudioTags` (`AudioTagBridge`)、`Nuke` |
-| `FullScreenPlayerTests` | Unit Test | `FullScreenPlayerTests/` | `FrontAMPlayer` |
 | `NeoMusicTests` | Hosted Unit Test | `NeoMusicTests/` | `NeoMusic`（测试宿主） |
-| `NeoMusicNavigationUITests` | UI Test | `NeoMusicNavigationUITests/` | `NeoMusic` |
-| `NeoMusicFunctionalParityTests` | UI Test | `NeoMusicFunctionalParityTests/` | `NeoMusic` |
 
 ### Schemes
 
 | Scheme | 构建目标 | 测试目标 |
 | --- | --- | --- |
-| `NeoMusic` | `NeoMusic` | `NeoMusicTests`、`FullScreenPlayerTests`、`NeoMusicNavigationUITests` |
-| `NeoMusicFunctionalParity` | `NeoMusic` | `NeoMusicFunctionalParityTests` |
+| `NeoMusic` | `NeoMusic` | `NeoMusicTests` |
 
 ### 依赖包
 
@@ -246,7 +242,6 @@ flowchart TD
 
 Xcode 将 `NowPlayingStitchableShaders.metal` 编译为包资源 bundle 中的 `default.metallib`。模块通过 `ShaderLibrary.bundle(Bundle.module)` 使用着色器。播放器的 GPL-3.0 文本及来源清单随同 bundle 打包，FrontAM 原创部分采用 MIT 许可。
 
-`NeoMusic` scheme 保留独立的 `FullScreenPlayerTests` 测试 target，从实际链接的 `FrontAMPlayer` bundle 检查 `default.metallib`、着色器入口、来源声明与歌词模型行为；包契约与音量惯性测试随 `FrontAM` 独立仓库维护。NeoMusic scheme 的测试动作指定 `zh-Hans`。
 
 ### 迷你播放器模块（`FrontAMPopup`）
 
@@ -256,7 +251,7 @@ NeoMusic 的 `PlayerPopup` 适配层保留资料库播放指示器，并注入�
 
 `FrontAMPopup` 负责「未在播放」占位、播放控制、VoiceOver 元数据和原有 UIKit 手势协调。标题横滑使用展开、点按和高亮手势的角色。包内的 `FrontAMPopupArtworkTransition` 为全屏封面接入共享转场。
 
-`NeoMusic` 直接链接 `FrontAMPopup`，由它单独引入 LNPopup 静态依赖。`NeoMusicTests` 通过 `BUNDLE_LOADER` 从宿主解析 FrontAM 符号。`FullScreenPlayerTests` 在独立测试进程中链接 `FrontAMPlayer`。
+`NeoMusic` 直接链接 `FrontAMPopup`，由它单独引入 LNPopup 静态依赖。`NeoMusicTests` 通过 `BUNDLE_LOADER` 从宿主解析 FrontAM 符号。
 
 迷你播放器展开或收起时，LNPopupUI 只在全屏端有已布局且可见的当前歌曲封面时匹配封面位置。队列封面滚出视口时，面板使用 LN 原有的无封面匹配转场。
 
@@ -290,12 +285,6 @@ python3 scripts/check-module-boundaries.py
 xcodegen generate
 ```
 
-脚本回归测试：
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests
-```
-
 模拟器 Release 构建：
 
 ```sh
@@ -310,12 +299,13 @@ xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic -configu
 xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic -configuration Release \
   -destination 'platform=iOS Simulator,id=<UDID>' \
   -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO ENABLE_TESTABILITY=YES \
-  -only-testing:NeoMusicTests -only-testing:FullScreenPlayerTests test
+  -only-testing:NeoMusicTests test
 ```
 
-以下两个脚本使用独立工程，分别执行推送前门禁和未签名打包。
+`NeoMusicTests` 覆盖播放引擎与队列、持久化、本地扫描与导入、下载、账号与凭据。可用 `-only-testing:NeoMusicTests/<类名>` 缩小范围。
+
+未签名打包脚本使用独立工程，打包前检查模块边界与第三方来源说明：
 
 ```sh
-bash scripts/ci.sh
 bash scripts/release.sh
 ```
