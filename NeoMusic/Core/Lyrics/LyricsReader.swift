@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -114,8 +115,20 @@ actor LyricsReader {
         return data
     }
 
+    private static let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+    ))
+
     private static func decode(_ data: Data) throws -> LyricsDocument {
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else { throw Failure.invalidFile }
+        if let text = String(data: data, encoding: .utf8) {
+            return LyricsDocument.decodeStored(text)
+        }
+        // UTF-16 can also decode pairs of GB18030 bytes as unrelated characters.
+        // Keep UTF-16 timestamps (which contain NUL bytes) on the Unicode path.
+        if !data.contains(0), let text = String(data: data, encoding: gb18030) {
+            return LyricsDocument.decodeStored(text)
+        }
+        guard let text = String(data: data, encoding: .utf16) else { throw Failure.invalidFile }
         return LyricsDocument.decodeStored(text)
     }
 }
