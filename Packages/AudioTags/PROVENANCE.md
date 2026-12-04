@@ -1,17 +1,11 @@
 # AudioTags
 
-The unmodified TagLib sources are from the official 2.3.2 release, commit
-`deadc2990767dfbda0701e0ab35fdeea653db08f`:
-https://github.com/taglib/taglib/tree/deadc2990767dfbda0701e0ab35fdeea653db08f
+Source: https://github.com/sbooth/CXXTagLib
+Version: CXXTagLib 2.3.2 (revision 9e499ea0a69d107791ac0a2fe9d6a59cf401c6f9), packaging TagLib 2.3.2 for SwiftPM.
 
-Only MP3, FLAC, their legacy APE/ID3 metadata, Xiph comments and shared toolkit
-sources are compiled. `Sources/TagLibCpp/include/taglib_config.h` is the local build configuration.
-TagLib is distributed under its LGPL-2.1 / MPL dual license; see `COPYING.LGPL`
-and `COPYING.MPL`. The official sources were taken from the verified, unchanged
-source snapshot already used by NeoDizzy.
-
-utfcpp is pinned to `2d8e20b22dcb3e9b3c4f52103182ebda949c6089`; its MIT license
-is included as `UTFCPP-LICENSE`.
+The bridge uses the package's MP3 and FLAC implementations. TagLib is distributed
+under the LGPL-2.1 / MPL dual license; see `COPYING.LGPL` and `COPYING.MPL`.
+The bundled utfcpp code uses the Boost Software License 1.0 (see `UTFCPP-LICENSE`).
 
 The package manifest (`Package.swift`) and MP3/FLAC bridge
 (`Sources/AudioTagBridge/AudioTagBridge.mm`) are NeoMusic code. The bridge's tag and

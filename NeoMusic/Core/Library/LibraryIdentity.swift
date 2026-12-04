@@ -197,37 +197,22 @@ struct DeferredArtworkKey: Equatable, Hashable, Sendable {
     let domain: Domain
     let session: String
     let payload: String
+}
 
+extension DeferredArtworkKey {
     init(domain: Domain, session: UUID, url: URL) {
-        self.domain = domain
-        self.session = session.uuidString
-        self.payload = url.absoluteString
+        self.init(domain: domain, session: session.uuidString, payload: url.absoluteString)
     }
 
     init(domain: Domain, session: UUID, playlistID: Int64) {
-        self.domain = domain
-        self.session = session.uuidString
-        self.payload = String(playlistID)
-    }
-
-    init(domain: Domain, session: String, payload: String) {
-        self.domain = domain
-        self.session = session
-        self.payload = payload
+        self.init(domain: domain, session: session.uuidString, payload: String(playlistID))
     }
 
     init?(rawValue: String) {
-        guard let firstColon = rawValue.firstIndex(of: ":") else { return nil }
-        let domainPart = String(rawValue[..<firstColon])
-        guard let domain = Domain(rawValue: domainPart) else { return nil }
-        let remainder = rawValue[rawValue.index(after: firstColon)...]
-        guard let secondColon = remainder.firstIndex(of: ":") else { return nil }
-        let session = String(remainder[..<secondColon])
-        let payload = String(remainder[remainder.index(after: secondColon)...])
-        guard !session.isEmpty, !payload.isEmpty else { return nil }
-        self.domain = domain
-        self.session = session
-        self.payload = payload
+        let parts = rawValue.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, let domain = Domain(rawValue: String(parts[0])),
+              !parts[1].isEmpty, !parts[2].isEmpty else { return nil }
+        self.init(domain: domain, session: String(parts[1]), payload: String(parts[2]))
     }
 
     var rawValue: String {

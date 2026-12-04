@@ -47,6 +47,27 @@ final class NeteaseDownloadedAudioTests: XCTestCase {
         }
     }
 
+    func testDownloadedMP3AndFLACRoundTripTagsAfterUnwrapping() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let metadata = DownloadedAudioTags.Metadata(
+            title: "标题", artist: "艺人", album: "专辑", albumArtist: "专辑艺人",
+            trackNumber: 7, discNumber: 2, lyrics: "[00:01] 第一行")
+        for format in ["mp3", "flac"] {
+            let source = root.appendingPathComponent("source-\(format).ncm")
+            let encrypted = try Self.fixture("audio-ncm-\(format)", extension: "ncm")
+            try encrypted.write(to: source)
+            let output = try await NeteaseDownloadedAudio.prepare(source, declaredType: "ncm", staging: root)
+            let original = try await DownloadedAudioTags.read(output)
+            try await DownloadedAudioTags.write(metadata, to: output)
+            var expected = metadata
+            expected.artwork = original.artwork
+            let actual = try await DownloadedAudioTags.read(output)
+            XCTAssertEqual(actual, expected, format)
+            XCTAssertEqual(try Data(contentsOf: source), encrypted)
+        }
+    }
+
     func testTruncatedOrCorruptContainerDoesNotLeaveOutput() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

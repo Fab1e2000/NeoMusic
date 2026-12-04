@@ -19,10 +19,6 @@ struct LyricsDocument: Equatable, Sendable {
         }
     }
 
-    func activeLine(at time: TimeInterval) -> Int? {
-        lines.last(where: { $0.time <= time })?.id
-    }
-
     private struct ParsedEntry {
         let rawTime: TimeInterval
         let time: TimeInterval

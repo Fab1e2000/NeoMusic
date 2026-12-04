@@ -26,7 +26,6 @@ actor AutoMixAnalysisCache {
         var waiters: [UUID: CheckedContinuation<AnalyzedSong, Error>]
     }
     private var pending: [Key: Job] = [:]
-    var pendingWaiterCount: Int { pending.values.reduce(0) { $0 + $1.waiters.count } }
 
     private var recentLocal: [(key: Key, song: AnalyzedSong)] = []
     private let directory: URL

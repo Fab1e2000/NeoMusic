@@ -14,7 +14,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-        return url
+        return url.standardizedFileURL
     }
     private func saved(_ id: Int64 = 1) throws -> NeteaseSavedSession {
         try .init(profile: .init(userID: id, nickname: "User", avatarURL: nil), credential: .init(musicU: "test-secret"))

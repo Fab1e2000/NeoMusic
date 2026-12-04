@@ -12,15 +12,15 @@ struct FrontendReadabilityPreview: View {
 
     init(page: String) {
         self.page = page
-        _candidate = State(initialValue: Self.argument("-frontendReviewVersion") != "current")
-        let requestedSize: DynamicTypeSize? = switch Self.argument("-frontendReviewTextSize") {
+        _candidate = State(initialValue: DebugLaunchRouter.argument("-frontendReviewVersion") != "current")
+        let requestedSize: DynamicTypeSize? = switch DebugLaunchRouter.argument("-frontendReviewTextSize") {
         case "default": .large
         case "xxxl": .xxxLarge
         case "ax5": .accessibility5
         default: nil
         }
         _textSize = State(initialValue: requestedSize)
-        let requestedAppearance: ColorScheme? = switch Self.argument("-frontendReviewAppearance") {
+        let requestedAppearance: ColorScheme? = switch DebugLaunchRouter.argument("-frontendReviewAppearance") {
         case "light": .light
         case "dark": .dark
         default: nil
@@ -100,11 +100,6 @@ struct FrontendReadabilityPreview: View {
         }
     }
 
-    private static func argument(_ key: String) -> String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: key), arguments.indices.contains(index + 1) else { return nil }
-        return arguments[index + 1]
-    }
 }
 
 private struct ReviewContrastHost<Content: View>: UIViewControllerRepresentable {

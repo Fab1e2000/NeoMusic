@@ -64,11 +64,6 @@ final class NeteaseArtworkCache {
         return (scope, urls)
     }
 
-    nonisolated static func evictedURLs(in notification: Notification, scope: String) -> Set<URL> {
-        guard let event = eviction(in: notification), event.scope == scope else { return [] }
-        return event.urls
-    }
-
     private struct LoadingScope {
         let pipeline: ImagePipeline
         var consumers: Int

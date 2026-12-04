@@ -57,11 +57,7 @@ final class MetadataStreamProcessor: MetadataStreamSource {
 
     private var audioDataBytesRead: Int = 0
 
-    private let parser: AnyParser<Data, MetadataOutput>
-
-    init(parser: AnyParser<Data, MetadataOutput>) {
-        self.parser = parser
-    }
+    private let parser = MetadataParser()
 
     func metadataAvailable(step: Int) {
         metadataStep = step

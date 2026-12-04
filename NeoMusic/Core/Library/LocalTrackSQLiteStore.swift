@@ -22,26 +22,7 @@ struct LocalTrackSQLiteStore {
         try Task.checkCancellation()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let connection = try open(at: url, create: false)
-        let db = connection.handle
-        let query = try prepare("""
-            SELECT id, title, artist, album, album_artist, track_number, duration,
-                   added_date, album_directory, disc_number,
-                   fingerprint_version, fingerprint_size, fingerprint_modified, fingerprint_covers,
-                   artwork_key, artwork_backdrop, year
-            FROM local_tracks
-            ORDER BY sort_order ASC
-            """, database: db)
-        defer { sqlite3_finalize(query) }
-        let decoder = JSONDecoder()
-        var tracks: [LocalTrack] = []
-        while true {
-            try Task.checkCancellation()
-            let status = sqlite3_step(query)
-            if status == SQLITE_DONE { break }
-            guard status == SQLITE_ROW else { throw failure(db, code: status) }
-            tracks.append(try decodeRow(query, decoder: decoder))
-        }
-        return tracks
+        return try withExtendedLifetime(connection) { try readExistingRows(database: connection.handle) }
     }
 
     func distinctArtworkKeys(at url: URL) throws -> Set<String>? {

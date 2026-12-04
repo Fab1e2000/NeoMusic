@@ -1,5 +1,15 @@
 {
+  "originHash" : "68433becb1af16e6fbe4ab5aeeb581282b8dbefc13bb1bd4965f1904f4225245",
   "pins" : [
+    {
+      "identity" : "cxxtaglib",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sbooth/CXXTagLib.git",
+      "state" : {
+        "revision" : "9e499ea0a69d107791ac0a2fe9d6a59cf401c6f9",
+        "version" : "2.3.2"
+      }
+    },
     {
       "identity" : "lnswiftuiutils",
       "kind" : "remoteSourceControl",
@@ -28,5 +38,5 @@
       }
     }
   ],
-  "version" : 2
+  "version" : 3
 }

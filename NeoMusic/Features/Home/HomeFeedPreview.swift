@@ -17,21 +17,15 @@ struct HomeFeedPreview: View {
     ]
     init(feedbackMode: String? = nil) {
         feedbackOverride = feedbackMode
-        let requestedAction = Self.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:))
-        let waiting = (feedbackMode ?? Self.argument("-homeFeedbackPreview")) == "waiting"
+        let requestedAction = DebugLaunchRouter.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:))
+        let waiting = (feedbackMode ?? DebugLaunchRouter.argument("-homeFeedbackPreview")) == "waiting"
         _heroScrollID = State(initialValue: requestedAction ?? (waiting ? .privateRadar : nil))
     }
-    private static func argument(_ key: String) -> String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: key), arguments.indices.contains(index + 1) else { return nil }
-        return arguments[index + 1]
-    }
     private var previewStart: Int? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: "-homeFeedPreviewSection"), arguments.indices.contains(index + 1) else { return nil }
-        return Int(arguments[index + 1].replacingOccurrences(of: "section-", with: ""))
+        guard let section = DebugLaunchRouter.argument("-homeFeedPreviewSection") else { return nil }
+        return Int(section.replacingOccurrences(of: "section-", with: ""))
     }
-    private var feedbackMode: String? { feedbackOverride ?? Self.argument("-homeFeedbackPreview") }
+    private var feedbackMode: String? { feedbackOverride ?? DebugLaunchRouter.argument("-homeFeedbackPreview") }
     var body: some View {
         NavigationStack {
             Group {
@@ -100,16 +94,16 @@ struct HomeFeedPreview: View {
         }
     }
     private func quickArtwork(_ name: String) -> Artwork? {
-        if Self.argument("-homeQuickActionPreviewState") == "missing" { return nil }
-        guard let directory = Self.argument("-homeQuickActionArtworkDirectory") else { return nil }
+        if DebugLaunchRouter.argument("-homeQuickActionPreviewState") == "missing" { return nil }
+        guard let directory = DebugLaunchRouter.argument("-homeQuickActionArtworkDirectory") else { return nil }
         return .file(URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("\(name).jpg"))
     }
     private func previewState(for action: HomeQuickAction) -> HomeQuickActionState {
         if feedbackMode == "waiting", [.dailySongs, .privateRadar].contains(action) { return .loading }
-        let target = Self.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:)) ?? .dailySongs
+        let target = DebugLaunchRouter.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:)) ?? .dailySongs
         guard action == target else { return .idle }
         if feedbackMode == "waiting" { return .loading }
-        switch Self.argument("-homeQuickActionPreviewState") {
+        switch DebugLaunchRouter.argument("-homeQuickActionPreviewState") {
         case "loading": return .loading
         case "failed": return .failed("连接暂时中断，请重试。")
         case "missing": return .failed("请先播放一首网易云歌曲。")

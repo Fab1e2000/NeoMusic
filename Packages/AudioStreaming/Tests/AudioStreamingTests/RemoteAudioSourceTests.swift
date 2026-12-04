@@ -391,7 +391,7 @@ final class RemoteAudioSourceTests: XCTestCase {
         let source: RemoteAudioSource
         if let netStatus {
             source = RemoteAudioSource(networking: networking,
-                metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+                metadataStreamSource: MetadataStreamProcessor(),
                 icycastHeadersProcessor: IcycastHeadersProcessor(), netStatusProvider: netStatus,
                 retrier: Retrier(queue: queue), url: url, httpMethod: nil, httpBody: nil, underlyingQueue: queue, httpHeaders: [:])
         } else {

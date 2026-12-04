@@ -28,7 +28,6 @@ enum AppLogger {
 }
 
 enum PerformanceDiagnostics {
-    typealias Interval = OSSignpostIntervalState
     private static let signposter = OSSignposter(subsystem: AppLogger.subsystem, category: "Performance")
 
     static func restoration(_ stage: String) {

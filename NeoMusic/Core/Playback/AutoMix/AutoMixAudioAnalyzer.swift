@@ -38,12 +38,6 @@ nonisolated struct AutoMixTrackAnalysis: Codable, Sendable {
 
     func novelty(at absoluteTime: TimeInterval) -> Float { value(in: spectralNovelty, at: absoluteTime) }
 
-    func beatActivation(at absoluteTime: TimeInterval) -> Float { value(in: modelBeatActivations, at: absoluteTime) }
-
-    func downbeatActivation(at absoluteTime: TimeInterval) -> Float {
-        value(in: modelDownbeatActivations, at: absoluteTime)
-    }
-
     private func value(in values: [Float], at absoluteTime: TimeInterval, fallback: Float = 0) -> Float {
         let relativeTime = absoluteTime - regionStart
         let frame = Int((relativeTime * 50).rounded())

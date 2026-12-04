@@ -30,7 +30,7 @@ struct FrontendLibraryAuditPreview: View {
     @State private var showsLayoutCandidate = ProcessInfo.processInfo.arguments.contains("-libraryAuditLayoutCandidate")
 
     private var initialPath: [LibraryRoute] {
-        switch LibraryAuditFixture.argument("-libraryAuditPage") {
+        switch DebugLaunchRouter.argument("-libraryAuditPage") {
         case "album": [.album(LibraryAuditFixture.primaryAlbumID)]
         case "artist": [.artist(LibraryAuditFixture.artistID)]
         case "playlist": [.playlist(LibraryAuditFixture.primaryPlaylistID)]
@@ -461,8 +461,8 @@ private final class LibraryAuditFixture {
     private(set) var lastAction = "尚未触发下载或播放动作"
 
     init() {
-        textSize = Self.argument("-libraryAuditTextSize").flatMap(TextSize.init(rawValue:)) ?? .standard
-        appearance = Self.argument("-libraryAuditAppearance").flatMap(Appearance.init(rawValue:)) ?? .system
+        textSize = DebugLaunchRouter.argument("-libraryAuditTextSize").flatMap(TextSize.init(rawValue:)) ?? .standard
+        appearance = DebugLaunchRouter.argument("-libraryAuditAppearance").flatMap(Appearance.init(rawValue:)) ?? .system
         let albumFixtures = [
             LibraryShelfItem(id: Self.primaryAlbumID,
                 title: "沿着城市边缘一直走到海边的那些漫长夜晚与清晨：完整现场录音特别纪念版",
@@ -658,11 +658,6 @@ private final class LibraryAuditFixture {
         return actions
     }
 
-    static func argument(_ key: String) -> String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: key), arguments.indices.contains(index + 1) else { return nil }
-        return arguments[index + 1]
-    }
 
     private static func makeSongs(_ albums: [LibraryShelfItem]) -> [LibrarySongItem] {
         albums.enumerated().flatMap { albumIndex, album in

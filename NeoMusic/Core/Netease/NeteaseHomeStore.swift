@@ -19,7 +19,7 @@ import Observation
     private(set) var refreshingSources: Set<RetrySource> = []
     private(set) var quickActionStates: [NeteaseHomeQuickAction: NeteaseHomeQuickActionState] = [:]
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {
-        let playlistFallback = Self.block(code: "NEOMUSIC_RECOMMENDED_PLAYLISTS", title: "推荐歌单", resources: recommendations.map {
+        let playlistFallback = NeteaseHomeSupplemental.block(code: "NEOMUSIC_RECOMMENDED_PLAYLISTS", title: "推荐歌单", resources: recommendations.map {
             .init(type: "list", id: $0.id, title: $0.title, artist: $0.creator, image: $0.artworkURL?.absoluteString)
         })
         let candidates = (feed?.blocks ?? []) + [playlistFallback, charts, followedReleases, newSongs].compactMap { $0 }
@@ -294,17 +294,12 @@ import Observation
             let songs = try await client.newSongs(credential: credential)
             try Task.checkCancellation()
             guard generation == revision else { return }
-            let value = Self.block(code: "NEOMUSIC_NEW_SONGS", title: "新歌速递", resources: songs.filter { $0.id > 0 && !$0.unavailable }.map { .init(song: $0) })
+            let value = NeteaseHomeSupplemental.block(code: "NEOMUSIC_NEW_SONGS", title: "新歌速递", resources: songs.filter { $0.id > 0 && !$0.unavailable }.map { .init(song: $0) })
             newSongs = value; newSongsError = nil; save(value, key: "home-new-songs"); rebuildSongCatalog(); onChange?(); requestDisplayedArtwork()
         } catch is CancellationError {} catch {
             sessionScope.report(error, revision: revision, signedIn: credential != nil)
             if generation == revision, !Task.isCancelled { newSongsError = error.localizedDescription; onChange?() }
         }
-    }
-
-    private static func block(code: String, title: String, resources: [NeteaseHomeFeed.Resource]) -> NeteaseHomeFeed.Block {
-        .init(blockCode: code, uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
-              creatives: [.init(creativeId: code, creativeType: nil, uiElement: nil, resources: resources)])
     }
 
     private var hotChart: NeteaseHomeFeed.Resource? {

@@ -65,7 +65,7 @@ enum NeteaseHomeSupplemental {
             return NeteaseHomeSupplemental.block(code: "NEOMUSIC_FOLLOWED_RELEASES", title: "你关注的艺人新动向", resources: resources)
         }
     }
-    fileprivate static func block(code: String, title: String, resources: [NeteaseHomeFeed.Resource]) -> NeteaseHomeFeed.Block {
+    static func block(code: String, title: String, resources: [NeteaseHomeFeed.Resource]) -> NeteaseHomeFeed.Block {
         .init(blockCode: code, uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
               creatives: [.init(creativeId: code, creativeType: nil, uiElement: nil, resources: resources)])
     }

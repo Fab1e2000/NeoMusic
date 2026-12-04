@@ -1,6 +1,15 @@
 {
-  "originHash" : "04113b7791f7ec1f654b075e8d5bc3e463c48f3c45536414bc7f2b5858912315",
+  "originHash" : "8852999672910e3c7db7f250ec99e9450d280739c6d82d663b3c3e5581944591",
   "pins" : [
+    {
+      "identity" : "cxxtaglib",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sbooth/CXXTagLib.git",
+      "state" : {
+        "revision" : "9e499ea0a69d107791ac0a2fe9d6a59cf401c6f9",
+        "version" : "2.3.2"
+      }
+    },
     {
       "identity" : "frontam",
       "kind" : "remoteSourceControl",

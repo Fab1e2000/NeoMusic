@@ -3,6 +3,12 @@ import SwiftUI
 
 @MainActor
 enum DebugLaunchRouter {
+    static func argument(_ key: String) -> String? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: key) else { return nil }
+        return arguments.dropFirst(index + 1).first
+    }
+
     static var isPreviewLaunch: Bool {
         let arguments = ProcessInfo.processInfo.arguments
         let directPreviews = [
@@ -50,25 +56,16 @@ enum DebugLaunchRouter {
     }
 
     private static var homePreviewMode: HomeRecommendationPreview.Mode? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: "-homeRecommendationPreview"),
-              arguments.indices.contains(index + 1) else { return nil }
-        return HomeRecommendationPreview.Mode(rawValue: arguments[index + 1])
+        argument("-homeRecommendationPreview").flatMap(HomeRecommendationPreview.Mode.init(rawValue:))
     }
 
     private static var onlinePreviewPage: String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: "-onlineLibraryPreview"),
-              arguments.indices.contains(index + 1) else { return nil }
-        let page = arguments[index + 1]
+        guard let page = argument("-onlineLibraryPreview") else { return nil }
         return ["playlists", "favorites", "detail", "queue", "quality"].contains(page) ? page : nil
     }
 
     private static var accountPreviewState: String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: "-neteaseAccountPreview"),
-              arguments.indices.contains(index + 1) else { return nil }
-        let state = arguments[index + 1]
+        guard let state = argument("-neteaseAccountPreview") else { return nil }
         return ["signed-out", "signed-in", "settings"].contains(state) ? state : nil
     }
 }

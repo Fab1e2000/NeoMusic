@@ -46,12 +46,10 @@ def baseline_report(packages: Path) -> None:
         lines = notice.read_text(encoding="utf-8").splitlines()
         package = notice.parent.name
         references = re.findall(r"`([^`]+)`", "\n".join(lines))
-        paths = []
+        baseline = [line for line in lines if line.startswith(("Source:", "Version:", "NeoMusic trial baseline:"))]
         if package == "AudioStreaming":
-            baseline = [line for line in lines if line.startswith(("Source:", "Version:", "NeoMusic trial baseline:"))]
             paths = [item for item in references if item.startswith("Sources/") or item == "Tests/AudioStreamingTests"]
         else:
-            baseline = [" ".join(lines[2:4]), next(line for line in lines if line.startswith("utfcpp is pinned"))]
             paths = [item for item in references if item.startswith("Sources/") or item == "Package.swift"]
         print(f"\n{package} ({notice.name})")
         for line in baseline:

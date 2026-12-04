@@ -1,14 +1,14 @@
 // Adapted from NeoDizzy's tag bridge (GPL-3.0), limited to downloaded MP3/FLAC.
 #import <Foundation/Foundation.h>
 #include "AudioTagBridge.h"
-#include <tfilestream.h>
-#include <tpropertymap.h>
-#include <tvariant.h>
-#include <mpegfile.h>
-#include <flacfile.h>
-#include <flacpicture.h>
-#include <attachedpictureframe.h>
-#include <id3v2tag.h>
+#include <taglib/tfilestream.h>
+#include <taglib/tpropertymap.h>
+#include <taglib/tvariant.h>
+#include <taglib/mpegfile.h>
+#include <taglib/flacfile.h>
+#include <taglib/flacpicture.h>
+#include <taglib/attachedpictureframe.h>
+#include <taglib/id3v2tag.h>
 #include <memory>
 #include <cstring>
 

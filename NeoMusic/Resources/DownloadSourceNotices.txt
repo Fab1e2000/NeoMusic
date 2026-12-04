@@ -5,10 +5,9 @@ NCM 容器布局与算法参照 taurusxin/ncmdump：
 https://github.com/taurusxin/ncmdump/blob/4ede4cee1bad35bbf28a7b5524feeca0422a4feb/src/ncmcrypt.cpp
 采用 Swift / CommonCrypto 实现，没有嵌入上游可执行文件。
 
-音频标签使用 TagLib 官方 2.3.2，提交 deadc2990767dfbda0701e0ab35fdeea653db08f。
-https://github.com/taglib/taglib
-上游源码未修改，按其 LGPL-2.1 / MPL 双许可证分发。
-utfcpp 固定于提交 2d8e20b22dcb3e9b3c4f52103182ebda949c6089，MIT 许可。
+音频标签使用 CXXTagLib 2.3.2 封装的 TagLib 2.3.2。
+https://github.com/sbooth/CXXTagLib/tree/9e499ea0a69d107791ac0a2fe9d6a59cf401c6f9
+TagLib 采用 LGPL-2.1 / MPL 双许可证；随包的 utfcpp 使用 Boost Software License 1.0。
 完整许可随应用附带 AudioTagsLicenses.txt；仓库副本见 Packages/AudioTags。
 标签桥接参考 NeoDizzy（GPL-3.0），只包含下载所需 MP3／FLAC 标签和封面操作。
 

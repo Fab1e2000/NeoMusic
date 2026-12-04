@@ -12,10 +12,7 @@ public enum MetadataParsingError: Error, Equatable {
 
 typealias MetadataOutput = Result<[String: String], MetadataParsingError>
 
-struct MetadataParser: Parser {
-    typealias Input = Data
-    typealias Output = MetadataOutput
-
+struct MetadataParser {
     func parse(input: Data) -> MetadataOutput {
         guard let string = String(data: input, encoding: .utf8) else { return .failure(.unableToParse) }
         // remove added bytes (zeros) and separate the string on every ';' char

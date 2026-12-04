@@ -104,7 +104,6 @@ import Observation
     @ObservationIgnored private var hasConnectedPublish = false
     @ObservationIgnored private let projectionCache = OnlineSongProjectionCache()
     private let artworkBatcher = ArtworkUpdateBatcher()
-    var artworkPublishTask: Task<Void, Never>? { artworkBatcher.task }
     @ObservationIgnored private var roamingFill: Task<Void, Never>?
     @ObservationIgnored private var roamingGeneration = UUID()
     @ObservationIgnored private var roamingAdvance = false

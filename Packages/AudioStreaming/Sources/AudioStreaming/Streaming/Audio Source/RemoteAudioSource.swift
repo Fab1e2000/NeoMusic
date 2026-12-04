@@ -143,13 +143,11 @@ public class RemoteAudioSource: AudioStreamSource {
                      underlyingQueue: DispatchQueue,
                      httpHeaders: [String: String])
     {
-        let metadataParser = MetadataParser()
-        let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
         let netStatusProvider = NetStatusService(network: NWPathMonitor())
         let icyheaderProcessor = IcycastHeadersProcessor()
         let retrierTimeout = Retrier(queue: underlyingQueue)
         self.init(networking: networking,
-                  metadataStreamSource: metadataProcessor,
+                  metadataStreamSource: MetadataStreamProcessor(),
                   icycastHeadersProcessor: icyheaderProcessor,
                   netStatusProvider: netStatusProvider,
                   retrier: retrierTimeout,
@@ -692,7 +690,7 @@ public class RemoteAudioSource: AudioStreamSource {
         if httpStatusCode == 206 {
             supportsSeek = true
         } else if httpStatusCode == 200 {
-            supportsSeek = parser.value(forHTTPHeaderField: HeaderField.acceptRanges, in: response)?.lowercased() == "bytes"
+            supportsSeek = response.value(forHTTPHeaderField: HeaderField.acceptRanges)?.lowercased() == "bytes"
         }
 
         // check to see if we have metadata to process

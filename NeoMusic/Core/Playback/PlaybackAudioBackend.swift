@@ -810,10 +810,6 @@ final class PlaybackAudioBackend {
         emitSnapshot(force: true)
     }
 
-    func autoMixOutput(prepared: Bool) -> AVAudioMixerNode? {
-        (prepared ? incoming : player)?.effects?.output
-    }
-
     func debugState(prepared: Bool = false) -> PlaybackDeckState {
         let deck = prepared ? incoming! : player!
         return PlaybackDeckState(deckID: ObjectIdentifier(deck), itemID: deck.itemID, currentPlaybackTime: deck.currentPlaybackTime,
