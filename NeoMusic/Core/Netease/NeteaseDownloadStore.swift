@@ -370,6 +370,23 @@ final class NeteaseDownloadStore {
         await stop(songIDs: collection.orderedSongIDs)
     }
 
+    /// 只移除合集记录；已下载的歌曲与歌词文件保留。
+    func removeCollection(key: String) async throws {
+        plans[key]?.task.cancel()
+        guard let removed = collections.removeValue(forKey: key) else { return }
+        onRecordsChanged?(); onChange?()
+        do { try await persist() }
+        catch {
+            if collections[key] == nil {
+                collections[key] = removed
+                onRecordsChanged?(); onChange?()
+            }
+            throw error
+        }
+        let shared = Set(collections.values.flatMap(\.orderedSongIDs))
+        await stop(songIDs: removed.orderedSongIDs.filter { !shared.contains($0) })
+    }
+
     func stopSongSelection(songIDs: [Int64]) async {
         let revision = sessionRevision
         await cancelPlan(key: Self.songPlanKey(Array(Set(songIDs)).sorted()))

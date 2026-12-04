@@ -575,6 +575,21 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(store.collections[collection.key], collection)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path)); XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
     }
+    @MainActor func testRemovingCollectionKeepsDownloadedSongAndStaysRemoved() async throws {
+        let root = try directory(), job = try stage(root)
+        let collection = NeteaseDownloadCollection(kind: .playlist, id: 55, ownerID: 1, title: "List", artist: "User", orderedSongIDs: [12])
+        try persist(Saved(collections: [collection], jobs: [job]), root: root)
+        let first = store(root, responses: [#"{"code":200}"#])
+        await first.restore(); await first.activate(try saved()); await first.waitForProcessing()
+        let file = try XCTUnwrap(first.resource(songID: 12))
+        try await first.removeCollection(key: collection.key)
+        XCTAssertNil(first.collections[collection.key])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let reopened = store(root)
+        await reopened.restore()
+        XCTAssertNil(reopened.collections[collection.key])
+        XCTAssertNotNil(reopened.resource(songID: 12))
+    }
     @MainActor func testExternalDeletionAndReturnUpdateDownloadedAvailability() async throws {
         let root = try directory(), job = try stage(root)
         try persist(Saved(jobs: [job]), root: root)

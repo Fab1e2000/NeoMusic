@@ -764,13 +764,14 @@ extension AppContainer {
             playbackSource: { self.player.isPlaying ? self.player.sourceTitle : nil },
             requestMove: { self.playlistLibrary.pendingMove = self.playlistLibrary.playlist($0) },
             showsPlaylistEditingActions: { id in
+                if self.playlistLibrary.canDeleteDownloaded(id) { return false }
                 if case .account = PlaylistRouteIdentity(id) { return self.playlistLibrary.playlist(id)?.isAccountEditable == true }
                 return true
             },
             canDelete: { route in
                 if self.catalog.handles(route) { return false }
                 return switch route {
-                case .playlist(let id): self.playlistLibrary.playlist(id)?.isAccountEditable == true || self.playlistLibrary.canDelete(id) || self.playlistLibrary.canUnsubscribe(id)
+                case .playlist(let id): self.playlistLibrary.playlist(id)?.isAccountEditable == true || self.playlistLibrary.canDelete(id) || self.playlistLibrary.canUnsubscribe(id) || self.playlistLibrary.canDeleteDownloaded(id)
                 case .album: true
                 default: false
                 }

@@ -56,6 +56,7 @@ final class PlaylistLibrary {
     @ObservationIgnored var loadMoreOnlinePlaylist: (@MainActor (String) async -> Void)?
     @ObservationIgnored var completeOnlinePlaylist: (@MainActor (String) async -> Bool)?
     @ObservationIgnored var unsubscribeOnlinePlaylist: (@MainActor (String) -> Void)?
+    @ObservationIgnored var removeDownloadedPlaylist: (@MainActor (Int64) -> Void)?
     var receivedPlaylistDetails: Set<String> = []
     var onlineHasMore: Set<String> = []
     var onlineTrackCounts: [String: Int] = [:]
@@ -735,7 +736,29 @@ final class PlaylistLibrary {
         playlists.contains { $0.id == playlistID && $0.isSubscribed }
     }
 
+    /// 资料库里只剩下载记录的歌单（在线列表中已没有对应条目）。
+    func canDeleteDownloaded(_ playlistID: String) -> Bool {
+        removeDownloadedPlaylist != nil && playlists.contains { $0.id == playlistID && $0.isDownloadedSnapshot }
+    }
+
+    private func deleteDownloaded(_ id: String) {
+        guard canDeleteDownloaded(id), case .downloaded(let number) = PlaylistRouteIdentity(id) else { return }
+        downloadedSnapshotItems.removeAll { $0.id == id }
+        downloadedContents[id] = nil
+        downloadedOnlineAliases[id] = nil
+        downloadedPreferences[id] = nil
+        playlists.removeAll { $0.id == id }
+        placement[id] = nil
+        contents[id] = nil
+        persist()
+        removeDownloadedPlaylist?(number)
+    }
+
     func deletePlaylist(_ id: String) {
+        if canDeleteDownloaded(id) {
+            deleteDownloaded(id)
+            return
+        }
         if playlist(id)?.isSubscribed == true {
             unsubscribeOnlinePlaylist?(id)
             return

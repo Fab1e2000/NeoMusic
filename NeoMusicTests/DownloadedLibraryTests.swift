@@ -8,6 +8,20 @@ final class DownloadedLibraryTests: XCTestCase {
                         trackNumber: 1, artwork: .missing)
     }
 
+    func testDeletingDownloadOnlyPlaylistRemovesItFromLibrary() {
+        let library = PlaylistLibrary(playlists: [])
+        var removed: [Int64] = []
+        library.removeDownloadedPlaylist = { removed.append($0) }
+        let id = PlaylistRouteIdentity.downloadedID(55)
+        library.replaceDownloadedPlaylists(items: [LibraryPlaylistItem(id: id, title: "List", artwork: .playlist)],
+                                           songs: [id: [song("netease:7:12")]])
+        XCTAssertFalse(library.canDelete(id))
+        XCTAssertTrue(library.canDeleteDownloaded(id))
+        library.deletePlaylist(id)
+        XCTAssertNil(library.playlist(id))
+        XCTAssertEqual(removed, [55])
+    }
+
     func testSignedOutSongMenuAddsDownloadedFileIdentityWithOutOfRangeDate() async throws {
         struct DownloadIndex: Encodable {
             let records: [NeteaseDownloadRecord]

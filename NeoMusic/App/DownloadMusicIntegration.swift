@@ -74,6 +74,13 @@ final class DownloadMusicIntegration {
             return self.song(record, id: record.relativePath, isAvailable: true)
         }) { [weak self] in self?.offlineSong($0) }
         container.playlistLibrary.configureOfflineSongs { [weak self] in self?.offlineSong($0) }
+        container.playlistLibrary.removeDownloadedPlaylist = { [weak store, toasts = container.toasts] id in
+            guard let store else { return }
+            Task {
+                do { try await store.removeCollection(key: "playlist:\(id)") }
+                catch { toasts.show(.error(error.localizedDescription)) }
+            }
+        }
         runtime.onLibraryPublished = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
         }
