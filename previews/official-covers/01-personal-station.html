@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>01 · 个人电台 / 私人雷达 动态封面复刻</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --panel: rgba(255, 255, 255, 0.82);
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --accent: #fa2d48;
+      --accent-fg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111113;
+        --panel: rgba(32, 32, 36, 0.85);
+        --border: rgba(255, 255, 255, 0.12);
+        --text: #f5f5f7;
+        --muted: #98989d;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 8px 12px;
+      border-radius: 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      font-size: 13px;
+    }
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 9px;
+      background: rgba(128, 128, 136, 0.14);
+    }
+    .seg button, .play-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .seg button.active {
+      background: var(--accent);
+      color: var(--accent-fg);
+    }
+    .play-btn {
+      color: var(--text);
+      background: rgba(128, 128, 136, 0.14);
+    }
+    .play-btn:hover { opacity: 0.82; }
+    .scrubber-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    input[type="range"] {
+      width: 128px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .time-readout {
+      font-variant-numeric: tabular-nums;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--muted);
+      min-width: 38px;
+      text-align: right;
+    }
+    .card-shell {
+      position: relative;
+      width: 248px;
+      height: 330px;
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 14px 34px -10px rgba(242, 62, 46, 0.36);
+      -webkit-mask-image: -webkit-radial-gradient(white, black);
+    }
+    .card-shell canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .brand-slot {
+      pointer-events: none;
+      position: absolute;
+      top: 9.5px;
+      right: 11.5px;
+      display: flex;
+      align-items: center;
+    }
+    .brand-am {
+      height: 13px;
+      width: auto;
+      opacity: 0.98;
+    }
+    .brand-neo {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: rgba(255, 255, 255, 0.95);
+    }
+    .brand-neo.visible { display: inline-flex; }
+    .brand-am.hidden { display: none; }
+    .copy-block {
+      pointer-events: none;
+      position: absolute;
+      left: 17px;
+      right: 16px;
+      bottom: 15.5px;
+      line-height: 1.24;
+    }
+    .subtitle {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: rgba(255, 248, 235, 0.84);
+      margin-bottom: 2px;
+    }
+    .title {
+      font-size: 16.5px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: #ffffff;
+      text-shadow: 0 1px 4px rgba(160, 25, 15, 0.12);
+    }
+    .inner-rim {
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: 14px;
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="seg">
+      <button id="btn-am" type="button" class="active">原版复刻</button>
+      <button id="btn-neo" type="button">私人雷达预览</button>
+    </div>
+    <div class="scrubber-wrap">
+      <button id="btn-play" type="button" class="play-btn">暂停</button>
+      <input id="timeline" type="range" min="0" max="1000" value="0" aria-label="动画进度" />
+      <span id="time-label" class="time-readout">0.0s</span>
+    </div>
+  </div>
+
+  <div class="card-shell">
+    <canvas id="card-canvas"></canvas>
+
+    <div class="brand-slot">
+      <img
+        id="brand-am"
+        class="brand-am"
+        alt="Apple Music"
+        src="data:image/png;base64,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"
+      />
+      <span id="brand-neo" class="brand-neo">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor">
+          <path d="M12.5 1.8a.8.8 0 0 1 .95.78v8.67a2.95 2.95 0 1 1-1.7-2.67V4.68L6.2 6.02v6.23a2.95 2.95 0 1 1-1.7-2.67V4.22a.8.8 0 0 1 .61-.78l7.39-1.64Z"/>
+        </svg>
+        <span>NeoMusic</span>
+      </span>
+    </div>
+
+    <div class="copy-block">
+      <div id="card-subtitle" class="subtitle">专属推荐</div>
+      <div id="card-title" class="title">Elster Lee 的电台</div>
+    </div>
+
+    <div class="inner-rim"></div>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('card-canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const btnAm = document.getElementById('btn-am');
+      const btnNeo = document.getElementById('btn-neo');
+      const brandAm = document.getElementById('brand-am');
+      const brandNeo = document.getElementById('brand-neo');
+      const subtitleEl = document.getElementById('card-subtitle');
+      const titleEl = document.getElementById('card-title');
+      const btnPlay = document.getElementById('btn-play');
+      const timeline = document.getElementById('timeline');
+      const timeLabel = document.getElementById('time-label');
+
+      const W_CSS = 248;
+      const H_CSS = 330;
+      const LOOP_DURATION = 640 / 60;
+
+      let dpr = Math.max(2, Math.min(3, window.devicePixelRatio || 2));
+      function resizeCanvas() {
+        dpr = Math.max(2, Math.min(3, window.devicePixelRatio || 2));
+        canvas.width = Math.round(W_CSS * dpr);
+        canvas.height = Math.round(H_CSS * dpr);
+      }
+      resizeCanvas();
+      window.addEventListener('resize', resizeCanvas);
+
+      function lerp(a, b, t) { return a + (b - a) * t; }
+      function clamp01(t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
+      function lerpRGB(c1, c2, t) {
+        const k = clamp01(t);
+        return [
+          Math.round(lerp(c1[0], c2[0], k)),
+          Math.round(lerp(c1[1], c2[1], k)),
+          Math.round(lerp(c1[2], c2[2], k))
+        ];
+      }
+      function rgbStr(c) { return `rgb(${c[0]}, ${c[1]}, ${c[2]})`; }
+
+      // Horizontal extent in card widths. Beyond 1 the tip stays at the right
+      // edge while the two left vertices advance. Each sample spans 8 frames.
+      const motion = [
+        [0, [1]],
+        [96, [0.6563, 0.659, 0.668, 0.698, 0.748, 0.83, 0.912, 0.962, 0.988, 1]],
+        [104, [0.3962, 0.398, 0.409, 0.439, 0.505, 0.624, 0.781, 0.897, 0.962, 0.992, 1, 1.212, 1.486, 1.684, 1.812, 1.898, 1.952, 1.986, 2]],
+        [112, [0.1819, 0.182, 0.193, 0.225, 0.283, 0.367, 0.477, 0.616, 0.782, 0.954, 1.13, 1.334, 1.51, 1.654, 1.772, 1.866, 1.934, 1.98, 2]],
+        [200, [0, 0.016, 0.068, 0.176, 0.372, 0.628, 0.824, 0.93, 0.984, 1]],
+        [216, [0, 0.011, 0.044, 0.116, 0.244, 0.412, 0.54, 0.61, 0.644, 0.6563]],
+        [232, [0, 0.011, 0.044, 0.102, 0.196, 0.292, 0.35, 0.382, 0.394, 0.3962]],
+        [248, [0, 0.009, 0.036, 0.078, 0.124, 0.154, 0.172, 0.18, 0.1819]]
+      ];
+
+      // Per-layer horizontal gradient stops measured every eight source frames.
+      // Order: background, four outgoing masks, four incoming masks.
+      const lightFrames = [
+        ["f4950dfd8246fd8246fb7e43fc7138fb622afd541ffd4c1aeb4d1b", "fca30effa702fda301fd9c01fd9401fd8a01fe7d01fe7603f77a01", "ff7f4dfd803bfd7d38fc7634fc712ffd6828fe561bfd4a11fd480f", "ff6e69fd6e61fc695cfc6355fc5a49fc4937fe3925fe2f19f72a10", "ef5970f8546cf64f66f4445bf13950f22e45f1233bec1e36ee1a31", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3950bfd8246fd8246fd7e43fc7239fb632bfd5520fd4c1aeb4d1b", "fca30efea702fda201fd9b01fd9201fd8901fe7a01fe7600f87b00", "ff7f4bfd803bfd7c38fd7633fc702ffd6627fe551afd4a11fd4811", "ff6f6afd6e61fc6a5dfc6355fc5a4afd4936fe3925fe2f19f72a10", "ef586ef8546bf64f66f4455cf13950f12e45f0233bed1e36ee1a31", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3920bfd8246fd8246fe7f44fd733afb642bfe5521fc4d1beb4d1b", "fba20ffda600fda001fd9901fe9001fd8501fe7701fe7600f87c01", "ff7f4bfd7f3bfc7c38fc7532fc6f2efd6526fd5319ff4911fd4710", "ff6f6afc6d60fc695dfc6355fc5949fd4836fe3925fd2e18f82a11", "ef586ef8546bf65066f4455cf1384ff22e45f0233bed1e36ee1a33", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3920bfc8244fd8246fe7f44fd743afc652dfe5521fc4e1beb4d1b", "fea014fca401fd9d01fd9401fe8b01fd8000fe7501fd7401f97d01", "ff7f4dfd7f3afc7b37fc7230fc6b2bfd6123fe5117ff4911fa470f", "ff6f6bfb6c5ffc685bfc6153fc5747fc4735fe3722fd2e18f92a12", "ef586ef7546bf64e65f4435af1374ef12d45f0223bed1e36ec1a33", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f5920bfc8145fd8246fe7f44fe743bfb652dfd5722fc4e1beb4e1b", "fd9f0ffea201fd9a01fd8f00fd8501fd7901fe7302fe7600f98000", "ff7e4dfc7e39fd7835fd702efc6828fe5c1ffd4d14fe4810fc460e", "ff6d68fd6b5efc6659fc5f51fc5545fd4532fe3723fd2d18f82911", "ef576ef75369f54d64f34258f1364cf12b43ef223aee1d34ee1933", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3900dff8045fd8246fe7f44fd753cfc662efd5722fc4e1beb4e1c", "fc9e10fd9d00fd9501fd8a01fe7e01fe7501fe7201ff7603f98201", "ff7e4dfd7c37fc7633fc6b2bfc6324fd561afe4b11fe4710fc460e", "fe6b66fd695bfc6457fc5c4dfc5241fd432ffe3420fd2b16fa280f", "ee576df75268f54961f23e56f0324af02941ef2139ed1c33ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f38e0cfc7f44fd8246fe7f44fd763cfc682ffc5823fd4f1cec4e1c", "fe9c11fd9c01fd9000fd8501fe7a01fe7302fe7101fd7801fa8301", "ff7d4cfd7b37fc7331fc6728fc5d1ffd5217ff4911fe4711fc460e", "ff6965fd6557fc6053fb5949fc4e3cfd402cfd311cfd2a15f9280f", "ee566cf74e65f4465df23951ef2e46f0253dee1e36ed1c33ee1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f48d0bfd7e43fd8246fc8044fd773dfc682ffc5923fd4f1cec4e1c", "fd9b12fd9b01fd8f01fd8100fe7801fe7101fe7101fe7801f98400", "ff7b49fe7937fc712ffc6425fd591dfd4e15fe4810fe4711fc460f", "ff6660fe6255fc5c4efc5443fd4937fd3b28fd2f19ff2915fb2810", "ed5369f64960f34057f1344bef2941ef2139ee1c33ed1b33ec172f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f38c0afb7c41fd8246fc8145fd773efd6932fc5a24fd501dec4e1c", "fd9b12fc9a00fe8d01fd8100fe7701fe7101fe7101fe7802f78401", "ff7b4bfd7836fc6e2dfc6123fd571bfe4d14fe4810fe4711fc4610", "ff635efd5f50fc5a49fc513ffd4632fd3824fd2e18fe2814fa270e", "ec4f65f54259f2384ff02d44ee233bee1e35ee1b33ed1a31ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f58a09fd7b41fe8146fc8145fe783ffc6a32fc5b25fd501dec4e1b", "fd9b10fc9901fd8d01fd8000fe7701fe7101fe7101fe7801f88501", "ff7b49fc7735fd6d2cfd6123fd5519fe4b12fe4810fe4710fc460f", "ff615bfd5d4ffc5747fc4e3cfd4430fd3622fd2d17ff2812fc260f", "ea4a60f43c53f03249ef283eee2037ee1c34ee1a32ed1a30ed182e", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f38a07fd793ffd8145fc8145fe7940fc6b34fb5b25fd501dec4e1b", "fd9b12fd9901fe8c01fd8000fd7701fe7101fe7101fe7801f88601", "ff7b49fc7734fc6c2cfc6022fd5519fe4b12fe4710fe4711fd4710", "ff605afc5b4dfb5644fc4c39fd422ffd3620fd2c17ff2812fb270f", "e9465bf3374eef2e45ee243bed1e36ee1b33ee1a31ee1a30ec182f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f28908fd773dfd8045fc8145fd7a3ffb6c34fb5c25fb511dea4e1a", "fd9d10fd9c01fe9000fd8300fd7901fe7101fe7101fd7801f98500", "ff7b49fd7734fd6c2cfc5f22fd5419fd4b11fe4710fe470ffc460e", "ff5f5afc5c4bfc5544fc4c3afd412efd341ffd2b16ff2812fb260e", "e84358f2354cef2b42ee223aee1d35ee1b32ef1a30ee1931ee1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["ee8c03fc763cfc7f43fc8145fd7a40fb6d35fb5d26fb511dea4e1a", "fca310fda600fd9b01fd8e00fe8000fd7601fe7101fd7401f87f00", "ff7b49fd7734fd6c2cfc5f21fd5418fd4b11fe470ffe460ffc460e", "ff5f57fd5c4cfc5443fd4a38fd402dfd341ffd2b16ff2812f9260f", "e94157f23349ef2a40ee2037ed1c33ee1b32ef1a30ee1930ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["ed8d04fc7539fe7f43fc8145fc7b40fb6e36fc5e27fb511deb4f1b", "fca713ffad03fea801fd9c01fe8d01fe7e00fe7302fe7201f77a00", "ff814efd813efd7835fd6a2afe5d20fe5116fe4810fe4610fb450f", "ff5f59fd5c4bfc5443fd4a37fd412dfd341ffe2b16ff2812f7260d", "e84055f23148ef283fee2037ee1c33ee1b32ef1a30ee1930ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["eb8d01fc7239fc7e42fc8145fb7c41fb6e36fc5f28fc521eeb4f1b", "ffac1cfdb001fdaf01fea801fe9c02fe8c01fd7b01fe7302f77400", "ff8855fd8a45fc8740fd7f3bfd7330fd6123fe5016fe4810fd460f", "ff665efd6153fc5a4afc513ffd4632fe3622fd2d18ff2912f6280e", "e93f54f23148ef283fee2038ee1b33ee1a31ef1a30ef1930ec172f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["eb8d01fc7136fb7c41fc8145fb7c41fb6f35fb5f29fc531deb4f1b", "ffa62cfdb002fbb100fdaf01fea801fd9b00fe8a02fe7901f87200", "fe875bfe8b44fd8a43fd8a44fc843ffd7733fe6022fd4d14f8470d", "ff7e7afc7c73fd786efd6f62fc6457fc5341fe412dfd321dfa2a13", "e83f54f23148ef283fee2038ed1c33ee1b32ef1a30ef1930ec172f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e98b00fb6d35fd7a3ffc8044fc7d42fc7138fb622afd541eeb4f1b", "fcac11fbb100fdb000fbb100fdaf01fea801fd9a02fd8602f97500", "fe8a48fd8a45fd8a43fd8a43fd8a45fd8540fc7331fe591df9480f", "ff8385fe857ffd857efd847dfe8079fe756bfe6457fc503efc3c28", "eb4a5ff43b53f23148f0273eef1f37ee1c33ef1a31ee1931dd1b30", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e58500fc642bfc7239fc7d42fe7e43fe773dfd682ffb5a24eb511d", "fdad10fdae10fdb002fdb000fdb000fdaf01ffa801fd9601f78200", "fe885efd8a44fe8a44fd8a44fd8a43fd8a45fd7f3bfd6224fa4a11", "fc8881fe857ffe857ffe857ffe857ffe847dfe7c75ff6b5ffa5543", "ef556df7506af64961f23d56f23047ef263eee1d34ee1b32e21a2f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e57d04fa5a24fc6831fe773dfe7f43fb7c41fc6e37fb5f29eb5420", "fca61cf9a319feb103fdb001fdb000fdb000ffae01fca500f79100", "fe8b46fe8b44fe8b44fe8b44fd8a44fd8a44fd8540fd6c2cfc5017", "ff8487fe857ffe857ffe857ffe857ffe857ffd837cfd756bf55e45", "ee5370f85474fa5878f95878f75171f4415df02e48ef223ae31c31", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e77516fb511dfc5e27fc6d36fd7a40fc7d42fe753bfc672eec5824", "fca61cfca61cfca61cffa926fdb006fdaf09fcb001fdae03f6a000", "fd875dfc8b48fe8b45fe8b44fe8b44fd8a45fd8a45fc7e3bed6111", "ff8483fe857ffe857ffe857ffe857ffe857ffe847efc746af95a42", "ed5070f95275f9587bfa5d84fb6089fb5e87f95174f23958ed243d", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e86c27fc4b19fd541ffb622afb7138fb7c41fd7a40fc6e37ec5e29", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fd896afe8769fe8a4afe8b44fe8b45fe8b44fd8a45fe8a45f4752c", "ff818dfe857ffe857ffe857ffe857ffe857ffe857ffe7a73ee6238", "ed4d6ff94e78f95682fa5b8bfc5f91fa6294fb6093f9527dea3d5c", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e7693bfa4915fc4e19fd5722fb662dfe743bfd7a40fe743beb642f", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff778dfd857ffe867ffe857ffd867ffe857ffe857ffd837cf3734a", "ec4a72f84d7cfa5489fc5a92fc5d95fe6099fe6099fb598fef4970", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["ea6645fa4814fc4a16fc4e1bfb5923fd6831fe743bfe773eec6a34", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7f93fd8582fe857ffe867ffe857ffd867ffe867ffe857ff77d72", "ec4972f84f7ffb568dfb5c95fd5e97fd5f98fd5e98fb5990f34573", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3605dfa4816fa4814fc4a16fd4f1cfc5a24fd6933fe743bec6e38", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "f87680f87680fe8382ff7e90fe877ffd8581fd867ffe867ff8827a", "ec4871f84f7ffb568bfb5991fb5a92fc5a92fb5a92fa5285e3435e", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fc4816fc4816fc4816fa4814fc4a16fd501dfc5c25fe6a34ed6d37", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7d54ff7d54fe7e4afe7e4afe7e49fe7d4afe7e49ff7768fe7852", "ec456df84978f84f80f95284f95285fa5285fa5285f84f80f2406c", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fb4915fb4915fb4915fb4915fb4915f94b18fc521efc5f28ec6732", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7372ff7372ff7372ff7372fe7e4afe7e4afe7e4afd7d4aff6a6f", "e94166f6416bf64470f74571f74571f74571f74571f64470f23f6a", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fd4c1afd4c1afd4c1afd4c1afd4c1afd4c1afc4e1afc5923ec6430", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7a5fff7a5fff7a5fff7a5fff7a5ffe7e4afe7e4afe7e4aff7462", "e03e61f6375df3375bf4355af4355af4355af4355af4355ae43858", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f8541ff8541ff8541ff8541ff8541ff8541ff8541ffc5721ec622d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7b5aff7b5aff7b5aff7b5aff7b5aff7b5afe7e4afe7e4aff7464", "f63359f33051f12a48f12746f12746f12746f12746f12746e32e4f", "ea3d61f73960f53b62f53b64f53c65f63d67f64069f6406df6406d", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fc5a24fc5a24fc5a24fc5a24fc5a24fc5a24fc5a24fc5a24ec612b", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "fc7e48fc7e48fc7e48fc7e48fc7e48fc7e48fc7e48fe7e4afb7b4c", "f03156f02947f1223cee1f39ee1f39ee1f39ee1f39ef203ae42942", "ea4568f5385df53b64f63f6af7426ef84673f94978f84d7cfb4f7d", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f8602af8602af8602af8602af8602af8602af8602af8602aec612b", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7c52ff7c52ff7c52ff7c52ff7c52ff7c52ff7c52ff7c52ff7361", "f13459f22b4bf0213bee1b34ee1b34ee1a34ee1a34ee1b34e3253d", "f53b62f4365bf63d66f84572f84c7cf85287fa578dfd5b93fe5d8f", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "fd7f4efd7f4efd7f4efd7f4efd7f4efd7f4efd7f4efd7f4ef87b48", "f33a63f23257f1233fed1c35ef1a32ee1931ee1931ef1a34e3253d", "f53757f4355af53d66f84a7af95489fc5b93fd5e97fd6099fc619b", "f05262fc4357fd455afd475cfc485efc4b60fd4e62fd5166fc5368", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "f8426af43b64f22b4bef203aee1b34ee1931f01931ef1a34e2243c", "f02e4ef23055f4395df74674fa5388fc5c95fd5f98fe6099ff5885", "fe495dfd4357fd4356fd495dfd4d62fd5369fd596efd5e75ff617a", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "f84770f54673f33459f0243fee1c35ef1a32ee1931ef1a34e4253d", "e82941f22c4cf33358f53d65f84b7afb5991fd5f98fc5d96fd5887", "f9434dfd4053fd3f53fc485cfe5165fc5b71fe637bfd687fff6a85", "ee6450f9593bfd564cfe584dfd5b4ffd5d52fd6054fc6356fc6356", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff496ef8507ff73e67f12e4ff0213bee1b34ef1931ef1a33e4253d", "ed243def2844f12e4ef4385df6426dfa5285fd5c95fc5c95f65181", "f43e47fd3c50fd3d50fc4154fd4c62fc5970fe637bfe6882ff6a88", "fd5b4ffd554afd5549fd5a4efc5e53fd6458fd675cfc6d62fd6e67", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4367fc568df84978f4385df12744ef1e38f11a32f11a34e4253d", "eb2539f12540f12a48f33256f53b64f84a7afb5990fc5a92f34e7e", "f33840fd394cfd3a4efd3f53fc465bfe5369fe6076fd687ffc6d87", "fb553ffe5346fd5247fd584cfd6054fe665bfc6d64fe726bfe766e", "f46c38fd6a31fd6d34fc6f36fc7036fc7137fd7339fe773bfe773b"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4365fd5b93f85285f5426ef33152ef223cee1b34ef1a34e4253d", "ed2239ef243df12744f22f50f4385df74571f9548bfb5a91f24f7e", "fc3344fd364afd384cfc3e51fd4357fd4e63fd5d74fc677efd6b86", "fa4f41fd5144fd5244fe5448fd5d51fd665bfd6d65fd756cfe7a73", "f26633fb672efb6b32fc6f37fd7238fd763cfd7a40fe7f44fe8145"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4365fb5d96fa5a91f84c7cf43a61f12a48ee1f39ee1b34e4253d", "ef223af0233df02641f22e4ef3355af6416bf85285fb5991f04f7e", "f5343dfc3548fd3749fd3c51fd4155fc4b60fd5a71fd667dfd6a85", "fb4b3bfc4e41fd5042fd5347fe5b4ffe6459fd6d64fd756bff7873", "f2632ffc622afb682efb6c34fd7239fc783efc7d42fc8145fb8246"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4367fd5e97fe5c96fa5489f74470f23257f1243eee1d36e4253d", "ef223aef223cf12542f22c4cf33459f64067f95182fc5991f2507f", "f6353cfe3447fd3649fd3b4efd4053fc495efd586efd647cfd6a83", "f94938fd4c3ffd4e41fd5245fe594efe6357fe6c63fe736afc7870", "f2612ffb5f28fc642cfb6a32fd7036fd783efb7e42fd8245fd8648"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4367fd5e97fb5d96f9568af74775f33459f12540ee1d37e4253e", "ee233aee223cf02540f22c4cf33459f63f67f85181fa5890f1507f", "f5343bfc3345fd3648fd3b4efd3f52fc485dfd566bfe637bfc6982", "f74c34fd4c3ffd4e41fe5144fd564bfe6155fd6b61fe726bff7872", "f2602efb5e27fc622afc6930fc6f36fc773dfd7d41fd8246fd8447"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4365fd5e96fc5e96fa568cf84877f3365bf22641ef1e37e5263e", "ef223aee223cf02541f22c4cf33358f64068f95181fa5890f34f7f", "f5353afc3346fd3648fd3b4efd3f53fc485dfd566cfe647cfc6982", "f74b35fd4c3efe4e41fe5143fe564afe6155fc6b61fe726bfe7771", "f2602efb5e27fc612afd672efd6e36fc763cfb7d42fd8146fc8346"],
+        ["ff4365fc5d96fb5d96fa578df84878f4375df02643ee1f39e02139", "ef223aef223cf02541f32d4df33459f7416bf95284fb5990f34f7f", "f5353afc3346fd3649fd3b4efd3f53fd485efd576cff647cfc6982", "fa4b34fd4c3efe4e40fe5143fe564afe6155fd6b61fe726bfe7772", "f2602efb5e27fc6029fd662efd6e36fc753bfb7d41fd8145fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4265fb5d96fc5e97fb578ef94a79f4385df12744ee1f39e0213b", "ef223af0233df02744f32e50f4365bf7426ff95287fb5991f24e7e", "f6353afc3346fe3649fe3b4efe4054fd4a5ffd596eff647cfc6982", "f84c34fd4c3ffe4e41fe5143fe564afe6155fd6b62fe726bfe7671", "f2602efb5e27fc6029fd662efe6e36fc743bfc7d41fd8146fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4164fd5d96fc5e97fb588ef94a7af53960f12746ee1f39e0213b", "f0233bf0243ef22744f33053f5395ff84674fa558bfb5991f04d7e", "f53439fd3346fe374afe3c50fe4155fd4a60fe5a70fe657dfc6a83", "f84c34fd4c3ffe4e40fe5143fe564cfe6155fd6b61fe726bfe7770", "f2602efc5e27fc6029fd662efe6e36fc753bfc7d41fd8145fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4164fb5c93fc5e97fb5991f94b7bf63a61f22947ee1f39e0213b", "f0233bf0253ff12a4af43258f63e67f94b7bfb5991fb5991f34b7d", "f53439fd3346fe384afe3d52fe4357fd4d62fd5b73fc677efb6b84", "f84b35fd4c3ffe4e41fe5144fe564cfe6155fd6b62fe726bfe7770", "f2602efc5e27fc6029fd672ffe6f37fd763cfc7d42fd8145fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4164fb5b94fc5e97fb5991f84d7cf53a63f12a48ef203ae0213b", "f0253cf32742f32f51f5385ef84472fa5285fc5b93fb5991f24979", "f53439fd3346fe384cfe3f53fe465bfd5064fd5e74fd687ffd6b86", "f84c34fd4d40fe4e41fe5246fe574cfe6155fe6c62fe726bfc7871", "f2602efc5e27fd622afd682ffe6f37fd773dfc7e42fd8146fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4166fa5b92fc5e97fb5991f94e7ef53b64f22b49f0213be0213b", "f1263ff22947f43157f73e68f84b7bfb578efb5d94fb588ff04775", "f53439fc3646fe3a4dfd4155fd485efe5369fe617bfe6982fc6b86", "f84c35fe4d40fe4e41fe5247fe584dfe6258fe6c64fe736cfd7970", "f2602efc5f28fd632bfd6a31fe7239fd793ffd7f43fd8246fb8446", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4268f95a91fc5e97fb5a91f84f80f53c65f22b4bf0213be0213b", "f32841f22b49f5365bf7436ff95081fb5a92fb5d96fa568df14674", "f5353afd3649fe3c4ffe4357fe4b60fd576cff647cfc6a83fb6c86", "f74e37fe4e41fe5042fe5347fe594ffe6459fd6d65fd756dfd7971", "f3602ffc6129fd652dfd6d35fe753bfd7b41fd8045fd8246fb8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4367fb588efc5e97fa5b92f94f81f63e67f32d4ef0213be1223c", "f22942f12d4df4395ef84673f95286fc5b93fc5d96fa568cf0436f", "f4343bfd374bfe3d51fe455afe4d62fd5a70fe657dfd6a85fb6c85", "f94e37fc4f41fe5144fe5549fe5b50fe655bfd6e67fe766efc7a73", "f36330fc642cfd6a31fe7138fe793ffc7e43fd8246fd8347fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4065fa568bfc5e97fa5b92f95081f73f6af32d4ff0223ce1223c", "f22942f12e4ff53a61f84877fa5388fc5c94fc5e97f9568cf1446f", "f5353cfe384afe3d52fd465bfe4f64fd5b73fe677efd6b86fc6c86", "f64f38fd5042fe5246fe564afe5d51fe665cfe6f68fe766ffe7a73", "f46532fc682ffd6e36fe763cfe7c42fd8045fc8246fd8346fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fc4062f85488fb5c95fc5b93f95182f7406bf22f50ef223ce1223c", "f32a43f22f4ef53b62f94978fa5489fb5c94fd5e97f9558cf0426f", "f6363ffd3749fe3e52fe475cfe5165fe5d73fc677efd6b86fd6b85", "f55038fd4f44fe5347fe564bfe5d52fe675cfe6f69fe766fff7872", "f46835fc6c35fd7339fe7940fd7f44fc8245fd8347fc8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fc4062f85287fb5c95fd5b93fa5285f6416cf33052ef233de1223c", "f02943f22f50f63a61f84978fa548afc5d94fd5e97f9558cf1426d", "f2353dfd384afd3f52fd485dfe5165fe5d74fd677efe6c87fb6c86", "f6513bfe4f44fe5347fe574cfe5e52fe675dfe7069fe7670fd7972", "f56a37fc6f36fe753cfe7d42fd8145fd8246fc8447fc8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb3d5df95282fa5b92fd5b95fa5285f7426ef43054f0233de1223d", "f12742f22b49f4375cf84572fa5285fd5b93fd5e97fa578df0436e", "f2353bfc384afe3f53fd485dfe5165fd5e74fc677efe6c87fe6c87", "f4513bfd5045fe5447fe584dfe5e53fe685dfe7069fd7670fd7972", "f56c39fc7138fd773efd7e43fd8145fc8346fc8448fc8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb3958f74e7ffb5a91fd5b95f95388f64370f33054f1243ee2233d", "ee2139ef233cf22b4bf6395ef84978fb568cfc5d96fb5991f24a78", "f2353bfd384afe3e53fe485dfe5165fd5e74fc677ffe6c86fc6d85", "f4513bfd5045fe5447fe584dfe5f53fe685efe7069fd766ffc7972", "f56e3afc7239fd783ffd7f43fd8146fd8347fc8447fb8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb3551f84c7bfb5991fd5b95fa5489f74471f43157f1233fe1233d", "ee1d34ee1b34ef213bf12a48f53a61f94c7bfb5a91fd5b93f35082", "f03037fe2f41fd374afe4054fd495ffe566bff647cfc6983fe6c85", "f55038fd5045fe5447fe584dfe5e54fe685efe7168fe776ffe7a71", "f56e3afc7239fd7940fd7f43fd8246fd8347fd8447fc8447fb8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb344ef74a79fb578efd5b95fa5489f74673f33358f0243fe1233d", "ee192ded1a31ee1b34ef203af02a48f53b62f95081fd5b93f7558a", "ee292ffc2839fd2b3bfd3143fd3b4efc485dfd586dfe657dfb6b84", "f55038fb4e40fd5143fe5549fe5c50fd665bfd6f66fe766efe7973", "f46e3afb7339fc7a3ffd7f44fd8246fd8347fd8448fc8447fc8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fa334dfa4775f9568cfd5b95fa558bf64775f33459f12540e1233d", "ee1a2bee192fee1931ee1b34ef203af12b4af54069f95387f6578d", "f12629fd2434fe2535fd2839fd2d3ffd384afc495ffd5b70fd667d", "ef432bfd4233fd4434fc4739fd4d40fe564afd6257fe6c62fd746c", "f46e3afb7339fd793ffd7f43fd8246fd8347fd8448fc8448fc8648", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fa2e49f7436ff85287fc5a92fa568df84978f4385df12744e2243e", "ef1a30ed1931ee1931ee1931ee1b33ef203af22e4ff74470f45385", "fb2231fd2333fe2433fe2434fe2638fd2c3efe3c4ffc4f63fd627a", "ea3e22fc3a29fd3b2bfd3d2dfd4031fd4739fd5144fd5d51fe695e", "f36835fc6b33fc7339fc7b40fc7f43fd8246fd8447fd8448ff844d", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f62943f3395cf94a79fa578dfb5991f85081f53f67f12e4fe12641", "ee192fed1830ee1931ee1931f01931ee1b32f0223cf43155f44570", "f52626fd2333fd2333fd2333fe2434fe2839fd3346fd495efd5e73", "fc3928fc3a29fc3a29fc3a29fc3b2bfd3e2efd4536fd5145fd6053", "f2612efb5f28fc632bfd6a31fc7339fd7b41fd8145fd8347ff844a", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f32239f42d4ff53f69f95081fb5991fa5489f84674f33459e22a48", "f11c30f31d2eee1930ee1931ee1931ef1931ee1b34f0233df13356", "f92331fd2333fd2333fd2333fd2333fe2434fc2c3efe4155fd596d", "f63b20fc3a29fc3a29fc3a29fc3a29fd3b2cfd4233fe4e41ff5e58", "f15f2dfa5a24fb5822fb5822fc5c26fc672efd7339fc7d42ff8149", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f21d31f1233ff43157f94370f85287fa568df94e7df53c65e42e51", "f01b2ff01b2ff01b2ff01a2bea1930ed182ded192fec1c34ec2543", "f22726fc2332fd2333fd2333fd2333fd2333ff2738ff3447ff4a60", "f93b27fd3a2bfc3a29fc3a29fc3a29fc3a29fe4133fe5245f95e57", "f15f2dfb5923fc5621fc511dfd4f1cfd501dfc5a24fc6b32fe7b41", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f21e2def1e37f12744f5375cfa4979fa5489f95287f74571e63559", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f52a26f52a28fa2432fd2333fd2333fd2333fe2434fd293bfb3a4f", "f23e20fc3a29fc3a29fc3a2afc3a29fc3a29fd3e2efd5042ff575b", "f15f2dfc5722fc531efd4f1cfc4b19fc4a16fa4b19fd5521ff6430", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef2223ee1b32ee1f39f32948f53b64f84c7bf95388f84d7ce53d64", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "f0411cfc3a2afd3a29fc3a29fc3a2afc3a29fc3a29ff4435ff4c4d", "f15f2dfc5621fd501dfc4b19fc4a16fa4915fa4815fc4d19fd5927", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef2423eb1a31ec1b32f0213bf32d4df63e67f94e7df95182e74571", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "f03d1dfa3a28fc392afc3a2afc3a29fc3a29fc3a29fe3c2df84639", "f25f2dfd5420fc4e1bfc4a16fa4815fa4816fa4816fd4c1afc5a22", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["e62c17eb1a30ed1a30ed1c34f0223cf32f50f6406af94d7ce74a78", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "fd4026fd4026fc3b26f93d1efc3929fc3a29fc3a29fc3928f83a2c", "f25f2dfc531efc4b19fb4915fa4816fa4816fa4816fe501dff5e34", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ee1931ee1931ee1931ee1a31ed1c35f1223cf43054f7416be84a76", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7d48ff7d48fe7e4afd7e49fe7e4afd7d49fe7e4aff7a45fe7550", "f25f2dfc521ef94b18fa4816fa4816fa4816fa4816fb4a16f75923", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ee1931ee1931ee1931ee1931ee1931ee1c35f1243ff43459e7426d", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7640ff7640ff7640ff7640fe7e4afe7e4afe7e4afe7e48ff713a", "f15f2dfc531df94b18fa4816fa4816fa4816fa4816fb4915f7511c", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef1d39ef1d39ef1d39ef1d39ef1d39ef1d39f0213bf32d4de53d64", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7c48ff7c48ff7c48ff7c48ff7c48fe7e4afe7e4afe7e4aff7843", "e96029fc531ef94b18fa4816fa4816fa4816fa4816fb4915ef511e", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["e92839e92839e92839e92839e92839e92839e92839f12a48e53a60", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7e47ff7e47ff7e47ff7e47ff7e47ff7e47fe7e4afe7e4aff7942", "fa5b1efc531ef94b18fa4816fa4816fa4816fa4816fb4915ed511d", "f7920dff9000fd8f01fd8e00fd8e00fe8d00fd8c00fd8b00fd8b00", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f32c51f32c51f32c51f32c51f32c51f32c51f32c51f32c51e4385e", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "fc7e4afc7e4afc7e4afc7e4afc7e4afc7e4afc7e4afe7e4afa7c4b", "f35e16fc531efa4b18fa4816fa4816fa4816fa4816fb4915ee521e", "f68c14fd9200fd8e01fe8c01fd8a01fd8701fd8200fd8000ff7e07", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef3458ef3458ef3458ef3458ef3458ef3458ef3458ef3458e4385e", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7d49ff7d49ff7d49ff7d49ff7d49ff7d49ff7d49ff7d49ff7843", "f26316fc5722fc4e1bfd4915fa4816fa4816fa4816fa4816f05220", "ff8f00fd9301fd8d00fd8701fe8001fd7b01fd7801fd7401ff7205", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "fd7e4afd7e4afd7e4afd7e4afd7e4afd7e4afd7e4afd7e4af77c47", "f86525fc5e25fd511dfc4a16fa4816fa4816fa4816fb4915f05220", "ff9014fd9400fd8d01fe8101fd7901fe7403fe7101fc7100fc7100", "f5632ffd6f2cfd6e2dfc6a2afd6829fe6527fd6224fd5f23fa5b20", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f76e27fb662dfd5722fc4e1bfd4915fa4816fa4816fb4916f0521f", "fc9c03fe9701fd9101fd8601fe7901fe7201fd7000fd7000ff6f0f", "ff6626fd702ffd702ffd6929fe6325fe5d20fd571bfd5017f54f0d", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f87b26fc6e36fb5f28fc521efb4a16fa4816fa4816fb4915f15220", "ff9925fd9c00fd9601fe8d01fe8101fd7601fe7101fd7201fe780a", "ff6d37fd7632fe7734fe6c2cfd6123fe561bfd4d14fc4910f44808", "f54d44ff5758fe5949fc5545fd5241fd4e3dfc4b38fe4635fe4534", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f0860efc763afd6831fb5923fc4e1bfd4915fa4816fb4915f05220", "fda609fda100fd9b01fe9101fe8901fe7c01fe7302fe7406f97c04", "ff7641fd7835fd7836fe7432fd6627fe571dfd4d14fe4810ec4c00", "ff5241fe5a4afe5a4cfe5242fe4c3afe4431fe3e2bfd3622fd3421", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f2910cfb7c40fb7138fb6229fd541efc4b19fa4816fb4915f05220", "ff9a30fda401fd9f01fd9601fe8e01fe8201fe7600fd7401f87c01", "ff7a44fd7b37fd7936fd7433fe6d2efd5d20fd5016ff4911fc450e", "ff5c51fc6151fe6052fc5747fe4937fd402cfe3622fd2e18f42b12", "ea455af53f57f23a52f1384ff3364df2344bf13148ef2c44ef2c44"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f5940dfc8144fc793efc6c34fc5c26fd501dfc4a16fb4915f05220", "fea60dfda500fda201fd9a01fe9101fd8701fd7901fd7401f87b00", "fd813efd7d39fd7b37fd7533fd6f2efe6224fe5217ff4911fe4611", "fd6658fc6456fd6254fc5c4efc4f3efe412dfd3521fd2d17fb2511", "ec4d62f5455cf43d54f3364ef13349ef2d45ef283fee2139ed1e36"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f4950dfb8246fe7f43fd743afc652dfc5621fc4d1afc4915f05220", "fca30efda702fda300fd9b01fd9401fd8a01fe7c01fe7600f87b00", "fe7f4afc7e3afc7d39fc7633fc712ffd6627fe551afd4a11fb480d", "fc6d61fc685afd6558fd5f50fc5342fd4330fd3622fd2d17f12910", "ee536af54c63f5445bf33c53f0334bf12b41ee243bee1f37eb1c34"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f5960efc8346fd8246fc7b40fc6d36fc5e27fd501dfb4a16f05220", "fca310fda701fda301fd9c01fe9501fd8b01fe7d01fe7600f87b00", "ff804cfd803dfc7e39fc7734fd7230fd6728fe561bfe4b11fb470e", "ff7166fd6b5ffd685bfc6053fc5644fd4632fd3723fd2e18fd2712", "ef566df75168f54860f43f55f1364def2a42f0223aed1d36eb182e"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f3940efc8346fd8246fb7c41fc6f37fb6029fd531efc4b17f05220", "fca310fda701fca401fd9d01fe9501fd8b01fe7d01fe7701f87b00", "ff7f4dfc7f3bfc7e39fd7734fd7230fe6829fe571cfe4b12fc470f", "fe6e6afc6d60fd695bfc6355fc5949fd4836fe3824fd2e18f82911", "f0576ef85369f64d64f34259f3384ff12c43ef243bee1d36e91830"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f5950cfb8345fc8245fb7d41fc7036fb6129fd531efc4b19f15321", "fca312fea701fda300fd9c01fd9501fe8a01fe7d01fd7701f77a00", "ff7f4dfd803cfc7d39fd7734fd7230fe6828fe571bfe4b12fb470e", "fe6e68fd6e61fc695cfc6356fc594afd4936fe3925fd2e18f92a12", "f0586ef8546af74e65f4445bf1384ef12d45ef233bee1d36ed1932"]
+      ].map(row => row.map(hex => hex.match(/.{6}/g).map(stop =>
+        [0, 2, 4].map(offset => parseInt(stop.slice(offset, offset + 2), 16))
+      )));
+
+      // Match the visible layers on either side of each handoff. Centering
+      // the shared stop keeps the light moving at the same rate through it.
+      for (const seam of [0, lightFrames.length / 2]) {
+        const before = lightFrames[(seam + lightFrames.length - 1) % lightFrames.length];
+        const after = lightFrames[seam + 1];
+        for (let layer = 0; layer < 5; layer++) {
+          lightFrames[seam][layer] = before[layer + 4].map((color, stop) =>
+            color.map((channel, i) => (channel + after[layer][stop][i]) / 2)
+          );
+        }
+      }
+
+      function pathChevron(u, W, H) {
+        ctx.beginPath();
+        if (u <= 0.0005) return false;
+        if (u >= 1.9995) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        const midY = H * 0.5;
+        if (u <= 1.0) {
+          ctx.moveTo(0, 0);
+          ctx.lineTo(u * W, midY);
+          ctx.lineTo(0, H);
+          ctx.closePath();
+        } else {
+          const anchorX = (u - 1.0) * W;
+          ctx.moveTo(0, 0);
+          ctx.lineTo(anchorX, 0);
+          ctx.lineTo(W, midY);
+          ctx.lineTo(anchorX, H);
+          ctx.lineTo(0, H);
+          ctx.closePath();
+        }
+        return true;
+      }
+
+      function renderAtTime(seconds) {
+        const frame = (seconds % LOOP_DURATION) * 60;
+        const phase = frame % 320;
+        const sample = Math.floor(frame / 8);
+        const mix = (frame % 8) / 8;
+        const current = lightFrames[sample];
+        const W = canvas.width;
+        const H = canvas.height;
+        for (let layer = 0; layer < current.length; layer++) {
+          let u = 1;
+          if (layer > 0) {
+            const [start, keys] = motion[layer - 1];
+            const pos = Math.max(0, Math.min(keys.length - 1, (phase - start) / 8));
+            const index = Math.floor(pos);
+            u = lerp(keys[index], keys[Math.min(index + 1, keys.length - 1)], pos - index);
+            if (!pathChevron(u, W, H)) continue;
+          }
+          // At the half-cycle boundary the incoming stack becomes the outgoing one.
+          const nextRow = lightFrames[(sample + 1) % lightFrames.length];
+          const next = sample % 40 === 39
+            ? (layer >= 5 ? nextRow[layer - 4] : layer === 4 ? nextRow[0] : current[layer])
+            : nextRow[layer];
+          const left = 0;
+          const gradient = ctx.createLinearGradient(left, 0, Math.max(left + 1, Math.min(1, u) * W), 0);
+          current[layer].forEach((color, i, stops) => {
+            gradient.addColorStop(i / (stops.length - 1), rgbStr(lerpRGB(color, next[i], mix)));
+          });
+          ctx.fillStyle = gradient;
+          if (layer === 0) ctx.fillRect(0, 0, W, H);
+          else ctx.fill();
+        }
+      }
+
+      let isPlaying = true;
+      let currentTime = 0.0;
+      let playbackOrigin = performance.now();
+      let isDragging = false;
+
+      function updateReadout() {
+        timeline.value = String(Math.round((currentTime / LOOP_DURATION) * 1000));
+        timeLabel.textContent = `${currentTime.toFixed(1)}s`;
+      }
+
+      function tick(now) {
+        if (isPlaying && !isDragging) {
+          currentTime = (Math.max(0, now - playbackOrigin) / 1000) % LOOP_DURATION;
+          updateReadout();
+        }
+        renderAtTime(currentTime);
+        requestAnimationFrame(tick);
+      }
+
+      btnPlay.addEventListener('click', () => {
+        if (isPlaying && !isDragging) {
+          currentTime = ((performance.now() - playbackOrigin) / 1000) % LOOP_DURATION;
+          updateReadout();
+        }
+        isPlaying = !isPlaying;
+        playbackOrigin = performance.now() - currentTime * 1000;
+        btnPlay.textContent = isPlaying ? '暂停' : '播放';
+      });
+
+      timeline.addEventListener('pointerdown', () => { isDragging = true; });
+      function finishScrub() {
+        if (!isDragging) return;
+        playbackOrigin = performance.now() - currentTime * 1000;
+        isDragging = false;
+      }
+      window.addEventListener('pointerup', finishScrub);
+      window.addEventListener('pointercancel', finishScrub);
+      timeline.addEventListener('input', () => {
+        currentTime = (Number(timeline.value) / 1000) * LOOP_DURATION;
+        playbackOrigin = performance.now() - currentTime * 1000;
+        timeLabel.textContent = `${currentTime.toFixed(1)}s`;
+        renderAtTime(currentTime);
+      });
+
+      function setMode(mode) {
+        const isNeo = mode === 'neo';
+        brandAm.classList.toggle('hidden', isNeo);
+        brandNeo.classList.toggle('visible', isNeo);
+        btnAm.classList.toggle('active', !isNeo);
+        btnNeo.classList.toggle('active', isNeo);
+        subtitleEl.textContent = isNeo ? '个人听歌轨迹' : '专属推荐';
+        titleEl.textContent = isNeo ? '私人雷达' : 'Elster Lee 的电台';
+      }
+
+      btnAm.addEventListener('click', () => setMode('am'));
+      btnNeo.addEventListener('click', () => setMode('neo'));
+
+      renderAtTime(0);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
