@@ -877,9 +877,11 @@ import Observation
                     let cover = sameSnapshotArtwork ?? self.artwork(snapshot.songs.first?.artworkURL)
                     self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover))
                 case .playlist(let playlist):
-                    let preview = LibraryNavigationPreview(route: .playlist("home:playlist:\(playlist.id)"), ownerID: userID.map(String.init),
+                    var preview = LibraryNavigationPreview(route: .playlist("home:playlist:\(playlist.id)"), ownerID: userID.map(String.init),
                         title: playlist.title, subtitle: playlist.creator,
-                        artwork: self.model.quickActions.first(where: { $0.action == action })?.artwork ?? self.artwork(playlist.artworkURL))
+                        artwork: action == .privateRadar ? .playlist : (self.model.quickActions.first(where: { $0.action == action })?.artwork ?? self.artwork(playlist.artworkURL)),
+                        albumBackdrop: action == .privateRadar ? AlbumArtworkBackdrop(red: 1, green: 114 / 255, blue: 52 / 255) : nil)
+                    preview.usesPlaceholderCover = action == .privateRadar
                     self.publishNavigation(preview)
                 case .songs(let songs):
                     guard !songs.isEmpty, userID != nil else { return }
