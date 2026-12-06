@@ -302,6 +302,8 @@ import Observation
         }
     }
 
+    var hotChartID: Int64? { hotChart?.numericID }
+
     private var hotChart: NeteaseHomeFeed.Resource? {
         (charts?.resources ?? []).first { ["热歌榜", "云音乐热歌榜"].contains($0.title) && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "") }
     }
