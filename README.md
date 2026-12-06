@@ -13,7 +13,7 @@ NeoMusic 是面向 iPhone 的网易云音乐第三方客户端，采用 SwiftUI 
 
 ## 从源码构建
 
-开发工作区从相邻的 `../FrontAM` 加载界面包。NeoMusic 0.2.0 对应 FrontAM 0.3.0。准备好配套源码后，在 NeoMusic 根目录运行下列命令。只构建本仓库时可改用 `NeoMusic.xcodeproj`，它按锁文件从远程获取界面包。
+开发工作区从相邻的 `../FrontAM` 加载界面包。NeoMusic 0.2.1 对应 FrontAM 0.3.1。准备好配套源码后，在 NeoMusic 根目录运行下列命令。只构建本仓库时可改用 `NeoMusic.xcodeproj`，它按锁文件从远程获取界面包。
 
 ```sh
 brew install xcodegen
