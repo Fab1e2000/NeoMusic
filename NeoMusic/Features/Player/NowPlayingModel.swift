@@ -986,7 +986,11 @@ final class NowPlayingModel {
         if resolveResource != nil { prepareNext() }
         if let error = audio.error { errorMessage = error }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
-        if publishNowPlaying || timelineAnchor.rate != lastPublishedPlaybackRate { updateNowPlaying() }
+        let rate = timelineAnchor.rate
+        let rateChanged = lastPublishedPlaybackRate.map { last in
+            (rate == 0) != (last == 0) || abs(rate - last) > 0.05
+        } ?? true
+        if publishNowPlaying || rateChanged { updateNowPlaying() }
     }
 
     private func historySong() -> LibrarySongItem {
@@ -1207,6 +1211,9 @@ final class NowPlayingModel {
         var currentChanged = false
         var historyArtwork: [String: (song: LibrarySongItem, isOffline: Bool)] = [:]
         for (id, incoming) in replacements {
+            let queueIndices = artworkQueueIndex?.indices[id]
+            let inHistory = history.containsSongID(id)
+            guard queueIndices != nil || inHistory else { continue }
             let offline = offlineSong?(id)
             var replacement = incoming
             if let offline {
@@ -1218,7 +1225,7 @@ final class NowPlayingModel {
                     replacement = offline
                 }
             }
-            if let indices = artworkQueueIndex?.indices[id], let first = indices.first {
+            if let indices = queueIndices, let first = indices.first {
                 if offline != nil || occurrences[first].song.onlineOwnerID == nil
                     || (hasResolvedOnlineIdentity && occurrences[first].song.onlineOwnerID == resolvedOnlineOwnerID) {
                     if hasCurrent, current.id == id {
@@ -1229,10 +1236,14 @@ final class NowPlayingModel {
                     }
                 }
             }
-            historyArtwork[id] = (replacement, offline != nil)
+            if inHistory {
+                historyArtwork[id] = (replacement, offline != nil)
+            }
         }
-        changed = history.updateArtwork(hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID,
-                                        lookup: { historyArtwork[$0] }) || changed
+        if !historyArtwork.isEmpty {
+            changed = history.updateArtwork(hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID,
+                                            lookup: { historyArtwork[$0] }) || changed
+        }
         if changed || currentChanged { cachedQueueContent = nil }
         if currentChanged { updateNowPlaying() }
     }

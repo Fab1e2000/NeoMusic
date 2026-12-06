@@ -21,7 +21,7 @@ struct NeteaseAvatarClient: Sendable {
         session.configuration.urlCache?.removeAllCachedResponses()
     }
 
-    func cachedData(for url: URL) async -> Data? {
+    @concurrent func cachedData(for url: URL) async -> Data? {
         guard !Task.isCancelled,
               let cached = session.configuration.urlCache?.cachedResponse(for: URLRequest(url: url)),
               let response = cached.response as? HTTPURLResponse,

@@ -28,10 +28,15 @@ enum LibraryRecentAdditions {
     static func ordered(collections: [(LibraryShelfItem, Date?)], songs: [(LibrarySongItem, Date?)],
                         limit: Int? = nil) -> [LibraryShelfItem] {
         if let limit, limit <= 0 { return [] }
-        var songsByID: [String: (song: LibrarySongItem, addedAt: Date?)] = [:]
+        var songsByID: [String: (song: LibrarySongItem, addedAt: Date?)] = Dictionary(minimumCapacity: songs.count)
         for (song, addedAt) in songs {
             let previous = songsByID[song.id]
-            let latestAddedAt = [previous?.addedAt, addedAt].compactMap { $0 }.max()
+            let latestAddedAt: Date?
+            if let prev = previous?.addedAt, let cur = addedAt {
+                latestAddedAt = max(prev, cur)
+            } else {
+                latestAddedAt = previous?.addedAt ?? addedAt
+            }
             let preferredSong: LibrarySongItem
             if !song.isFavorite, let previous, previous.song.isFavorite {
                 preferredSong = previous.song
@@ -59,9 +64,19 @@ enum LibraryRecentAdditions {
                 shelf.append(candidate)
                 return
             }
-            let index = shelf.firstIndex { precedes(candidate, $0) } ?? shelf.endIndex
-            guard index < maximum else { return }
-            shelf.insert(candidate, at: index)
+            if shelf.count == maximum, !precedes(candidate, shelf[maximum - 1]) { return }
+            var lo = 0
+            var hi = shelf.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if precedes(candidate, shelf[mid]) {
+                    hi = mid
+                } else {
+                    lo = mid + 1
+                }
+            }
+            guard lo < maximum else { return }
+            shelf.insert(candidate, at: lo)
             if shelf.count > maximum { shelf.removeLast() }
         }
         for (item, date) in collections {

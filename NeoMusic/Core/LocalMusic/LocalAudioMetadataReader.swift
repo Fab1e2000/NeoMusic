@@ -15,40 +15,67 @@ struct LocalAudioMetadata: Sendable {
 }
 
 enum LocalAudioMetadataReader {
+    private static let titleKeys: Set<String> = ["title", "tit2", "©nam"]
+    private static let albumKeys: Set<String> = ["album", "talb", "©alb"]
+    private static let albumArtistKeys: Set<String> = ["albumartist", "albumartists", "tpe2", "aart"]
+    private static let artistKeys: Set<String> = ["artist", "artists", "tpe1", "©art", "author"]
+    private static let trackKeys: Set<String> = ["tracknumber", "trck", "trkn"]
+    private static let discKeys: Set<String> = ["discnumber", "disk", "tpos"]
+    private static let yearKeys: Set<String> = ["date", "year", "tdrc", "tyer", "©day"]
+    private static let artworkKeys: Set<String> = ["apic", "covr", "metadatablockpicture"]
+    private static let coverBaseNames: Set<String> = ["cover", "folder"]
+    private static let coverExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "webp"]
+    private static let flacCommentKeys: Set<String> = ["ARTIST", "ALBUMARTIST", "DATE", "YEAR"]
+
     static func read(_ url: URL) async throws -> LocalAudioMetadata {
         let asset = AVURLAsset(url: url)
-        guard try await asset.load(.isPlayable),
-              !(try await asset.loadTracks(withMediaType: .audio)).isEmpty else {
+        async let playableAndMeta = asset.load(.isPlayable, .duration, .commonMetadata, .availableMetadataFormats)
+        async let audioTracks = asset.loadTracks(withMediaType: .audio)
+        let ((isPlayable, rawDuration, commonMetadata, availableFormats), tracks) = try await (playableAndMeta, audioTracks)
+        guard isPlayable, !tracks.isEmpty else {
             throw CocoaError(.fileReadCorruptFile)
         }
         var output = LocalAudioMetadata()
-        let seconds = try? await asset.load(.duration).seconds
-        if let seconds, seconds.isFinite, seconds > 0 { output.duration = seconds }
+        let seconds = rawDuration.seconds
+        if seconds.isFinite, seconds > 0 { output.duration = seconds }
         else {
             let audio = try AVAudioFile(forReading: url)
             guard audio.length > 0, audio.processingFormat.sampleRate > 0 else { throw CocoaError(.fileReadCorruptFile) }
             output.duration = Double(audio.length) / audio.processingFormat.sampleRate
         }
-        var entries = (try? await asset.load(.commonMetadata)) ?? []
-        for format in (try? await asset.load(.availableMetadataFormats)) ?? [] {
+        var entries = commonMetadata
+        for format in availableFormats {
             try Task.checkCancellation()
             entries += (try? await asset.loadMetadata(for: format)) ?? []
         }
         try await applyMetadata(entries, to: &output)
         try Task.checkCancellation()
-        let comments = flacComments(url)
-        if let values = comments["ARTIST"], !values.isEmpty {
-            var credits: [String] = []
-            values.forEach { appendCredits($0, to: &credits) }
-            output.artist = credits.joined(separator: " / ")
+        if url.pathExtension.lowercased() == "flac" {
+            let comments = flacComments(url)
+            if let values = comments["ARTIST"], !values.isEmpty {
+                var credits: [String] = []
+                values.forEach { appendCredits($0, to: &credits) }
+                output.artist = credits.joined(separator: " / ")
+            }
+            if let values = comments["ALBUMARTIST"], !values.isEmpty {
+                var credits: [String] = []
+                values.forEach { appendCredits($0, to: &credits) }
+                output.albumArtist = credits.joined(separator: " / ")
+            }
+            output.year = (comments["DATE"] ?? comments["YEAR"] ?? []).compactMap(releaseYear).first ?? output.year
         }
-        if let values = comments["ALBUMARTIST"], !values.isEmpty {
-            var credits: [String] = []
-            values.forEach { appendCredits($0, to: &credits) }
-            output.albumArtist = credits.joined(separator: " / ")
-        }
-        output.year = (comments["DATE"] ?? comments["YEAR"] ?? []).compactMap(releaseYear).first ?? output.year
         return output
+    }
+
+    private static func normalizedKey(_ raw: String) -> (full: String, suffix: String) {
+        let lower = raw.lowercased()
+        let cleaned = (lower.contains(" ") || lower.contains("_"))
+            ? lower.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
+            : lower
+        if let slash = cleaned.lastIndex(of: "/") {
+            return (cleaned, String(cleaned[cleaned.index(after: slash)...]))
+        }
+        return (cleaned, cleaned)
     }
 
     static func applyMetadata(_ entries: [AVMetadataItem], to output: inout LocalAudioMetadata) async throws {
@@ -56,21 +83,21 @@ enum LocalAudioMetadataReader {
         var albumArtists: [String] = []
         for entry in entries {
             try Task.checkCancellation()
-            let keys = [entry.identifier?.rawValue, entry.key as? String].compactMap { $0 }.map {
-                $0.lowercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
-            }
+            let key1 = entry.identifier.map { normalizedKey($0.rawValue) }
+            let key2 = (entry.key as? String).map(normalizedKey)
             func matches(_ values: Set<String>) -> Bool {
-                keys.contains { key in values.contains(key) || values.contains(String(key.split(separator: "/").last ?? "")) }
+                if let key1, values.contains(key1.full) || values.contains(key1.suffix) { return true }
+                if let key2, values.contains(key2.full) || values.contains(key2.suffix) { return true }
+                return false
             }
             let commonKey = entry.commonKey
-            let needsTitle = output.title.isEmpty && (commonKey == .commonKeyTitle || matches(["title", "tit2", "©nam"]))
-            let needsAlbum = output.album.isEmpty && (commonKey == .commonKeyAlbumName || matches(["album", "talb", "©alb"]))
-            let isAlbumArtist = matches(["albumartist", "albumartists", "tpe2", "aart"])
-            let isArtist = !isAlbumArtist && (commonKey == .commonKeyArtist || matches(["artist", "artists", "tpe1", "©art", "author"]))
-            let needsTrack = output.trackNumber == 0 && matches(["tracknumber", "trck", "trkn"])
-            let needsDisc = output.discNumber == 0 && matches(["discnumber", "disk", "tpos"])
-            let needsYear = output.year == nil && (commonKey == .commonKeyCreationDate
-                || matches(["date", "year", "tdrc", "tyer", "©day"]))
+            let needsTitle = output.title.isEmpty && (commonKey == .commonKeyTitle || matches(titleKeys))
+            let needsAlbum = output.album.isEmpty && (commonKey == .commonKeyAlbumName || matches(albumKeys))
+            let isAlbumArtist = matches(albumArtistKeys)
+            let isArtist = !isAlbumArtist && (commonKey == .commonKeyArtist || matches(artistKeys))
+            let needsTrack = output.trackNumber == 0 && matches(trackKeys)
+            let needsDisc = output.discNumber == 0 && matches(discKeys)
+            let needsYear = output.year == nil && (commonKey == .commonKeyCreationDate || matches(yearKeys))
             let text = if needsTitle || needsAlbum || isAlbumArtist || isArtist || needsTrack || needsDisc || needsYear {
                 ((try? await entry.load(.stringValue)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
@@ -95,7 +122,7 @@ enum LocalAudioMetadataReader {
                 }
             }
             if needsYear { output.year = releaseYear(text) }
-            if output.artworkData == nil && (commonKey == .commonKeyArtwork || matches(["apic", "covr", "metadatablockpicture"])) {
+            if output.artworkData == nil && (commonKey == .commonKeyArtwork || matches(artworkKeys)) {
                 if let data = try? await entry.load(.dataValue), validArtwork(data) { output.artworkData = data }
             }
         }
@@ -121,8 +148,8 @@ enum LocalAudioMetadataReader {
     }
 
     static func isCoverCandidate(_ url: URL) -> Bool {
-        ["cover", "folder"].contains(url.deletingPathExtension().lastPathComponent.lowercased())
-            && ["jpg", "jpeg", "png", "heic", "webp"].contains(url.pathExtension.lowercased())
+        coverBaseNames.contains(url.deletingPathExtension().lastPathComponent.lowercased())
+            && coverExtensions.contains(url.pathExtension.lowercased())
     }
 
     static func coverArtwork(from candidates: [URL]) -> Data? {
@@ -157,30 +184,37 @@ enum LocalAudioMetadataReader {
     }
 
     static func parseComments(_ payload: Data) -> [String: [String]] {
-        let bytes = [UInt8](payload)
-        var cursor = 0
-        func readLength() -> Int? {
-            guard bytes.count - cursor >= 4 else { return nil }
-            let value = Int(bytes[cursor]) + Int(bytes[cursor + 1]) * 256 + Int(bytes[cursor + 2]) * 65536 + Int(bytes[cursor + 3]) * 16777216
-            cursor += 4
-            return value
-        }
-        guard let vendorLength = readLength(), vendorLength <= bytes.count - cursor else { return [:] }
-        cursor += vendorLength
-        guard let count = readLength(), count <= (bytes.count - cursor) / 4 else { return [:] }
-        var result: [String: [String]] = [:]
-        for _ in 0..<count {
-            guard let length = readLength(), length <= bytes.count - cursor else { return [:] }
-            let entry = String(bytes: bytes[cursor..<cursor + length], encoding: .utf8)
-            cursor += length
-            guard let entry, let separator = entry.firstIndex(of: "=") else { continue }
-            let name = entry[..<separator].uppercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: " ", with: "")
-            if ["ARTIST", "ALBUMARTIST", "DATE", "YEAR"].contains(name) {
-                let value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !value.isEmpty { result[name, default: []].append(value) }
+        payload.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return [:] }
+            let total = raw.count
+            var cursor = 0
+            func readLength() -> Int? {
+                guard total - cursor >= 4 else { return nil }
+                let value = Int(bytes[cursor]) | (Int(bytes[cursor + 1]) << 8) | (Int(bytes[cursor + 2]) << 16) | (Int(bytes[cursor + 3]) << 24)
+                cursor += 4
+                return value
             }
+            guard let vendorLength = readLength(), vendorLength <= total - cursor else { return [:] }
+            cursor += vendorLength
+            guard let count = readLength(), count <= (total - cursor) / 4 else { return [:] }
+            var result: [String: [String]] = [:]
+            for _ in 0..<count {
+                guard let length = readLength(), length <= total - cursor else { return [:] }
+                let slice = UnsafeBufferPointer(start: bytes + cursor, count: length)
+                let entry = String(bytes: slice, encoding: .utf8)
+                cursor += length
+                guard let entry, let separator = entry.firstIndex(of: "=") else { continue }
+                let rawName = entry[..<separator].uppercased()
+                let name = (rawName.contains("_") || rawName.contains(" "))
+                    ? rawName.replacingOccurrences(of: "_", with: "").replacingOccurrences(of: " ", with: "")
+                    : rawName
+                if flacCommentKeys.contains(name) {
+                    let value = String(entry[entry.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty { result[name, default: []].append(value) }
+                }
+            }
+            return result
         }
-        return result
     }
 
     private static func validArtwork(_ data: Data) -> Bool {

@@ -458,13 +458,12 @@ actor LocalLibraryTrackCache {
 
     func reusableTracks(_ tracks: [LocalTrack], at url: URL) -> [LocalTrack] {
         let directory = Self.artworkDirectory(for: url)
-        var available: [String: Bool] = [:]
+        let existingFiles = Set((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
         return tracks.map { track in
             guard let key = track.artworkKey else { return track }
-            let exists = available[key] ?? FileManager.default.fileExists(atPath: directory.appending(path: key + ".image").path)
-            available[key] = exists
+            if existingFiles.contains(key + ".image") { return track }
             var track = track
-            if !exists { track.fingerprint = nil }
+            track.fingerprint = nil
             return track
         }
     }
@@ -517,9 +516,12 @@ actor LocalLibraryTrackCache {
                 }
                 references += values.values.compactMap { $0.retained?.artworkFile }
             }
-            let retained = Set(references.filter(\.isFileURL).flatMap {
-                [$0.standardizedFileURL.path, $0.resolvingSymlinksInPath().path]
-            })
+            let uniqueFileURLs = Set(references.lazy.filter(\.isFileURL))
+            var retained: Set<String> = Set(minimumCapacity: uniqueFileURLs.count * 2)
+            for fileURL in uniqueFileURLs {
+                retained.insert(fileURL.standardizedFileURL.path)
+                retained.insert(fileURL.resolvingSymlinksInPath().path)
+            }
             let unreferenced = try candidates.filter { file in
                 guard !retained.contains(file.standardizedFileURL.path),
                       !retained.contains(file.resolvingSymlinksInPath().path) else { return false }

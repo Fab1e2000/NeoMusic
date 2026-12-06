@@ -69,7 +69,7 @@ struct LyricsDocument: Equatable, Sendable {
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let rawLines = normalized.components(separatedBy: "\n")
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
 
         if let markerIndex = rawLines.firstIndex(where: {
             $0.trimmingCharacters(in: .whitespaces) == storedTranslationMarker
@@ -79,7 +79,7 @@ struct LyricsDocument: Equatable, Sendable {
             return merge(original: original, translation: translation, source: source)
         }
 
-        let timeline = Timeline(normalized)
+        let timeline = Timeline(rawLines: rawLines)
         if let split = timeline.stackedSplit() {
             let base = timeline.document(in: 0..<split)
             let translation = timeline.document(in: split..<timeline.tokens.count)
@@ -125,11 +125,22 @@ struct LyricsDocument: Equatable, Sendable {
         let indexed: [IndexedEntry]
 
         init(_ text: String) {
-            let lines = text.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines)
-            tokens = lines.map(parseLineTokens)
-            indexed = tokens.enumerated().flatMap { row, token in
-                token.times.map { IndexedEntry(row: row, time: $0, text: token.remainder) }
-            }.sorted { $0.time < $1.time }
+            let cleaned = text.contains("\u{FEFF}") ? text.replacingOccurrences(of: "\u{FEFF}", with: "") : text
+            let lines = cleaned.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            self.init(rawLines: lines)
+        }
+
+        init(rawLines: [Substring]) {
+            tokens = rawLines.map(parseLineTokens)
+            var items: [IndexedEntry] = []
+            items.reserveCapacity(tokens.count)
+            for (row, token) in tokens.enumerated() {
+                for time in token.times {
+                    items.append(IndexedEntry(row: row, time: time, text: token.remainder))
+                }
+            }
+            items.sort { $0.time < $1.time }
+            indexed = items
         }
 
         func entries(in rows: Range<Int>) -> [ParsedEntry] {
@@ -203,21 +214,27 @@ struct LyricsDocument: Equatable, Sendable {
             let tolerance = translationMatchToleranceMS
             let maxMisses = suffix.nonEmptyCount / 4
             let requiredMatches = suffix.nonEmptyCount - maxMisses
+            let count = timedText.count
             var matched = 0, missed = 0, nonzero = 0
+            var lower = 0
             for translation in timedText where translation.row >= split {
                 guard let target = milliseconds(max(0, translation.time - translationOffset)) else { continue }
-                var lower = 0, upper = timedText.count
                 let earliest = target - tolerance
-                while lower < upper {
-                    let middle = lower + (upper - lower) / 2
-                    let ms = milliseconds(max(0, timedText[middle].time - baseOffset)) ?? Int.max
-                    if ms < earliest { lower = middle + 1 }
-                    else { upper = middle }
+                while lower < count {
+                    let ms = milliseconds(max(0, timedText[lower].time - baseOffset)) ?? Int.max
+                    if ms < earliest { lower += 1 } else { break }
                 }
-                let hasMatch = timedText[lower...].prefix { item in
-                    guard let ms = milliseconds(max(0, item.time - baseOffset)) else { return false }
-                    return ms - target <= tolerance
-                }.contains { $0.row < split && $0.text != translation.text }
+                var hasMatch = false
+                var scan = lower
+                while scan < count {
+                    let item = timedText[scan]
+                    guard let ms = milliseconds(max(0, item.time - baseOffset)), ms - target <= tolerance else { break }
+                    if item.row < split && item.text != translation.text {
+                        hasMatch = true
+                        break
+                    }
+                    scan += 1
+                }
                 if hasMatch {
                     matched += 1
                     if target > 0 { nonzero += 1 }
@@ -234,31 +251,46 @@ struct LyricsDocument: Equatable, Sendable {
         }
     }
 
-    private static func parseLineTokens(_ raw: String) -> ParsedLineTokens {
-        var remainder = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static let metadataTagKeys: Set<String> = ["ar", "al", "ti", "by", "length"]
+
+    private static func trimWhitespace(_ s: Substring) -> Substring {
+        var start = s.startIndex
+        var end = s.endIndex
+        while start < end, s[start].isWhitespace { start = s.index(after: start) }
+        while end > start {
+            let prev = s.index(before: end)
+            if s[prev].isWhitespace { end = prev } else { break }
+        }
+        return s[start..<end]
+    }
+
+    private static func parseLineTokens(_ raw: Substring) -> ParsedLineTokens {
+        var remainder = trimWhitespace(raw)
         var times: [TimeInterval] = []
         var metadataOnly = false
         var offsetSeconds: Double?
         while remainder.first == "[", let end = remainder.firstIndex(of: "]") {
-            let token = String(remainder[remainder.index(after: remainder.startIndex)..<end])
-            let parts = token.split(separator: ":", maxSplits: 1).map(String.init)
-            if parts.count == 2, parts[0].lowercased() == "offset" {
-                if let value = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+            let token = remainder[remainder.index(after: remainder.startIndex)..<end]
+            guard let colon = token.firstIndex(of: ":") else { break }
+            let key = token[..<colon]
+            let val = token[token.index(after: colon)...]
+            if key.caseInsensitiveCompare("offset") == .orderedSame {
+                if let value = Double(trimWhitespace(val)),
                    Int(exactly: value.rounded()) != nil {
                     offsetSeconds = value / 1000
                 }
                 metadataOnly = true
-            } else if parts.count == 2, let timestamp = parseTimestamp(minutesPart: parts[0], secondsPart: parts[1]) {
+            } else if let timestamp = parseTimestamp(minutesPart: key, secondsPart: val) {
                 times.append(timestamp)
-            } else if parts.count == 2, ["ar", "al", "ti", "by", "length"].contains(parts[0].lowercased()) {
+            } else if key.count <= 6, metadataTagKeys.contains(key.lowercased()) {
                 metadataOnly = true
             } else { break }
-            remainder = String(remainder[remainder.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+            remainder = trimWhitespace(remainder[remainder.index(after: end)...])
         }
-        return ParsedLineTokens(times: times, remainder: remainder, metadataOnly: metadataOnly, offsetSeconds: offsetSeconds)
+        return ParsedLineTokens(times: times, remainder: String(remainder), metadataOnly: metadataOnly, offsetSeconds: offsetSeconds)
     }
 
-    private static func parseTimestamp(minutesPart: String, secondsPart: String) -> TimeInterval? {
+    private static func parseTimestamp(minutesPart: Substring, secondsPart: Substring) -> TimeInterval? {
         guard let minutes = Double(minutesPart), minutes >= 0, minutes.isFinite else { return nil }
         let seconds: Double
         if let value = Double(secondsPart) {

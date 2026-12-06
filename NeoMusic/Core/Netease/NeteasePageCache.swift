@@ -7,6 +7,9 @@ actor NeteasePageCache {
     private let legacyDirectoryToDiscard: URL?
     private let capacity: Int
     private var connection: Connection?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+    private var rowCount: Int?
 
     init(directory: URL, capacity: Int = 256, legacyDirectoryToDiscard: URL? = nil) {
         self.directory = directory
@@ -16,41 +19,71 @@ actor NeteasePageCache {
 
     func load<Value: Decodable & Sendable>(_ type: Value.Type, scope: String, key: String) throws -> Value? {
         try Task.checkCancellation()
-        let database = try database()
-        let query = try statement("SELECT payload FROM pageContent WHERE scope = ? AND cacheKey = ?", database: database)
-        defer { sqlite3_finalize(query) }
-        try bind(scope, at: 1, to: query, database: database)
-        try bind(key, at: 2, to: query, database: database)
+        let conn = try openConnection()
+        let query = try conn.loadStatement()
+        defer {
+            sqlite3_reset(query)
+            sqlite3_clear_bindings(query)
+        }
+        try bind(scope, at: 1, to: query, database: conn.handle)
+        try bind(key, at: 2, to: query, database: conn.handle)
         let status = sqlite3_step(query)
         if status == SQLITE_DONE { return nil }
-        guard status == SQLITE_ROW else { throw failure(database, code: status) }
-        let data = payload(query, column: 0)
+        guard status == SQLITE_ROW else { throw failure(conn.handle, code: status) }
+        let data = zeroCopyPayload(query, column: 0)
         try Task.checkCancellation()
         do {
-            let value = try JSONDecoder().decode(type, from: data)
+            let value = try decoder.decode(type, from: data)
             try Task.checkCancellation()
             return value
         } catch is DecodingError {
+            sqlite3_reset(query)
+            sqlite3_clear_bindings(query)
             try remove(scope: scope, key: key)
             return nil
         }
     }
 
+    func loadRawBatch(scope: String, keys: [String]) throws -> [String: Data] {
+        try Task.checkCancellation()
+        guard !keys.isEmpty else { return [:] }
+        let conn = try openConnection()
+        let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ",")
+        let sql = "SELECT cacheKey, payload FROM pageContent WHERE scope = ? AND cacheKey IN (\(placeholders))"
+        let query = try statement(sql, database: conn.handle)
+        defer { sqlite3_finalize(query) }
+        try bind(scope, at: 1, to: query, database: conn.handle)
+        for (idx, key) in keys.enumerated() {
+            try bind(key, at: Int32(idx + 2), to: query, database: conn.handle)
+        }
+        var results: [String: Data] = Dictionary(minimumCapacity: keys.count)
+        while true {
+            try Task.checkCancellation()
+            let status = sqlite3_step(query)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW, let keyBytes = sqlite3_column_text(query, 0) else {
+                throw failure(conn.handle, code: status)
+            }
+            results[String(cString: keyBytes)] = payload(query, column: 1)
+        }
+        return results
+    }
+
     func save<Value: Encodable & Sendable>(_ value: Value, scope: String, key: String) throws {
         try Task.checkCancellation()
-        let data = try JSONEncoder().encode(value)
+        let data = try encoder.encode(value)
         try Task.checkCancellation()
-        let database = try database()
+        let conn = try openConnection()
+        let database = conn.handle
         try execute("BEGIN IMMEDIATE", database: database)
         var committed = false
         defer { if !committed { try? execute("ROLLBACK", database: database) } }
 
-        let update = try statement("""
-            INSERT INTO pageContent (scope, cacheKey, payload, updatedAt) VALUES (?, ?, ?, ?)
-            ON CONFLICT(scope, cacheKey) DO UPDATE SET
-                payload = excluded.payload, updatedAt = excluded.updatedAt
-            """, database: database)
-        defer { sqlite3_finalize(update) }
+        let update = try conn.upsertStatement()
+        defer {
+            sqlite3_reset(update)
+            sqlite3_clear_bindings(update)
+        }
         try bind(scope, at: 1, to: update, database: database)
         try bind(key, at: 2, to: update, database: database)
         let blobStatus = data.withUnsafeBytes {
@@ -60,14 +93,24 @@ actor NeteasePageCache {
         try check(sqlite3_bind_double(update, 4, Date().timeIntervalSince1970), database: database)
         try finish(update, database: database)
 
-        let trim = try statement("""
-            DELETE FROM pageContent WHERE rowid NOT IN (
-                SELECT rowid FROM pageContent ORDER BY updatedAt DESC, rowid DESC LIMIT ?
-            )
-            """, database: database)
-        defer { sqlite3_finalize(trim) }
-        try check(sqlite3_bind_int(trim, 1, Int32(capacity)), database: database)
-        try finish(trim, database: database)
+        let currentCount: Int
+        if let known = rowCount {
+            currentCount = known + 1
+        } else {
+            currentCount = try queryRowCount(database: database)
+        }
+        if currentCount > capacity {
+            let trim = try conn.trimStatement()
+            defer {
+                sqlite3_reset(trim)
+                sqlite3_clear_bindings(trim)
+            }
+            try check(sqlite3_bind_int(trim, 1, Int32(capacity)), database: database)
+            try finish(trim, database: database)
+            rowCount = min(currentCount, capacity)
+        } else {
+            rowCount = currentCount
+        }
         try Task.checkCancellation()
         try execute("COMMIT", database: database)
         committed = true
@@ -80,25 +123,49 @@ actor NeteasePageCache {
         }
     }
 
+    private static func prefixUpperBound(_ prefix: String) -> String? {
+        var bytes = Array(prefix.utf8)
+        while let last = bytes.popLast() {
+            if last < 0xFF {
+                bytes.append(last + 1)
+                return String(decoding: bytes, as: UTF8.self)
+            }
+        }
+        return nil
+    }
+
     func reduceEntries<Value: Decodable & Sendable, Result: Sendable>(
         _ type: Value.Type, scope: String, prefix: String, into initial: Result,
         while shouldContinue: @Sendable (inout Result, String, Value) -> Bool
     ) throws -> Result {
         try Task.checkCancellation()
         let database = try database()
-        let decoder = JSONDecoder()
         var result = initial
         var invalidKeys: [String] = []
         do {
-            let query = try statement("""
-                SELECT cacheKey, payload FROM pageContent
-                WHERE scope = ? AND substr(cacheKey, 1, length(?)) = ?
-                ORDER BY cacheKey
-                """, database: database)
+            let query: OpaquePointer
+            if prefix.isEmpty {
+                query = try statement("SELECT cacheKey, payload FROM pageContent WHERE scope = ? ORDER BY cacheKey", database: database)
+                try bind(scope, at: 1, to: query, database: database)
+            } else if let upper = Self.prefixUpperBound(prefix) {
+                query = try statement("""
+                    SELECT cacheKey, payload FROM pageContent
+                    WHERE scope = ? AND cacheKey >= ? AND cacheKey < ?
+                    ORDER BY cacheKey
+                    """, database: database)
+                try bind(scope, at: 1, to: query, database: database)
+                try bind(prefix, at: 2, to: query, database: database)
+                try bind(upper, at: 3, to: query, database: database)
+            } else {
+                query = try statement("""
+                    SELECT cacheKey, payload FROM pageContent
+                    WHERE scope = ? AND cacheKey >= ?
+                    ORDER BY cacheKey
+                    """, database: database)
+                try bind(scope, at: 1, to: query, database: database)
+                try bind(prefix, at: 2, to: query, database: database)
+            }
             defer { sqlite3_finalize(query) }
-            try bind(scope, at: 1, to: query, database: database)
-            try bind(prefix, at: 2, to: query, database: database)
-            try bind(prefix, at: 3, to: query, database: database)
             while true {
                 try Task.checkCancellation()
                 let status = sqlite3_step(query)
@@ -108,7 +175,7 @@ actor NeteasePageCache {
                 }
                 let key = String(cString: keyBytes)
                 do {
-                    let value = try decoder.decode(type, from: payload(query, column: 1))
+                    let value = try decoder.decode(type, from: zeroCopyPayload(query, column: 1))
                     if !shouldContinue(&result, key, value) { break }
                 } catch is DecodingError {
                     invalidKeys.append(key)
@@ -122,30 +189,51 @@ actor NeteasePageCache {
 
     func remove(scope: String, key: String) throws {
         try Task.checkCancellation()
-        let database = try database()
-        let deletion = try statement("DELETE FROM pageContent WHERE scope = ? AND cacheKey = ?", database: database)
-        defer { sqlite3_finalize(deletion) }
-        try bind(scope, at: 1, to: deletion, database: database)
-        try bind(key, at: 2, to: deletion, database: database)
-        try finish(deletion, database: database)
+        let conn = try openConnection()
+        let deletion = try conn.removeStatement()
+        defer {
+            sqlite3_reset(deletion)
+            sqlite3_clear_bindings(deletion)
+        }
+        try bind(scope, at: 1, to: deletion, database: conn.handle)
+        try bind(key, at: 2, to: deletion, database: conn.handle)
+        try finish(deletion, database: conn.handle)
+        if sqlite3_changes(conn.handle) > 0, let known = rowCount {
+            rowCount = max(0, known - 1)
+        }
     }
 
     func removeAll(scope: String) throws {
         try Task.checkCancellation()
-        let database = try database()
-        let deletion = try statement("DELETE FROM pageContent WHERE scope = ?", database: database)
-        defer { sqlite3_finalize(deletion) }
-        try bind(scope, at: 1, to: deletion, database: database)
-        try finish(deletion, database: database)
+        let conn = try openConnection()
+        let deletion = try conn.removeAllStatement()
+        defer {
+            sqlite3_reset(deletion)
+            sqlite3_clear_bindings(deletion)
+        }
+        try bind(scope, at: 1, to: deletion, database: conn.handle)
+        try finish(deletion, database: conn.handle)
+        rowCount = nil
+    }
+
+    private func queryRowCount(database: OpaquePointer) throws -> Int {
+        let query = try statement("SELECT COUNT(*) FROM pageContent", database: database)
+        defer { sqlite3_finalize(query) }
+        guard sqlite3_step(query) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(query, 0))
     }
 
     private func database() throws -> OpaquePointer {
-        if let connection { return connection.handle }
+        try openConnection().handle
+    }
+
+    private func openConnection() throws -> Connection {
+        if let connection { return connection }
         try Task.checkCancellation()
         try AppStoragePaths.prepareCacheDirectory(directory)
         var handle: OpaquePointer?
         let status = sqlite3_open_v2(directory.appendingPathComponent(Self.databaseName).path, &handle,
-                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
         guard status == SQLITE_OK, let handle else {
             let error = failure(handle, code: status)
             sqlite3_close_v2(handle)
@@ -153,6 +241,10 @@ actor NeteasePageCache {
         }
         let opened = Connection(handle: handle)
         try check(sqlite3_busy_timeout(handle, 1_000), database: handle)
+        try? execute("PRAGMA journal_mode = WAL", database: handle)
+        try? execute("PRAGMA synchronous = NORMAL", database: handle)
+        try? execute("PRAGMA temp_store = MEMORY", database: handle)
+        try? execute("PRAGMA cache_size = -4000", database: handle)
         try execute("""
             CREATE TABLE IF NOT EXISTS pageContent (
                 scope TEXT NOT NULL,
@@ -162,6 +254,7 @@ actor NeteasePageCache {
                 PRIMARY KEY (scope, cacheKey)
             )
             """, database: handle)
+        try execute("CREATE INDEX IF NOT EXISTS idx_pageContent_updatedAt ON pageContent(updatedAt DESC, rowid DESC)", database: handle)
         connection = opened
         if let legacyDirectoryToDiscard,
            legacyDirectoryToDiscard.resolvingSymlinksInPath().standardizedFileURL != directory.resolvingSymlinksInPath().standardizedFileURL {
@@ -171,7 +264,7 @@ actor NeteasePageCache {
                 try? FileManager.default.removeItem(at: file)
             }
         }
-        return handle
+        return opened
     }
 
     private func statement(_ sql: String, database: OpaquePointer) throws -> OpaquePointer {
@@ -193,6 +286,12 @@ actor NeteasePageCache {
     private func payload(_ statement: OpaquePointer, column: Int32) -> Data {
         guard let bytes = sqlite3_column_blob(statement, column) else { return Data() }
         return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, column)))
+    }
+
+    private func zeroCopyPayload(_ statement: OpaquePointer, column: Int32) -> Data {
+        guard let bytes = sqlite3_column_blob(statement, column) else { return Data() }
+        return Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes),
+                    count: Int(sqlite3_column_bytes(statement, column)), deallocator: .none)
     }
 
     private func finish(_ statement: OpaquePointer, database: OpaquePointer) throws {
@@ -222,7 +321,61 @@ actor NeteasePageCache {
 
     private final class Connection {
         let handle: OpaquePointer
+        private var cachedLoad: OpaquePointer?
+        private var cachedUpsert: OpaquePointer?
+        private var cachedTrim: OpaquePointer?
+        private var cachedRemove: OpaquePointer?
+        private var cachedRemoveAll: OpaquePointer?
+
         init(handle: OpaquePointer) { self.handle = handle }
-        deinit { sqlite3_close_v2(handle) }
+
+        private func preparePersistent(_ sql: String, slot: inout OpaquePointer?) throws -> OpaquePointer {
+            if let existing = slot { return existing }
+            var stmt: OpaquePointer?
+            let status = sqlite3_prepare_v3(handle, sql, -1, UInt32(SQLITE_PREPARE_PERSISTENT), &stmt, nil)
+            guard status == SQLITE_OK, let stmt else {
+                sqlite3_finalize(stmt)
+                throw CacheError(code: status, message: String(cString: sqlite3_errmsg(handle)))
+            }
+            slot = stmt
+            return stmt
+        }
+
+        func loadStatement() throws -> OpaquePointer {
+            try preparePersistent("SELECT payload FROM pageContent WHERE scope = ? AND cacheKey = ?", slot: &cachedLoad)
+        }
+
+        func upsertStatement() throws -> OpaquePointer {
+            try preparePersistent("""
+                INSERT INTO pageContent (scope, cacheKey, payload, updatedAt) VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope, cacheKey) DO UPDATE SET
+                    payload = excluded.payload, updatedAt = excluded.updatedAt
+                """, slot: &cachedUpsert)
+        }
+
+        func trimStatement() throws -> OpaquePointer {
+            try preparePersistent("""
+                DELETE FROM pageContent WHERE rowid NOT IN (
+                    SELECT rowid FROM pageContent ORDER BY updatedAt DESC, rowid DESC LIMIT ?
+                )
+                """, slot: &cachedTrim)
+        }
+
+        func removeStatement() throws -> OpaquePointer {
+            try preparePersistent("DELETE FROM pageContent WHERE scope = ? AND cacheKey = ?", slot: &cachedRemove)
+        }
+
+        func removeAllStatement() throws -> OpaquePointer {
+            try preparePersistent("DELETE FROM pageContent WHERE scope = ?", slot: &cachedRemoveAll)
+        }
+
+        deinit {
+            if let s = cachedLoad { sqlite3_finalize(s) }
+            if let s = cachedUpsert { sqlite3_finalize(s) }
+            if let s = cachedTrim { sqlite3_finalize(s) }
+            if let s = cachedRemove { sqlite3_finalize(s) }
+            if let s = cachedRemoveAll { sqlite3_finalize(s) }
+            sqlite3_close_v2(handle)
+        }
     }
 }

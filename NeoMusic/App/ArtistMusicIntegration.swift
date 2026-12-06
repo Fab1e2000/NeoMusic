@@ -63,7 +63,7 @@ import Observation
         guard !connected else { return }; connected = true
         store?.onContentChange = { [weak self] in self?.publish($0) }
         store?.onArtworkFailure = { [weak self] in self?.publishArtistArtworkFailure($0) }
-        store?.onArtworkChange = { [weak self] in self?.publishArtwork($0) }
+        store?.onArtworkChange = { [weak self] urls in self?.scheduleArtworkPublish(urls) }
         container.catalog.openSongAlbum = { [weak self] song, open in self?.openSong(song, artist: nil, album: true, open: open) }
         container.catalog.openSongArtist = { [weak self] song, artist, open in self?.openSong(song, artist: artist, album: false, open: open) }
         container.catalog.cachedAlbumItem = { [weak self] key in
@@ -449,10 +449,13 @@ import Observation
                      albumArtistRoute: artistRoute)
     }
 
+    private static let gregorianCalendar = Calendar(identifier: .gregorian)
+
     static func albumReleaseDateText(_ date: Date?, locale: Locale = .autoupdatingCurrent) -> String? {
-        let format = Date.FormatStyle(locale: locale, calendar: Calendar(identifier: .gregorian),
+        guard let date else { return nil }
+        let format = Date.FormatStyle(locale: locale, calendar: Self.gregorianCalendar,
                                       timeZone: NeteaseArtistAlbum.releaseTimeZone).year().month().day()
-        return date?.formatted(format)
+        return date.formatted(format)
     }
     func destination(_ route: LibraryRoute) -> AnyView? {
         guard container.catalog.handles(route) else { return nil }
@@ -484,6 +487,16 @@ import Observation
             if detail.artwork?.loadID == id { detail.$artwork.update(nil) }
             if let latest = detail.latest, latest.artwork.loadID == id { latest.$artwork.update(.missing) }
         }
+    }
+
+    private var artistArtworkBatcher = ArtworkUpdateBatcher()
+
+    private func scheduleArtworkPublish(_ urls: Set<URL>) {
+        guard let store, store.userID == owner, store.sessionRevision == sessionRevision else { return }
+        let session = store.sessionRevision
+        artistArtworkBatcher.enqueue(urls, session: session,
+            isCurrent: { [weak self] in self?.store === store && self?.sessionRevision == session && store.sessionRevision == session },
+            publish: { [weak self] in self?.publishArtwork($0) })
     }
 
     private func publishArtwork(_ urls: Set<URL>) {
@@ -531,16 +544,22 @@ import Observation
                 for song in detail.songs { if let image = songs[song.id] { song.publishArtwork(from: image) } }
             }
         }
-        for value in store.subscribedArtists where value.artworkURL.map(urls.contains) == true {
-            if let index = container.catalog.artists.firstIndex(where: { $0.id == "catalog:artist:\(value.id)" }) {
-                let item = artistItem(value)
-                container.catalog.artists[index].$artwork.update(item.artwork)
+        let matchedArtists = store.subscribedArtists.filter { $0.artworkURL.map(urls.contains) == true }
+        if !matchedArtists.isEmpty {
+            let artistIndices = Dictionary(uniqueKeysWithValues: container.catalog.artists.enumerated().map { ($0.element.id, $0.offset) })
+            for value in matchedArtists {
+                if let index = artistIndices["catalog:artist:\(value.id)"] {
+                    container.catalog.artists[index].$artwork.update(artwork(value.artworkURL))
+                }
             }
         }
-        for value in store.subscribedAlbums where value.artworkURL.map(urls.contains) == true {
-            if let index = container.catalog.albums.firstIndex(where: { $0.id == "catalog:album:\(value.id)" }) {
-                let item = albumItem(value)
-                container.catalog.albums[index].$artwork.update(item.artwork)
+        let matchedAlbums = store.subscribedAlbums.filter { $0.artworkURL.map(urls.contains) == true }
+        if !matchedAlbums.isEmpty {
+            let albumIndices = Dictionary(uniqueKeysWithValues: container.catalog.albums.enumerated().map { ($0.element.id, $0.offset) })
+            for value in matchedAlbums {
+                if let index = albumIndices["catalog:album:\(value.id)"] {
+                    container.catalog.albums[index].$artwork.update(artwork(value.artworkURL))
+                }
             }
         }
         container.songLibrary.updateOnlineArtwork(songs, source: "artists")

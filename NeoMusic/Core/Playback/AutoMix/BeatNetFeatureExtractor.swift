@@ -23,147 +23,248 @@ nonisolated final class BeatNetFeatureExtractor {
     private static let frameSize = 1_411
     private static let hopSize = 441
     private static let fftSize = 2_048
+    private static let fftLog2Size = vDSP_Length(11)
     private static let fftBinCount = fftSize / 2
     private static let bandCount = featureCount / 2
 
-    private struct WeightedBin {
-        let index: Int
-        let weight: Float
+    private struct FlatFilterBank {
+        let bandStarts: [Int]
+        let bandCounts: [Int]
+        let weightOffsets: [Int]
+        let flatWeights: [Float]
+        let lowRange: Range<Int>
+        let midRange: Range<Int>
+        let highRange: Range<Int>
     }
 
     private let fftSetup: FFTSetup
     private let window: [Float]
-    private let filters: [[WeightedBin]]
-    private let filterCenterFrequencies: [Double]
+    private let filterBank: FlatFilterBank
 
     init() throws {
-        let log2Size = vDSP_Length(log2(Float(Self.fftSize)))
-        guard let fftSetup = vDSP_create_fftsetup(log2Size, FFTRadix(kFFTRadix2)) else {
+        guard let fftSetup = vDSP_create_fftsetup(Self.fftLog2Size, FFTRadix(kFFTRadix2)) else {
             throw BeatNetFeatureExtractorError.unableToCreateFFT
         }
         self.fftSetup = fftSetup
         window = vDSP.window(
             ofType: Float.self, usingSequence: .hanningDenormalized, count: Self.frameSize, isHalfWindow: false)
-        let filterBank = Self.makeFilters()
-        filters = filterBank.filters
-        filterCenterFrequencies = filterBank.centerFrequencies
+        filterBank = Self.makeFilters()
     }
 
     deinit { vDSP_destroy_fftsetup(fftSetup) }
 
-    func extract(from inputSamples: [Float], checkCancellation: () throws -> Void = Task.checkCancellation) throws -> BeatNetFeatures {
-        let requiredSamples = Self.sampleRate * Int(Self.windowDuration)
-        let samples = inputSamples.prefix(requiredSamples)
+    static func autocorrelationScores(values: [Float], lagRange: ClosedRange<Int>) -> [Float] {
+        let n = values.count
+        var prefixSquares = [Float](repeating: 0, count: n + 1)
+        if n > 0 {
+            var squared = [Float](repeating: 0, count: n)
+            vDSP.square(values, result: &squared)
+            var sum: Float = 0
+            for i in 0..<n {
+                sum += squared[i]
+                prefixSquares[i + 1] = sum
+            }
+        }
+        let totalEnergy = prefixSquares[n]
+        var scores: [Float] = []
+        scores.reserveCapacity(lagRange.count)
+        values.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else {
+                for _ in lagRange { scores.append(0) }
+                return
+            }
+            for lag in lagRange {
+                guard n > lag else {
+                    scores.append(0)
+                    continue
+                }
+                let length = vDSP_Length(n - lag)
+                var numerator: Float = 0
+                vDSP_dotpr(base + lag, 1, base, 1, &numerator, length)
+                let leftEnergy = totalEnergy - prefixSquares[lag]
+                let rightEnergy = prefixSquares[n - lag]
+                scores.append(numerator / max(sqrt(leftEnergy * rightEnergy), .leastNonzeroMagnitude))
+            }
+        }
+        return scores
+    }
 
+    func extract(from inputSamples: [Float], checkCancellation: () throws -> Void = Task.checkCancellation) throws -> BeatNetFeatures {
         var featureValues = [Float](repeating: 0, count: Self.frameCount * Self.featureCount)
+        return try featureValues.withUnsafeMutableBufferPointer { featureBuf in
+            try extractCore(
+                from: inputSamples, featureDestination: featureBuf.baseAddress!,
+                checkCancellation: checkCancellation)
+        }
+    }
+
+    func extract(
+        from inputSamples: [Float], intoFeatureBuffer destination: UnsafeMutablePointer<Float>,
+        checkCancellation: () throws -> Void = Task.checkCancellation
+    ) throws -> BeatNetFeatures {
+        destination.initialize(repeating: 0, count: Self.frameCount * Self.featureCount)
+        return try extractCore(
+            from: inputSamples, featureDestination: destination,
+            includeValuesCopy: false, checkCancellation: checkCancellation)
+    }
+
+    private func extractCore(
+        from inputSamples: [Float], featureDestination: UnsafeMutablePointer<Float>,
+        includeValuesCopy: Bool = true, checkCancellation: () throws -> Void
+    ) throws -> BeatNetFeatures {
+        let requiredSamples = Self.sampleRate * Int(Self.windowDuration)
+        let sampleCount = min(inputSamples.count, requiredSamples)
+
         var rawEnergy = [Float](repeating: 0, count: Self.frameCount)
-        var lowFrequencyRatios = rawEnergy
-        var midFrequencyRatios = rawEnergy
-        var highFrequencyRatios = rawEnergy
-        var rawSpectralFlux = rawEnergy
+        var lowFrequencyRatios = [Float](repeating: 0, count: Self.frameCount)
+        var midFrequencyRatios = [Float](repeating: 0, count: Self.frameCount)
+        var highFrequencyRatios = [Float](repeating: 0, count: Self.frameCount)
+        var rawSpectralFlux = [Float](repeating: 0, count: Self.frameCount)
         var previousBands = [Float](repeating: 0, count: Self.bandCount)
+        var filteredBands = [Float](repeating: 0, count: Self.bandCount)
+        var logBands = [Float](repeating: 0, count: Self.bandCount)
+        var positiveDeltas = [Float](repeating: 0, count: Self.bandCount)
         var fftInput = [Float](repeating: 0, count: Self.fftSize)
         var real = [Float](repeating: 0, count: Self.fftBinCount)
         var imaginary = [Float](repeating: 0, count: Self.fftBinCount)
         var magnitudes = [Float](repeating: 0, count: Self.fftBinCount)
 
-        for frameIndex in 0..<Self.frameCount {
-            if frameIndex.isMultiple(of: 16) { try checkCancellation() }
-            let startSample = frameIndex * Self.hopSize - Self.frameSize / 2
-            guard !samples.isEmpty, startSample < samples.count else { break }
-            let windowRange = max(0, -startSample)..<min(Self.frameSize, samples.count - startSample)
-            let sampleRange = (startSample + windowRange.lowerBound)..<(startSample + windowRange.upperBound)
-            let frameSamples = samples[sampleRange]
-            fftInput.withUnsafeMutableBufferPointer { buffer in
-                buffer.update(repeating: 0)
-                var destination = UnsafeMutableBufferPointer(rebasing: buffer[windowRange])
-                vDSP.multiply(frameSamples, window[windowRange], result: &destination)
-            }
-            let energy = frameSamples.reduce(Float.zero) { $0 + $1 * $1 }
-            guard energy.isFinite else { throw AutoMixAnalysisError.invalidAudioBuffer }
-            rawEnergy[frameIndex] = sqrt(energy / Float(Self.frameSize))
+        let bandCount = Self.bandCount
+        let bandCountLength = vDSP_Length(bandCount)
+        var bandCountInt32 = Int32(bandCount)
+        var one: Float = 1
+        var zero: Float = 0
+        let invFrameSize = 1.0 / Float(Self.frameSize)
+        let lowStart = filterBank.lowRange.lowerBound
+        let lowLen = vDSP_Length(filterBank.lowRange.count)
+        let midStart = filterBank.midRange.lowerBound
+        let midLen = vDSP_Length(filterBank.midRange.count)
+        let highStart = filterBank.highRange.lowerBound
+        let highLen = vDSP_Length(filterBank.highRange.count)
+        let bandStarts = filterBank.bandStarts
+        let bandCounts = filterBank.bandCounts
+        let weightOffsets = filterBank.weightOffsets
 
-            transform(input: &fftInput, real: &real, imaginary: &imaginary, magnitudes: &magnitudes)
+        try inputSamples.withUnsafeBufferPointer { inputBuf in
+            try window.withUnsafeBufferPointer { windowBuf in
+                try filterBank.flatWeights.withUnsafeBufferPointer { flatWeightsBuf in
+                    try fftInput.withUnsafeMutableBufferPointer { fftBuf in
+                        try real.withUnsafeMutableBufferPointer { realBuf in
+                            try imaginary.withUnsafeMutableBufferPointer { imagBuf in
+                                try magnitudes.withUnsafeMutableBufferPointer { magBuf in
+                                    guard let inputBase = inputBuf.baseAddress,
+                                          let windowBase = windowBuf.baseAddress,
+                                          let weightsBase = flatWeightsBuf.baseAddress,
+                                          let fftBase = fftBuf.baseAddress,
+                                          let realBase = realBuf.baseAddress,
+                                          let imagBase = imagBuf.baseAddress,
+                                          let magBase = magBuf.baseAddress
+                                    else { return }
 
-            let featureOffset = frameIndex * Self.featureCount
-            var lowMagnitude: Float = 0
-            var midMagnitude: Float = 0
-            var highMagnitude: Float = 0
-            var lowBandCount = 0
-            var midBandCount = 0
-            var highBandCount = 0
-            var spectralFlux: Float = 0
-            for bandIndex in 0..<Self.bandCount {
-                var filteredMagnitude: Float = 0
-                for weightedBin in filters[bandIndex] {
-                    filteredMagnitude += magnitudes[weightedBin.index] * weightedBin.weight
+                                    var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
+
+                                    for frameIndex in 0..<Self.frameCount {
+                                        if frameIndex.isMultiple(of: 16) { try checkCancellation() }
+                                        let startSample = frameIndex * Self.hopSize - Self.frameSize / 2
+                                        guard sampleCount > 0, startSample < sampleCount else { break }
+                                        let winLower = max(0, -startSample)
+                                        let winUpper = min(Self.frameSize, sampleCount - startSample)
+                                        let copyLen = winUpper - winLower
+                                        if winLower > 0 {
+                                            fftBase.update(repeating: 0, count: winLower)
+                                        }
+                                        if winUpper < Self.frameSize {
+                                            (fftBase + winUpper).update(repeating: 0, count: Self.frameSize - winUpper)
+                                        }
+                                        let srcPtr = inputBase + (startSample + winLower)
+                                        vDSP_vmul(srcPtr, 1, windowBase + winLower, 1, fftBase + winLower, 1, vDSP_Length(copyLen))
+
+                                        var energy: Float = 0
+                                        vDSP_svesq(srcPtr, 1, &energy, vDSP_Length(copyLen))
+                                        guard energy.isFinite else { throw AutoMixAnalysisError.invalidAudioBuffer }
+                                        rawEnergy[frameIndex] = sqrt(energy * invFrameSize)
+
+                                        fftBase.withMemoryRebound(to: DSPComplex.self, capacity: Self.fftBinCount) { complexInput in
+                                            vDSP_ctoz(complexInput, 2, &split, 1, vDSP_Length(Self.fftBinCount))
+                                        }
+                                        vDSP_fft_zrip(fftSetup, &split, 1, Self.fftLog2Size, FFTDirection(FFT_FORWARD))
+                                        vDSP_zvabs(&split, 1, magBase, 1, vDSP_Length(Self.fftBinCount))
+                                        // Factor of 0.5 is pre-folded into filterBank.flatWeights; bin 0 is unused by filters.
+
+                                        for bandIndex in 0..<bandCount {
+                                            var filteredMagnitude: Float = 0
+                                            let count = bandCounts[bandIndex]
+                                            if count > 0 {
+                                                vDSP_dotpr(
+                                                    magBase + bandStarts[bandIndex], 1,
+                                                    weightsBase + weightOffsets[bandIndex], 1,
+                                                    &filteredMagnitude, vDSP_Length(count))
+                                            }
+                                            filteredBands[bandIndex] = filteredMagnitude
+                                        }
+
+                                        vDSP_vsadd(filteredBands, 1, &one, &filteredBands, 1, bandCountLength)
+                                        vvlog10f(&logBands, filteredBands, &bandCountInt32)
+
+                                        var logSum: Float = 0
+                                        vDSP_sve(logBands, 1, &logSum, bandCountLength)
+                                        guard logSum.isFinite else { throw AutoMixAnalysisError.invalidAudioBuffer }
+
+                                        // positiveDeltas = max(logBands - previousBands, 0)
+                                        // Note: vDSP_vsub computes C = B - A
+                                        vDSP_vsub(previousBands, 1, logBands, 1, &positiveDeltas, 1, bandCountLength)
+                                        vDSP_vthres(positiveDeltas, 1, &zero, &positiveDeltas, 1, bandCountLength)
+
+                                        let featureOffset = frameIndex * Self.featureCount
+                                        logBands.withUnsafeBufferPointer { logBuf in
+                                            guard let logPtr = logBuf.baseAddress else { return }
+                                            (featureDestination + featureOffset).update(from: logPtr, count: bandCount)
+                                            var lowAverage: Float = 0
+                                            var midAverage: Float = 0
+                                            var highAverage: Float = 0
+                                            if lowLen > 0 { vDSP_meanv(logPtr + lowStart, 1, &lowAverage, lowLen) }
+                                            if midLen > 0 { vDSP_meanv(logPtr + midStart, 1, &midAverage, midLen) }
+                                            if highLen > 0 { vDSP_meanv(logPtr + highStart, 1, &highAverage, highLen) }
+                                            let spectralTotal = max(lowAverage + midAverage + highAverage, .leastNonzeroMagnitude)
+                                            lowFrequencyRatios[frameIndex] = lowAverage / spectralTotal
+                                            midFrequencyRatios[frameIndex] = midAverage / spectralTotal
+                                            highFrequencyRatios[frameIndex] = highAverage / spectralTotal
+                                        }
+                                        positiveDeltas.withUnsafeBufferPointer { deltaBuf in
+                                            guard let deltaPtr = deltaBuf.baseAddress else { return }
+                                            (featureDestination + featureOffset + bandCount).update(from: deltaPtr, count: bandCount)
+                                        }
+
+                                        swap(&previousBands, &logBands)
+
+                                        if frameIndex > 0 {
+                                            var spectralFlux: Float = 0
+                                            vDSP_sve(positiveDeltas, 1, &spectralFlux, bandCountLength)
+                                            rawSpectralFlux[frameIndex] = spectralFlux
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                let logarithmicMagnitude = log10f(filteredMagnitude + 1)
-                guard logarithmicMagnitude.isFinite else { throw AutoMixAnalysisError.invalidAudioBuffer }
-                let positiveDelta = max(logarithmicMagnitude - previousBands[bandIndex], 0)
-                featureValues[featureOffset + bandIndex] = logarithmicMagnitude
-                featureValues[featureOffset + Self.bandCount + bandIndex] = positiveDelta
-                previousBands[bandIndex] = logarithmicMagnitude
-                spectralFlux += positiveDelta
-
-                switch filterCenterFrequencies[bandIndex] {
-                case ..<250:
-                    lowMagnitude += logarithmicMagnitude
-                    lowBandCount += 1
-                case 250..<4_000:
-                    midMagnitude += logarithmicMagnitude
-                    midBandCount += 1
-                default:
-                    highMagnitude += logarithmicMagnitude
-                    highBandCount += 1
-                }
             }
-
-            let lowAverage = lowMagnitude / Float(max(lowBandCount, 1))
-            let midAverage = midMagnitude / Float(max(midBandCount, 1))
-            let highAverage = highMagnitude / Float(max(highBandCount, 1))
-            let spectralTotal = max(lowAverage + midAverage + highAverage, .leastNonzeroMagnitude)
-            lowFrequencyRatios[frameIndex] = lowAverage / spectralTotal
-            midFrequencyRatios[frameIndex] = midAverage / spectralTotal
-            highFrequencyRatios[frameIndex] = highAverage / spectralTotal
-            rawSpectralFlux[frameIndex] = frameIndex == 0 ? 0 : spectralFlux
         }
 
         let normalizedEnergy = Self.normalizeEnergy(rawEnergy)
+        let loudnessDecibels = Self.vectorDecibels(rawEnergy)
+        let valuesCopy = includeValuesCopy
+            ? Array(UnsafeBufferPointer(start: featureDestination, count: Self.frameCount * Self.featureCount))
+            : []
         return BeatNetFeatures(
-            values: featureValues, normalizedEnergy: normalizedEnergy, loudnessDecibels: rawEnergy.map(Self.decibels),
+            values: valuesCopy, normalizedEnergy: normalizedEnergy, loudnessDecibels: loudnessDecibels,
             lowFrequencyRatios: lowFrequencyRatios, midFrequencyRatios: midFrequencyRatios,
             highFrequencyRatios: highFrequencyRatios,
             spectralNovelty: Self.makeSpectralNovelty(
                 spectralFlux: rawSpectralFlux, normalizedEnergy: normalizedEnergy))
     }
 
-    private func transform(
-        input: inout [Float], real: inout [Float], imaginary: inout [Float], magnitudes: inout [Float]
-    ) {
-        let log2Size = vDSP_Length(log2(Float(Self.fftSize)))
-        input.withUnsafeMutableBufferPointer { inputBuffer in
-            real.withUnsafeMutableBufferPointer { realBuffer in
-                imaginary.withUnsafeMutableBufferPointer { imaginaryBuffer in
-                    guard let inputBase = inputBuffer.baseAddress, let realBase = realBuffer.baseAddress,
-                        let imaginaryBase = imaginaryBuffer.baseAddress
-                    else { return }
-                    var split = DSPSplitComplex(realp: realBase, imagp: imaginaryBase)
-                    inputBase.withMemoryRebound(to: DSPComplex.self, capacity: Self.fftBinCount) { complexInput in
-                        vDSP_ctoz(complexInput, 2, &split, 1, vDSP_Length(Self.fftBinCount))
-                    }
-                    vDSP_fft_zrip(fftSetup, &split, 1, log2Size, FFTDirection(FFT_FORWARD))
-                    vDSP_zvabs(&split, 1, &magnitudes, 1, vDSP_Length(Self.fftBinCount))
-                }
-            }
-        }
-
-        var scale: Float = 0.5
-        vDSP_vsmul(magnitudes, 1, &scale, &magnitudes, 1, vDSP_Length(magnitudes.count))
-        magnitudes[0] = abs(real[0]) * scale
-    }
-
-    private static func makeFilters() -> (filters: [[WeightedBin]], centerFrequencies: [Double]) {
+    private static func makeFilters() -> FlatFilterBank {
         let originalBinCount = 705
         let originalFFTSize = originalBinCount * 2
         let originalBinSpacing = Double(sampleRate) / Double(originalFFTSize)
@@ -179,8 +280,16 @@ nonisolated final class BeatNetFeatureExtractor {
         }
 
         let fftBinSpacing = Double(sampleRate) / Double(fftSize)
-        var filters: [[WeightedBin]] = []
+        var bandStarts: [Int] = []
+        var bandCounts: [Int] = []
+        var weightOffsets: [Int] = []
+        var flatWeights: [Float] = []
         var filterCenterFrequencies: [Double] = []
+        bandStarts.reserveCapacity(bandCount)
+        bandCounts.reserveCapacity(bandCount)
+        weightOffsets.reserveCapacity(bandCount)
+        filterCenterFrequencies.reserveCapacity(bandCount)
+
         for index in 0..<(originalBins.count - 2) {
             let originalStart = originalBins[index]
             let originalCenter = originalBins[index + 1]
@@ -188,26 +297,43 @@ nonisolated final class BeatNetFeatureExtractor {
             let start = Int((Double(originalStart) * originalBinSpacing / fftBinSpacing).rounded())
             let center = Int((Double(originalCenter) * originalBinSpacing / fftBinSpacing).rounded())
             let stop = Int((Double(originalStop) * originalBinSpacing / fftBinSpacing).rounded())
-            var weights: [WeightedBin] = []
-            for bin in start..<stop where bin < fftBinCount {
+            var weights: [(bin: Int, weight: Float)] = []
+            for bin in start..<stop where bin > 0 && bin < fftBinCount {
                 let value: Float
                 if bin < center {
                     value = Float(bin - start) / Float(max(center - start, 1))
                 } else {
                     value = Float(stop - bin) / Float(max(stop - center, 1))
                 }
-                if value > 0 { weights.append(WeightedBin(index: bin, weight: value)) }
+                if value > 0 { weights.append((bin, value)) }
             }
-            let weightSum = weights.reduce(0) { $0 + $1.weight }
-            filters.append(
-                weights.map {
-                    WeightedBin(index: $0.index, weight: $0.weight / max(weightSum, .leastNonzeroMagnitude))
-                })
+            let weightSum = weights.reduce(Float.zero) { $0 + $1.weight }
+            let scale = 0.5 / max(weightSum, .leastNonzeroMagnitude)
+            weightOffsets.append(flatWeights.count)
+            if let first = weights.first, let last = weights.last {
+                bandStarts.append(first.bin)
+                let span = last.bin - first.bin + 1
+                bandCounts.append(span)
+                let baseOffset = flatWeights.count
+                flatWeights.append(contentsOf: repeatElement(Float.zero, count: span))
+                for entry in weights {
+                    flatWeights[baseOffset + (entry.bin - first.bin)] = entry.weight * scale
+                }
+            } else {
+                bandStarts.append(0)
+                bandCounts.append(0)
+            }
             filterCenterFrequencies.append(Double(originalCenter) * originalBinSpacing)
         }
-        precondition(filters.count == bandCount)
+        precondition(bandStarts.count == bandCount)
         precondition(filterCenterFrequencies.count == bandCount)
-        return (filters, filterCenterFrequencies)
+
+        let lowEnd = filterCenterFrequencies.firstIndex(where: { $0 >= 250 }) ?? bandCount
+        let midEnd = filterCenterFrequencies.firstIndex(where: { $0 >= 4_000 }) ?? bandCount
+        return FlatFilterBank(
+            bandStarts: bandStarts, bandCounts: bandCounts, weightOffsets: weightOffsets,
+            flatWeights: flatWeights, lowRange: 0..<lowEnd, midRange: lowEnd..<midEnd,
+            highRange: midEnd..<bandCount)
     }
 
     private static func makeSpectralNovelty(spectralFlux: [Float], normalizedEnergy: [Float]) -> [Float] {
@@ -233,8 +359,22 @@ nonisolated final class BeatNetFeatureExtractor {
         }
     }
 
-    private static func decibels(_ rootMeanSquare: Float) -> Float {
-        max(20 * log10f(max(rootMeanSquare, 0.000_001)), -120)
+    private static func vectorDecibels(_ rmsValues: [Float]) -> [Float] {
+        guard !rmsValues.isEmpty else { return [] }
+        let count = rmsValues.count
+        var clamped = [Float](repeating: 0, count: count)
+        var minRMS: Float = 0.000_001
+        var maxRMS = Float.greatestFiniteMagnitude
+        vDSP_vclip(rmsValues, 1, &minRMS, &maxRMS, &clamped, 1, vDSP_Length(count))
+        var result = [Float](repeating: 0, count: count)
+        var count32 = Int32(count)
+        vvlog10f(&result, clamped, &count32)
+        var twenty: Float = 20
+        vDSP_vsmul(result, 1, &twenty, &result, 1, vDSP_Length(count))
+        var minDB: Float = -120
+        var maxDB = Float.greatestFiniteMagnitude
+        vDSP_vclip(result, 1, &minDB, &maxDB, &result, 1, vDSP_Length(count))
+        return result
     }
 
     private static func normalizeEnergy(_ values: [Float]) -> [Float] {
@@ -242,6 +382,12 @@ nonisolated final class BeatNetFeatureExtractor {
         guard let maximum = sorted.last, maximum > 0 else { return values }
         let highIndex = min(Int(Double(sorted.count - 1) * 0.9), sorted.count - 1)
         let reference = max(sorted[highIndex], maximum * 0.25, .leastNonzeroMagnitude)
-        return values.map { min(max($0 / reference, 0), 1) }
+        var result = [Float](repeating: 0, count: values.count)
+        var invRef = 1.0 / reference
+        vDSP_vsmul(values, 1, &invRef, &result, 1, vDSP_Length(values.count))
+        var lo: Float = 0
+        var hi: Float = 1
+        vDSP_vclip(result, 1, &lo, &hi, &result, 1, vDSP_Length(values.count))
+        return result
     }
 }

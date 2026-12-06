@@ -55,7 +55,7 @@ final class LibraryArtistPreferences {
         localCredits(in: song.artist) + localCredits(in: song.albumArtist)
     }
 
-    private static func localCredits(in field: String) -> [String] {
+    fileprivate static func localCredits(in field: String) -> [String] {
         field.components(separatedBy: " / ").compactMap { component in
             let credit = component.trimmingCharacters(in: .whitespacesAndNewlines)
             return credit.isEmpty ? nil : credit
@@ -160,30 +160,63 @@ enum LibraryArtistCatalog {
                                 isFavorite: artist.isFavorite, isPinned: pins[id] != nil)
         }
         let downloadedIDs = Set(local.compactMap { downloadedID($0.id) })
-        var seenSongs = Set<String>()
-        for song in local + online where seenSongs.insert(song.id).inserted {
+        var seenSongs = Set<String>(minimumCapacity: local.count + online.count)
+        var localFieldCreditsCache: [String: [(LibraryArtistIdentity, String)]] = [:]
+        func resolveLocalField(_ field: String) -> [(LibraryArtistIdentity, String)] {
+            if let cached = localFieldCreditsCache[field] { return cached }
+            let resolved = LibraryArtistPreferences.localCredits(in: field).compactMap { credit in
+                preferences.localIdentity(for: credit).map { ($0, credit) }
+            }
+            localFieldCreditsCache[field] = resolved
+            return resolved
+        }
+        func processSong(_ song: LibrarySongItem) {
+            guard seenSongs.insert(song.id).inserted else { return }
             let onDevice = !song.isOnline
-            guard onDevice || (owner != nil && song.onlineOwnerID == owner && song.onlineSongID.map(downloadedIDs.contains) != true) else { continue }
-            let credits: [(LibraryArtistIdentity, String)]
+            guard onDevice || (owner != nil && song.onlineOwnerID == owner && song.onlineSongID.map(downloadedIDs.contains) != true) else { return }
             if !song.artistReferences.isEmpty {
-                credits = song.artistReferences.compactMap {
-                    let id = LibraryArtistIdentity.catalog(id: $0.id, ownerID: owner)
-                    return id.onlineRoute == nil ? nil : (id, $0.name)
+                if song.artistReferences.count == 1 {
+                    let ref = song.artistReferences[0]
+                    let id = LibraryArtistIdentity.catalog(id: ref.id, ownerID: owner)
+                    guard id.onlineRoute != nil else { return }
+                    if entries[id] == nil { entries[id] = .init(id: id, name: ref.name) }
+                    if onDevice { entries[id]?.isDownloaded = true }
+                    entries[id]?.songs.append(song)
+                } else {
+                    var seenArtists = Set<LibraryArtistIdentity>()
+                    for ref in song.artistReferences {
+                        let id = LibraryArtistIdentity.catalog(id: ref.id, ownerID: owner)
+                        guard id.onlineRoute != nil, seenArtists.insert(id).inserted else { continue }
+                        if entries[id] == nil { entries[id] = .init(id: id, name: ref.name) }
+                        if onDevice { entries[id]?.isDownloaded = true }
+                        entries[id]?.songs.append(song)
+                    }
                 }
             } else if onDevice {
-                credits = LibraryArtistPreferences.localCredits(for: song).compactMap { credit in
-                    preferences.localIdentity(for: credit).map { ($0, credit) }
+                let artistCredits = resolveLocalField(song.artist)
+                let albumArtistCredits = song.albumArtist == song.artist ? [] : resolveLocalField(song.albumArtist)
+                if albumArtistCredits.isEmpty && artistCredits.count == 1 {
+                    let (id, name) = artistCredits[0]
+                    if entries[id] == nil { entries[id] = .init(id: id, name: name) }
+                    entries[id]?.isDownloaded = true
+                    entries[id]?.songs.append(song)
+                } else {
+                    var seenArtists = Set<LibraryArtistIdentity>()
+                    for (id, name) in artistCredits where seenArtists.insert(id).inserted {
+                        if entries[id] == nil { entries[id] = .init(id: id, name: name) }
+                        entries[id]?.isDownloaded = true
+                        entries[id]?.songs.append(song)
+                    }
+                    for (id, name) in albumArtistCredits where seenArtists.insert(id).inserted {
+                        if entries[id] == nil { entries[id] = .init(id: id, name: name) }
+                        entries[id]?.isDownloaded = true
+                        entries[id]?.songs.append(song)
+                    }
                 }
-            } else {
-                continue
-            }
-            var seenArtists = Set<LibraryArtistIdentity>()
-            for (id, name) in credits where seenArtists.insert(id).inserted {
-                if entries[id] == nil { entries[id] = .init(id: id, name: name) }
-                if onDevice { entries[id]?.isDownloaded = true }
-                entries[id]?.songs.append(song)
             }
         }
+        for song in local { processSong(song) }
+        for song in online { processSong(song) }
         let availableAlbums = albums.filter { $0.sourceOwnerID == nil || $0.sourceOwnerID == owner }
         let albumsByID = Dictionary(availableAlbums.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var creditedAlbums: [LibraryArtistIdentity: [LibraryShelfItem]] = [:]
@@ -201,24 +234,37 @@ enum LibraryArtistCatalog {
             result.catalogRoute = entry.id.onlineRoute
             result.isFavorite = entry.isFavorite || preferences.isFavorite(entry.id, owner: owner)
             let groups = Dictionary(grouping: entry.songs, by: \.albumID)
+            var sortedGroups: [String: [LibrarySongItem]] = Dictionary(minimumCapacity: groups.count)
+            for (albumID, tracks) in groups {
+                sortedGroups[albumID] = tracks.count > 1 ? tracks.sorted(by: LibrarySongItem.albumOrder) : tracks
+            }
+            let sortedAlbumKeys = groups.keys.sorted {
+                $0.localizedStandardCompare($1) == .orderedAscending
+            }
+            var orderedSongs: [LibrarySongItem] = []
+            orderedSongs.reserveCapacity(entry.songs.count)
+            for albumID in sortedAlbumKeys {
+                if let tracks = sortedGroups[albumID] {
+                    orderedSongs.append(contentsOf: tracks)
+                }
+            }
             var seenAlbums = Set<String>()
             let trackAlbums: [LibraryShelfItem] = groups.keys.sorted().compactMap { id in
                 let known = albumsByID[id]
                 guard known != nil || CatalogRouteIdentity.parseAlbumID(id) != nil else { return nil }
-                let tracks = groups[id, default: []]
-                let addedOrder = tracks.lazy.map {
+                let ordered = sortedGroups[id, default: []]
+                let addedOrder = ordered.lazy.map {
                     max($0.addedOrder, LibraryRecentAdditions.addedOrder(for: $0.favoriteAddedAt))
                 }.max() ?? 0
                 if var known {
                     known.addedOrder = max(known.addedOrder, addedOrder)
                     if known.artwork == .missing,
-                       let track = tracks.sorted(by: LibrarySongItem.albumOrder).first(where: { $0.artwork != .missing }) {
+                       let track = ordered.first(where: { $0.artwork != .missing }) {
                         known.artwork = track.artwork
                         known.albumBackdrop = track.artworkBackdrop
                     }
                     return known
                 }
-                let ordered = tracks.sorted(by: LibrarySongItem.albumOrder)
                 guard let first = ordered.first else { return nil }
                 let cover = ordered.first { $0.artwork != .missing } ?? first
                 return LibraryShelfItem(id: id, title: first.album, subtitle: first.albumArtist,
@@ -229,10 +275,7 @@ enum LibraryArtistCatalog {
             let matches = trackAlbums + creditedAlbums[entry.id, default: []]
             result.albums = matches.filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seenAlbums.insert($0.id).inserted }
                 .sorted(byName: \.title)
-            result.songs = entry.songs.sorted {
-                if $0.albumID == $1.albumID { return LibrarySongItem.albumOrder($0, $1) }
-                return $0.albumID.localizedStandardCompare($1.albumID) == .orderedAscending
-            }
+            result.songs = orderedSongs
             return result
         }
     }

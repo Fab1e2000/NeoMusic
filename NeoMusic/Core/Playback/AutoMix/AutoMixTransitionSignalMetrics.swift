@@ -8,11 +8,19 @@ nonisolated struct AutoMixBeatCandidate: Sendable {
 
 nonisolated enum AutoMixTransitionSignalMetrics {
     static func boundaryStrength(at time: TimeInterval, analysis: AutoMixTrackAnalysis) -> Double {
-        let offsets = stride(from: -0.8, through: 0.8, by: 0.1)
-        let novelty = offsets.map { Double(analysis.novelty(at: max(time + $0, 0))) }.max() ?? 0
-        let before = Double(meanEnergy(from: max(time - 1.5, 0), duration: 1.5, analysis: analysis))
         let after = Double(meanEnergy(from: time, duration: 1.5, analysis: analysis))
-        return min(novelty * 0.75 + abs(after - before) * 0.25, 1)
+        return boundaryStrength(at: time, after15: after, analysis: analysis)
+    }
+
+    static func boundaryStrength(at time: TimeInterval, after15: Double, analysis: AutoMixTrackAnalysis) -> Double {
+        var novelty = 0.0
+        for step in 0...16 {
+            let offset = -0.8 + Double(step) * 0.1
+            let value = Double(analysis.novelty(at: max(time + offset, 0)))
+            if value > novelty { novelty = value }
+        }
+        let before = Double(meanEnergy(from: max(time - 1.5, 0), duration: 1.5, analysis: analysis))
+        return min(novelty * 0.75 + abs(after15 - before) * 0.25, 1)
     }
 
     static func outgoingContourPenalty(at time: TimeInterval, analysis: AutoMixTrackAnalysis) -> Double {
@@ -23,8 +31,12 @@ nonisolated enum AutoMixTransitionSignalMetrics {
 
     static func incomingContourPenalty(at time: TimeInterval, analysis: AutoMixTrackAnalysis) -> Double {
         let opening = Double(meanEnergy(from: time, duration: 1.5, analysis: analysis))
+        return incomingContourPenalty(at: time, openingEnergy: opening, analysis: analysis)
+    }
+
+    static func incomingContourPenalty(at time: TimeInterval, openingEnergy: Double, analysis: AutoMixTrackAnalysis) -> Double {
         let following = Double(meanEnergy(from: time + 2, duration: 1.5, analysis: analysis))
-        return min(max(opening - following, 0), 1)
+        return min(max(openingEnergy - following, 0), 1)
     }
 
     static func phrasePenalty(beatIndex: Int) -> Double {
@@ -36,10 +48,12 @@ nonisolated enum AutoMixTransitionSignalMetrics {
         -> Float
     {
         let sampleCount = max(Int((duration / 0.1).rounded()), 1)
-        let values = (0...sampleCount).map {
-            analysis.energy(at: startTime + Double($0) * duration / Double(sampleCount))
+        let step = duration / Double(sampleCount)
+        var sum: Float = 0
+        for index in 0...sampleCount {
+            sum += analysis.energy(at: startTime + Double(index) * step)
         }
-        return values.reduce(0, +) / Float(max(values.count, 1))
+        return sum / Float(sampleCount + 1)
     }
 
     static func beatCandidates(in analysis: AutoMixTrackAnalysis) -> [AutoMixBeatCandidate] {

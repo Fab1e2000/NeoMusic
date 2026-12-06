@@ -30,6 +30,7 @@ struct AppShell<Library: View>: View {
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
+    @State private var playerActionsCache = PlayerActionsCache()
     @Environment(\.homeMusicIntegration) private var home
     @Environment(\.artistMusicIntegration) private var artists
     @Environment(\.searchMusicIntegration) private var search
@@ -114,8 +115,12 @@ struct AppShell<Library: View>: View {
             .environment(referenceLibrary)
             .environment(playlistLibrary)
             .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login)) })
-            .environment(makePlayerActions(openFromPlayer,
-                account.music == nil ? nil : { showsAudioQualitySettings = true }))
+            .environment(playerActionsCache.resolve(
+                hasAudioQuality: account.music != nil,
+                openFromPlayer: openFromPlayer,
+                openAudioQuality: { showsAudioQualitySettings = true },
+                make: makePlayerActions
+            ))
             .onChange(of: playlistLibrary.pendingAddition != nil) { _, pending in
                 if pending { isPlayerPresented = false }
             }
@@ -199,5 +204,33 @@ private struct ClearQueueConfirmation: ViewModifier {
             },
             NativeAlertAction("取消", style: .cancel),
         ])
+    }
+}
+
+@MainActor
+private final class PlayerActionsCache {
+    private var cached: PlayerActions?
+    private var cachedHasAudioQuality: Bool?
+    private var openFromPlayerHandler: (LibraryRoute, LibraryNavigationPreview?) -> Void = { _, _ in }
+    private var openAudioQualityHandler: () -> Void = {}
+
+    func resolve(
+        hasAudioQuality: Bool,
+        openFromPlayer: @escaping (LibraryRoute, LibraryNavigationPreview?) -> Void,
+        openAudioQuality: @escaping () -> Void,
+        make: (@escaping (LibraryRoute, LibraryNavigationPreview?) -> Void, (() -> Void)?) -> PlayerActions
+    ) -> PlayerActions {
+        openFromPlayerHandler = openFromPlayer
+        openAudioQualityHandler = openAudioQuality
+        if let cached, cachedHasAudioQuality == hasAudioQuality {
+            return cached
+        }
+        let actions = make(
+            { [weak self] route, preview in self?.openFromPlayerHandler(route, preview) },
+            hasAudioQuality ? { [weak self] in self?.openAudioQualityHandler() } : nil
+        )
+        cached = actions
+        cachedHasAudioQuality = hasAudioQuality
+        return actions
     }
 }

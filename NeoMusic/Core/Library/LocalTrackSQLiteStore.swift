@@ -29,18 +29,20 @@ struct LocalTrackSQLiteStore {
         try Task.checkCancellation()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let connection = try open(at: url, create: false)
-        let db = connection.handle
-        let query = try prepare("SELECT DISTINCT artwork_key FROM local_tracks WHERE artwork_key IS NOT NULL", database: db)
-        defer { sqlite3_finalize(query) }
-        var keys: Set<String> = []
-        while true {
-            try Task.checkCancellation()
-            let status = sqlite3_step(query)
-            if status == SQLITE_DONE { break }
-            guard status == SQLITE_ROW else { throw failure(db, code: status) }
-            if let key = optionalText(query, column: 0) { keys.insert(key) }
+        return try withExtendedLifetime(connection) {
+            let db = connection.handle
+            let query = try prepare("SELECT DISTINCT artwork_key FROM local_tracks WHERE artwork_key IS NOT NULL", database: db)
+            defer { sqlite3_finalize(query) }
+            var keys: Set<String> = []
+            while true {
+                try Task.checkCancellation()
+                let status = sqlite3_step(query)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure(db, code: status) }
+                if let key = optionalText(query, column: 0) { keys.insert(key) }
+            }
+            return keys
         }
-        return keys
     }
 
     @discardableResult
@@ -62,96 +64,100 @@ struct LocalTrackSQLiteStore {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let connection = try open(at: url, create: true)
-        let db = connection.handle
-        try initializeSchema(database: db)
+        return try withExtendedLifetime(connection) {
+            let db = connection.handle
+            try initializeSchema(database: db)
 
-        let baseline: [LocalTrack]
-        if let previous {
-            baseline = previous
-        } else {
-            baseline = try readExistingRows(database: db)
-        }
-        if baseline == next && FileManager.default.fileExists(atPath: url.path) && previous != nil {
-            return false
-        }
-
-        var oldByID: [String: (index: Int, track: LocalTrack)] = Dictionary(minimumCapacity: baseline.count)
-        for (index, track) in baseline.enumerated() {
-            oldByID[track.id] = (index, track)
-        }
-        var nextIDs: Set<String> = Set(minimumCapacity: next.count)
-        var toUpsert: [(index: Int, track: LocalTrack)] = []
-        for (index, track) in next.enumerated() {
-            nextIDs.insert(track.id)
-            if let old = oldByID[track.id], old.index == index, old.track == track {
-                continue
+            let baseline: [LocalTrack]
+            if let previous {
+                baseline = previous
+            } else {
+                baseline = try readExistingRows(database: db)
             }
-            toUpsert.append((index, track))
-        }
-        let toDelete = baseline.compactMap { nextIDs.contains($0.id) ? nil : $0.id }
-
-        if toDelete.isEmpty && toUpsert.isEmpty && previous != nil {
-            return false
-        }
-
-        try execute("BEGIN IMMEDIATE", database: db)
-        var committed = false
-        defer { if !committed { try? execute("ROLLBACK", database: db) } }
-
-        if !toDelete.isEmpty {
-            let deleteStatement = try prepare("DELETE FROM local_tracks WHERE id = ?", database: db)
-            defer { sqlite3_finalize(deleteStatement) }
-            for id in toDelete {
-                try Task.checkCancellation()
-                sqlite3_reset(deleteStatement)
-                sqlite3_clear_bindings(deleteStatement)
-                try bindText(id, at: 1, to: deleteStatement, database: db)
-                try finish(deleteStatement, database: db)
+            if baseline == next && FileManager.default.fileExists(atPath: url.path) && previous != nil {
+                return false
             }
-        }
 
-        if !toUpsert.isEmpty {
-            let upsertStatement = try prepare("""
-                INSERT INTO local_tracks (
-                    id, sort_order, title, artist, album, album_artist, track_number, duration,
-                    added_date, album_directory, disc_number,
-                    fingerprint_version, fingerprint_size, fingerprint_modified, fingerprint_covers,
-                    artwork_key, artwork_backdrop, year
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    sort_order = excluded.sort_order,
-                    title = excluded.title,
-                    artist = excluded.artist,
-                    album = excluded.album,
-                    album_artist = excluded.album_artist,
-                    track_number = excluded.track_number,
-                    duration = excluded.duration,
-                    added_date = excluded.added_date,
-                    album_directory = excluded.album_directory,
-                    disc_number = excluded.disc_number,
-                    fingerprint_version = excluded.fingerprint_version,
-                    fingerprint_size = excluded.fingerprint_size,
-                    fingerprint_modified = excluded.fingerprint_modified,
-                    fingerprint_covers = excluded.fingerprint_covers,
-                    artwork_key = excluded.artwork_key,
-                    artwork_backdrop = excluded.artwork_backdrop,
-                    year = excluded.year
-                """, database: db)
-            defer { sqlite3_finalize(upsertStatement) }
-            let encoder = JSONEncoder()
-            for (index, track) in toUpsert {
-                try Task.checkCancellation()
-                sqlite3_reset(upsertStatement)
-                sqlite3_clear_bindings(upsertStatement)
-                try bindTrack(track, sortOrder: index, to: upsertStatement, encoder: encoder, database: db)
-                try finish(upsertStatement, database: db)
+            var oldByID: [String: (index: Int, track: LocalTrack)] = Dictionary(minimumCapacity: baseline.count)
+            for (index, track) in baseline.enumerated() {
+                oldByID[track.id] = (index, track)
             }
-        }
+            var nextIDs: Set<String> = Set(minimumCapacity: next.count)
+            var toUpsert: [(index: Int, track: LocalTrack)] = []
+            for (index, track) in next.enumerated() {
+                nextIDs.insert(track.id)
+                if let old = oldByID[track.id], old.index == index, old.track == track {
+                    continue
+                }
+                toUpsert.append((index, track))
+            }
+            let toDelete = baseline.compactMap { nextIDs.contains($0.id) ? nil : $0.id }
 
-        try Task.checkCancellation()
-        try execute("COMMIT", database: db)
-        committed = true
-        return true
+            if toDelete.isEmpty && toUpsert.isEmpty && previous != nil {
+                return false
+            }
+
+            try execute("BEGIN IMMEDIATE", database: db)
+            var committed = false
+            defer { if !committed { try? execute("ROLLBACK", database: db) } }
+
+            if !toDelete.isEmpty {
+                let deleteStatement = try prepare("DELETE FROM local_tracks WHERE id = ?", database: db)
+                defer { sqlite3_finalize(deleteStatement) }
+                for id in toDelete {
+                    try Task.checkCancellation()
+                    sqlite3_reset(deleteStatement)
+                    sqlite3_clear_bindings(deleteStatement)
+                    try bindText(id, at: 1, to: deleteStatement, database: db)
+                    try finish(deleteStatement, database: db)
+                }
+            }
+
+            if !toUpsert.isEmpty {
+                let upsertStatement = try prepare("""
+                    INSERT INTO local_tracks (
+                        id, sort_order, title, artist, album, album_artist, track_number, duration,
+                        added_date, album_directory, disc_number,
+                        fingerprint_version, fingerprint_size, fingerprint_modified, fingerprint_covers,
+                        artwork_key, artwork_backdrop, year
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        sort_order = excluded.sort_order,
+                        title = excluded.title,
+                        artist = excluded.artist,
+                        album = excluded.album,
+                        album_artist = excluded.album_artist,
+                        track_number = excluded.track_number,
+                        duration = excluded.duration,
+                        added_date = excluded.added_date,
+                        album_directory = excluded.album_directory,
+                        disc_number = excluded.disc_number,
+                        fingerprint_version = excluded.fingerprint_version,
+                        fingerprint_size = excluded.fingerprint_size,
+                        fingerprint_modified = excluded.fingerprint_modified,
+                        fingerprint_covers = excluded.fingerprint_covers,
+                        artwork_key = excluded.artwork_key,
+                        artwork_backdrop = excluded.artwork_backdrop,
+                        year = excluded.year
+                    """, database: db)
+                defer { sqlite3_finalize(upsertStatement) }
+                let encoder = JSONEncoder()
+                var encodedBackdrops: [String: Data] = [:]
+                for (index, track) in toUpsert {
+                    try Task.checkCancellation()
+                    sqlite3_reset(upsertStatement)
+                    sqlite3_clear_bindings(upsertStatement)
+                    try bindTrack(track, sortOrder: index, to: upsertStatement, encoder: encoder,
+                                  encodedBackdrops: &encodedBackdrops, database: db)
+                    try finish(upsertStatement, database: db)
+                }
+            }
+
+            try Task.checkCancellation()
+            try execute("COMMIT", database: db)
+            committed = true
+            return true
+        }
     }
 
     func removeDatabaseFiles(at url: URL) throws {
@@ -176,12 +182,14 @@ struct LocalTrackSQLiteStore {
         defer { sqlite3_finalize(query) }
         let decoder = JSONDecoder()
         var tracks: [LocalTrack] = []
+        var decodedBackdrops: [String: AlbumArtworkBackdrop] = [:]
+        var decodedCovers: [String: [String]] = ["[]": []]
         while true {
             try Task.checkCancellation()
             let status = sqlite3_step(query)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure(db, code: status) }
-            tracks.append(try decodeRow(query, decoder: decoder))
+            tracks.append(try decodeRow(query, decoder: decoder, decodedBackdrops: &decodedBackdrops, decodedCovers: &decodedCovers))
         }
         return tracks
     }
@@ -189,7 +197,7 @@ struct LocalTrackSQLiteStore {
     private func open(at url: URL, create: Bool) throws -> Connection {
         try Task.checkCancellation()
         var handle: OpaquePointer?
-        let flags: Int32 = (create ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) : SQLITE_OPEN_READONLY) | SQLITE_OPEN_FULLMUTEX
+        let flags: Int32 = (create ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) : SQLITE_OPEN_READONLY) | SQLITE_OPEN_NOMUTEX
         let status = sqlite3_open_v2(url.path, &handle, flags, nil)
         guard status == SQLITE_OK, let handle else {
             let error = failure(handle, code: status)
@@ -198,10 +206,24 @@ struct LocalTrackSQLiteStore {
         }
         let connection = Connection(handle: handle)
         try check(sqlite3_busy_timeout(handle, 1_000), database: handle)
+        try? execute("PRAGMA temp_store = MEMORY", database: handle)
+        try? execute("PRAGMA cache_size = -8000", database: handle)
+        try? execute("PRAGMA mmap_size = 33554432", database: handle)
         return connection
     }
 
+    private func readUserVersion(database db: OpaquePointer) throws -> Int32 {
+        let statement = try prepare("PRAGMA user_version", database: db)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return 0 }
+        return sqlite3_column_int(statement, 0)
+    }
+
     private func initializeSchema(database db: OpaquePointer) throws {
+        if (try? readUserVersion(database: db)) == Self.schemaVersion {
+            try execute("PRAGMA synchronous = NORMAL", database: db)
+            return
+        }
         try execute("PRAGMA journal_mode = WAL", database: db)
         try execute("PRAGMA synchronous = NORMAL", database: db)
         try execute("""
@@ -227,11 +249,13 @@ struct LocalTrackSQLiteStore {
             ) WITHOUT ROWID
             """, database: db)
         try execute("CREATE INDEX IF NOT EXISTS idx_local_tracks_sort ON local_tracks(sort_order)", database: db)
+        try execute("CREATE INDEX IF NOT EXISTS idx_local_tracks_artwork_key ON local_tracks(artwork_key) WHERE artwork_key IS NOT NULL", database: db)
         try execute("PRAGMA user_version = \(Self.schemaVersion)", database: db)
     }
 
     private func bindTrack(_ track: LocalTrack, sortOrder: Int, to statement: OpaquePointer,
-                           encoder: JSONEncoder, database db: OpaquePointer) throws {
+                           encoder: JSONEncoder, encodedBackdrops: inout [String: Data],
+                           database db: OpaquePointer) throws {
         try bindText(track.id, at: 1, to: statement, database: db)
         try check(sqlite3_bind_int64(statement, 2, Int64(sortOrder)), database: db)
         try bindText(track.title, at: 3, to: statement, database: db)
@@ -247,7 +271,7 @@ struct LocalTrackSQLiteStore {
             try check(sqlite3_bind_int64(statement, 12, Int64(fingerprint.version)), database: db)
             try check(sqlite3_bind_int64(statement, 13, Int64(fingerprint.size)), database: db)
             try bindOptionalDouble(fingerprint.modified?.timeIntervalSinceReferenceDate, at: 14, to: statement, database: db)
-            let coversJSON = String(decoding: try encoder.encode(fingerprint.covers), as: UTF8.self)
+            let coversJSON = fingerprint.covers.isEmpty ? "[]" : String(decoding: try encoder.encode(fingerprint.covers), as: UTF8.self)
             try bindText(coversJSON, at: 15, to: statement, database: db)
         } else {
             try check(sqlite3_bind_null(statement, 12), database: db)
@@ -257,7 +281,14 @@ struct LocalTrackSQLiteStore {
         }
         try bindOptionalText(track.artworkKey, at: 16, to: statement, database: db)
         if let backdrop = track.artworkBackdrop {
-            let data = try encoder.encode(backdrop)
+            let data: Data
+            if let key = track.artworkKey, let cached = encodedBackdrops[key] {
+                data = cached
+            } else {
+                let encoded = try encoder.encode(backdrop)
+                if let key = track.artworkKey { encodedBackdrops[key] = encoded }
+                data = encoded
+            }
             try bindBlob(data, at: 17, to: statement, database: db)
         } else {
             try check(sqlite3_bind_null(statement, 17), database: db)
@@ -265,7 +296,9 @@ struct LocalTrackSQLiteStore {
         try bindOptionalInt(track.year, at: 18, to: statement, database: db)
     }
 
-    private func decodeRow(_ statement: OpaquePointer, decoder: JSONDecoder) throws -> LocalTrack {
+    private func decodeRow(_ statement: OpaquePointer, decoder: JSONDecoder,
+                           decodedBackdrops: inout [String: AlbumArtworkBackdrop],
+                           decodedCovers: inout [String: [String]]) throws -> LocalTrack {
         let id = requiredText(statement, column: 0)
         let title = requiredText(statement, column: 1)
         let artist = requiredText(statement, column: 2)
@@ -284,7 +317,13 @@ struct LocalTrackSQLiteStore {
             let modified = optionalDouble(statement, column: 12).map(Date.init(timeIntervalSinceReferenceDate:))
             let covers: [String]
             if let coversText = optionalText(statement, column: 13) {
-                covers = try decoder.decode([String].self, from: Data(coversText.utf8))
+                if let cached = decodedCovers[coversText] {
+                    covers = cached
+                } else {
+                    let parsed = try decoder.decode([String].self, from: Data(coversText.utf8))
+                    decodedCovers[coversText] = parsed
+                    covers = parsed
+                }
             } else {
                 covers = []
             }
@@ -295,8 +334,16 @@ struct LocalTrackSQLiteStore {
 
         let artworkKey = optionalText(statement, column: 14)
         let artworkBackdrop: AlbumArtworkBackdrop?
-        if let blob = optionalBlob(statement, column: 15) {
-            artworkBackdrop = try decoder.decode(AlbumArtworkBackdrop.self, from: blob)
+        if sqlite3_column_type(statement, 15) != SQLITE_NULL {
+            if let artworkKey, let cached = decodedBackdrops[artworkKey] {
+                artworkBackdrop = cached
+            } else if let blob = optionalBlob(statement, column: 15) {
+                let decoded = try decoder.decode(AlbumArtworkBackdrop.self, from: blob)
+                if let artworkKey { decodedBackdrops[artworkKey] = decoded }
+                artworkBackdrop = decoded
+            } else {
+                artworkBackdrop = nil
+            }
         } else {
             artworkBackdrop = nil
         }

@@ -18,8 +18,15 @@ final class NeteaseArtistStore {
     private(set) var releases: [Int64: [NeteaseArtistAlbum]] = [:]
     private(set) var similar: [Int64: [NeteaseArtistReference]] = [:]
     private(set) var albums: [Int64: NeteaseArtistAlbumDetail] = [:]
-    private(set) var subscribedArtists: [NeteaseArtistReference] = []
-    private(set) var subscribedAlbums: [NeteaseArtistAlbum] = []
+    private(set) var subscribedArtists: [NeteaseArtistReference] = [] {
+        didSet { subscribedArtistPortraitIndex = nil }
+    }
+    private(set) var subscribedAlbums: [NeteaseArtistAlbum] = [] {
+        didSet { albumCreditPortraitIndex = nil }
+    }
+    @ObservationIgnored private var subscribedArtistPortraitIndex: [Int64: URL]?
+    @ObservationIgnored private var albumCreditPortraitIndex: [Int64: URL]?
+    @ObservationIgnored private var portraitArtistIDsByURL: [URL: Set<Int64>]?
     private var albumAdditions = AlbumLibraryAdditions()
     @ObservationIgnored private var subscriptionWriteVersion = 0
     @ObservationIgnored private var confirmedArtistWrites: [Int64: Int] = [:]
@@ -47,7 +54,9 @@ final class NeteaseArtistStore {
     private var artworkCache: NeteaseArtworkCache { artworkLoader.cache }
     @ObservationIgnored private let pageCache: NeteasePageCache
     @ObservationIgnored private let portraitCache: NeteasePageCache
-    private var portraitMetadata: [Int64: PortraitMetadata] = [:]
+    private var portraitMetadata: [Int64: PortraitMetadata] = [:] {
+        didSet { portraitArtistIDsByURL = nil }
+    }
     private var portraitFiles: [Int64: URL] = [:]
     @ObservationIgnored private var portraitWaiters: [Int64: [UUID: CheckedContinuation<Void, Never>]] = [:]
     @ObservationIgnored private var portraitQueue: [Int64] = []
@@ -461,12 +470,29 @@ final class NeteaseArtistStore {
     }
 
     func knownPortraitURL(_ id: Int64) -> URL? {
-        let subscribed = subscribedArtists.first { $0.id == id }?.artworkURL
-        let detail = details[id]?.artist.artworkURL
-        let albumCredit = subscribedAlbums.lazy.compactMap { album in
-            album.artists?.first { $0.id == id }?.artworkURL
-        }.first
-        return [subscribed, detail, albumCredit].compactMap { $0 }.first(where: Self.isArtistPortrait)
+        if subscribedArtistPortraitIndex == nil {
+            var map: [Int64: URL] = Dictionary(minimumCapacity: subscribedArtists.count)
+            for artist in subscribedArtists {
+                if let url = artist.artworkURL, Self.isArtistPortrait(url), map[artist.id] == nil {
+                    map[artist.id] = url
+                }
+            }
+            subscribedArtistPortraitIndex = map
+        }
+        if let url = subscribedArtistPortraitIndex?[id] { return url }
+        if let url = details[id]?.artist.artworkURL, Self.isArtistPortrait(url) { return url }
+        if albumCreditPortraitIndex == nil {
+            var map: [Int64: URL] = [:]
+            for album in subscribedAlbums {
+                for artist in album.artists ?? [] {
+                    if let url = artist.artworkURL, Self.isArtistPortrait(url), map[artist.id] == nil {
+                        map[artist.id] = url
+                    }
+                }
+            }
+            albumCreditPortraitIndex = map
+        }
+        return albumCreditPortraitIndex?[id]
     }
 
     private static func isArtistPortrait(_ url: URL) -> Bool {
@@ -606,10 +632,23 @@ final class NeteaseArtistStore {
     }
 
     private func notifyArtworkChange(_ urls: Set<URL>) {
-        for (id, metadata) in portraitMetadata {
-            guard let remote = metadata.url, urls.contains(remote) else { continue }
-            let file = cachedArtworkURL(remote)
-            if portraitFiles[id] != file { portraitFiles[id] = file }
+        if portraitArtistIDsByURL == nil {
+            var index: [URL: Set<Int64>] = Dictionary(minimumCapacity: portraitMetadata.count)
+            for (id, metadata) in portraitMetadata {
+                if let remote = metadata.url {
+                    index[remote, default: []].insert(id)
+                }
+            }
+            portraitArtistIDsByURL = index
+        }
+        if let reverse = portraitArtistIDsByURL {
+            for remote in urls {
+                guard let ids = reverse[remote] else { continue }
+                let file = cachedArtworkURL(remote)
+                for id in ids {
+                    if portraitFiles[id] != file { portraitFiles[id] = file }
+                }
+            }
         }
         onArtworkChange?(urls)
     }

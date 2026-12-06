@@ -20,7 +20,16 @@ enum OnlineSongIdentity: Equatable, Hashable, Sendable {
     }
 
     private static func fields(_ id: String, omittingEmptySubsequences: Bool = false) -> (owner: Substring, song: Substring)? {
-        let parts = id.split(separator: ":", omittingEmptySubsequences: omittingEmptySubsequences)
+        guard id.hasPrefix("netease:") else { return nil }
+        let afterPrefix = id.index(id.startIndex, offsetBy: 8)
+        if !omittingEmptySubsequences {
+            guard let secondColon = id[afterPrefix...].firstIndex(of: ":"),
+                  secondColon > afterPrefix else { return nil }
+            let songStart = id.index(after: secondColon)
+            guard !id[songStart...].contains(":") else { return nil }
+            return (id[afterPrefix..<secondColon], id[songStart...])
+        }
+        let parts = id.split(separator: ":", omittingEmptySubsequences: true)
         guard parts.count == 3, parts[0] == "netease", !parts[1].isEmpty else { return nil }
         return (parts[1], parts[2])
     }
@@ -48,17 +57,34 @@ enum LibraryAlbumIdentity {
 }
 
 nonisolated enum DailySnapshotKey {
-    static func isDate(_ text: String) -> Bool {
-        guard text.utf8.count == 10 else { return false }
-        let bytes = Array(text.utf8)
-        guard bytes[4] == 45, bytes[7] == 45,
-              bytes.enumerated().allSatisfy({ i, byte in i == 4 || i == 7 || (48...57).contains(byte) }),
-              let year = Int(text.prefix(4)), let month = Int(text.dropFirst(5).prefix(2)),
-              let day = Int(text.suffix(2)), year > 0 else { return false }
+    private static let gmtCalendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    static func isDate(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        guard utf8.count == 10 else { return false }
+        var year = 0
+        var month = 0
+        var day = 0
+        var idx = 0
+        for byte in utf8 {
+            if idx == 4 || idx == 7 {
+                guard byte == 45 else { return false }
+            } else {
+                guard byte >= 48 && byte <= 57 else { return false }
+                let digit = Int(byte - 48)
+                if idx < 4 { year = year * 10 + digit }
+                else if idx < 7 { month = month * 10 + digit }
+                else { day = day * 10 + digit }
+            }
+            idx += 1
+        }
+        guard year > 0 else { return false }
         let components = DateComponents(year: year, month: month, day: day)
-        return components.isValidDate(in: calendar)
+        return components.isValidDate(in: gmtCalendar)
     }
 
     static func isValid(_ text: String) -> Bool {
@@ -82,18 +108,38 @@ enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
             self = .favorites
             return
         }
-        let parts = rawValue.split(separator: ":", omittingEmptySubsequences: false)
-        if parts.count == 3, parts[0] == "netease-playlist", !parts[1].isEmpty, let id = Int64(parts[2]) {
-            self = .account(ownerID: String(parts[1]), playlistID: id)
-        } else if parts.count == 3, parts[0] == "home", parts[1] == "playlist", let id = Int64(parts[2]) {
-            self = .homePlaylist(playlistID: id)
-        } else if parts.count == 4, parts[0] == "home", parts[1] == "daily", !parts[2].isEmpty, DailySnapshotKey.isValid(String(parts[3])) {
-            self = .daily(ownerID: String(parts[2]), date: String(parts[3]))
-        } else if parts.count == 3, parts[0] == "downloaded", parts[1] == "playlist", let id = Int64(parts[2]) {
-            self = .downloaded(playlistID: id)
-        } else {
-            self = .local(id: rawValue)
+        if rawValue.hasPrefix("netease-playlist:") {
+            let rest = rawValue.dropFirst("netease-playlist:".count)
+            if let colon = rest.firstIndex(of: ":"), colon > rest.startIndex {
+                let idPart = rest[rest.index(after: colon)...]
+                if !idPart.contains(":"), let id = Int64(idPart) {
+                    self = .account(ownerID: String(rest[..<colon]), playlistID: id)
+                    return
+                }
+            }
+        } else if rawValue.hasPrefix("home:playlist:") {
+            let idPart = rawValue.dropFirst("home:playlist:".count)
+            if !idPart.contains(":"), let id = Int64(idPart) {
+                self = .homePlaylist(playlistID: id)
+                return
+            }
+        } else if rawValue.hasPrefix("home:daily:") {
+            let rest = rawValue.dropFirst("home:daily:".count)
+            if let colon = rest.firstIndex(of: ":"), colon > rest.startIndex {
+                let datePart = rest[rest.index(after: colon)...]
+                if !datePart.contains(":"), DailySnapshotKey.isValid(String(datePart)) {
+                    self = .daily(ownerID: String(rest[..<colon]), date: String(datePart))
+                    return
+                }
+            }
+        } else if rawValue.hasPrefix("downloaded:playlist:") {
+            let idPart = rawValue.dropFirst("downloaded:playlist:".count)
+            if !idPart.contains(":"), let id = Int64(idPart) {
+                self = .downloaded(playlistID: id)
+                return
+            }
         }
+        self = .local(id: rawValue)
     }
 
     var rawValue: String {

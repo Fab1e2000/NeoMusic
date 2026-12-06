@@ -117,8 +117,8 @@ final class OnlineSongProjectionCache {
     }
 
     func prune(keeping liveIDs: Set<Int64>) {
-        guard entries.count > liveIDs.count else { return }
-        for key in entries.keys where !liveIDs.contains(key) {
+        guard !entries.isEmpty else { return }
+        for key in Array(entries.keys) where !liveIDs.contains(key) {
             entries.removeValue(forKey: key)
         }
     }

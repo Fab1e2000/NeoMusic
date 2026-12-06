@@ -176,7 +176,7 @@
         guard !tapInstalled else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { return }
-        let bufferSize = AVAudioFrameCount(max(1024, (format.sampleRate / 10).rounded(.up)))
+        let bufferSize: AVAudioFrameCount = 1024
         do {
             try engine.mainMixerNode.installAudioTap(onBus: 0, bufferSize: bufferSize, format: format) { [analyzer] buffer, _ in
                 analyzer.consume(buffer)

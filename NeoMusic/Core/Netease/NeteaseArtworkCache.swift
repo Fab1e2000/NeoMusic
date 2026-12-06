@@ -140,9 +140,7 @@ final class NeteaseArtworkCache {
         let joinedPrefetch = demand == .foreground && prefetches[key] != nil
         if demand == .prefetch { prefetches[key, default: 0] += 1 }
         let pipeline: ImagePipeline
-        if var existing = loading[scope] {
-            existing.consumers += 1
-            loading[scope] = existing
+        if let existing = loading[scope] {
             pipeline = existing.pipeline
         } else {
             var settings = ImagePipeline.Configuration(dataLoader: dataLoader)
@@ -155,10 +153,6 @@ final class NeteaseArtworkCache {
         defer {
             if demand == .prefetch, let count = prefetches[key] {
                 prefetches[key] = count == 1 ? nil : count - 1
-            }
-            if var existing = loading[scope] {
-                existing.consumers -= 1
-                loading[scope] = existing.consumers == 0 ? nil : existing
             }
         }
 
@@ -278,12 +272,22 @@ final class NeteaseArtworkCache {
         return [key, String(key.dropLast(suffix.count)) + ".image"]
     }
 
+    private var scopeDigests: [String: String] = [:]
+
     private func key(_ remote: URL, scope: String) -> String {
         let variant = NeteaseArtworkURL.storesSizedVariant(remote) ? ":\(NeteaseArtworkURL.pixelSize)" : ""
         let identity = "\(scope):\(remote.absoluteString)\(variant)" as NSString
         if let cached = keys.object(forKey: identity) { return cached as String }
+        let scopeDigest: String
+        if let cachedScope = scopeDigests[scope] {
+            scopeDigest = cachedScope
+        } else {
+            let computed = SHA256.hexDigest(of: Data(scope.utf8))
+            scopeDigests[scope] = computed
+            scopeDigest = computed
+        }
         let suffix = variant.isEmpty ? ".image" : ".v\(NeteaseArtworkURL.pixelSize).image"
-        let filename = SHA256.hexDigest(of: Data(scope.utf8)) + "-"
+        let filename = scopeDigest + "-"
             + SHA256.hexDigest(of: Data(remote.absoluteString.utf8)) + suffix
         keys.setObject(filename as NSString, forKey: identity)
         return filename
@@ -338,6 +342,8 @@ actor NeteaseArtworkFiles {
         return .delta(revision: revision, added: (key, url), removed: [])
     }
 
+    private var directoryPrepared = false
+
     func store(_ data: Data, key: String) throws -> Snapshot {
         let wasLoaded = loaded
         try load()
@@ -349,8 +355,11 @@ actor NeteaseArtworkFiles {
         }
         guard data.count <= byteLimit else { throw URLError(.dataLengthExceedsMaximum) }
         let url = directory.appendingPathComponent(key)
-        if !FileManager.default.fileExists(atPath: directory.path) {
-            try AppStoragePaths.prepareCacheDirectory(directory)
+        if !directoryPrepared {
+            if !FileManager.default.fileExists(atPath: directory.path) {
+                try AppStoragePaths.prepareCacheDirectory(directory)
+            }
+            directoryPrepared = true
         }
         try Task.checkCancellation()
         try data.write(to: url, options: .atomic)
@@ -360,7 +369,7 @@ actor NeteaseArtworkFiles {
         totalBytes += data.count
         revision += 1
         let removed = trim(keeping: key)
-        if !wasLoaded || revision - lastFullRevision >= 512 { return fullSnapshot() }
+        if !wasLoaded { return fullSnapshot() }
         return .delta(revision: revision, added: (key, url), removed: removed)
     }
 

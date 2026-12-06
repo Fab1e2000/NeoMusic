@@ -27,7 +27,10 @@ final class NeteaseAccount {
 
     private(set) var profile: NeteaseProfile?
     var sessionOwnerID: Int64? { session?.profile.userID }
-    private(set) var avatarData: Data?
+    private(set) var avatarData: Data? {
+        didSet { avatarToken = UUID() }
+    }
+    private(set) var avatarToken = UUID()
     var startupAvatarData: Data? { startupAvatar?.data }
     private(set) var validationState = ValidationState.signedOut
     private(set) var error: String? {
@@ -47,7 +50,9 @@ final class NeteaseAccount {
     @ObservationIgnored private let loadStartupAvatar: @Sendable () async -> NeteaseAvatarSnapshot?
     @ObservationIgnored private let saveAvatarSnapshot: @MainActor (Data, NeteaseProfile) async -> Void
     @ObservationIgnored private let clearSessionCookies: @MainActor (NeteaseCredential) -> Void
-    @ObservationIgnored private var startupAvatar: NeteaseAvatarSnapshot?
+    @ObservationIgnored private var startupAvatar: NeteaseAvatarSnapshot? {
+        didSet { avatarToken = UUID() }
+    }
     @ObservationIgnored private var session: NeteaseSavedSession?
     private(set) var hasRestored = false
     @ObservationIgnored private var generation = 0
@@ -564,9 +569,11 @@ final class NeteaseAccount {
             guard !Task.isCancelled, avatarID == id, generation == revision else { return }
             if removedAvatar { clearAvatarCache() }
             guard let url = profile.avatarURL else { return }
+            var savedCached: Data?
             if let cached = await cachedAvatar(url) {
                 guard !Task.isCancelled, avatarID == id, generation == revision,
                       self.profile?.userID == profile.userID, self.profile?.avatarURL == url else { return }
+                savedCached = cached
                 startupAvatar = nil
                 avatarData = cached
                 avatarDataURL = url
@@ -577,10 +584,12 @@ final class NeteaseAccount {
                 let data = try await loadAvatar(url)
                 guard !Task.isCancelled, avatarID == id, generation == revision,
                       self.profile?.userID == profile.userID, self.profile?.avatarURL == url else { return }
-                startupAvatar = nil
-                avatarData = data
-                avatarDataURL = url
-                await saveAvatarSnapshot(data, profile)
+                if data != savedCached {
+                    startupAvatar = nil
+                    avatarData = data
+                    avatarDataURL = url
+                    await saveAvatarSnapshot(data, profile)
+                }
             } catch {
                 AppLogger.failure(AppLogger.account, "account.avatar.refresh", error: error)
             }

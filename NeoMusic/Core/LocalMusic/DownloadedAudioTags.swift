@@ -23,24 +23,35 @@ nonisolated enum DownloadedAudioTags {
 
     @concurrent static func write(_ metadata: Metadata, to url: URL) async throws {
         try Task.checkCancellation()
-        try await validate(url)
         var values = ["TITLE": [metadata.title], "ARTIST": [metadata.artist],
                       "ALBUM": [metadata.album], "ALBUMARTIST": [metadata.albumArtist]]
         if metadata.trackNumber > 0 { values["TRACKNUMBER"] = [String(metadata.trackNumber)] }
         if metadata.discNumber > 0 { values["DISCNUMBER"] = [String(metadata.discNumber)] }
         if let lyrics = metadata.lyrics, !lyrics.isEmpty { values["LYRICS"] = [lyrics] }
-        var document: [String: Any] = ["values": values]
+        let document: [String: Any] = ["values": values]
+        var coverData: Data?
+        var coverMime: String?
         if let image = metadata.artwork, image.count <= 20 * 1024 * 1024,
            let source = CGImageSourceCreateWithData(image as CFData, nil),
            CGImageSourceGetCount(source) > 0, let type = CGImageSourceGetType(source) as String?,
            let mime = UTType(type)?.preferredMIMEType, mime.hasPrefix("image/") {
-            document["cover"] = image.base64EncodedString()
-            document["mime"] = mime
+            coverData = image
+            coverMime = mime
         }
         let json = String(decoding: try JSONSerialization.data(withJSONObject: document), as: UTF8.self)
         try Task.checkCancellation()
         _ = try url.path.withCString { path in
-            try json.withCString { data in try response(NMTagWrite(path, data)) }
+            try json.withCString { data in
+                if let coverData, let coverMime {
+                    return try coverData.withUnsafeBytes { raw in
+                        try coverMime.withCString { mime in
+                            let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                            return try response(NMTagWriteBinary(path, data, ptr, coverData.count, mime))
+                        }
+                    }
+                }
+                return try response(NMTagWriteBinary(path, data, nil, 0, nil))
+            }
         }
         try Task.checkCancellation()
         try await validate(url)
@@ -48,12 +59,19 @@ nonisolated enum DownloadedAudioTags {
 
     @concurrent static func read(_ url: URL) async throws -> Metadata {
         try Task.checkCancellation()
-        let result = try url.path.withCString { try response(NMTagRead($0)) }
+        var coverPtr: UnsafeMutablePointer<UInt8>?
+        var coverLength: Int = 0
+        defer { if let coverPtr { NMTagFreeBytes(coverPtr) } }
+        let result = try url.path.withCString { try response(NMTagReadBinary($0, &coverPtr, &coverLength)) }
         guard let values = result["values"] as? [String: [String]] else {
             throw Failure(message: "音频标签数据无效。")
         }
         func value(_ key: String) -> String { values[key]?.first ?? "" }
-        let cover = (result["cover"] as? String).flatMap { $0.isEmpty ? nil : Data(base64Encoded: $0) }
+        let cover: Data? = if let coverPtr, coverLength > 0 {
+            Data(bytes: coverPtr, count: coverLength)
+        } else {
+            nil
+        }
         let lyrics = value("LYRICS")
         return Metadata(title: value("TITLE"), artist: value("ARTIST"), album: value("ALBUM"),
                         albumArtist: value("ALBUMARTIST"), trackNumber: Int(value("TRACKNUMBER")) ?? 0,
@@ -64,7 +82,7 @@ nonisolated enum DownloadedAudioTags {
     private static func response(_ pointer: UnsafeMutablePointer<CChar>?) throws -> [String: Any] {
         guard let pointer else { throw Failure(message: "读取音频标签失败。") }
         defer { NMTagFree(pointer) }
-        let data = Data(String(cString: pointer).utf8)
+        let data = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Failure(message: "音频标签数据无效。")
         }
@@ -75,11 +93,13 @@ nonisolated enum DownloadedAudioTags {
     private static func validate(_ url: URL) async throws {
         try Task.checkCancellation()
         let asset = AVURLAsset(url: url)
-        guard try await asset.load(.isPlayable),
-              !(try await asset.loadTracks(withMediaType: .audio)).isEmpty else {
+        async let playableAndDuration = asset.load(.isPlayable, .duration)
+        async let tracks = asset.loadTracks(withMediaType: .audio)
+        let ((isPlayable, rawDuration), audioTracks) = try await (playableAndDuration, tracks)
+        guard isPlayable, !audioTracks.isEmpty else {
             throw Failure(message: "下载的音频文件损坏或无法播放。")
         }
-        let duration = try await asset.load(.duration).seconds
+        let duration = rawDuration.seconds
         guard duration.isFinite, duration > 0 else {
             throw Failure(message: "下载的音频文件不完整。")
         }

@@ -110,19 +110,72 @@ nonisolated enum NeteaseDownloadedAudio {
         defer { try? FileManager.default.removeItem(at: temporary) }
         let output = try FileHandle(forWritingTo: temporary)
         defer { try? output.close() }
+
+        let doubleMask = mask + mask
+        let chunkSize = 256 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        let inFD = input.fileDescriptor
+        let outFD = output.fileDescriptor
         var offset = 0
         var format: String?
-        while true {
-            try Task.checkCancellation()
-            var bytes = try input.read(upToCount: 64 * 1024) ?? Data()
-            if bytes.isEmpty { break }
-            for index in bytes.indices { bytes[index] ^= mask[(offset + index) & 255] }
-            if format == nil {
-                format = audioFormat(bytes)
-                guard format != nil else { throw Failure.unsupportedAudio }
+
+        try buffer.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw Failure.damagedContainer
             }
-            try output.write(contentsOf: bytes)
-            offset = (offset + bytes.count) & 255
+            try doubleMask.withUnsafeBufferPointer { maskBuf in
+                guard let maskBase = maskBuf.baseAddress else { throw Failure.damagedContainer }
+                while true {
+                    try Task.checkCancellation()
+                    var bytesRead = 0
+                    while true {
+                        let n = Darwin.read(inFD, base, chunkSize)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        bytesRead = n
+                        break
+                    }
+                    if bytesRead == 0 { break }
+
+                    var i = 0
+                    let alignedEnd = bytesRead & ~63
+                    while i < alignedEnd {
+                        let m = (offset + i) & 255
+                        let dst = base + i
+                        let mPtr = maskBase + m
+                        var vec = SIMD64<UInt8>()
+                        var mVec = SIMD64<UInt8>()
+                        withUnsafeMutableBytes(of: &vec) { _ = memcpy($0.baseAddress!, dst, 64) }
+                        withUnsafeMutableBytes(of: &mVec) { _ = memcpy($0.baseAddress!, mPtr, 64) }
+                        vec ^= mVec
+                        withUnsafeBytes(of: &vec) { _ = memcpy(dst, $0.baseAddress!, 64) }
+                        i += 64
+                    }
+                    while i < bytesRead {
+                        base[i] ^= maskBase[(offset + i) & 255]
+                        i += 1
+                    }
+
+                    if format == nil {
+                        let headerData = Data(bytesNoCopy: base, count: min(bytesRead, 8), deallocator: .none)
+                        format = audioFormat(headerData)
+                        guard format != nil else { throw Failure.unsupportedAudio }
+                    }
+
+                    var writtenTotal = 0
+                    while writtenTotal < bytesRead {
+                        let w = Darwin.write(outFD, base + writtenTotal, bytesRead - writtenTotal)
+                        if w < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        writtenTotal += w
+                    }
+                    offset = (offset + bytesRead) & 255
+                }
+            }
         }
         guard let format else { throw Failure.damagedContainer }
         try Task.checkCancellation()

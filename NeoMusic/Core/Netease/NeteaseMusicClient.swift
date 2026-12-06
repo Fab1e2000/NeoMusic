@@ -153,7 +153,14 @@ final class NeteaseMusicClient: Sendable {
         return .init(original: response.lrc?.lyric ?? "", translation: response.tlyric?.lyric ?? "")
     }
     nonisolated static func url(_ value: String?) -> URL? {
-        guard let value, var parts = URLComponents(string: value), ["https", "http"].contains(parts.scheme) else { return nil }
+        guard let value, !value.isEmpty else { return nil }
+        if value.hasPrefix("https://") {
+            return URL(string: value)
+        }
+        if value.hasPrefix("http://") {
+            return URL(string: "https://" + value.dropFirst(7))
+        }
+        guard var parts = URLComponents(string: value), ["https", "http"].contains(parts.scheme) else { return nil }
         parts.scheme = "https"
         return parts.url
     }

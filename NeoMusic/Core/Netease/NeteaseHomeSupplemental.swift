@@ -122,17 +122,40 @@ extension NeteaseMusicClient {
         for resource in cached?.resources ?? [] {
             if let id = resource.numericID, let url = resource.artworkURL { covers[id] = url }
         }
+        var missingIDs: [Int64] = []
+        var seenMissing = Set<Int64>()
         for resource in block.resources where resource.artworkURL == nil {
-            guard let id = resource.numericID, covers[id] == nil else { continue }
-            try Task.checkCancellation()
-            do {
-                let detail = try await albumDetail(id: id, credential: credential)
-                covers[id] = detail.album.artworkURL
-            } catch {
-                try Task.checkCancellation()
-                if error is CancellationError { throw error }
-                if error as? NeteaseAccountError == .authenticationRequired { await onAuthenticationRequired?() }
+            if let id = resource.numericID, covers[id] == nil, seenMissing.insert(id).inserted {
+                missingIDs.append(id)
             }
+        }
+        if !missingIDs.isEmpty {
+            let fetched = try await withThrowingTaskGroup(of: (Int64, URL?).self) { group in
+                var next = 0
+                var result: [Int64: URL] = [:]
+                func enqueue(_ id: Int64) {
+                    group.addTask {
+                        try Task.checkCancellation()
+                        do {
+                            let detail = try await self.albumDetail(id: id, credential: credential)
+                            return (id, detail.album.artworkURL)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            try Task.checkCancellation()
+                            if error as? NeteaseAccountError == .authenticationRequired { await onAuthenticationRequired?() }
+                            return (id, nil)
+                        }
+                    }
+                }
+                for _ in 0..<min(5, missingIDs.count) { enqueue(missingIDs[next]); next += 1 }
+                while let (id, url) = try await group.next() {
+                    if let url { result[id] = url }
+                    if next < missingIDs.count { enqueue(missingIDs[next]); next += 1 }
+                }
+                return result
+            }
+            for (id, url) in fetched { covers[id] = url }
         }
         try Task.checkCancellation()
         let resources = block.resources.map { resource in

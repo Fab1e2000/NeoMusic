@@ -1,6 +1,6 @@
 import AVFoundation
 
-private final class ConverterInput: @unchecked Sendable {
+nonisolated private final class ConverterInput: @unchecked Sendable {
     let file: AVAudioFile
     let buffer: AVAudioPCMBuffer
     let endFrame: AVAudioFramePosition
@@ -31,7 +31,7 @@ private final class ConverterInput: @unchecked Sendable {
     }
 }
 
-final class AutoMixPCMReader {
+nonisolated final class AutoMixPCMReader {
     let duration: TimeInterval
     private let converter: AVAudioConverter
     private let input: ConverterInput
@@ -45,8 +45,8 @@ final class AutoMixPCMReader {
         guard source.sampleRate > 0, file.length > 0,
               let mono = AVAudioFormat(standardFormatWithSampleRate: Double(BeatNetFeatureExtractor.sampleRate), channels: 1),
               let converter = AVAudioConverter(from: source, to: mono),
-              let inputBuffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 8192),
-              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8192) else {
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 8820),
+              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8820) else {
             throw AutoMixAnalysisError.invalidAudioBuffer
         }
         duration = Double(file.length) / source.sampleRate
@@ -57,9 +57,15 @@ final class AutoMixPCMReader {
     }
 
     func nextWindow() throws -> [Float] {
-        let size = BeatNetFeatureExtractor.sampleRate * Int(BeatNetFeatureExtractor.windowDuration)
         var samples: [Float] = []
-        samples.reserveCapacity(size)
+        _ = try nextWindow(into: &samples)
+        return samples
+    }
+
+    func nextWindow(into samples: inout [Float]) throws -> Bool {
+        let size = BeatNetFeatureExtractor.sampleRate * Int(BeatNetFeatureExtractor.windowDuration)
+        samples.removeAll(keepingCapacity: true)
+        if samples.capacity < size { samples.reserveCapacity(size) }
         while !ended && samples.count < size {
             try Task.checkCancellation()
             let capacity = min(Int(output.frameCapacity), size - samples.count)
@@ -79,6 +85,6 @@ final class AutoMixPCMReader {
             guard ended || block.frameLength > 0 else { throw AutoMixAnalysisError.invalidAudioBuffer }
             samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(block.frameLength)))
         }
-        return samples
+        return !samples.isEmpty
     }
 }

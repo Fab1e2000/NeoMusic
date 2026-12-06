@@ -15,10 +15,13 @@ import UIKit
     static func displayFallback(_ request: PlayerArtworkRequest, usesTargetBounds: Bool = false) -> UIImage? {
         guard request.url.isFileURL, !request.fits else { return nil }
         let pixels = max(request.pixelWidth, request.pixelHeight)
-        return LocalArtworkImages.cached(request.url, pixels: usesTargetBounds ? pixels : LocalArtworkImages.pixelSize(CGFloat(pixels)))
+        if usesTargetBounds, let exact = LocalArtworkImages.cached(request.url, pixels: pixels) {
+            return exact
+        }
+        return LocalArtworkImages.cached(request.url, pixels: LocalArtworkImages.pixelSize(CGFloat(pixels)))
     }
 
-    static func load(_ request: PlayerArtworkRequest, usesTargetBounds: Bool = false) async throws -> UIImage {
+    nonisolated static func load(_ request: PlayerArtworkRequest, usesTargetBounds: Bool = false) async throws -> UIImage {
         if request.url.isFileURL {
             if let image = await LocalArtworkImages.load(request.url, size: localSize(for: request, usesTargetBounds: usesTargetBounds)) {
                 return image
@@ -29,11 +32,31 @@ import UIKit
         return try await ImagePipeline.shared.image(for: remoteRequest(request))
     }
 
-    static func prefetch(_ requests: [PlayerArtworkRequest], usesTargetBounds: Bool = false) async {
+    nonisolated static func prefetch(_ requests: [PlayerArtworkRequest], usesTargetBounds: Bool = false) async {
+        struct DedupKey: Hashable {
+            let url: URL
+            let width: Int
+            let height: Int
+            let fits: Bool
+        }
+        var seen = Set<DedupKey>()
+        let unique = requests.filter {
+            seen.insert(DedupKey(url: $0.url, width: $0.pixelWidth, height: $0.pixelHeight, fits: $0.fits)).inserted
+        }
+        guard !unique.isEmpty else { return }
+        let maxConcurrency = 6
         await withTaskGroup(of: Void.self) { group in
-            for request in requests {
-                group.addTask {
-                    _ = try? await load(request, usesTargetBounds: usesTargetBounds)
+            var nextIndex = 0
+            for _ in 0..<min(maxConcurrency, unique.count) {
+                let request = unique[nextIndex]
+                nextIndex += 1
+                group.addTask { _ = try? await load(request, usesTargetBounds: usesTargetBounds) }
+            }
+            while await group.next() != nil {
+                if nextIndex < unique.count {
+                    let request = unique[nextIndex]
+                    nextIndex += 1
+                    group.addTask { _ = try? await load(request, usesTargetBounds: usesTargetBounds) }
                 }
             }
         }
@@ -42,14 +65,14 @@ import UIKit
         ImageCache.shared.costLimit = min(Int(ProcessInfo.processInfo.physicalMemory / 16), 384 * 1_024 * 1_024)
     }
 
-    private static func localSize(for request: PlayerArtworkRequest, usesTargetBounds: Bool) -> ImageSourceThumbnail.Size {
+    nonisolated private static func localSize(for request: PlayerArtworkRequest, usesTargetBounds: Bool) -> ImageSourceThumbnail.Size {
         if request.fits || usesTargetBounds {
             return .target(width: request.pixelWidth, height: request.pixelHeight, fits: request.fits)
         }
         return .maximumDimension(LocalArtworkImages.pixelSize(CGFloat(max(request.pixelWidth, request.pixelHeight))))
     }
 
-    private static func remoteRequest(_ value: PlayerArtworkRequest) -> ImageRequest {
+    nonisolated private static func remoteRequest(_ value: PlayerArtworkRequest) -> ImageRequest {
         var request = ImageRequest(url: value.url)
         request.thumbnail = .init(size: CGSize(width: value.pixelWidth, height: value.pixelHeight),
                                   unit: .pixels, contentMode: value.fits ? .aspectFit : .aspectFill)

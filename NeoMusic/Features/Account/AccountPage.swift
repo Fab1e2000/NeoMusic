@@ -269,39 +269,51 @@ private struct TabOrderPage: View {
     }
 
     var body: some View {
-        Form {
+        let ids = playlistIDs
+        let currentOrder = AppTabOrder.resolve(storedOrder, playlists: ids)
+        let currentShown = AppTabOrder.visible(order: storedOrder, hidden: storedHidden, playlists: ids)
+        let currentHidden = AppTabOrder.effectiveHidden(order: storedOrder, hidden: storedHidden, playlists: ids)
+        let currentHiddenInOrder = currentOrder.filter { currentHidden.contains($0) }
+        let canRemove = currentShown.count > 1
+        let canAdd = currentShown.count < AppTabOrder.maxVisible
+        let playlistTitles = Dictionary(uniqueKeysWithValues: playlistLibrary.playlists.map { ($0.id, $0.title) })
+        func titleForTab(_ tab: AppTab) -> String {
+            if case .playlist(let id) = tab { return playlistTitles[id] ?? "播放列表" }
+            return tab.title
+        }
+        return Form {
             Section("显示的标签") {
-                ForEach(shown) { tab in
+                ForEach(currentShown) { tab in
                     HStack {
-                        tabLabel(tab)
+                        tabLabel(tab, title: titleForTab(tab))
                         Spacer()
                         Button { setHidden(tab, true) } label: {
                             Image(systemName: "minus.circle.fill").foregroundStyle(.red)
                         }
                         .buttonStyle(.borderless)
-                        .disabled(shown.count <= 1)
-                        .accessibilityLabel("移除\(title(for: tab))")
+                        .disabled(!canRemove)
+                        .accessibilityLabel("移除\(titleForTab(tab))")
                     }
                     .accessibilityIdentifier("tab-order.\(tab.rawValue)")
                 }
                 .onMove(perform: moveShown)
-                tabLabel(.search)
+                tabLabel(.search, title: AppTab.search.title)
                     .foregroundStyle(.secondary)
                     .moveDisabled(true)
             }
 
-            if !hiddenInOrder.isEmpty {
+            if !currentHiddenInOrder.isEmpty {
                 Section("可添加的标签") {
-                    ForEach(hiddenInOrder) { tab in
+                    ForEach(currentHiddenInOrder) { tab in
                         HStack {
-                            tabLabel(tab).foregroundStyle(.secondary)
+                            tabLabel(tab, title: titleForTab(tab)).foregroundStyle(.secondary)
                             Spacer()
                             Button { setHidden(tab, false) } label: {
                                 Image(systemName: "plus.circle.fill").foregroundStyle(.green)
                             }
                             .buttonStyle(.borderless)
-                            .disabled(shown.count >= AppTabOrder.maxVisible)
-                            .accessibilityLabel("添加\(title(for: tab))")
+                            .disabled(!canAdd)
+                            .accessibilityLabel("添加\(titleForTab(tab))")
                         }
                         .moveDisabled(true)
                     }
@@ -313,7 +325,7 @@ private struct TabOrderPage: View {
                     storedOrder = AppTabOrder.defaultRaw
                     storedHidden = AppTabOrder.raw(AppTabOrder.defaultHidden)
                 }
-                .disabled(shown == [.home, .library] && hidden.subtracting(playlistIDs.map(AppTab.playlist)) == AppTabOrder.defaultHidden)
+                .disabled(currentShown == [.home, .library] && currentHidden.subtracting(ids.map(AppTab.playlist)) == AppTabOrder.defaultHidden)
             }
         }
         .environment(\.editMode, .constant(.active))
@@ -338,14 +350,9 @@ private struct TabOrderPage: View {
         storedHidden = AppTabOrder.raw(current.filter(updated.contains))
     }
 
-    private func title(for tab: AppTab) -> String {
-        if case .playlist(let id) = tab { return playlistLibrary.playlist(id)?.title ?? "播放列表" }
-        return tab.title
-    }
-
-    private func tabLabel(_ tab: AppTab) -> some View {
+    private func tabLabel(_ tab: AppTab, title: String) -> some View {
         Label {
-            Text(title(for: tab))
+            Text(title)
         } icon: {
             if tab == .home {
                 Image("HomeTabIcon").resizable().scaledToFit()

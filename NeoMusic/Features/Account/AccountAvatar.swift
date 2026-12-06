@@ -8,21 +8,22 @@ struct AccountAvatar: View {
     @State private var decodedTaskKey: AvatarTaskKey?
 
     private struct AvatarTaskKey: Equatable {
-        let data: Data?
+        let token: UUID?
         let pixels: Int
     }
 
     private var pixels: Int { max(1, Int(ceil(size * displayScale))) }
 
     private var taskKey: AvatarTaskKey {
-        AvatarTaskKey(data: account.avatarData, pixels: pixels)
+        AvatarTaskKey(token: account.avatarData == nil ? nil : account.avatarToken, pixels: pixels)
     }
 
     private var displayedImage: UIImage? {
         guard let data = account.avatarData else { return nil }
-        if let cached = AccountAvatarImages.cachedImage(data, pixels: pixels) { return cached }
-        if account.startupAvatarData != nil {
-            return AccountAvatarImages.startupImage(data, pixels: pixels)
+        let token = account.avatarToken
+        if let cached = AccountAvatarImages.cachedImage(token: token, pixels: pixels) { return cached }
+        if account.startupAvatarData != nil, pixels <= NeteaseAvatarSnapshot.maximumPixelSize {
+            return AccountAvatarImages.startupImage(data, token: token, pixels: pixels)
         }
         return decodedTaskKey == taskKey ? decodedImage : nil
     }
@@ -48,17 +49,17 @@ struct AccountAvatar: View {
         .accessibilityHidden(true)
         .task(id: taskKey) {
             let key = taskKey
-            guard let data = key.data else {
+            guard let token = key.token, let data = account.avatarData else {
                 decodedImage = nil
                 decodedTaskKey = key
                 return
             }
-            if let cached = AccountAvatarImages.cachedImage(data, pixels: key.pixels) {
+            if let cached = AccountAvatarImages.cachedImage(token: token, pixels: key.pixels) {
                 decodedImage = cached
                 decodedTaskKey = key
                 return
             }
-            let image = await AccountAvatarImages.loadImage(data, pixels: key.pixels)
+            let image = await AccountAvatarImages.loadImage(data, token: token, pixels: key.pixels)
             guard !Task.isCancelled else { return }
             decodedImage = image
             decodedTaskKey = key
@@ -72,27 +73,41 @@ struct AccountAvatar: View {
         cache.totalCostLimit = 2 * 1_024 * 1_024
         return cache
     }()
+    private static var inFlight: [TaskKey: Task<UIImage?, Never>] = [:]
 
-    static func cachedImage(_ data: Data, pixels: Int) -> UIImage? {
-        cache.object(forKey: Key(data: data, pixels: pixels))
+    private struct TaskKey: Hashable {
+        let token: UUID
+        let pixels: Int
     }
 
-    static func startupImage(_ data: Data, pixels: Int) -> UIImage? {
+    static func cachedImage(token: UUID, pixels: Int) -> UIImage? {
+        cache.object(forKey: Key(token: token, pixels: pixels))
+    }
+
+    static func startupImage(_ data: Data, token: UUID, pixels: Int) -> UIImage? {
         guard let decoded = decodeThumbnail(data, pixels: min(pixels, NeteaseAvatarSnapshot.maximumPixelSize)) else { return nil }
         let image = UIImage(cgImage: decoded.cgImage)
-        cache.setObject(image, forKey: Key(data: data, pixels: pixels), cost: decoded.cost)
+        cache.setObject(image, forKey: Key(token: token, pixels: pixels), cost: decoded.cost)
         return image
     }
 
-    static func loadImage(_ data: Data, pixels: Int) async -> UIImage? {
-        let key = Key(data: data, pixels: pixels)
+    static func loadImage(_ data: Data, token: UUID, pixels: Int) async -> UIImage? {
+        let key = Key(token: token, pixels: pixels)
         if let image = cache.object(forKey: key) { return image }
-        let decoded = await Task.detached(priority: .utility) {
-            decodeThumbnail(data, pixels: pixels)
-        }.value
-        guard let decoded else { return nil }
-        let image = UIImage(cgImage: decoded.cgImage)
-        cache.setObject(image, forKey: key, cost: decoded.cost)
+        let taskKey = TaskKey(token: token, pixels: pixels)
+        if let existing = inFlight[taskKey] { return await existing.value }
+        let task = Task<UIImage?, Never> {
+            let decoded = await Task.detached(priority: .utility) {
+                decodeThumbnail(data, pixels: pixels)
+            }.value
+            guard let decoded else { return nil }
+            let image = UIImage(cgImage: decoded.cgImage)
+            cache.setObject(image, forKey: key, cost: decoded.cost)
+            return image
+        }
+        inFlight[taskKey] = task
+        let image = await task.value
+        inFlight[taskKey] = nil
         return image
     }
 
@@ -102,13 +117,18 @@ struct AccountAvatar: View {
     }
 
     private final class Key: NSObject {
-        let data: Data
+        let token: UUID
         let pixels: Int
-        init(data: Data, pixels: Int) { self.data = data; self.pixels = pixels }
-        override var hash: Int { data.hashValue ^ pixels.hashValue }
+        init(token: UUID, pixels: Int) { self.token = token; self.pixels = pixels }
+        override var hash: Int {
+            var hasher = Hasher()
+            hasher.combine(token)
+            hasher.combine(pixels)
+            return hasher.finalize()
+        }
         override func isEqual(_ object: Any?) -> Bool {
             guard let other = object as? Key else { return false }
-            return pixels == other.pixels && data == other.data
+            return pixels == other.pixels && token == other.token
         }
     }
 }

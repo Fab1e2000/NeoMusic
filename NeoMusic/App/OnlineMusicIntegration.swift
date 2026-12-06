@@ -153,19 +153,43 @@ final class OnlineLibraryIntegration {
         await restoreReferencedMetadata(player: container.player, playlistLibrary: container.playlistLibrary)
     }
 
+    @concurrent
+    private static func missingFileSongIDs(_ candidates: [(songID: Int64, path: String)]) async -> Set<Int64> {
+        var missing = Set<Int64>()
+        let manager = FileManager.default
+        for item in candidates {
+            if !manager.fileExists(atPath: item.path) {
+                missing.insert(item.songID)
+            }
+        }
+        return missing
+    }
+
     func restoreReferencedMetadata(player: NowPlayingModel, playlistLibrary: PlaylistLibrary) async {
         guard let music = account.music, let owner = music.userID, account.profile?.userID == owner,
               !Task.isCancelled else { return }
         let home = account.home, artists = account.artists
         guard home == nil || home?.userID == owner, artists == nil || artists?.userID == owner else { return }
         let referenced = ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
-        let ids = Set(referenced.compactMap { item -> Int64? in
-            guard let identity = OnlineSongIdentity.parse(item.id), identity.owner == owner else { return nil }
-            let needsArtwork = item.artworkData == nil && (item.artworkURL == nil
-                || item.artworkURL.map { !FileManager.default.fileExists(atPath: $0.path) } == true)
-            guard item.unavailabilityReason != nil || needsArtwork else { return nil }
-            return identity.song
-        })
+        var ids = Set<Int64>()
+        var fileChecks: [(songID: Int64, path: String)] = []
+        for item in referenced {
+            guard let identity = OnlineSongIdentity.parse(item.id), identity.owner == owner else { continue }
+            if item.unavailabilityReason != nil {
+                ids.insert(identity.song)
+            } else if item.artworkData == nil {
+                if let url = item.artworkURL {
+                    fileChecks.append((identity.song, url.path))
+                } else {
+                    ids.insert(identity.song)
+                }
+            }
+        }
+        if !fileChecks.isEmpty {
+            let missingFiles = await Self.missingFileSongIDs(fileChecks)
+            guard !Task.isCancelled else { return }
+            ids.formUnion(missingFiles)
+        }
         guard !ids.isEmpty else { return }
         let musicRevision = music.sessionRevision, homeRevision = home?.sessionRevision, artistRevision = artists?.sessionRevision
         async let librarySongs = music.restoreCachedSongs(ids: ids)

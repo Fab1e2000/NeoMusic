@@ -17,9 +17,23 @@ final class NowPlayingHistory {
         let excludedEvent: UUID?
     }
 
+    private static let maximumEvents = 500
     private var revision: UInt64 = 0
-    private var events: [NowPlayingModel.TrackPlaybackEvent] = [] { didSet { revision &+= 1 } }
+    private var events: [NowPlayingModel.TrackPlaybackEvent] = [] {
+        didSet {
+            revision &+= 1
+            songIDsCache = nil
+        }
+    }
+    @ObservationIgnored private var songIDsCache: Set<String>?
     private var recorded: (generation: UInt64, entry: UUID, event: UUID)?
+
+    func containsSongID(_ id: String) -> Bool {
+        if let songIDsCache { return songIDsCache.contains(id) }
+        let ids = Set(events.map(\.song.id))
+        songIDsCache = ids
+        return ids.contains(id)
+    }
 
     func version(owner: String?, generation: UInt64, entry: UUID?) -> Version {
         Version(revision: revision, owner: owner, excludedEvent: currentEvent(generation: generation, entry: entry))
@@ -54,6 +68,9 @@ final class NowPlayingHistory {
         let event = NowPlayingModel.TrackPlaybackEvent(entryID: entry, song: song)
         recorded = (generation, entry, event.id)
         events.append(event)
+        if events.count > Self.maximumEvents {
+            events.removeFirst(events.count - Self.maximumEvents)
+        }
     }
 
     func updateArtwork(hasResolvedIdentity: Bool, owner: String?,

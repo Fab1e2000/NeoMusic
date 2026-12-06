@@ -230,19 +230,26 @@ extension AppContainer {
         if song.isOnline || song.displaySource.isCatalogGuest {
             guard let local = downloadedSong(for: song) ?? prepareSongForLibraryAction?(song),
                   !local.isOnline, !local.displaySource.isCatalogGuest, local.unavailabilityReason == nil,
-                  downloads.state(of: local.id) == .downloaded else { return nil }
+                  downloads.isDownloadedSong(local.id) else { return nil }
             return local
         }
-        guard downloads.state(of: song.id) == .downloaded, song.unavailabilityReason == nil else { return nil }
+        guard downloads.isDownloadedSong(song.id), song.unavailabilityReason == nil else { return nil }
         return song
     }
 
     private var downloadedSongs: [LibrarySongItem] {
-        songs.filter { downloads.state(of: $0.id) == .downloaded && $0.unavailabilityReason == nil }
+        let downloadedIDs = downloads.downloadedSongIDs
+        return songs.filter { downloadedIDs.contains($0.id) && $0.unavailabilityReason == nil }
     }
 
     private func downloadedAlbumSongs(_ id: String) -> [LibrarySongItem] {
-        downloadedSongs.filter { $0.albumID == id }.sorted(by: LibrarySongItem.albumOrder)
+        let downloadedIDs = downloads.downloadedSongIDs
+        guard let ids = songLibrary.albumIndex.songIDsByAlbum[id] else { return [] }
+        return ids.compactMap { songID -> LibrarySongItem? in
+            guard downloadedIDs.contains(songID), let song = songLibrary.song(id: songID),
+                  !deletedAlbums.ids.contains(song.albumID), song.unavailabilityReason == nil else { return nil }
+            return song
+        }.sorted(by: LibrarySongItem.albumOrder)
     }
 
     func downloadedAlbumSongs(_ ids: [String]) -> [LibrarySongItem] {
@@ -411,7 +418,7 @@ extension AppContainer {
 
     private func libraryArtist(_ id: LibraryArtistIdentity) -> LibraryArtistEntry? {
         guard id.belongs(to: libraryArtistOwner) else { return nil }
-        return libraryArtists.first { $0.id == id }
+        return libraryArtists(matching: [id]).first { $0.id == id }
     }
 
     private func toggleLibraryArtistFavorite(_ id: LibraryArtistIdentity) {
@@ -443,22 +450,42 @@ extension AppContainer {
         let ownedAlbums = artist.albums.filter { $0.sourceOwnerID != nil && $0.isFavorite }
         var loaded: [LibrarySongItem] = []
         var failure: String?
-        if let load = catalog.loadAlbumSongs, session != nil {
-            for album in ownedAlbums {
-                do {
-                    try Task.checkCancellation()
-                    let tracks = try await load(album.id)
-                    guard session == catalog.activeArtistSession?(), id.belongs(to: libraryArtistOwner) else { return }
-                    loaded += tracks.filter { track in
-                        track.artistReferences.contains { $0.id == id.itemID }
-                            || (track.artistReferences.isEmpty && album.artistReferences.contains { $0.id == id.itemID })
-                    }
-                } catch is CancellationError {
-                    return
-                } catch {
-                    failure = error.localizedDescription
+        if let load = catalog.loadAlbumSongs, session != nil, !ownedAlbums.isEmpty {
+            var byIndex: [Int: [LibrarySongItem]] = [:]
+            var lastError: String?
+            let maxConcurrency = 4
+            var next = 0
+            var activeTasks: [Task<Void, Never>] = []
+            while next < ownedAlbums.count {
+                let batchEnd = min(next + maxConcurrency, ownedAlbums.count)
+                activeTasks.removeAll(keepingCapacity: true)
+                for idx in next..<batchEnd {
+                    let album = ownedAlbums[idx]
+                    activeTasks.append(Task { @MainActor in
+                        do {
+                            try Task.checkCancellation()
+                            let tracks = try await load(album.id)
+                            let matched = tracks.filter { track in
+                                track.artistReferences.contains { $0.id == id.itemID }
+                                    || (track.artistReferences.isEmpty && album.artistReferences.contains { $0.id == id.itemID })
+                            }
+                            byIndex[idx] = matched
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            lastError = error.localizedDescription
+                        }
+                    })
                 }
+                for task in activeTasks { await task.value }
+                if Task.isCancelled { return }
+                next = batchEnd
             }
+            guard !Task.isCancelled, session == catalog.activeArtistSession?(), id.belongs(to: libraryArtistOwner) else { return }
+            for idx in ownedAlbums.indices {
+                if let tracks = byIndex[idx] { loaded.append(contentsOf: tracks) }
+            }
+            failure = lastError
         } else if !ownedAlbums.isEmpty {
             failure = "账户资料正在恢复，请稍后重试。"
         }
@@ -554,12 +581,18 @@ extension AppContainer {
         // Its registered credits are sufficient when the artist catalog would use the same credits.
         let usesLocalCredits = song.artistReferences.isEmpty
         var seen = Set<LibraryArtistIdentity>()
-        return LibraryArtistPreferences.localCredits(for: song).compactMap { credit in
+        var candidates: [(name: String, identity: LibraryArtistIdentity)] = []
+        for credit in LibraryArtistPreferences.localCredits(for: song) {
             guard let identity = artistPreferences.localIdentity(for: credit),
-                  seen.insert(identity).inserted,
-                  usesLocalCredits || libraryArtist(identity) != nil else { return nil }
-            return (credit, .libraryArtist(identity))
+                  seen.insert(identity).inserted else { continue }
+            candidates.append((credit, identity))
         }
+        guard !candidates.isEmpty else { return [] }
+        if usesLocalCredits {
+            return candidates.map { ($0.name, .libraryArtist($0.identity)) }
+        }
+        let present = Set(libraryArtists(matching: Set(candidates.map(\.identity))).map(\.id))
+        return candidates.compactMap { present.contains($0.identity) ? ($0.name, .libraryArtist($0.identity)) : nil }
     }
 
     func playerActions(navigate: @escaping (LibraryRoute, LibraryNavigationPreview?) -> Void,
@@ -1122,14 +1155,18 @@ struct LocalFavoritesDetail: View {
         return LoadRequest(revision: music.sessionRevision, playlistID: favorites.id)
     }
 
+    private static let updatedRelativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh-Hans")
+        formatter.dateTimeStyle = .named
+        return formatter
+    }()
+
     /// 取本地最近一次加星与网易云喜欢歌单更新时间中较新者;两者都没有时返回 nil。
     static func updatedCaption(local: Date?, online: Date?, now: Date = .now) -> String? {
         guard let latest = [local, online].compactMap({ $0 }).max() else { return nil }
         guard now.timeIntervalSince(latest) >= 3600 else { return "刚刚更新" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: "zh-Hans")
-        formatter.dateTimeStyle = .named
-        return formatter.localizedString(for: latest, relativeTo: now) + "更新"
+        return updatedRelativeFormatter.localizedString(for: latest, relativeTo: now) + "更新"
     }
 
     private func headed(_ detail: CollectionDetail) -> CollectionDetail {

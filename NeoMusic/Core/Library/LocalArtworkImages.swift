@@ -16,9 +16,20 @@ import UIKit
     }
 }
 
-private actor NeoMusicArtworkBackdropDecoder {
-    func load(_ url: URL) async -> AlbumArtworkBackdrop? {
-        guard !Task.isCancelled, let data = try? Data(contentsOf: url) else { return nil }
+private struct NeoMusicArtworkBackdropDecoder: Sendable {
+    nonisolated func load(_ url: URL) async -> AlbumArtworkBackdrop? {
+        guard !Task.isCancelled else { return nil }
+        if url.isFileURL, url.pathExtension == "image" {
+            let stem = url.deletingPathExtension().lastPathComponent
+            if stem.count == 64, stem.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) {
+                if let cached = try? await AlbumArtworkBackdropPreparer.shared.cachedColor(forKey: stem), cached.found {
+                    return cached.color
+                }
+                guard !Task.isCancelled, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+                return try? await AlbumArtworkBackdropPreparer.shared.preparePrehashed(key: stem, data: data)
+            }
+        }
+        guard !Task.isCancelled, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         let key = url.absoluteString
         return try? await AlbumArtworkBackdropPreparer.shared.prepareAdditionalArtwork([key: data])[key]
     }
@@ -28,7 +39,7 @@ private actor NeoMusicArtworkBackdropDecoder {
     static let provider = NeoMusicArtworkProvider.shared
     private static let memory = FrontAMLocalArtworkProvider.shared
 
-    static func pixelSize(_ size: CGFloat) -> Int { FrontAMArtworkSize.pixelSize(size) }
+    nonisolated static func pixelSize(_ size: CGFloat) -> Int { FrontAMArtworkSize.pixelSize(size) }
     static func cached(_ url: URL, pixels: Int) -> UIImage? { provider.cached(url, pixels: pixels) }
     static func cached(_ url: URL, size: ImageSourceThumbnail.Size, allowingSmaller: Bool = false) -> UIImage? {
         memory.cached(url, size: size, allowingSmaller: allowingSmaller)
@@ -92,9 +103,21 @@ private actor NeoMusicArtworkBackdropDecoder {
             requests[source] = max(requests[source] ?? 0, pixels)
         }
         for artwork in artworks { collect(artwork, pixels: pixels) }
+        let items = Array(requests)
+        let maxConcurrency = 6
         await withTaskGroup(of: Void.self) { group in
-            for (source, size) in requests {
+            var nextIndex = 0
+            for _ in 0..<min(maxConcurrency, items.count) {
+                let (source, size) = items[nextIndex]
+                nextIndex += 1
                 group.addTask { await prepare(source, pixels: size, resolveCached: resolveCached) }
+            }
+            while await group.next() != nil {
+                if nextIndex < items.count {
+                    let (source, size) = items[nextIndex]
+                    nextIndex += 1
+                    group.addTask { await prepare(source, pixels: size, resolveCached: resolveCached) }
+                }
             }
         }
     }

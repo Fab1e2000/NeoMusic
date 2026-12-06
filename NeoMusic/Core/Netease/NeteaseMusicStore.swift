@@ -105,7 +105,10 @@ final class NeteaseMusicStore {
         artworkLoader.onChange = { [weak self] in self?.onArtworkChange?($0) }
     }
 
-    isolated deinit { monitor.cancel() }
+    isolated deinit {
+        monitor.cancel()
+        nonCellularMonitor?.cancel()
+    }
 
     func activate(_ session: NeteaseSavedSession?, refresh: Bool = true) async {
         guard !Task.isCancelled else { return }
@@ -378,12 +381,14 @@ final class NeteaseMusicStore {
     }
 
     @concurrent private static func findCachedSongs(ids: Set<Int64>, pages: NeteasePageCache, scope: String) async throws -> [NeteaseMusicSong] {
-        let details = try await pages.entries(NeteasePlaylistDetail.self, scope: scope, prefix: "playlist:")
-        var found: [Int64: NeteaseMusicSong] = [:]
-        for detail in details.values {
-            try Task.checkCancellation()
-            for song in detail.songs where ids.contains(song.id) { found[song.id] = song }
-            if found.count == ids.count { break }
+        let found: [Int64: NeteaseMusicSong] = try await pages.reduceEntries(
+            NeteasePlaylistDetail.self, scope: scope, prefix: "playlist:", into: [Int64: NeteaseMusicSong]()
+        ) { found, _, detail in
+            for song in detail.songs where ids.contains(song.id) {
+                found[song.id] = song
+                if found.count == ids.count { return false }
+            }
+            return found.count < ids.count
         }
         return ids.sorted().compactMap { found[$0] }
     }

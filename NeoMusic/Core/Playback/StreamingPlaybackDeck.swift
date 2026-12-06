@@ -493,11 +493,19 @@ final class StreamRenderGate: @unchecked Sendable {
     private var startHostTime: UInt64 = 0
     private let sampleRate: Double
     private let bytesPerFrame: Int
+    private let hostTicksPerSecond: Double
+    private let secondsPerHostTick: Double
 
     init(player: AudioStreaming.AudioPlayer, sourceFormat: AVAudioFormat) {
         self.player = player
         self.sampleRate = max(1, sourceFormat.sampleRate)
         self.bytesPerFrame = max(1, Int(sourceFormat.streamDescription.pointee.mBytesPerFrame))
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let denom = max(1, Double(timebase.denom))
+        let numer = max(1, Double(timebase.numer))
+        self.secondsPerHostTick = (numer / denom) * 1e-9
+        self.hostTicksPerSecond = (denom / numer) * 1e9
     }
 
     func activate(startHostTime: UInt64) {
@@ -522,47 +530,60 @@ final class StreamRenderGate: @unchecked Sendable {
         lock.unlock()
     }
 
-    func render(
-        timestamp: UnsafePointer<AudioTimeStamp>,
-        frameCount: AVAudioFrameCount,
-        outputData: UnsafeMutablePointer<AudioBufferList>
-    ) -> OSStatus {
+    private static func zeroBuffers(_ outputData: UnsafeMutablePointer<AudioBufferList>) {
         let buffers = UnsafeMutableAudioBufferListPointer(outputData)
         for index in 0..<buffers.count {
             if let data = buffers[index].mData {
                 memset(data, 0, Int(buffers[index].mDataByteSize))
             }
         }
+    }
 
-        lock.lock()
+    func render(
+        timestamp: UnsafePointer<AudioTimeStamp>,
+        frameCount: AVAudioFrameCount,
+        outputData: UnsafeMutablePointer<AudioBufferList>
+    ) -> OSStatus {
+        guard lock.try() else {
+            Self.zeroBuffers(outputData)
+            return noErr
+        }
         let activePlayer = player
         let active = isActive
         let targetHostTime = startHostTime
-        lock.unlock()
-        guard active, let activePlayer else { return noErr }
-
         var skipFrames: AVAudioFrameCount = 0
-        if targetHostTime > 0 {
+        if active, targetHostTime > 0 {
             let sliceStart = timestamp.pointee.mHostTime
-            let sliceDuration = AVAudioTime.hostTime(forSeconds: Double(frameCount) / sampleRate)
-            if sliceStart + sliceDuration <= targetHostTime {
+            let sliceDuration = UInt64((Double(frameCount) / sampleRate * hostTicksPerSecond).rounded())
+            if sliceStart &+ sliceDuration <= targetHostTime {
+                lock.unlock()
+                Self.zeroBuffers(outputData)
                 return noErr
             }
-            lock.lock()
             startHostTime = 0
-            lock.unlock()
             if sliceStart < targetHostTime {
-                let delaySeconds = AVAudioTime.seconds(forHostTime: targetHostTime - sliceStart)
+                let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
                 skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
             }
         }
+        lock.unlock()
+        guard active, let activePlayer else {
+            Self.zeroBuffers(outputData)
+            return noErr
+        }
 
         let renderFrames = frameCount - skipFrames
-        guard renderFrames > 0 else { return noErr }
+        guard renderFrames > 0 else {
+            Self.zeroBuffers(outputData)
+            return noErr
+        }
 
         if skipFrames == 0 {
-            return activePlayer.renderExternal(inNumberFrames: frameCount, ioData: outputData)
+            let status = activePlayer.renderExternal(inNumberFrames: frameCount, ioData: outputData)
+            if status != noErr { Self.zeroBuffers(outputData) }
+            return status
         }
+        Self.zeroBuffers(outputData)
         return Self.renderDelayedSlice(into: outputData, frameCount: renderFrames, skipping: skipFrames,
                                        bytesPerFrame: bytesPerFrame, render: activePlayer.renderExternal)
     }

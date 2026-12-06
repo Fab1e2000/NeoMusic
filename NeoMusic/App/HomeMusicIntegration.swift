@@ -516,8 +516,8 @@ import Observation
         if cachedSongs != songs {
             cachedSongs = songs
             cachedSongIndices = Dictionary(uniqueKeysWithValues: songs.indices.map { (songs[$0].id, $0) })
+            container.songLibrary.replaceExternalSongs(songs)
         }
-        container.songLibrary.replaceExternalSongs(songs)
     }
 
     private func refreshRetainedArtwork(contentChanged: Bool = false) {
@@ -649,7 +649,8 @@ import Observation
     private func publishFeed() {
         let home = account.home
         let matches = home?.userID == effectiveOwnerID
-        let displayFeed = home.map { NeteaseHomeFeed(blocks: $0.displayFeedBlocks, hasMore: nil, cursor: nil) }
+        let displayBlocks = home?.displayFeedBlocks ?? []
+        let displayFeed = home != nil ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(matches ? displayFeed : nil, issues: issues, ownerID: owner,
             playlistCreator: { home?.cachedDetail(id: $0)?.playlist.creator },
@@ -659,10 +660,12 @@ import Observation
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
         feedArtwork = [:]
         if matches, let home {
-            for block in home.displayFeedBlocks {
-                guard let section = model.sections.first(where: { $0.id == block.id }) else { continue }
+            let sectionsByID = Dictionary(model.sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for block in displayBlocks {
+                guard let section = sectionsByID[block.id] else { continue }
+                let itemsByID = Dictionary(section.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 for resource in block.resources {
-                    guard let item = section.items.first(where: { $0.id == resource.id }) else { continue }
+                    guard let item = itemsByID[resource.id] else { continue }
                     if case .navigate(.playlist) = item.action, let id = resource.numericID {
                         let remote = home.cachedDetail(id: id)?.displayArtworkURL(ownerID: home.userID)
                         feedPlaylistCovers.register(item.$artwork, playlist: id, remote: remote)

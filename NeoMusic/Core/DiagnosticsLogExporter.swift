@@ -22,7 +22,7 @@ enum DiagnosticsLogExporter {
         ]
         for entry in logs {
             try Task.checkCancellation()
-            lines.append("\(iso.format(entry.date)) [\(singleLine(entry.category))] \(entry.level) \(singleLine(entry.message))")
+            lines.append("\(iso.format(entry.date)) [\(entry.category)] \(entry.level) \(singleLine(entry.message))")
         }
         return lines.joined(separator: "\n") + "\n"
     }

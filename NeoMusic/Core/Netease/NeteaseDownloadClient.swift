@@ -30,13 +30,39 @@ extension NeteaseMusicClient {
         struct Response: Decodable { let songs: [Item] }
         var unique = Set<Int64>(), ordered: [Int64] = []
         for id in ids where unique.insert(id).inserted { ordered.append(id) }
-        var songs: [Int64: NeteaseDownloadSong] = [:]
-        for start in stride(from: 0, to: ordered.count, by: 100) {
-            try Task.checkCancellation()
-            let batch = ordered[start..<min(start + 100, ordered.count)]
-            let data = try JSONSerialization.data(withJSONObject: batch.map { ["id": $0] })
-            let response: Response = try await read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
-            for item in response.songs where unique.contains(item.id) { songs[item.id] = item.model }
+        var songs: [Int64: NeteaseDownloadSong] = Dictionary(minimumCapacity: ordered.count)
+        let ranges = stride(from: 0, to: ordered.count, by: 100).map { $0..<min($0 + 100, ordered.count) }
+        if ranges.count <= 1 {
+            for range in ranges {
+                try Task.checkCancellation()
+                let batch = ordered[range]
+                let data = try JSONSerialization.data(withJSONObject: batch.map { ["id": $0] })
+                let response: Response = try await read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
+                for item in response.songs where unique.contains(item.id) { songs[item.id] = item.model }
+            }
+        } else {
+            let uniqueIDs = unique
+            let batchResults = try await withThrowingTaskGroup(of: [NeteaseDownloadSong].self) { group in
+                var next = 0
+                var collected: [NeteaseDownloadSong] = []
+                collected.reserveCapacity(ordered.count)
+                func submit(_ range: Range<Int>) {
+                    let slice = Array(ordered[range])
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let data = try JSONSerialization.data(withJSONObject: slice.map { ["id": $0] })
+                        let response: Response = try await self.read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
+                        return response.songs.compactMap { uniqueIDs.contains($0.id) ? $0.model : nil }
+                    }
+                }
+                for _ in 0..<min(3, ranges.count) { submit(ranges[next]); next += 1 }
+                while let items = try await group.next() {
+                    collected.append(contentsOf: items)
+                    if next < ranges.count { submit(ranges[next]); next += 1 }
+                }
+                return collected
+            }
+            for model in batchResults { songs[model.song.id] = model }
         }
         let albumIDs = Array(Set(songs.values.compactMap { $0.song.albumID })).sorted()
         let albums = try await withThrowingTaskGroup(of: (Int64, NeteaseArtistAlbumDetail?).self) { group in
@@ -59,11 +85,23 @@ extension NeteaseMusicClient {
             }
             return result
         }
+        var trackIndexByAlbum: [Int64: [Int64: Int]] = [:]
         for id in songs.keys {
             guard var value = songs[id], let albumID = value.song.albumID, let album = albums[albumID] else { continue }
             if !album.album.artist.isEmpty { value.albumArtist = album.album.artist }
             value.year = album.album.releaseYear
-            if value.trackNumber == 0, let position = album.songs.firstIndex(where: { $0.id == id }) { value.trackNumber = position + 1 }
+            if value.trackNumber == 0 {
+                let positions: [Int64: Int]
+                if let cached = trackIndexByAlbum[albumID] {
+                    positions = cached
+                } else {
+                    var built: [Int64: Int] = Dictionary(minimumCapacity: album.songs.count)
+                    for (idx, s) in album.songs.enumerated() where built[s.id] == nil { built[s.id] = idx + 1 }
+                    trackIndexByAlbum[albumID] = built
+                    positions = built
+                }
+                if let position = positions[id] { value.trackNumber = position }
+            }
             songs[id] = value
         }
         return ordered.compactMap { songs[$0] }

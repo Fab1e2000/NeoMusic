@@ -16,7 +16,10 @@ struct PinnedOrderID: Hashable, Codable {
 
 @MainActor @Observable
 final class PinnedOrderStore {
-    private(set) var order: [PinnedOrderID]
+    private(set) var order: [PinnedOrderID] {
+        didSet { ranksByID = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) }) }
+    }
+    @ObservationIgnored private var ranksByID: [PinnedOrderID: Int] = [:]
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let key: String
     @ObservationIgnored private let canWrite: Bool
@@ -37,10 +40,13 @@ final class PinnedOrderStore {
             order = []
             canWrite = true
         }
+        ranksByID = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
     }
 
     func ordered<T>(_ items: [T], id: (T) -> PinnedOrderID?) -> [T] {
-        let ranks = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
+        _ = order
+        let ranks = ranksByID
+        guard !ranks.isEmpty, items.count > 1 else { return items }
         return items.enumerated().sorted { lhs, rhs in
             let left = id(lhs.element).flatMap { ranks[$0] } ?? Int.max
             let right = id(rhs.element).flatMap { ranks[$0] } ?? Int.max

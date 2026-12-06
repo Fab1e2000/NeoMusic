@@ -423,17 +423,20 @@ final class PlaylistLibrary {
         }
     }
 
-    func playlist(_ id: String) -> LibraryPlaylistItem? {
+    private func indexOfPlaylist(_ id: String) -> Int? {
         let items = playlists
-        if items.count > 1 {
-            if playlistIndexByID == nil {
-                playlistIndexByID = Dictionary(items.enumerated().lazy.map { ($0.element.id, $0.offset) },
-                                               uniquingKeysWith: { first, _ in first })
-            }
-            if let index = playlistIndexByID?[id] { return items[index] }
-        } else if let item = items.first, item.id == id {
-            return item
+        if items.count <= 1 {
+            return items.first?.id == id ? 0 : nil
         }
+        if playlistIndexByID == nil {
+            playlistIndexByID = Dictionary(items.enumerated().lazy.map { ($0.element.id, $0.offset) },
+                                           uniquingKeysWith: { first, _ in first })
+        }
+        return playlistIndexByID?[id]
+    }
+
+    func playlist(_ id: String) -> LibraryPlaylistItem? {
+        if let index = indexOfPlaylist(id) { return playlists[index] }
         return downloadedSnapshotItems.first { $0.id == id }
     }
     func songs(in id: String) -> [LibrarySongItem] {
@@ -511,15 +514,11 @@ final class PlaylistLibrary {
     }
 
     func containedSong(_ id: String) -> LibrarySongItem? {
-        for songs in contents.values {
-            if let song = songs.first(where: { $0.id == id }) { return song }
-        }
-        return nil
+        indexedSongEntries()[id]?.first?.item
     }
 
     @discardableResult
     func addSongs(_ songs: [LibrarySongItem], to id: String) -> Int {
-        defer { persist() }
         guard canDelete(id) else { return 0 }
         var current = contents[id] ?? []
         var known = Set(current.map(\.id))
@@ -532,6 +531,7 @@ final class PlaylistLibrary {
         guard added > 0 else { return 0 }
         contents[id] = current
         markUpdated(id)
+        persist()
         return added
     }
 
@@ -557,10 +557,10 @@ final class PlaylistLibrary {
     }
 
     func removeSong(_ songID: String, from id: String) {
-        defer { persist() }
         guard canDelete(id), contents[id]?.contains(where: { $0.id == songID }) == true else { return }
         contents[id]?.removeAll { $0.id == songID }
         markUpdated(id)
+        persist()
     }
 
     func removeSong(at index: Int, from id: String, expectedSongIDs: [String]) -> Bool {
@@ -574,18 +574,17 @@ final class PlaylistLibrary {
     }
 
     func renamePlaylist(_ id: String, to name: String) {
-        defer { persist() }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, canDelete(id), let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard !title.isEmpty, canDelete(id), let index = indexOfPlaylist(id) else { return }
         playlists[index].title = title
         markUpdated(id)
+        persist()
     }
 
     func savePlaylist(_ id: String, title: String, description: String, showsOnProfile: Bool,
                       artwork: Artwork, songs: [LibrarySongItem]) {
-        defer { persist() }
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, canDelete(id), let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard !name.isEmpty, canDelete(id), let index = indexOfPlaylist(id) else { return }
         playlists[index].title = name
         playlists[index].description = description
         playlists[index].showsOnProfile = showsOnProfile
@@ -599,16 +598,17 @@ final class PlaylistLibrary {
             return true
         }
         markUpdated(id)
+        persist()
     }
 
     func reorderSongs(in id: String, fromOffsets offsets: IndexSet, toOffset destination: Int) {
-        defer { persist() }
         guard canDelete(id), var songs = contents[id],
               offsets.allSatisfy({ songs.indices.contains($0) }),
               (0...songs.count).contains(destination) else { return }
         songs.move(fromOffsets: offsets, toOffset: destination)
         contents[id] = songs
         markUpdated(id)
+        persist()
     }
 
     func applyingDownloadedPreference(to item: LibraryPlaylistItem) -> LibraryPlaylistItem {
@@ -637,7 +637,7 @@ final class PlaylistLibrary {
         downloadedPreferences[id] = preference
         let snapshot = applyingDownloadedPreference(to: downloadedSnapshotItems[snapshotIndex])
         downloadedSnapshotItems[snapshotIndex] = snapshot
-        if let index = playlists.firstIndex(where: { $0.id == id && $0.isDownloadedSnapshot }) {
+        if let index = indexOfPlaylist(id), playlists[index].isDownloadedSnapshot {
             playlists[index] = snapshot
         }
         persist()
@@ -646,22 +646,22 @@ final class PlaylistLibrary {
 
     func toggleFavorite(_ id: String) {
         if toggleDownloadedPreference(\.isFavorite, for: id) { return }
-        defer { persist() }
-        guard let index = playlists.firstIndex(where: { $0.id == id }), !playlists[index].isSystem,
+        guard let index = indexOfPlaylist(id), !playlists[index].isSystem,
               canChangePreferences(for: playlists[index]) else { return }
         playlists[index].isFavorite.toggle()
+        persist()
     }
 
     func togglePin(_ id: String) {
         if toggleDownloadedPreference(\.isPinned, for: id) { return }
-        defer { persist() }
-        guard let index = playlists.firstIndex(where: { $0.id == id }),
+        guard let index = indexOfPlaylist(id),
               canChangePreferences(for: playlists[index]) else { return }
         playlists[index].isPinned.toggle()
+        persist()
     }
 
     func markPlayed(_ id: String) {
-        guard let index = playlists.firstIndex(where: { $0.id == id }),
+        guard let index = indexOfPlaylist(id),
               canChangePreferences(for: playlists[index]) else { return }
         playlists[index].lastPlayedAt = Date()
         nextOrder += 1
@@ -671,7 +671,7 @@ final class PlaylistLibrary {
     }
 
     private func markUpdated(_ id: String) {
-        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = indexOfPlaylist(id) else { return }
         nextOrder += 1
         playlists[index].updatedOrder = nextOrder
         playlists[index].updatedAt = Date()
@@ -682,11 +682,14 @@ final class PlaylistLibrary {
     func playlists(in folderID: String?) -> [LibraryPlaylistItem] { playlists.filter { placement[$0.id] == folderID } }
     func folderID(of playlistID: String) -> String? { placement[playlistID] }
 
-    func playlistCount(in folderID: String) -> Int { playlists(in: folderID).count }
+    func playlistCount(in folderID: String) -> Int {
+        var count = 0
+        for item in playlists where placement[item.id] == folderID { count += 1 }
+        return count
+    }
 
     @discardableResult
     func createPlaylist(named name: String, artwork: Artwork, in folderID: String?) -> LibraryPlaylistItem? {
-        defer { persist() }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, localPlaylistReadError == nil else { return nil }
         nextOrder += 1
@@ -694,6 +697,7 @@ final class PlaylistLibrary {
                                           addedOrder: nextOrder, updatedOrder: nextOrder, addedAt: Date(), updatedAt: Date())
         playlists.append(playlist)
         placement[playlist.id] = folderID
+        persist()
         return playlist
     }
 
@@ -702,19 +706,19 @@ final class PlaylistLibrary {
         guard localPlaylistReadError == nil else {
             return PlaylistFolder(id: "", name: name, parentID: parentID, addedOrder: nextOrder)
         }
-        defer { persist() }
         nextOrder += 1
         let folder = PlaylistFolder(id: UUID().uuidString, name: name, parentID: parentID, addedOrder: nextOrder)
         folders.append(folder)
+        persist()
         return folder
     }
 
     func move(playlistID: String, to folderID: String?) {
-        defer { persist() }
         guard localPlaylistReadError == nil, let item = playlist(playlistID), canChangePreferences(for: item),
               placement[playlistID] != folderID else { return }
         placement[playlistID] = folderID
         recentMove = folderID.map { RecentMove(folderID: $0) }
+        persist()
     }
 
     func consumeRecentMove(_ move: RecentMove) -> PlaylistFolder? {
@@ -724,7 +728,9 @@ final class PlaylistLibrary {
     }
 
     func canDelete(_ playlistID: String) -> Bool {
-        localPlaylistReadError == nil && playlists.contains { $0.id == playlistID && !$0.isSystem && !$0.isReadOnly }
+        guard localPlaylistReadError == nil, let index = indexOfPlaylist(playlistID) else { return false }
+        let item = playlists[index]
+        return !item.isSystem && !item.isReadOnly
     }
 
     private func canChangePreferences(for item: LibraryPlaylistItem) -> Bool {
@@ -733,12 +739,14 @@ final class PlaylistLibrary {
     }
 
     func canUnsubscribe(_ playlistID: String) -> Bool {
-        playlists.contains { $0.id == playlistID && $0.isSubscribed }
+        guard let index = indexOfPlaylist(playlistID) else { return false }
+        return playlists[index].isSubscribed
     }
 
     /// 资料库里只剩下载记录的歌单（在线列表中已没有对应条目）。
     func canDeleteDownloaded(_ playlistID: String) -> Bool {
-        removeDownloadedPlaylist != nil && playlists.contains { $0.id == playlistID && $0.isDownloadedSnapshot }
+        guard removeDownloadedPlaylist != nil, let index = indexOfPlaylist(playlistID) else { return false }
+        return playlists[index].isDownloadedSnapshot
     }
 
     private func deleteDownloaded(_ id: String) {
@@ -763,39 +771,50 @@ final class PlaylistLibrary {
             unsubscribeOnlinePlaylist?(id)
             return
         }
-        defer { persist() }
         guard canDelete(id) else { return }
         playlists.removeAll { $0.id == id }
         placement[id] = nil
         contents[id] = nil
+        persist()
     }
 
     func deleteFolder(_ id: String) {
         guard localPlaylistReadError == nil else { return }
-        defer { persist() }
-        let removed = Set(folders.map(\.id).filter { isDescendant($0, of: id) })
+        let parentByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parentID) })
+        var removed: Set<String> = []
+        for folder in folders {
+            var current: String? = folder.id
+            while let value = current {
+                if value == id {
+                    removed.insert(folder.id)
+                    break
+                }
+                current = parentByID[value] ?? nil
+            }
+        }
         let contained = Set(placement.filter { removed.contains($0.value) }.map(\.key))
         playlists.removeAll { contained.contains($0.id) && !$0.isSystem && !$0.isReadOnly }
+        let remainingIDs = Set(playlists.map(\.id))
         for playlistID in contained {
             placement[playlistID] = nil
-            if !playlists.contains(where: { $0.id == playlistID }) { contents[playlistID] = nil }
+            if !remainingIDs.contains(playlistID) { contents[playlistID] = nil }
         }
         folders.removeAll { removed.contains($0.id) }
+        persist()
     }
 
     func renameFolder(_ id: String, to name: String) {
-        guard localPlaylistReadError == nil else { return }
-        defer { persist() }
-        guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        guard localPlaylistReadError == nil, let index = folders.firstIndex(where: { $0.id == id }) else { return }
         folders[index].name = name
+        persist()
     }
 
     func move(folderID: String, to parentID: String?) {
-        guard localPlaylistReadError == nil else { return }
-        defer { persist() }
-        guard let index = folders.firstIndex(where: { $0.id == folderID }),
+        guard localPlaylistReadError == nil,
+              let index = folders.firstIndex(where: { $0.id == folderID }),
               !(parentID.map { isDescendant($0, of: folderID) } ?? false) else { return }
         folders[index].parentID = parentID
+        persist()
     }
 
     func isDescendant(_ id: String, of ancestorID: String) -> Bool {

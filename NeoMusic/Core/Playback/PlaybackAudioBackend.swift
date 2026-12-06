@@ -80,10 +80,11 @@ final class PlaybackAudioBackend {
         self.graph = graph
         self.makePlan = { outgoing, incoming, threshold in
             if let override { return try await override(outgoing.id, outgoing.url, incoming.id, incoming.url, threshold) }
-            let a = try await AutoMixAnalysisCache.shared.song(id: outgoing.id, url: outgoing.url, lease: outgoing.lease)
-            let b = try await AutoMixAnalysisCache.shared.song(id: incoming.id, url: incoming.url, lease: incoming.lease)
+            async let a = AutoMixAnalysisCache.shared.song(id: outgoing.id, url: outgoing.url, lease: outgoing.lease)
+            async let b = AutoMixAnalysisCache.shared.song(id: incoming.id, url: incoming.url, lease: incoming.lease)
+            let (outgoingSong, incomingSong) = try await (a, b)
             try Task.checkCancellation()
-            return try AutoMixTransitionPlanner.plan(from: a, to: b, threshold: threshold)
+            return try AutoMixTransitionPlanner.plan(from: outgoingSong, to: incomingSong, threshold: threshold)
         }
     }
 
@@ -484,8 +485,11 @@ final class PlaybackAudioBackend {
         let networkHeadroom = canPreloadNetwork
         publishTransferPermission(headroom: networkHeadroom)
 
+        let rateChangedSignificantly = (effectivePlaybackRate == 0) != (lastAnchorRate == 0)
+            || (abs(effectivePlaybackRate - lastAnchorRate) > 0.015 && (now - lastAnchorTimestamp) >= 0.2)
+            || abs(effectivePlaybackRate - lastAnchorRate) > 0.08
         var needsPublish = wasCrossfading != isCrossfading || networkHeadroom != lastCanPreloadNetwork
-            || effectivePlaybackRate != lastAnchorRate
+            || rateChangedSignificantly
         if !needsPublish, let elapsed, isPlaying, !player.isLoading {
             let predicted = lastAnchorRate > 0
                 ? lastAnchorElapsed + max(0, now - lastAnchorTimestamp) * lastAnchorRate

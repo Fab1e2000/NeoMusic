@@ -6,7 +6,14 @@ import FrontAMPlayer
     private let model: NowPlayingModel
     @ObservationIgnored private var queuePresentation: (version: PlayerQueueVersion, entries: [PlayerQueueEntry])?
     @ObservationIgnored private var historyPresentation: (version: NowPlayingHistory.Version, entries: [PlayerHistoryEntry])?
-    var tracks: [PlayerTrack] { model.occurrences.map { Self.convert($0.song) } }
+    @ObservationIgnored private var tracksPresentation: (revision: UInt64, tracks: [PlayerTrack])?
+    var tracks: [PlayerTrack] {
+        let rev = model.queueRevision
+        if let tracksPresentation, tracksPresentation.revision == rev { return tracksPresentation.tracks }
+        let mapped = model.occurrences.map { Self.convert($0.song) }
+        tracksPresentation = (rev, mapped)
+        return mapped
+    }
     var isPlaying: Bool {
         get { model.isPlaying }
         set { if model.isPlaying != newValue { model.togglePlayback() } }
@@ -46,13 +53,25 @@ import FrontAMPlayer
     var isShuffled: Bool { model.isShuffled }
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
     var canPlayNext: Bool { model.canSkipForward }
-    var canPlayPrevious: Bool { previousInOrder != nil }
+    var canPlayPrevious: Bool {
+        let prevIndex = currentQueueIndex > 0 ? currentQueueIndex - 1 : (repeatMode == .all ? count - 1 : -1)
+        return model.occurrences.indices.contains(prevIndex)
+    }
     private var count: Int { model.occurrences.count }
     var previousInOrder: PlayerAdjacentTrack? { item(at: currentQueueIndex > 0 ? currentQueueIndex - 1 : repeatMode == .all ? count - 1 : -1) }
     var nextInOrder: PlayerAdjacentTrack? { item(at: currentQueueIndex + 1 < count ? currentQueueIndex + 1 : repeatMode == .all && !model.queueContinues ? 0 : -1) }
     var adjacentArtworkURLs: [URL] {
-        let urls = [previousInOrder?.track.coverURL, nextInOrder?.track.coverURL].compactMap { $0 }
-        return urls.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        let prevIdx = currentQueueIndex > 0 ? currentQueueIndex - 1 : (repeatMode == .all ? count - 1 : -1)
+        let nextIdx = currentQueueIndex + 1 < count ? currentQueueIndex + 1 : (repeatMode == .all && !model.queueContinues ? 0 : -1)
+        var result: [URL] = []
+        if model.occurrences.indices.contains(prevIdx), let url = model.occurrences[prevIdx].song.artworkURL {
+            result.append(url)
+        }
+        if model.occurrences.indices.contains(nextIdx), let url = model.occurrences[nextIdx].song.artworkURL,
+           result.first != url {
+            result.append(url)
+        }
+        return result
     }
     var upcoming: [PlayerAdjacentTrack] {
         guard count > 0 else { return [] }

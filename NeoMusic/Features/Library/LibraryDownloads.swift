@@ -10,6 +10,7 @@ final class LibraryDownloads {
     @ObservationIgnored private var remoteStates: [String: SongState] = [:]
     private var individualSongIDs: Set<String> = []
     private(set) var managedSongIDs: Set<String> = []
+    private(set) var downloadedSongIDs: Set<String> = []
     private(set) var pendingRemoval: [LibrarySongItem] = []
     var storageRestoreError: String?
     var retryStorageRestore: (() async -> Void)?
@@ -35,13 +36,36 @@ final class LibraryDownloads {
     }
 
     func state(of songID: String) -> SongState? { self[song: songID] }
+    func isDownloadedSong(_ songID: String) -> Bool { downloadedSongIDs.contains(songID) }
     func collectionState(of route: LibraryRoute) -> CollectionState? { self[collection: route] }
 
-    private func publishSongValue(_ id: String) {
-        let value = remoteStates[id] ?? (!managedSongIDs.contains(id) && localIDs.contains(id) ? .downloaded : nil)
-        guard songValues[id] != value else { return }
+    private func resolvedSongValue(_ id: String) -> SongState? {
+        remoteStates[id] ?? (!managedSongIDs.contains(id) && localIDs.contains(id) ? .downloaded : nil)
+    }
+
+    private func applySongChanges(_ candidateIDs: some Sequence<String>) {
+        var updates: [(String, SongState?)] = []
+        var downloadedChanged = false
+        for id in candidateIDs {
+            let value = resolvedSongValue(id)
+            guard songValues[id] != value else { continue }
+            updates.append((id, value))
+            if (songValues[id] == .downloaded) != (value == .downloaded) {
+                downloadedChanged = true
+            }
+        }
+        guard !updates.isEmpty else { return }
         withMutation(keyPath: \.states) {
-            withMutation(keyPath: \.[song: id]) { songValues[id] = value }
+            for (id, value) in updates {
+                withMutation(keyPath: \.[song: id]) { songValues[id] = value }
+            }
+        }
+        if downloadedChanged {
+            var nextDownloaded = downloadedSongIDs
+            for (id, value) in updates {
+                if value == .downloaded { nextDownloaded.insert(id) } else { nextDownloaded.remove(id) }
+            }
+            if nextDownloaded != downloadedSongIDs { downloadedSongIDs = nextDownloaded }
         }
     }
 
@@ -52,17 +76,29 @@ final class LibraryDownloads {
 
     func publish(states: [String: SongState], managedSongIDs: Set<String>, individualSongIDs: Set<String> = []) {
         if self.individualSongIDs != individualSongIDs { self.individualSongIDs = individualSongIDs }
-        let changed = Set(remoteStates.keys).union(states.keys).union(self.managedSongIDs).union(managedSongIDs)
+        var changed = Set<String>()
+        for (id, oldVal) in remoteStates where states[id] != oldVal { changed.insert(id) }
+        for (id, newVal) in states where remoteStates[id] != newVal { changed.insert(id) }
+        if self.managedSongIDs != managedSongIDs {
+            changed.formUnion(self.managedSongIDs.symmetricDifference(managedSongIDs))
+            self.managedSongIDs = managedSongIDs
+        }
         remoteStates = states
-        if self.managedSongIDs != managedSongIDs { self.managedSongIDs = managedSongIDs }
-        for id in changed { publishSongValue(id) }
+        if !changed.isEmpty { applySongChanges(changed) }
     }
 
     func update(states: [String: SongState], collections: [LibraryRoute: CollectionState]) {
-        for (id, value) in states {
-            remoteStates[id] = value
-            if !managedSongIDs.contains(id) { managedSongIDs.insert(id) }
-            publishSongValue(id)
+        if !states.isEmpty {
+            var newManaged: Set<String>?
+            for (id, value) in states {
+                remoteStates[id] = value
+                if !managedSongIDs.contains(id) {
+                    if newManaged == nil { newManaged = managedSongIDs }
+                    newManaged?.insert(id)
+                }
+            }
+            if let newManaged { managedSongIDs = newManaged }
+            applySongChanges(states.keys)
         }
         for (route, value) in collections { publishCollectionValue(value, for: route) }
     }
@@ -76,7 +112,7 @@ final class LibraryDownloads {
     func setLocalSongs(_ songs: [LibrarySongItem]) {
         let updated = Set(songs.map(\.id)), changed = localIDs.symmetricDifference(updated)
         localIDs = updated
-        for id in changed { publishSongValue(id) }
+        if !changed.isEmpty { applySongChanges(changed) }
     }
     func isDownloaded(_ songs: [LibrarySongItem]) -> Bool {
         !songs.isEmpty && songs.allSatisfy { state(of: $0.id) == .downloaded }

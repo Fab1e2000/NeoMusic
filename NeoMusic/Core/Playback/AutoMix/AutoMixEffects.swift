@@ -54,6 +54,7 @@ import AVFoundation
         overlapGain = 1
         updateOutputVolume()
         for band in eq.bands { band.gain = 0 }
+        eq.bypass = true
     }
 
     func apply(_ plan: AutoMixTransitionPlan, deck: Deck, progress: Double) {
@@ -66,8 +67,19 @@ import AVFoundation
         updateOutputVolume()
         let adjustments = AutoMixEqualizerEnvelope.adjustments(at: progress)
         let bands = outgoing ? adjustments.outgoing : adjustments.incoming
-        eq.bands[0].gain = bands.low
-        eq.bands[1].gain = bands.mid
-        eq.bands[2].gain = bands.high
+        let allZero = bands.low == 0 && bands.mid == 0 && bands.high == 0
+        if allZero {
+            if !eq.bypass {
+                eq.bands[0].gain = 0
+                eq.bands[1].gain = 0
+                eq.bands[2].gain = 0
+                eq.bypass = true
+            }
+        } else {
+            if eq.bypass { eq.bypass = false }
+            eq.bands[0].gain = bands.low
+            eq.bands[1].gain = bands.mid
+            eq.bands[2].gain = bands.high
+        }
     }
 }

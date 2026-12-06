@@ -40,10 +40,11 @@ final class AppRuntime {
             home.connect()
             artists.connect()
             onlineLibrary.connect()
-            await onlineLibrary.connectLyrics()
+            async let lyricsReady: Void = onlineLibrary.connectLyrics()
             async let online: Void = restoreInitialOnlineContent()
             await container.runtime.restoreCachedState()
             guard !Task.isCancelled else { return }
+            await lyricsReady
             await online
             guard !Task.isCancelled else { return }
             await onlineLibrary.finishPendingPublication()
@@ -64,15 +65,15 @@ final class AppRuntime {
         }
     }
 
-    var artworkLoadAction: ArtworkLoadAction {
-        ArtworkLoadAction(
-            handler: requestArtwork,
-            resolve: { [self] in await resolveArtworkFile(for: $0) },
-            queueHandler: requestQueueArtwork,
-            artistPortraits: artists.libraryPortraits,
-            artworkProvider: LocalArtworkImages.provider
-        )
-    }
+    private lazy var cachedArtworkLoadAction = ArtworkLoadAction(
+        handler: { [weak self] id in self?.requestArtwork(for: id) },
+        resolve: { [weak self] id in await self?.resolveArtworkFile(for: id) },
+        queueHandler: { [weak self] id, foreground in self?.requestQueueArtwork(for: id, foreground: foreground) },
+        artistPortraits: artists.libraryPortraits,
+        artworkProvider: LocalArtworkImages.provider
+    )
+
+    var artworkLoadAction: ArtworkLoadAction { cachedArtworkLoadAction }
 
     func requestArtwork(for id: String) {
         switch DeferredArtworkKey(rawValue: id)?.domain {
@@ -142,11 +143,10 @@ final class AppRuntime {
 
     private func restoreInitialOnlineContent() async {
         guard !Task.isCancelled else { return }
-        await downloads.restore()
-        guard !Task.isCancelled else { return }
-        await account.restoreCachedContent()
-        guard !Task.isCancelled else { return }
-        await account.restoreHomeCachedContent()
+        async let restoredDownloads: Void = downloads.restore()
+        async let restoredAccount: Void = account.restoreCachedContent()
+        await restoredDownloads
+        await restoredAccount
     }
 
     private func prepareInitialLibraryArtwork() async {
@@ -169,9 +169,12 @@ final class AppRuntime {
     }
 
     private func restoreRemainingOnlineContent() async {
-        await account.resumeRestoredDownloads()
-        guard !Task.isCancelled else { return }
-        await onlineLibrary.restoreReferencedMetadata()
+        async let homeCache: Void = account.restoreHomeCachedContent()
+        async let resumedDownloads: Void = account.resumeRestoredDownloads()
+        async let referenced: Void = onlineLibrary.restoreReferencedMetadata()
+        await homeCache
+        await resumedDownloads
+        await referenced
         guard !Task.isCancelled else { return }
         await account.revalidate()
     }

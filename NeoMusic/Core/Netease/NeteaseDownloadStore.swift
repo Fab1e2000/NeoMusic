@@ -521,9 +521,18 @@ final class NeteaseDownloadStore {
         guard !changingNetwork || backgroundIDs != nil else { return }
         let candidates = backgroundIDs.map { ids in ids.compactMap { jobs[$0] }.filter { $0.stagedFilename != nil } }
             ?? Array(jobs.values)
-        let orderedJobs = candidates.sorted {
-            if ($0.stagedFilename != nil) != ($1.stagedFilename != nil) { return $0.stagedFilename != nil }
-            return $0.id.uuidString < $1.id.uuidString
+        let orderedJobs = candidates.sorted { lhs, rhs in
+            if (lhs.stagedFilename != nil) != (rhs.stagedFilename != nil) { return lhs.stagedFilename != nil }
+            let a = lhs.id.uuid
+            let b = rhs.id.uuid
+            if a.0 != b.0 { return a.0 < b.0 }; if a.1 != b.1 { return a.1 < b.1 }
+            if a.2 != b.2 { return a.2 < b.2 }; if a.3 != b.3 { return a.3 < b.3 }
+            if a.4 != b.4 { return a.4 < b.4 }; if a.5 != b.5 { return a.5 < b.5 }
+            if a.6 != b.6 { return a.6 < b.6 }; if a.7 != b.7 { return a.7 < b.7 }
+            if a.8 != b.8 { return a.8 < b.8 }; if a.9 != b.9 { return a.9 < b.9 }
+            if a.10 != b.10 { return a.10 < b.10 }; if a.11 != b.11 { return a.11 < b.11 }
+            if a.12 != b.12 { return a.12 < b.12 }; if a.13 != b.13 { return a.13 < b.13 }
+            if a.14 != b.14 { return a.14 < b.14 }; return a.15 < b.15
         }
         for job in orderedJobs {
             let occupied = workers.count + (job.stagedFilename == nil ? transferring.count : 0)
@@ -616,7 +625,7 @@ final class NeteaseDownloadStore {
         guard size > 0, job.expectedSize.map({ $0 == Int64(size) }) ?? true else { throw NeteaseDownloadError.invalidFile }
         set(.processing, for: job.metadata.song.id)
         let song = job.metadata.song
-        async let cover = Self.optionalArtwork(song.artworkURL, session: artworkSession)
+        async let cover = Self.cachedOptionalArtwork(song.artworkURL, session: artworkSession)
         async let lyrics = optionalLyrics(song.id, credential: saved.credential, revision: revision)
         let (artwork, lyricText) = await (cover, lyrics)
         try check(job.id, revision: revision)
@@ -712,20 +721,106 @@ final class NeteaseDownloadStore {
             return nil
         }
     }
+    private actor CoverArtworkCache {
+        static let shared = CoverArtworkCache()
+        private var entries: [(url: URL, data: Data)] = []
+        private var totalBytes = 0
+        private static let maxEntries = 8
+        private static let maxBytes = 24 * 1024 * 1024
+
+        func get(_ url: URL) -> Data? {
+            guard let index = entries.firstIndex(where: { $0.url == url }) else { return nil }
+            let hit = entries.remove(at: index)
+            entries.append(hit)
+            return hit.data
+        }
+
+        func store(_ data: Data, for url: URL) {
+            guard data.count <= Self.maxBytes else { return }
+            if let index = entries.firstIndex(where: { $0.url == url }) {
+                totalBytes -= entries[index].data.count
+                entries.remove(at: index)
+            }
+            entries.append((url, data))
+            totalBytes += data.count
+            while entries.count > Self.maxEntries || totalBytes > Self.maxBytes, !entries.isEmpty {
+                totalBytes -= entries.removeFirst().data.count
+            }
+        }
+    }
+
+    private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int
+        private var data = Data()
+        private var continuation: CheckedContinuation<Data?, Never>?
+        private var finished = false
+
+        init(limit: Int, continuation: CheckedContinuation<Data?, Never>) {
+            self.limit = limit
+            self.continuation = continuation
+        }
+
+        private func finish(_ result: Data?) {
+            guard !finished else { return }
+            finished = true
+            continuation?.resume(returning: result)
+            continuation = nil
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  response.expectedContentLength <= Int64(limit) else {
+                finish(nil)
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength > 0 {
+                data.reserveCapacity(Int(response.expectedContentLength))
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            guard !finished else { return }
+            if data.count + chunk.count > limit {
+                data.removeAll(keepingCapacity: false)
+                finish(nil)
+                dataTask.cancel()
+                return
+            }
+            data.append(chunk)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            finish(error == nil ? data : nil)
+        }
+    }
+
+    private static func cachedOptionalArtwork(_ url: URL?, session: URLSession, limit: Int = 20_000_000) async -> Data? {
+        guard let url, !Task.isCancelled else { return nil }
+        if let cached = await CoverArtworkCache.shared.get(url) { return cached }
+        guard let data = await optionalArtwork(url, session: session, limit: limit) else { return nil }
+        await CoverArtworkCache.shared.store(data, for: url)
+        return data
+    }
+
     @concurrent static func optionalArtwork(_ url: URL?, session: URLSession, limit: Int = 20_000_000) async -> Data? {
         guard let url, !Task.isCancelled else { return nil }
-        do {
-            let (bytes, response) = try await session.bytes(from: url)
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  response.expectedContentLength <= Int64(limit) else { return nil }
-            var data = Data()
-            for try await byte in bytes {
-                guard data.count < limit else { return nil }
-                data.append(byte)
+        let task = session.dataTask(with: url)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let delegate = BoundedDataDelegate(limit: limit, continuation: continuation)
+                task.delegate = delegate
+                task.resume()
             }
-            return Task.isCancelled ? nil : data
-        } catch { return nil }
+        } onCancel: {
+            task.cancel()
+        }
     }
     private func restartTransfersForNetworkPolicy() async {
         guard hasActivated, !changingNetwork, !changingSession else { return }

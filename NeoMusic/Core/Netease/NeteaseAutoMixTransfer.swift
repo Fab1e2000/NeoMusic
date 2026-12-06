@@ -59,7 +59,7 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    private func startRequest(_ url: URL) {
+    private static let sharedSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
@@ -68,9 +68,12 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
         config.timeoutIntervalForResource = 180
         config.httpCookieStorage = nil
         config.urlCache = nil
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.session = session
-        let task = session.downloadTask(with: url)
+        return URLSession(configuration: config)
+    }()
+
+    private func startRequest(_ url: URL) {
+        let task = Self.sharedSession.downloadTask(with: url)
+        task.delegate = self
         task.priority = URLSessionTask.lowPriority
         request = task
     }
@@ -98,7 +101,6 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
         expiry?.cancel()
         expiry = nil
         request = nil
-        session?.invalidateAndCancel()
         session = nil
         continuation.resume(with: cancellation.map { .failure($0) } ?? result)
     }

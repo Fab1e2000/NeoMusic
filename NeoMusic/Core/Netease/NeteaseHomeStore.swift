@@ -101,12 +101,20 @@ import Observation
         artworkLoader.isReady = { [weak self] in self?.restored == true }
         artworkLoader.onChange = { [weak self] in self?.onArtworkChange?($0) }
     }
+    nonisolated private static let shanghaiCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+        return calendar
+    }()
+
     nonisolated static func day(_ date: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        let components = shanghaiCalendar.dateComponents([.year, .month, .day], from: date)
+        let year = components.year ?? 0
+        let month = components.month ?? 0
+        let day = components.day ?? 0
+        let mPrefix = month < 10 ? "0" : ""
+        let dPrefix = day < 10 ? "0" : ""
+        return "\(year)-\(mPrefix)\(month)-\(dPrefix)\(day)"
     }
     private var scope: String { userID.map(String.init) ?? "public" }
     func activate(_ session: NeteaseSavedSession?, refresh: Bool = true) async {
@@ -130,27 +138,28 @@ import Observation
             guard revision == generation, !Task.isCancelled else { return }
             userID = session?.profile.userID; credential = session?.credential
             let owner = scope, date = Self.day(now()), signedIn = userID != nil
-            let loadedRecommendations = (try? await pageCache.load([NeteaseMusicPlaylist].self, scope: owner, key: "recommendations")) ?? []
-            let today = signedIn ? try? await pageCache.load(NeteaseDailySnapshot.self, scope: owner, key: "daily:" + date) : nil
+            var batchKeys = ["recommendations", "feed", "home-charts", "home-new-songs"]
+            if signedIn {
+                batchKeys.append("daily:" + date)
+                batchKeys.append("home-followed")
+                batchKeys.append("home-roaming")
+            }
+            let rawBatch = (try? await pageCache.loadRawBatch(scope: owner, keys: batchKeys)) ?? [:]
             guard revision == generation, !Task.isCancelled else { return }
+            let decoder = JSONDecoder()
+            let loadedRecommendations = rawBatch["recommendations"].flatMap { try? decoder.decode([NeteaseMusicPlaylist].self, from: $0) } ?? []
+            let today = signedIn ? rawBatch["daily:" + date].flatMap { try? decoder.decode(NeteaseDailySnapshot.self, from: $0) } : nil
             var snapshots: [String: NeteaseDailySnapshot] = [:]
             if signedIn, let today, Self.matches(today, key: date) {
                 snapshots[date] = today
                 snapshots[today.id] = today
             }
             cache = Cache(recommendations: loadedRecommendations, snapshots: snapshots)
-            let loadedFeed = try? await pageCache.load(NeteaseHomeFeed.self, scope: scope, key: "feed")
-            guard revision == generation, !Task.isCancelled else { return }
-            feed = loadedFeed
-            let loadedCharts = try? await pageCache.load(NeteaseHomeFeed.Block.self, scope: scope, key: "home-charts")
-            let loadedFollowed = userID == nil ? nil : try? await pageCache.load(NeteaseHomeFeed.Block.self, scope: scope, key: "home-followed")
-            guard revision == generation, !Task.isCancelled else { return }
-            charts = loadedCharts; followedReleases = loadedFollowed
-            let loadedNewSongs = try? await pageCache.load(NeteaseHomeFeed.Block.self, scope: scope, key: "home-new-songs")
-            let loadedRoaming = userID == nil ? nil : try? await pageCache.load(RoamingCache.self, scope: scope, key: "home-roaming")
-            guard revision == generation, !Task.isCancelled else { return }
-            newSongs = loadedNewSongs
-            roamingCache = loadedRoaming
+            feed = rawBatch["feed"].flatMap { try? decoder.decode(NeteaseHomeFeed.self, from: $0) }
+            charts = rawBatch["home-charts"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) }
+            followedReleases = signedIn ? rawBatch["home-followed"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) } : nil
+            newSongs = rawBatch["home-new-songs"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) }
+            roamingCache = signedIn ? rawBatch["home-roaming"].flatMap { try? decoder.decode(RoamingCache.self, from: $0) } : nil
             rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
@@ -360,9 +369,7 @@ import Observation
     var dailyArtworkExpiresAt: Date? {
         let date = now()
         guard daily?.date == Self.day(date) else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
-        return calendar.dateInterval(of: .day, for: date)?.end
+        return Self.shanghaiCalendar.dateInterval(of: .day, for: date)?.end
     }
 
     private func firstTrackArtwork(_ id: Int64) -> URL? {

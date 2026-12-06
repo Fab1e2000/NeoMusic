@@ -55,24 +55,49 @@ nonisolated enum AutoMixAnalysisError: Error {
     case modelMissing, invalidModelOutput, invalidAudioBuffer, unsupportedFile, noPlan, graphUnavailable
 }
 
+nonisolated private final class SendableMLModel: @unchecked Sendable {
+    let model: MLModel
+    init(_ model: MLModel) { self.model = model }
+}
+
 actor AutoMixAudioAnalyzer {
     static let shared = AutoMixAudioAnalyzer()
-    private var model: MLModel?
-    private var extractor: BeatNetFeatureExtractor?
+    private var model: SendableMLModel?
 
-    static func analyzeLocalFile(_ url: URL) async throws -> AnalyzedSong { try await shared.analyze(url) }
+    static func analyzeLocalFile(_ url: URL) async throws -> AnalyzedSong {
+        let box = try await shared.loadModel()
+        return try await analyzeConcurrently(url, box: box)
+    }
 
-    private func analyze(_ url: URL) throws -> AnalyzedSong {
+    @concurrent
+    private static func analyzeConcurrently(_ url: URL, box: SendableMLModel) async throws -> AnalyzedSong {
+        let model = box.model
         let reader = try AutoMixPCMReader(url: url)
-        let featureExtractor = try extractor ?? BeatNetFeatureExtractor()
-        extractor = featureExtractor
+        let featureExtractor = try BeatNetFeatureExtractor()
+        let expectedCount = BeatNetFeatureExtractor.frameCount * BeatNetFeatureExtractor.featureCount
+        let inputArray = try MLMultiArray(
+            shape: [
+                1, NSNumber(value: BeatNetFeatureExtractor.frameCount),
+                NSNumber(value: BeatNetFeatureExtractor.featureCount),
+            ], dataType: .float32)
+        let inputPointer = inputArray.dataPointer.bindMemory(to: Float.self, capacity: expectedCount)
+        let provider = try MLDictionaryFeatureProvider(dictionary: ["features": inputArray])
+
+        var sampleBuffer: [Float] = []
+        sampleBuffer.reserveCapacity(BeatNetFeatureExtractor.sampleRate * Int(BeatNetFeatureExtractor.windowDuration))
         var segments: [AutoMixTrackAnalysis] = []
-        while true {
+        while try reader.nextWindow(into: &sampleBuffer) {
             try Task.checkCancellation()
-            let samples = try reader.nextWindow()
-            guard !samples.isEmpty else { break }
             let start = Double(segments.count) * BeatNetFeatureExtractor.windowDuration
-            segments.append(try analyzeWindow(samples, regionStart: start, featureExtractor: featureExtractor))
+            let features = try featureExtractor.extract(from: sampleBuffer, intoFeatureBuffer: inputPointer)
+            try Task.checkCancellation()
+            let (beats, downbeats) = try activations(from: model, provider: provider)
+            segments.append(BeatNetTemporalDecoder.decode(
+                beatActivations: beats, downbeatActivations: downbeats,
+                energy: features.normalizedEnergy, loudnessDecibels: features.loudnessDecibels,
+                lowFrequencyRatios: features.lowFrequencyRatios, midFrequencyRatios: features.midFrequencyRatios,
+                highFrequencyRatios: features.highFrequencyRatios, spectralNovelty: features.spectralNovelty,
+                regionStart: start))
         }
         guard !segments.isEmpty else { throw AutoMixAnalysisError.invalidAudioBuffer }
         try Task.checkCancellation()
@@ -80,20 +105,7 @@ actor AutoMixAudioAnalyzer {
             duration: reader.duration, track: mergeFullTrackSegments(segments, duration: reader.duration))
     }
 
-    private func analyzeWindow(
-        _ samples: [Float], regionStart: TimeInterval, featureExtractor: BeatNetFeatureExtractor
-    ) throws -> AutoMixTrackAnalysis {
-        let features = try featureExtractor.extract(from: samples)
-        try Task.checkCancellation()
-        let activations = try predict(features.values)
-        return BeatNetTemporalDecoder.decode(
-            activations: activations, energy: features.normalizedEnergy, loudnessDecibels: features.loudnessDecibels,
-            lowFrequencyRatios: features.lowFrequencyRatios, midFrequencyRatios: features.midFrequencyRatios,
-            highFrequencyRatios: features.highFrequencyRatios, spectralNovelty: features.spectralNovelty,
-            regionStart: regionStart)
-    }
-
-    private func mergeFullTrackSegments(_ segments: [AutoMixTrackAnalysis], duration: TimeInterval)
+    private static func mergeFullTrackSegments(_ segments: [AutoMixTrackAnalysis], duration: TimeInterval)
         -> AutoMixTrackAnalysis
     {
         let framesPerSecond = 50.0
@@ -124,8 +136,12 @@ actor AutoMixAudioAnalyzer {
             copy(segment.modelBeatActivations, into: &modelBeatActivations, at: startFrame)
             copy(segment.modelDownbeatActivations, into: &modelDownbeatActivations, at: startFrame)
             let segmentEnd = min(segment.regionStart + BeatNetFeatureExtractor.windowDuration, duration)
-            beats.append(contentsOf: segment.beats.filter { $0 >= segment.regionStart && $0 < segmentEnd })
-            downbeats.append(contentsOf: segment.downbeats.filter { $0 >= segment.regionStart && $0 < segmentEnd })
+            for beat in segment.beats where beat >= segment.regionStart && beat < segmentEnd {
+                beats.append(beat)
+            }
+            for downbeat in segment.downbeats where downbeat >= segment.regionStart && downbeat < segmentEnd {
+                downbeats.append(downbeat)
+            }
 
             let coveredDuration = max(segmentEnd - segment.regionStart, 0)
             let confidence = min(max(segment.confidence, 0), 1)
@@ -139,66 +155,80 @@ actor AutoMixAudioAnalyzer {
         return AutoMixTrackAnalysis(
             bpm: bpmWeight > 0 ? bpmWeightedSum / bpmWeight : segments.first?.bpm ?? 120,
             confidence: confidenceWeight > 0
-                ? confidenceWeightedSum / confidenceWeight : segments.first?.confidence ?? 0, beats: beats.sorted(),
-            downbeats: downbeats.sorted(), regionStart: 0, normalizedEnergy: energy,
+                ? confidenceWeightedSum / confidenceWeight : segments.first?.confidence ?? 0,
+            beats: beats, downbeats: downbeats, regionStart: 0, normalizedEnergy: energy,
             loudnessDecibels: loudnessDecibels, lowFrequencyRatios: lowFrequencyRatios,
             midFrequencyRatios: midFrequencyRatios, highFrequencyRatios: highFrequencyRatios,
             spectralNovelty: spectralNovelty, modelBeatActivations: modelBeatActivations,
             modelDownbeatActivations: modelDownbeatActivations)
     }
 
-    private func copy(_ source: [Float], into destination: inout [Float], at startIndex: Int) {
+    private static func copy(_ source: [Float], into destination: inout [Float], at startIndex: Int) {
         guard startIndex >= 0, startIndex < destination.count else { return }
         let count = min(source.count, destination.count - startIndex)
         guard count > 0 else { return }
         destination.replaceSubrange(startIndex..<(startIndex + count), with: source.prefix(count))
     }
 
-    private func loadModel() throws -> MLModel {
+    private func loadModel() throws -> SendableMLModel {
         if let model { return model }
         guard let modelURL = Bundle.main.url(forResource: "BeatNetBDA", withExtension: "mlmodelc") else {
             throw AutoMixAnalysisError.modelMissing
         }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuOnly
-        let loadedModel = try MLModel(contentsOf: modelURL, configuration: configuration)
+        let loadedModel = SendableMLModel(try MLModel(contentsOf: modelURL, configuration: configuration))
         model = loadedModel
         return loadedModel
     }
 
-    private func predict(_ features: [Float]) throws -> [(beat: Float, downbeat: Float)] {
-        let expectedCount = BeatNetFeatureExtractor.frameCount * BeatNetFeatureExtractor.featureCount
-        guard features.count == expectedCount else { throw AutoMixAnalysisError.invalidModelOutput }
-        let input = try MLMultiArray(
-            shape: [
-                1, NSNumber(value: BeatNetFeatureExtractor.frameCount),
-                NSNumber(value: BeatNetFeatureExtractor.featureCount),
-            ], dataType: .float32)
-        let inputPointer = input.dataPointer.bindMemory(to: Float.self, capacity: expectedCount)
-        features.withUnsafeBufferPointer { featuresPointer in
-            guard let baseAddress = featuresPointer.baseAddress else { return }
-            inputPointer.update(from: baseAddress, count: expectedCount)
-        }
-        let provider = try MLDictionaryFeatureProvider(dictionary: ["features": input])
-        return try activations(from: loadModel(), provider: provider)
-    }
-
-    private func activations(from model: MLModel, provider: MLFeatureProvider) throws -> [(
-        beat: Float, downbeat: Float
-    )] {
+    private static func activations(from model: MLModel, provider: MLFeatureProvider) throws -> (
+        beats: [Float], downbeats: [Float]
+    ) {
         try Task.checkCancellation()
         let prediction = try model.prediction(from: provider)
+        let frameCount = BeatNetFeatureExtractor.frameCount
         guard let output = prediction.featureValue(for: "activations")?.multiArrayValue,
-            output.shape.map(\.intValue) == [1, BeatNetFeatureExtractor.frameCount, 2]
+            output.shape.count == 3,
+            output.shape[0].intValue == 1,
+            output.shape[1].intValue == frameCount,
+            output.shape[2].intValue == 2
         else { throw AutoMixAnalysisError.invalidModelOutput }
-        var activations: [(Float, Float)] = []
-        activations.reserveCapacity(BeatNetFeatureExtractor.frameCount)
-        for frame in 0..<BeatNetFeatureExtractor.frameCount {
-            let beat = output[[0, NSNumber(value: frame), 0]].floatValue
-            let downbeat = output[[0, NSNumber(value: frame), 1]].floatValue
-            activations.append((beat, downbeat))
+
+        let frameStride = output.strides[1].intValue
+        let channelStride = output.strides[2].intValue
+        var beats = [Float](repeating: 0, count: frameCount)
+        var downbeats = [Float](repeating: 0, count: frameCount)
+
+        switch output.dataType {
+        case .float32:
+            let ptr = output.dataPointer.assumingMemoryBound(to: Float.self)
+            for frame in 0..<frameCount {
+                let base = frame * frameStride
+                beats[frame] = ptr[base]
+                downbeats[frame] = ptr[base + channelStride]
+            }
+        case .float16:
+            let ptr = output.dataPointer.assumingMemoryBound(to: Float16.self)
+            for frame in 0..<frameCount {
+                let base = frame * frameStride
+                beats[frame] = Float(ptr[base])
+                downbeats[frame] = Float(ptr[base + channelStride])
+            }
+        case .double:
+            let ptr = output.dataPointer.assumingMemoryBound(to: Double.self)
+            for frame in 0..<frameCount {
+                let base = frame * frameStride
+                beats[frame] = Float(ptr[base])
+                downbeats[frame] = Float(ptr[base + channelStride])
+            }
+        default:
+            for frame in 0..<frameCount {
+                beats[frame] = output[[0, NSNumber(value: frame), 0]].floatValue
+                downbeats[frame] = output[[0, NSNumber(value: frame), 1]].floatValue
+            }
         }
-        return activations
+        return (beats, downbeats)
     }
 
 }
@@ -207,14 +237,13 @@ nonisolated private enum BeatNetTemporalDecoder {
     private static let framesPerSecond = 50.0
 
     static func decode(
-        activations: [(beat: Float, downbeat: Float)], energy: [Float], loudnessDecibels: [Float],
+        beatActivations: [Float], downbeatActivations: [Float], energy: [Float], loudnessDecibels: [Float],
         lowFrequencyRatios: [Float], midFrequencyRatios: [Float], highFrequencyRatios: [Float],
         spectralNovelty: [Float], regionStart: TimeInterval
     ) -> AutoMixTrackAnalysis {
-        let beatActivations = activations.map(\.beat)
-        let downbeatActivations = activations.map(\.downbeat)
         let lagRange = 12...55
-        let correlationScores = lagRange.map { lag in autocorrelation(values: beatActivations, lag: lag) }
+        let correlationScores = BeatNetFeatureExtractor.autocorrelationScores(
+            values: beatActivations, lagRange: lagRange)
         var bestLag = lagRange.lowerBound
         var bestScore: Float = -.infinity
         for (offset, score) in correlationScores.enumerated() where score > bestScore {
@@ -240,21 +269,6 @@ nonisolated private enum BeatNetTemporalDecoder {
             midFrequencyRatios: midFrequencyRatios, highFrequencyRatios: highFrequencyRatios,
             spectralNovelty: spectralNovelty, modelBeatActivations: beatActivations,
             modelDownbeatActivations: downbeatActivations)
-    }
-
-    private static func autocorrelation(values: [Float], lag: Int) -> Float {
-        guard values.count > lag else { return 0 }
-        var numerator: Float = 0
-        var leftEnergy: Float = 0
-        var rightEnergy: Float = 0
-        for index in lag..<values.count {
-            let left = values[index]
-            let right = values[index - lag]
-            numerator += left * right
-            leftEnergy += left * left
-            rightEnergy += right * right
-        }
-        return numerator / max(sqrt(leftEnergy * rightEnergy), .leastNonzeroMagnitude)
     }
 
     private static func correctedLag(_ lag: Int, scores: [Float], lagRange: ClosedRange<Int>) -> Int {

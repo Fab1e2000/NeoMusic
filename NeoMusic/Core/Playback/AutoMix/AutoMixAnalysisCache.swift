@@ -8,10 +8,74 @@ actor AutoMixAnalysisCache {
         let modified: Date
         let inode: UInt64
     }
+    private struct PackedTrack: Codable {
+        let bpm: Double
+        let confidence: Double
+        let regionStart: TimeInterval
+        let beats: Data
+        let downbeats: Data
+        let normalizedEnergy: Data
+        let loudnessDecibels: Data
+        let lowFrequencyRatios: Data
+        let midFrequencyRatios: Data
+        let highFrequencyRatios: Data
+        let spectralNovelty: Data
+        let modelBeatActivations: Data
+        let modelDownbeatActivations: Data
+
+        init(_ track: AutoMixTrackAnalysis) {
+            bpm = track.bpm
+            confidence = track.confidence
+            regionStart = track.regionStart
+            beats = Self.pack(track.beats)
+            downbeats = Self.pack(track.downbeats)
+            normalizedEnergy = Self.pack(track.normalizedEnergy)
+            loudnessDecibels = Self.pack(track.loudnessDecibels)
+            lowFrequencyRatios = Self.pack(track.lowFrequencyRatios)
+            midFrequencyRatios = Self.pack(track.midFrequencyRatios)
+            highFrequencyRatios = Self.pack(track.highFrequencyRatios)
+            spectralNovelty = Self.pack(track.spectralNovelty)
+            modelBeatActivations = Self.pack(track.modelBeatActivations)
+            modelDownbeatActivations = Self.pack(track.modelDownbeatActivations)
+        }
+
+        func unpack() -> AutoMixTrackAnalysis {
+            AutoMixTrackAnalysis(
+                bpm: bpm, confidence: confidence,
+                beats: Self.unpack(beats, as: TimeInterval.self),
+                downbeats: Self.unpack(downbeats, as: TimeInterval.self),
+                regionStart: regionStart,
+                normalizedEnergy: Self.unpack(normalizedEnergy, as: Float.self),
+                loudnessDecibels: Self.unpack(loudnessDecibels, as: Float.self),
+                lowFrequencyRatios: Self.unpack(lowFrequencyRatios, as: Float.self),
+                midFrequencyRatios: Self.unpack(midFrequencyRatios, as: Float.self),
+                highFrequencyRatios: Self.unpack(highFrequencyRatios, as: Float.self),
+                spectralNovelty: Self.unpack(spectralNovelty, as: Float.self),
+                modelBeatActivations: Self.unpack(modelBeatActivations, as: Float.self),
+                modelDownbeatActivations: Self.unpack(modelDownbeatActivations, as: Float.self))
+        }
+
+        private static func pack<T>(_ values: [T]) -> Data {
+            values.withUnsafeBytes { Data($0) }
+        }
+
+        private static func unpack<T>(_ data: Data, as _: T.Type) -> [T] {
+            let stride = MemoryLayout<T>.stride
+            let count = data.count / stride
+            guard count > 0 else { return [] }
+            return Array<T>(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                data.withUnsafeBytes { raw in
+                    _ = UnsafeMutableRawBufferPointer(buffer).copyBytes(from: raw.prefix(count * stride))
+                }
+                initializedCount = count
+            }
+        }
+    }
     private struct Entry: Codable {
         let signature: Signature?
         var version: String? = nil
-        let song: AnalyzedSong
+        let duration: TimeInterval
+        let packedTrack: PackedTrack
     }
     private struct Key: Hashable {
         let id: String
@@ -27,7 +91,7 @@ actor AutoMixAnalysisCache {
     }
     private var pending: [Key: Job] = [:]
 
-    private var recentLocal: [(key: Key, song: AnalyzedSong)] = []
+    private var recentSongs: [(key: Key, song: AnalyzedSong)] = []
     private let directory: URL
     private struct Budget {
         let bytes: Int64
@@ -36,8 +100,14 @@ actor AutoMixAnalysisCache {
     private let onlineBudget: Budget
     private let localBudget: Budget
     private let analyze: @Sendable (URL) async throws -> AnalyzedSong
+    private let encoder: PropertyListEncoder = {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        return encoder
+    }()
+    private let decoder = PropertyListDecoder()
 
-    init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BeatNet-4934cc9-v1"),
+    init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BeatNet-4934cc9-v2"),
          onlineByteLimit: Int64 = 32 * 1024 * 1024, onlineEntryLimit: Int = 128,
          localByteLimit: Int64 = 32 * 1024 * 1024, localEntryLimit: Int = 128,
          analyze: @escaping @Sendable (URL) async throws -> AnalyzedSong = AutoMixAudioAnalyzer.analyzeLocalFile) {
@@ -62,26 +132,25 @@ actor AutoMixAnalysisCache {
         if let lease, (!lease.access.isValid || lease.url != url) { throw CancellationError() }
         let key = Key(id: id, signature: lease == nil ? try signature(url) : nil,
                       version: lease?.version, directory: lease?.analysisDirectory ?? directory)
-        if lease == nil, let index = recentLocal.firstIndex(where: { $0.key == key }) {
-            let hit = recentLocal.remove(at: index)
-            recentLocal.append(hit)
+        if let index = recentSongs.firstIndex(where: { $0.key == key }) {
+            let hit = recentSongs.remove(at: index)
+            recentSongs.append(hit)
             return hit.song
         }
         let cacheIdentity = key.version.map { id + "\u{1F}" + $0 } ?? id
-        let digest = SHA256.hash(data: Data(cacheIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hexDigest(of: Data(cacheIdentity.utf8))
         let file = key.directory.appendingPathComponent(digest + ".plist")
-        if let data = try? Data(contentsOf: file), let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
+        if let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+           let entry = try? decoder.decode(Entry.self, from: data),
            entry.signature == key.signature, entry.version == key.version {
+            let song = AnalyzedSong(duration: entry.duration, track: entry.packedTrack.unpack())
             let touch = {
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
-                _ = try? self.prune(in: key.directory, keeping: file, budget: lease == nil ? self.localBudget : self.onlineBudget)
             }
             if let lease { try lease.access.whileValid(touch) }
-            else {
-                touch()
-                rememberLocal(entry.song, key: key)
-            }
-            return entry.song
+            else { touch() }
+            rememberSong(song, key: key)
+            return song
         }
 
         let waiter = UUID()
@@ -125,7 +194,10 @@ actor AutoMixAnalysisCache {
         guard pending[key]?.token == token else { throw CancellationError() }
         if let expected = key.signature, try signature(url) != expected { throw CancellationError() }
         do {
-            let data = try PropertyListEncoder().encode(Entry(signature: key.signature, version: key.version, song: song))
+            let entry = Entry(
+                signature: key.signature, version: key.version,
+                duration: song.duration, packedTrack: PackedTrack(song.track))
+            let data = try encoder.encode(entry)
             let budget = lease == nil ? localBudget : onlineBudget
             let write = {
                 let size = Int64(data.count)
@@ -141,7 +213,7 @@ actor AutoMixAnalysisCache {
             }
         } catch is CancellationError { throw CancellationError() }
         catch { AppLogger.failure(AppLogger.playback, "automix.cache.write", error: error) }
-        if lease == nil { rememberLocal(song, key: key) }
+        rememberSong(song, key: key)
         return song
     }
 
@@ -175,10 +247,10 @@ actor AutoMixAnalysisCache {
         return false
     }
 
-    private func rememberLocal(_ song: AnalyzedSong, key: Key) {
-        recentLocal.removeAll { $0.key.id == key.id }
-        recentLocal.append((key, song))
-        if recentLocal.count > 3 { recentLocal.removeFirst() }
+    private func rememberSong(_ song: AnalyzedSong, key: Key) {
+        recentSongs.removeAll { $0.key == key }
+        recentSongs.append((key, song))
+        if recentSongs.count > 16 { recentSongs.removeFirst() }
     }
 
     private func cancel(_ key: Key, waiter: UUID) {

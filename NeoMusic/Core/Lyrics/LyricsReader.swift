@@ -27,20 +27,30 @@ actor LyricsReader {
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let canonicalAudio = audioURL.resolvingSymlinksInPath().standardizedFileURL
         guard canonicalAudio.pathComponents.starts(with: canonicalRoot), canonicalAudio.pathComponents.count > canonicalRoot.count else { throw Failure.outsideLibrary }
-        let stem = canonicalAudio.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
-        let candidates = try FileManager.default.contentsOfDirectory(at: canonicalAudio.deletingLastPathComponent(), includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            .filter { $0.pathExtension.lowercased() == "lrc" && $0.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping == stem }
-            .sorted { $0.path < $1.path }
+        let directSidecar = canonicalAudio.deletingPathExtension().appendingPathExtension("lrc")
         var sidecarFailure: Error?
-        for candidate in candidates {
-            try Task.checkCancellation()
-            let values = try candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+        if let values = try? directSidecar.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+           values.isRegularFile == true, values.isSymbolicLink != true {
             do {
-                var result = try read(candidate)
+                var result = try read(directSidecar)
                 result.source = "同目录 LRC"
                 if !result.isEmpty { return result }
             } catch { sidecarFailure = error }
+        } else {
+            let stem = canonicalAudio.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
+            let candidates = try FileManager.default.contentsOfDirectory(at: canonicalAudio.deletingLastPathComponent(), includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                .filter { $0.pathExtension.lowercased() == "lrc" && $0.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping == stem }
+                .sorted { $0.path < $1.path }
+            for candidate in candidates {
+                try Task.checkCancellation()
+                let values = try candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                do {
+                    var result = try read(candidate)
+                    result.source = "同目录 LRC"
+                    if !result.isEmpty { return result }
+                } catch { sidecarFailure = error }
+            }
         }
         let asset = AVURLAsset(url: canonicalAudio)
         if let text = try? await asset.load(.lyrics), !text.isEmpty {
@@ -97,7 +107,7 @@ actor LyricsReader {
     }
 
     private func importedURL(_ id: String) -> URL {
-        let key = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        let key = SHA256.hexDigest(of: Data(id.utf8))
         return storageDirectory.appendingPathComponent(key).appendingPathExtension("lrc")
     }
 

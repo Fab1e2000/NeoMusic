@@ -105,8 +105,7 @@ final class NeteaseAccountClient: Sendable {
         let json: String
         do { json = String(decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self) }
         catch { throw NeteaseAccountError.requestEncoding }
-        let digest = Insecure.MD5.hash(data: Data("nobody\(path)use\(json)md5forencrypt".utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let digest = Self.hexEncoded(Insecure.MD5.hash(data: Data("nobody\(path)use\(json)md5forencrypt".utf8)), uppercase: false)
         let encrypted = try Self.encrypt(Data("\(path)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)".utf8))
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -119,7 +118,7 @@ final class NeteaseAccountClient: Sendable {
             : "NeteaseMusic \(appVersion)/5038 (iPhone; iOS \(osVersion); zh_CN)", forHTTPHeaderField: "User-Agent")
         if profile == .account { request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer") }
         request.setValue(Self.cookieHeader(fields: cookies, sessionCookie: cookie), forHTTPHeaderField: "Cookie")
-        request.httpBody = Data(("params=" + encrypted.map { String(format: "%02X", $0) }.joined()).utf8)
+        request.httpBody = Data(("params=" + Self.hexEncoded(encrypted, uppercase: true)).utf8)
         return PreparedRequest(request: request, authenticated: credential != nil, cookieStorage: storage, sessionCookie: cookie)
     }
 
@@ -226,8 +225,30 @@ final class NeteaseAccountClient: Sendable {
         }
     }
 
+    private static let cookieAllowedCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+    private static let lowerHexLUT = Array("0123456789abcdef".utf8)
+    private static let upperHexLUT = Array("0123456789ABCDEF".utf8)
+    private static let webAlphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".utf8)
+    private static let webAESFirstKey = Data("0CoJUm6Qyw8W8jud".utf8)
+    private nonisolated(unsafe) static let rsaPublicKey: SecKey? = {
+        let spki = Data(base64Encoded: "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB")!
+        var error: Unmanaged<CFError>?
+        return SecKeyCreateWithData(spki.dropFirst(22) as CFData, [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary, &error)
+    }()
+
+    private static func hexEncoded<S: Sequence>(_ bytes: S, uppercase: Bool) -> String where S.Element == UInt8 {
+        let lut = uppercase ? upperHexLUT : lowerHexLUT
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.underestimatedCount * 2)
+        for byte in bytes {
+            out.append(lut[Int(byte >> 4)])
+            out.append(lut[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     private static func cookieHeader(fields: [String: String], sessionCookie: HTTPCookie?) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let allowed = cookieAllowedCharacters
         var pairs = fields.sorted { $0.key < $1.key }.map { name, value in
             "\(name)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
         }
@@ -238,17 +259,17 @@ final class NeteaseAccountClient: Sendable {
     }
 
     private static func randomHex(byteCount: Int) -> String {
-        let alphabet = Array("0123456789abcdef".utf8)
+        let alphabet = lowerHexLUT
         var generator = SystemRandomNumberGenerator()
-        return String(decoding: (0..<(byteCount * 2)).map { _ in alphabet.randomElement(using: &generator)! }, as: UTF8.self)
+        return String(decoding: (0..<(byteCount * 2)).map { _ in alphabet[Int.random(in: 0..<16, using: &generator)] }, as: UTF8.self)
     }
 
     private final class SessionCookies: @unchecked Sendable {
         private let lock = NSLock()
-        private var jars: [SHA256.Digest?: HTTPCookieStorage] = [:]
+        private var jars: [String?: HTTPCookieStorage] = [:]
 
         func snapshot(for credential: NeteaseCredential?, url: URL) -> (HTTPCookieStorage?, HTTPCookie?) {
-            let key = credential.map { SHA256.hash(data: Data($0.musicU.utf8)) }
+            let key = credential?.musicU
             return lock.withLock {
                 let jar = jars[key] ?? URLSessionConfiguration.ephemeral.httpCookieStorage
                 jars[key] = jar
@@ -281,7 +302,7 @@ final class NeteaseAccountClient: Sendable {
         }
 
         func clear(for credential: NeteaseCredential) {
-            let key = SHA256.hash(data: Data(credential.musicU.utf8))
+            let key: String? = credential.musicU
             lock.withLock { _ = jars.removeValue(forKey: key) }
         }
     }
@@ -339,19 +360,17 @@ final class NeteaseAccountClient: Sendable {
         var payload = fields
         payload["csrf_token"] = credential?.csrf ?? ""
         let json = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".utf8)
+        let alphabet = Self.webAlphabet
         var generator = SystemRandomNumberGenerator()
-        let secret = Data((0..<16).map { _ in alphabet.randomElement(using: &generator)! })
-        let first = try Self.encryptCBC(json, key: Data("0CoJUm6Qyw8W8jud".utf8)).base64EncodedString()
+        let secret = Data((0..<16).map { _ in alphabet[Int.random(in: 0..<alphabet.count, using: &generator)] })
+        let first = try Self.encryptCBC(json, key: Self.webAESFirstKey).base64EncodedString()
         let params = try Self.encryptCBC(Data(first.utf8), key: secret).base64EncodedString()
-        let spki = Data(base64Encoded: "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB")!
+        guard let key = Self.rsaPublicKey else { throw NeteaseAccountError.requestEncoding }
         var error: Unmanaged<CFError>?
-        guard let key = SecKeyCreateWithData(spki.dropFirst(22) as CFData, [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary, &error) else { throw NeteaseAccountError.requestEncoding }
         let block = Data(repeating: 0, count: 112) + Data(secret.reversed())
         guard let encrypted = SecKeyCreateEncryptedData(key, .rsaEncryptionRaw, block as CFData, &error) as Data? else { throw NeteaseAccountError.requestEncoding }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        let encoded = params.addingPercentEncoding(withAllowedCharacters: allowed)!
-        let rsa = encrypted.map { String(format: "%02x", $0) }.joined()
+        let encoded = params.addingPercentEncoding(withAllowedCharacters: Self.cookieAllowedCharacters)!
+        let rsa = Self.hexEncoded(encrypted, uppercase: false)
         let url = URL(string: "https://music.163.com/weapi/" + path.dropFirst(5))!
         let (storage, cookie) = sessionCookies.snapshot(for: credential, url: url)
         var request = URLRequest(url: url)
