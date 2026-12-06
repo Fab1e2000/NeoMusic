@@ -525,7 +525,8 @@ final class OnlineLibraryIntegration {
                     let key = DeferredArtworkKey(domain: .libraryPlaylist, session: music.sessionRevision, playlistID: value.id)
                     cover = .deferred(id: key.rawValue, placeholder: .playlist)
                 }
-                var item = LibraryPlaylistItem(id: PlaylistRouteIdentity.accountID(owner: owner, playlistID: value.id), title: value.title,
+                let title = value.creatorID == owner ? value.title : NeteasePlaylistTitle.display(value.title, creator: value.creator, category: account.home?.officialPlaylistCategory(id: value.id))
+                var item = LibraryPlaylistItem(id: PlaylistRouteIdentity.accountID(owner: owner, playlistID: value.id), title: title,
                     artwork: cover, addedOrder: music.playlists.count - index,
                     sourceOwnerID: ownerID, subtitle: value.creator)
                 item.addedAt = value.createTime

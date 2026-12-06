@@ -302,6 +302,13 @@ import Observation
         }
     }
 
+    func officialPlaylistCategory(id: Int64) -> NeteaseHomeCategory? {
+        feed?.blocks.first { block in
+            (block.category == .radarPlaylists || block.kind == .officialPlaylists) &&
+                block.resources.contains { $0.numericID == id && ["list", "playlist"].contains($0.resourceType ?? "") }
+        }?.category
+    }
+
     var hotChartID: Int64? { hotChart?.numericID }
 
     private var hotChart: NeteaseHomeFeed.Resource? {

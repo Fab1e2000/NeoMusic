@@ -290,7 +290,10 @@ final class SearchMusicIntegration {
         case .playlist: route = .playlist(PlaylistRouteIdentity.homePlaylistID(resource.resourceID))
         default: route = nil
         }
-        return .init(id: resource.id, kind: kind, title: resource.title, subtitle: resource.subtitle,
+        let title = resource.kind == .playlist
+            ? NeteasePlaylistTitle.display(resource.title, creator: resource.subtitle, category: account.home?.officialPlaylistCategory(id: resource.resourceID))
+            : resource.title
+        return .init(id: resource.id, kind: kind, title: title, subtitle: resource.subtitle,
                      artwork: song?.artwork ?? cover, song: song, route: route)
     }
 

@@ -652,6 +652,7 @@ import Observation
         let displayFeed = home.map { NeteaseHomeFeed(blocks: $0.displayFeedBlocks, hasMore: nil, cursor: nil) }
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(matches ? displayFeed : nil, issues: issues, ownerID: owner,
+            playlistCreator: { home?.cachedDetail(id: $0)?.playlist.creator },
             artwork: { self.artwork($0) }, playlistArtwork: { self.feedPlaylistArtwork(id: $0, home: home) })
         let session = matches ? home?.sessionRevision : nil
         if feedPlaylistCovers.session != session || model.sections != sections { model.sections = sections }
@@ -692,6 +693,7 @@ import Observation
     }
 
     static func feedSections(_ feed: NeteaseHomeFeed?, issues: [HomeFeedIssue] = [], ownerID: String? = nil,
+                             playlistCreator: (Int64) -> String? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64) -> Artwork)? = nil) -> [HomeContentSection] {
         let sections: [HomeContentSection] = (feed?.blocks ?? []).compactMap { block in
             guard let category = block.category, !block.title.isEmpty else { return nil }
@@ -725,7 +727,8 @@ import Observation
                                      artwork: artwork(resource.artworkURL), action: .navigate(.artist("catalog:artist:\(id)")))
                     case "list", "playlist":
                         seen.insert(resource.id)
-                        return .init(id: resource.id, title: resource.title, subtitle: "",
+                        let title = NeteasePlaylistTitle.display(resource.title, creator: playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? "", category: category)
+                        return .init(id: resource.id, title: title, subtitle: "",
                                      artwork: playlistArtwork?(id) ?? artwork(resource.artworkURL), action: .navigate(.playlist("home:playlist:\(id)")))
                     default: return nil
                     }
@@ -1055,7 +1058,8 @@ import Observation
     }
     private func applyDetail(_ detail: NeteasePlaylistDetail, id: String, clearError: Bool) {
         let cover = Self.playlistArtwork(id: detail.playlist.id, home: account.home)
-        var item = LibraryPlaylistItem(id: id, title: detail.playlist.title, artwork: cover, sourceOwnerID: owner, subtitle: detail.playlist.creator)
+        let title = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: account.home?.officialPlaylistCategory(id: detail.playlist.id))
+        var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, sourceOwnerID: owner, subtitle: detail.playlist.creator)
         item.description = detail.playlist.description ?? ""
         item.updatedAt = detail.playlist.updateTime
         item.isReadOnlyContent = true

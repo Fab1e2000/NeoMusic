@@ -22,6 +22,28 @@ enum NeteaseHomeCategory: String, CaseIterable, Codable, Sendable {
     case charts, followedArtists, scenePlaylists, newSongs
 }
 
+enum NeteasePlaylistTitle {
+    private static let editorialCreators: Set<String> = [
+        "云音乐官方歌单", "云音乐私人雷达", "云音乐VIP", "云音乐游戏酱",
+        "云音乐电音星球", "云音乐运动星球", "云音乐古典星球", "云音乐KPOP星球"
+    ]
+
+    static func display(_ title: String, creator: String, category: @autoclosure () -> NeteaseHomeCategory?) -> String {
+        let isBar: (Character) -> Bool = { $0 == "|" || $0 == "｜" }
+        guard let first = title.firstIndex(where: isBar) else { return title }
+        let source = category()
+        guard source == .radarPlaylists || source == .scenePlaylists || editorialCreators.contains(creator) else { return title }
+        let left = title[..<first].trimmingCharacters(in: .whitespacesAndNewlines)
+        let last = title.lastIndex(where: isBar) ?? first
+        let right = title[title.index(after: last)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if left.isEmpty { return right.isEmpty ? title : right }
+        if right.isEmpty { return left }
+        if right.hasSuffix("雷达") || right == "每日推荐" { return right }
+        if source == .radarPlaylists && !left.hasSuffix("雷达") { return right }
+        return left
+    }
+}
+
 enum NeteaseHomeQuickAction: String, CaseIterable, Sendable {
     case dailySongs, hotSongs, heartMode, privateRadar, privateRoaming, similarSongs
 }
