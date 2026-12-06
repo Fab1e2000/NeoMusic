@@ -414,8 +414,7 @@ final class NowPlayingModel {
         self.sourceOwnerID = playbackOwner(for: songs, collection: collection, continuation: continuation, explicitOwner: sourceOwnerID)
         savedSourceTitle = source
         sourceTitleAwaitingIdentity = false
-        self.continuation = continuation
-        startCurrent()
+        startQueue(continuation: continuation)
     }
 
     func play(_ songs: [LibrarySongItem], startingAt index: Int, from source: String,
@@ -440,7 +439,16 @@ final class NowPlayingModel {
         self.sourceOwnerID = playbackOwner(for: songs, collection: collection, continuation: continuation, explicitOwner: sourceOwnerID)
         savedSourceTitle = source
         sourceTitleAwaitingIdentity = false
+        startQueue(continuation: continuation)
+    }
+
+    private func startQueue(continuation: PlaybackQueueContinuation?) {
         self.continuation = continuation
+        if continuation?.kind == .recommendations {
+            hasRecommendationBatch = true
+            recommendedEntries = Set(entryIDs)
+            repeatMode = .off
+        }
         startCurrent()
     }
 

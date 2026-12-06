@@ -19,7 +19,7 @@ struct HomeFeedPreview: View {
         feedbackOverride = feedbackMode
         let requestedAction = DebugLaunchRouter.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:))
         let waiting = (feedbackMode ?? DebugLaunchRouter.argument("-homeFeedbackPreview")) == "waiting"
-        _heroScrollID = State(initialValue: requestedAction ?? (waiting ? .privateRadar : nil))
+        _heroScrollID = State(initialValue: requestedAction ?? (waiting ? .heartMode : nil))
     }
     private var previewStart: Int? {
         guard let section = DebugLaunchRouter.argument("-homeFeedPreviewSection") else { return nil }
@@ -88,7 +88,7 @@ struct HomeFeedPreview: View {
         .scrollPosition(id: $heroScrollID, anchor: .leading)
     }
     private var quickActions: [HomeQuickActionItem] {
-        let covers: [HomeQuickAction: String] = [.dailySongs: "daily", .privateRadar: "radar", .hotSongs: "hot"]
+        let covers: [HomeQuickAction: String] = [.dailySongs: "daily", .heartMode: "radar", .hotSongs: "hot"]
         return HomeMusicIntegration.featuredCards.map { card in
             .init(action: card.action, artwork: covers[card.action].flatMap(quickArtwork), subtitle: card.action == .dailySongs ? "P*Light、巡音ルカ、ilem、不凋花project、MOCKER44.、星尘" : card.subtitle)
         }
@@ -99,7 +99,7 @@ struct HomeFeedPreview: View {
         return .file(URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("\(name).jpg"))
     }
     private func previewState(for action: HomeQuickAction) -> HomeQuickActionState {
-        if feedbackMode == "waiting", [.dailySongs, .privateRadar].contains(action) { return .loading }
+        if feedbackMode == "waiting", [.dailySongs, .heartMode].contains(action) { return .loading }
         let target = DebugLaunchRouter.argument("-homeQuickActionPreviewAction").flatMap(HomeQuickAction.init(rawValue:)) ?? .dailySongs
         guard action == target else { return .idle }
         if feedbackMode == "waiting" { return .loading }

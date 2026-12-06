@@ -46,7 +46,7 @@ import Observation
 @MainActor @Observable final class HomeMusicIntegration {
     static let featuredCards: [(action: HomeQuickAction, subtitle: String)] = [
         (.dailySongs, ""),
-        (.privateRadar, "发现与你合拍的歌单"),
+        (.heartMode, "播放心动推荐"),
         (.hotSongs, "网易云音乐热歌榜")
     ]
 
@@ -829,6 +829,7 @@ import Observation
     }
 
     func requestQuickAction(_ action: HomeQuickAction) {
+        if action == .heartMode { LibraryHaptics.lightImpact() }
         guard allowsQuickAction(action) else { return }
         cancelPendingPlayback()
         pendingFeedPlayback = nil
@@ -840,7 +841,7 @@ import Observation
             if effectiveOwnerID == nil { showsLogin = true }
             return
         }
-        if !action.opensDetail { LibraryHaptics.impact() }
+        if !action.opensDetail && action != .heartMode { LibraryHaptics.impact() }
         runQuickAction(action)
     }
 
@@ -885,8 +886,10 @@ import Observation
                     preview.usesPlaceholderCover = action == .privateRadar
                     self.publishNavigation(preview)
                 case .songs(let songs):
-                    guard !songs.isEmpty, userID != nil else { return }
-                    self.player.requestPlay(songs.map(self.mapSong), from: action.title, shuffled: false, givesFeedback: false)
+                    guard !songs.isEmpty, let userID else { return }
+                    let continuation = action == .heartMode ? PlaybackQueueContinuation(ownerID: String(userID), kind: .recommendations) : nil
+                    self.player.requestPlay(songs.map(self.mapSong), from: action.title, shuffled: false,
+                                            continuation: continuation, givesFeedback: false)
                 case .roaming(let id, let songs):
                     guard !songs.isEmpty, let userID else { return }
                     let continuation = PlaybackQueueContinuation(ownerID: String(userID))
