@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>01 · 个人电台 / 私人雷达 动态封面复刻</title>
+  <title>NeoMusic 动态封面预览</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -155,10 +155,37 @@
       border-radius: 14px;
       box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
     }
+    #cover-picker {
+      font: inherit; color: var(--text); background: var(--panel);
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px;
+    }
+    [hidden] { display: none !important; }
+    .cover-headline {
+      position: absolute; inset: 0 0 3% 0; display: grid; place-items: center;
+      font-size: 40px; font-weight: 650; color: white; pointer-events: none;
+    }
+    .card-shell[data-captured] .copy-block { left: 16px; right: 14px; bottom: 14px; }
+    .card-shell[data-captured] .subtitle, .cover-description {
+      color: white; font-size: 13px; font-weight: 400; line-height: 1.38;
+      mix-blend-mode: plus-lighter;
+    }
+    .card-shell[data-captured] .subtitle { font-size: 12px; opacity: .85; }
+    .card-shell[data-captured] .title { font-size: 15px; font-weight: 600; text-shadow: none; }
+    .cover-description { margin-top: 2px; opacity: .86; }
   </style>
 </head>
 <body>
   <div class="toolbar">
+    <select id="cover-picker" aria-label="选择动态封面">
+      <option value="station">个人电台 / 私人雷达</option>
+      <option value="focus">凝神专注</option>
+      <option value="chill">放松歌单</option>
+      <option value="discovery">探索电台</option>
+      <option value="new-music">每日推荐</option>
+      <option value="energy">能量充电</option>
+      <option value="happy">开心能量棒</option>
+      <option value="leisure">乐享悠闲</option>
+    </select>
     <div class="seg">
       <button id="btn-am" type="button" class="active">原版复刻</button>
       <button id="btn-neo" type="button">私人雷达预览</button>
@@ -173,16 +200,20 @@
   <div class="card-shell">
     <canvas id="card-canvas"></canvas>
 
+    <div id="cover-headline" class="cover-headline" hidden></div>
     <span class="brand-neo">NeoMusic</span>
 
     <div class="copy-block">
       <div id="card-subtitle" class="subtitle">专属推荐</div>
       <div id="card-title" class="title">Elster Lee 的电台</div>
+      <div id="cover-description" class="cover-description" hidden></div>
     </div>
 
     <div class="inner-rim"></div>
   </div>
 
+  <script src="newcomer/ribbons.js"></script>
+  <script src="newcomer/designs.js"></script>
   <script>
     (() => {
       const canvas = document.getElementById('card-canvas');
@@ -197,7 +228,33 @@
 
       const W_CSS = 248;
       const H_CSS = 330;
-      const LOOP_DURATION = 640 / 60;
+      const stationDuration = 640 / 60;
+      let duration = stationDuration;
+      const picker = document.getElementById('cover-picker');
+      const headline = document.getElementById('cover-headline');
+      const description = document.getElementById('cover-description');
+      const shell = document.querySelector('.card-shell');
+      const copy = {
+        focus: ['专属心情好歌', '凝神专注', '随音乐进入心流，全神贯注、灵感无限。'],
+        chill: ['专属推荐', '', 'ELECTROCUTICA、Haruno、ASU、Maigo Hanyuu、Michael Azusa、Milkoi 和以及其他', '放松歌单'],
+        discovery: ['专属推荐', '探索电台'],
+        'new-music': ['', '', 'P*Light、巡音ルカ、ilem、不凋花project、MOCKER44.、星尘', '每日推荐'],
+        energy: ['', '', 'V.W.P、DECO*27、ASU、Harusaruhi、VALIS、PinocchioP、Albemuth、DUSTCELL 和以及其他', '能量充电'],
+        happy: ['专属心情好歌', '开心能量棒', '在旋律中汲取能量、提振精神，愉悦一整天。'],
+        leisure: ['专属心情好歌', '乐享悠闲', '随舒缓音律来一次深呼吸，放松身心。']
+      };
+      let selected = 'station';
+      let lastDraw = '';
+      function drawCover(seconds) {
+        if (selected === 'station') return renderAtTime(seconds);
+        const key = [selected, seconds, canvas.width, canvas.height].join('/');
+        if (lastDraw === key) return;
+        lastDraw = key;
+        ctx.save();
+        ctx.scale(canvas.width / 248, canvas.height / 330);
+        coverDesigns[selected].draw(ctx, seconds % duration);
+        ctx.restore();
+      }
 
       let dpr = Math.max(2, Math.min(3, window.devicePixelRatio || 2));
       function resizeCanvas() {
@@ -358,7 +415,7 @@
       }
 
       function renderAtTime(seconds) {
-        const frame = (seconds % LOOP_DURATION) * 60;
+        const frame = (seconds % duration) * 60;
         const phase = frame % 320;
         const sample = Math.floor(frame / 8);
         const mix = (frame % 8) / 8;
@@ -396,22 +453,22 @@
       let isDragging = false;
 
       function updateReadout() {
-        timeline.value = String(Math.round((currentTime / LOOP_DURATION) * 1000));
+        timeline.value = String(Math.round((currentTime / duration) * 1000));
         timeLabel.textContent = `${currentTime.toFixed(1)}s`;
       }
 
       function tick(now) {
         if (isPlaying && !isDragging) {
-          currentTime = (Math.max(0, now - playbackOrigin) / 1000) % LOOP_DURATION;
+          currentTime = (Math.max(0, now - playbackOrigin) / 1000) % duration;
           updateReadout();
         }
-        renderAtTime(currentTime);
+        drawCover(currentTime);
         requestAnimationFrame(tick);
       }
 
       btnPlay.addEventListener('click', () => {
         if (isPlaying && !isDragging) {
-          currentTime = ((performance.now() - playbackOrigin) / 1000) % LOOP_DURATION;
+          currentTime = ((performance.now() - playbackOrigin) / 1000) % duration;
           updateReadout();
         }
         isPlaying = !isPlaying;
@@ -428,10 +485,10 @@
       window.addEventListener('pointerup', finishScrub);
       window.addEventListener('pointercancel', finishScrub);
       timeline.addEventListener('input', () => {
-        currentTime = (Number(timeline.value) / 1000) * LOOP_DURATION;
+        currentTime = (Number(timeline.value) / 1000) * duration;
         playbackOrigin = performance.now() - currentTime * 1000;
         timeLabel.textContent = `${currentTime.toFixed(1)}s`;
-        renderAtTime(currentTime);
+        drawCover(currentTime);
       });
 
       function setMode(mode) {
@@ -441,6 +498,28 @@
         subtitleEl.textContent = isNeo ? '个人听歌轨迹' : '专属推荐';
         titleEl.textContent = isNeo ? '私人雷达' : 'Elster Lee 的电台';
       }
+
+      picker.addEventListener('change', () => {
+        selected = picker.value;
+        const motion = coverDesigns[selected];
+        duration = motion?.period ?? stationDuration;
+        lastDraw = '';
+        shell.toggleAttribute('data-captured', Boolean(motion));
+        btnAm.parentElement.hidden = Boolean(motion);
+        const [eyebrow, title, detail, center] = copy[selected] || [];
+        for (const [element, value] of [[subtitleEl, eyebrow], [titleEl, title], [description, detail], [headline, center]]) {
+          element.textContent = value || '';
+          element.hidden = !value;
+        }
+        if (!motion) {
+          subtitleEl.hidden = titleEl.hidden = false;
+          setMode(btnNeo.classList.contains('active') ? 'neo' : 'am');
+        }
+        currentTime = 0;
+        playbackOrigin = performance.now();
+        updateReadout();
+        drawCover(0);
+      });
 
       btnAm.addEventListener('click', () => setMode('am'));
       btnNeo.addEventListener('click', () => setMode('neo'));
