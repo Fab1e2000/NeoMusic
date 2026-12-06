@@ -90,7 +90,7 @@ struct HomeFeedPreview: View {
     private var quickActions: [HomeQuickActionItem] {
         let covers: [HomeQuickAction: String] = [.dailySongs: "daily", .privateRadar: "radar", .hotSongs: "hot"]
         return HomeMusicIntegration.featuredCards.map { card in
-            .init(action: card.action, artwork: covers[card.action].flatMap(quickArtwork), subtitle: card.subtitle)
+            .init(action: card.action, artwork: covers[card.action].flatMap(quickArtwork), subtitle: card.action == .dailySongs ? "P*Light、巡音ルカ、ilem、不凋花project、MOCKER44.、星尘" : card.subtitle)
         }
     }
     private func quickArtwork(_ name: String) -> Artwork? {

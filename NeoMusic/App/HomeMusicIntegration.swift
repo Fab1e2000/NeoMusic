@@ -45,7 +45,7 @@ import Observation
 
 @MainActor @Observable final class HomeMusicIntegration {
     static let featuredCards: [(action: HomeQuickAction, subtitle: String)] = [
-        (.dailySongs, "每天为你挑选的音乐"),
+        (.dailySongs, ""),
         (.privateRadar, "发现与你合拍的歌单"),
         (.hotSongs, "网易云音乐热歌榜")
     ]
@@ -805,7 +805,8 @@ import Observation
             let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
             let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
             let expiration = cover != nil && action == .dailySongs ? home?.dailyArtworkExpiresAt : nil
-            return .init(action: card.action, artwork: cover, subtitle: card.subtitle, artworkExpiresAt: expiration)
+            let subtitle = action == .dailySongs && matches ? home?.dailyArtistSubtitle ?? "" : card.subtitle
+            return .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration)
         }
         if model.quickActions != items { model.quickActions = items }
         let states: [HomeQuickAction: HomeQuickActionState] = Dictionary(uniqueKeysWithValues:
@@ -875,7 +876,7 @@ import Observation
                     let route = LibraryRoute.playlist("home:daily:\(userID):\(snapshot.id)")
                     let sameSnapshotArtwork = snapshot.id == displayedDailyID ? displayedDailyArtwork : nil
                     let cover = sameSnapshotArtwork ?? self.artwork(snapshot.songs.first?.artworkURL)
-                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover))
+                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover, albumBackdrop: HomeMetrics.dailyDetailBackdrop))
                 case .playlist(let playlist):
                     var preview = LibraryNavigationPreview(route: .playlist("home:playlist:\(playlist.id)"), ownerID: userID.map(String.init),
                         title: playlist.title, subtitle: playlist.creator,
@@ -1147,7 +1148,14 @@ import Observation
         collection.play = { [weak self] _, shuffled in self?.requestPlayback(id, selection: .collection(shuffled: shuffled)) }
         collection.playNext = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.insertNext($0); container.toasts.show(.playingNext) } }
         collection.playLater = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.appendLater($0); container.toasts.show(.addedToQueue) } }
+        let dailyByline: String?
+        if case .daily = routeIdentity {
+            dailyByline = account.profile.map { "\($0.nickname) 的 NeoMusic" } ?? "NeoMusic"
+        } else {
+            dailyByline = nil
+        }
         return AnyView(HomeCollectionDetailView(playlistID: id, library: detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
+            .environment(\.dailyRecommendationByline, dailyByline)
             .modifier(HomeCollectionLifecycle(id: id, integration: self))
             .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, songActions(forPlaylist: id)))
     }

@@ -333,6 +333,19 @@ import Observation
         return daily
     }
 
+    var dailyArtistSubtitle: String {
+        guard let songs = currentDailySnapshot?.songs else { return "" }
+        var names: [String] = []
+        for song in songs.prefix(5) {
+            let credits = (song.artists ?? []).map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for name in credits.isEmpty ? [song.artist.trimmingCharacters(in: .whitespacesAndNewlines)] : credits {
+                if !name.isEmpty && !names.contains(name) { names.append(name) }
+            }
+        }
+        return names.prefix(6).joined(separator: "、")
+    }
+
     var currentDailySnapshotID: String? { currentDailySnapshot?.id }
 
     var dailyArtworkExpiresAt: Date? {
