@@ -412,7 +412,6 @@ import Observation
         if !refresh, let roamingCache, !roamingCache.consumed { return roamingCache }
         guard let credential else { throw NeteaseHomeActionError.loginRequired }
         let revision = generation
-        quickActionStates[.privateRoaming] = .loading; onChange?()
         let task: Task<RoamingCache, Error> = sessionScope.throwingTask { [self] in
             defer { if generation == revision { roamingTask = nil } }
             do {
@@ -426,15 +425,11 @@ import Observation
                 roamingCache = value
                 save(value, key: "home-roaming")
                 rebuildSongCatalog()
-                quickActionStates[.privateRoaming] = nil; onChange?()
+                onChange?()
                 requestDisplayedArtwork()
                 return value
             } catch {
                 sessionScope.report(error, revision: revision, signedIn: true)
-                if generation == revision {
-                    quickActionStates[.privateRoaming] = Task.isCancelled || error is CancellationError ? nil : .failed(error.localizedDescription)
-                    onChange?()
-                }
                 throw error
             }
         }

@@ -47,7 +47,8 @@ import Observation
     static let featuredCards: [(action: HomeQuickAction, subtitle: String)] = [
         (.dailySongs, ""),
         (.heartMode, "播放心动推荐"),
-        (.hotSongs, "网易云音乐热歌榜")
+        (.hotSongs, "网易云音乐热歌榜"),
+        (.privateRoaming, "开始漫游播放")
     ]
 
     let model = HomeContentModel()
@@ -829,7 +830,8 @@ import Observation
     }
 
     func requestQuickAction(_ action: HomeQuickAction) {
-        if action == .heartMode { LibraryHaptics.lightImpact() }
+        let givesLightFeedback = action == .heartMode || action == .privateRoaming
+        if givesLightFeedback { LibraryHaptics.lightImpact() }
         guard allowsQuickAction(action) else { return }
         cancelPendingPlayback()
         pendingFeedPlayback = nil
@@ -841,7 +843,7 @@ import Observation
             if effectiveOwnerID == nil { showsLogin = true }
             return
         }
-        if !action.opensDetail && action != .heartMode { LibraryHaptics.impact() }
+        if !action.opensDetail && !givesLightFeedback { LibraryHaptics.impact() }
         runQuickAction(action)
     }
 
