@@ -53,6 +53,7 @@ targets:
       path: NeoMusic/Info.plist
       properties:
         CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIBackgroundModes: [audio]
         NSBluetoothAlwaysUsageDescription: 读取当前耳机型号，以显示对应的音频设备图标。
         UIFileSharingEnabled: true
