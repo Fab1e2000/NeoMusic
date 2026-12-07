@@ -254,7 +254,7 @@ actor NeteasePageCache {
                 PRIMARY KEY (scope, cacheKey)
             )
             """, database: handle)
-        try execute("CREATE INDEX IF NOT EXISTS idx_pageContent_updatedAt ON pageContent(updatedAt DESC, rowid DESC)", database: handle)
+        try execute("CREATE INDEX IF NOT EXISTS idx_pageContent_updatedAt ON pageContent(updatedAt)", database: handle)
         connection = opened
         if let legacyDirectoryToDiscard,
            legacyDirectoryToDiscard.resolvingSymlinksInPath().standardizedFileURL != directory.resolvingSymlinksInPath().standardizedFileURL {

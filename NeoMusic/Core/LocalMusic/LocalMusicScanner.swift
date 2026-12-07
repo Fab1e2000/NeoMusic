@@ -90,26 +90,46 @@ actor LocalMusicScanner {
         return key
     }
 
+    private static func realDirectoryURL(_ url: URL) -> URL {
+        guard let resolved = url.path.withCString({ Darwin.realpath($0, nil) }) else {
+            return url
+        }
+        defer { free(resolved) }
+        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+    }
+
     func scan(root: URL, previousTracks: [LocalTrack] = [], files selectedFiles: [URL]? = nil,
               artworkDirectory: URL? = nil) async throws -> LocalScanResult {
         generation += 1
         let scanGeneration = generation
         let previous = Dictionary(previousTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var result = LocalScanResult()
-        let root = root.standardizedFileURL.resolvingSymlinksInPath()
-        let rootComponents = root.pathComponents
+        let standardizedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let rootComponents = standardizedRoot.pathComponents
         let manager = FileManager.default
         var isDirectory: ObjCBool = false
-        guard manager.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        guard manager.fileExists(atPath: standardizedRoot.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             AppLogger.library.error("library.scan.root_unavailable")
             throw CocoaError(.fileReadNoSuchFile)
         }
+        let scanRoot = Self.realDirectoryURL(standardizedRoot)
         let listingKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
                                                .creationDateKey, .fileSizeKey, .contentModificationDateKey,
                                                .isPackageKey, .isHiddenKey]
         let listingProperties = Array(listingKeys)
-        let rootPath = root.path
+        let rootPath = scanRoot.path
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        func relativePath(of url: URL) -> String? {
+            let filePath = url.path
+            if filePath.hasPrefix(rootPrefix), filePath.count > rootPrefix.count {
+                return String(filePath.dropFirst(rootPrefix.count))
+            }
+            let components = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            guard components.starts(with: rootComponents), components.count > rootComponents.count else {
+                return nil
+            }
+            return components.dropFirst(rootComponents.count).joined(separator: "/")
+        }
         var unreadableDirectories: [URL] = []
         var directoryIssues: [String] = []
         var listingFailures: [String] = []
@@ -119,7 +139,7 @@ actor LocalMusicScanner {
             let children: [URL]
             do { children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: listingProperties) }
             catch {
-                if directory == root {
+                if directory == scanRoot {
                     AppLogger.failure(AppLogger.library, "library.scan.list_root", error: error)
                     throw error
                 }
@@ -133,7 +153,7 @@ actor LocalMusicScanner {
                 let values: URLResourceValues
                 do { values = try url.resourceValues(forKeys: listingKeys) }
                 catch {
-                    let path = url.pathComponents.dropFirst(rootComponents.count).joined(separator: "/")
+                    let path = relativePath(of: url) ?? url.lastPathComponent
                     listingFailures.append(path)
                     unreadableDirectories.append(url)
                     directoryIssues.append("\(path)：\(error.localizedDescription)")
@@ -151,13 +171,13 @@ actor LocalMusicScanner {
             if !coverFiles.isEmpty { coverFilesByDirectory[directory.path] = coverFiles }
         }
         if let selectedFiles { listed = selectedFiles }
-        else { try appendFiles(in: root) }
+        else { try appendFiles(in: scanRoot) }
         if listed.count > 1 {
             var filesByPath = listed.map { (url: $0, path: $0.path) }
             filesByPath.sort { $0.path < $1.path }
             listed = filesByPath.map(\.url)
         }
-        result.failedDirectoryPaths = unreadableDirectories.map { $0.pathComponents.dropFirst(rootComponents.count).joined(separator: "/") }
+        result.failedDirectoryPaths = unreadableDirectories.compactMap(relativePath(of:))
         result.issues = directoryIssues
         result.failures = listingFailures
         var directoryCover: (id: String, candidates: [URL], signature: [String])?
@@ -232,12 +252,8 @@ actor LocalMusicScanner {
             try Task.checkCancellation()
             let relative: String
             let directoryID: String
-            if selectedFiles == nil {
-                let filePath = url.path
-                guard filePath.hasPrefix(rootPrefix), filePath.count > rootPrefix.count else {
-                    throw CocoaError(.fileReadInvalidFileName)
-                }
-                let relSub = filePath.dropFirst(rootPrefix.count)
+            if selectedFiles == nil, url.path.hasPrefix(rootPrefix), url.path.count > rootPrefix.count {
+                let relSub = url.path.dropFirst(rootPrefix.count)
                 relative = String(relSub)
                 if let lastSlash = relSub.lastIndex(of: "/") {
                     directoryID = String(relSub[..<lastSlash])

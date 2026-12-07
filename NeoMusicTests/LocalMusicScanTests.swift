@@ -170,6 +170,24 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(playable)
     }
 
+    func testPrivateSymlinkedRootScansInstructionsAndTopLevelCovers() async throws {
+        let parent = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appending(path: "NeoMusicScan-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let root = try LocalMusicScanner.prepareDirectory(documents: parent)
+        let cover = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRz8AAAAASUVORK5CYII=")!
+        try cover.write(to: root.appending(path: "cover.png"))
+        let song = root.appending(path: "曲目.wav")
+        try writeWave(song)
+        let scanner = LocalMusicScanner()
+        let full = try await scanner.scan(root: root)
+        XCTAssertEqual(full.tracks.map(\.id), ["曲目.wav"])
+        XCTAssertEqual(full.tracks.first?.artworkData, cover)
+        let selected = try await scanner.scan(root: root, files: [song])
+        XCTAssertEqual(selected.tracks.map(\.id), ["曲目.wav"])
+    }
+
     func testIncrementalFolderIdentityAndFailedFilePreservation() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
