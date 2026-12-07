@@ -956,3 +956,21 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
         return count
     }
 }
+
+extension NeteaseAccountError: PlaybackErrorClassifying {
+    var actionablePlaybackMessage: String? {
+        switch self {
+        case .authenticationRequired: "请登录网易云音乐。"
+        case .invalidSavedSession: "请重新登录网易云音乐。"
+        default: nil
+        }
+    }
+}
+
+extension NeteaseMusicError: PlaybackErrorClassifying {
+    var actionablePlaybackMessage: String? {
+        switch self {
+        case .unavailable: "此歌曲当前没有可用的完整音源。"
+        }
+    }
+}

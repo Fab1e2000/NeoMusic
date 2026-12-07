@@ -850,17 +850,19 @@ import XCTest
         let engine = LocalPlaybackEngine(backend: PlaybackAudioBackend(graph: graph), activateSession: { true })
         let song = LibrarySongItem(id: "failure", title: "Failure", artist: "", album: "", albumArtist: "",
                                    trackNumber: 1, artwork: .missing)
-        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true, makeAudioEngine: { engine })
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true,
+                                    playbackRetryDelays: [.milliseconds(10), .milliseconds(10)],
+                                    makeAudioEngine: { engine })
         let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
         model.configurePlayback(resolveURL: { _ in file }, persistenceURL: state)
         model.startCurrent(at: 2)
-        try await waitUntil { engine.error != nil }
+        try await waitUntil { model.errorMessage != nil }
         XCTAssertFalse(model.isPlaying)
         XCTAssertFalse(engine.isPlaybackConfirmed)
         XCTAssertEqual(engine.timelineAnchor.rate, 0)
         XCTAssertEqual(engine.elapsed, 2, accuracy: 0.05)
-        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.errorMessage, NowPlayingModel.unifiedPlaybackErrorMessage)
         model.occurrences.append(.init(song))
         model.currentIndex = 1
         XCTAssertTrue(model.playbackHistory.isEmpty)

@@ -130,7 +130,12 @@ struct AppShell<Library: View>: View {
             .nativeAlert("无法播放", message: nowPlaying?.errorMessage, isPresented: Binding(
                 get: { nowPlaying?.errorMessage != nil },
                 set: { if !$0 { nowPlaying?.errorMessage = nil } }
-            ), colorScheme: presentationColorScheme, actions: [NativeAlertAction("好", style: .cancel)])
+            ), colorScheme: presentationColorScheme, actions: [
+                NativeAlertAction("重试", style: .default) {
+                    nowPlaying?.retryCurrentPlayback()
+                },
+                NativeAlertAction("好", style: .cancel),
+            ])
         }
     }
 

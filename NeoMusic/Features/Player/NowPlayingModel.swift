@@ -3,6 +3,10 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 
+protocol PlaybackErrorClassifying: Error {
+    var actionablePlaybackMessage: String? { get }
+}
+
 @MainActor @Observable
 final class NowPlayingModel {
     enum RepeatMode: String, Codable, Sendable { case off, all, one }
@@ -163,12 +167,17 @@ final class NowPlayingModel {
         }
     }
 
+    static let unifiedPlaybackErrorMessage = "暂时无法播放此歌曲，请稍后重试。"
+    static let defaultPlaybackRetryDelays: [Duration] = [.milliseconds(350), .milliseconds(800)]
+
     init(queue: [LibrarySongItem], currentIndex: Int, isPlaying: Bool = true, elapsed: Double = 1,
+         playbackRetryDelays: [Duration] = NowPlayingModel.defaultPlaybackRetryDelays,
          makeAudioEngine: @escaping @MainActor () -> LocalPlaybackEngine = { LocalPlaybackEngine() }) {
         self.occurrences = queue.map { QueueOccurrence($0) }
         self.currentIndex = min(max(0, currentIndex), max(0, queue.count - 1))
         self.isPlaying = isPlaying
         self.storedElapsed = elapsed
+        self.playbackRetryDelays = playbackRetryDelays
         self.makeAudioEngine = makeAudioEngine
     }
 
@@ -197,7 +206,7 @@ final class NowPlayingModel {
         )
     }
     var liveElapsed: Double { timelineAnchor.elapsed() }
-    var isLoading: Bool { resolvingResource || (audio?.isLoading ?? false) || (audio?.isActivating ?? false) }
+    var isLoading: Bool { resolvingResource || retryingPlayback || (audio?.isLoading ?? false) || (audio?.isActivating ?? false) }
     var spectrumAnalyzer: ThreadSafeSpectrumAnalyzer? { audio?.spectrumAnalyzer }
 
     func spectrumLevels() -> [Float] { audio?.spectrumLevels() ?? Array(repeating: 0, count: 5) }
@@ -243,9 +252,10 @@ final class NowPlayingModel {
         guard hasCurrent else { return }
         isPlaying.toggle()
         if isPlaying {
-            if loadedEntry == occurrences[currentIndex].id, audio?.error == nil { audio?.play() }
+            if loadedEntry == occurrences[currentIndex].id, audio?.error == nil, !retryingPlayback { audio?.play() }
             else { startCurrent(at: elapsed) }
         } else {
+            cancelPlaybackRetry()
             lastAutoMixHandoff = nil
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false
@@ -253,6 +263,13 @@ final class NowPlayingModel {
             saveQueue()
             updateNowPlaying()
         }
+    }
+
+    func retryCurrentPlayback() {
+        guard hasCurrent else { errorMessage = nil; return }
+        errorMessage = nil
+        isPlaying = true
+        startCurrent(at: elapsed)
     }
 
     func skipForward() {
@@ -521,6 +538,10 @@ final class NowPlayingModel {
     @ObservationIgnored private var nextResourceTask: Task<Void, Never>?
     @ObservationIgnored private var resourceRevision = UUID()
     private var resolvingResource = false
+    private var retryingPlayback = false
+    @ObservationIgnored private var playbackRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var playbackRetryCount = 0
+    @ObservationIgnored private let playbackRetryDelays: [Duration]
     private(set) var actualQuality: String?
     @ObservationIgnored private var resolveURL: ((String) -> URL?)?
     @ObservationIgnored private var persistenceURL: URL?
@@ -719,6 +740,7 @@ final class NowPlayingModel {
             unavailableIDs.insert(id)
         }
         if hasCurrent, unavailableIDs.contains(current.id), current.id.hasPrefix("netease:") {
+            cancelPlaybackRetry()
             audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil
             if interruptedPlayback { errorMessage = "请登录原账号后重试" }
         }
@@ -745,10 +767,37 @@ final class NowPlayingModel {
                         artwork: .missing, unavailabilityReason: "请登录原账号后重试")
     }
 
+    private func cancelPlaybackRetry(resetCount: Bool = true) {
+        playbackRetryTask?.cancel()
+        playbackRetryTask = nil
+        retryingPlayback = false
+        if resetCount { playbackRetryCount = 0 }
+    }
+
+    static func actionablePlaybackErrorMessage(for error: Error) -> String? {
+        if let classified = error as? PlaybackErrorClassifying {
+            return classified.actionablePlaybackMessage
+        }
+        if let cocoa = error as? CocoaError,
+           cocoa.code == .fileReadNoSuchFile || cocoa.code == .fileNoSuchFile {
+            return "文件已移除或不可用"
+        }
+        if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired {
+            return "请登录网易云音乐。"
+        }
+        return nil
+    }
+
+    static func actionableEngineErrorMessage(for message: String) -> String? {
+        message == "音乐文件不可用" ? "文件已移除或不可用" : nil
+    }
+
     private func resolveCurrent(at position: Double, replacing: Bool = false, requiringDownloadedFile: Bool = false,
+                                resetRetries: Bool = true,
                                 onReplacementFailure: ((String) -> Void)? = nil) {
         guard hasCurrent, let resolveResource else { return }
         AppLogger.playback.notice("player.resource.request online=\(self.current.onlineOwnerID != nil) replacing=\(replacing) resume=\(position > 0) target=\(position)")
+        cancelPlaybackRetry(resetCount: resetRetries)
         clearNextPreparation()
         if offlineSong?(current.id) == nil, let owner = current.onlineOwnerID,
            (hasResolvedOnlineIdentity ? owner != resolvedOnlineOwnerID : unavailableIDs.contains(current.id)) {
@@ -778,66 +827,93 @@ final class NowPlayingModel {
         resolvingResource = true; errorMessage = nil
         resourceTask = Task { [weak self] in
             var replacementSwapped = false
-            do {
-                var resource = try await resolveResource(songID)
-                resource.songID = songID
-                try Task.checkCancellation()
-                guard let self, self.resourceRevision == revision, self.hasCurrent,
-                      self.occurrences[self.currentIndex].id == entry else { return }
-                if !resource.isValid || (requiringDownloadedFile && !resource.url.isFileURL) {
-                    throw URLError(.resourceUnavailable)
-                }
-                let autoplay = self.isPlaying
-                let resume = self.elapsed
-                if replacing {
-                    let replacementQuality = resource.quality
-                    let replacementURL = resource.url
-                    try await self.ensureAudioEngine().replaceResource(resource, onSwapped: {
-                        replacementSwapped = true
-                        if self.resourceRevision == revision, self.currentEntryID == entry {
-                            self.actualQuality = replacementQuality
-                            self.loadedResourceURL = replacementURL
+            while true {
+                do {
+                    var resource = try await resolveResource(songID)
+                    resource.songID = songID
+                    try Task.checkCancellation()
+                    guard let self, self.resourceRevision == revision, self.hasCurrent,
+                          self.occurrences[self.currentIndex].id == entry else { return }
+                    if !resource.isValid || (requiringDownloadedFile && !resource.url.isFileURL) {
+                        throw URLError(.resourceUnavailable)
+                    }
+                    let autoplay = self.isPlaying
+                    let resume = self.elapsed
+                    if replacing {
+                        let replacementQuality = resource.quality
+                        let replacementURL = resource.url
+                        try await self.ensureAudioEngine().replaceResource(resource, onSwapped: {
+                            replacementSwapped = true
+                            if self.resourceRevision == revision, self.currentEntryID == entry {
+                                self.actualQuality = replacementQuality
+                                self.loadedResourceURL = replacementURL
+                            }
+                        }, shouldResume: { self.isPlaying })
+                        guard self.resourceRevision == revision, !Task.isCancelled else { return }
+                    } else {
+                        self.configuringAudio = true
+                        self.loadedEntry = entry
+                        self.loadedResourceURL = resource.url
+                        self.ensureAudioEngine().load(resource: resource, position: resume, autoplay: autoplay)
+                        self.configuringAudio = false
+                    }
+                    AppLogger.playback.notice("player.resource.ready replacing=\(replacing) resume=\(resume > 0)")
+                    self.resolvingResource = false
+                    self.actualQuality = resource.quality
+                    self.resourceTask = nil
+                    self.syncTransport(); self.saveQueue()
+                    return
+                } catch is CancellationError {
+                    guard let self, self.resourceRevision == revision else { return }
+                    self.resolvingResource = false; self.resourceTask = nil
+                    self.syncTransport()
+                    return
+                } catch {
+                    guard let self, self.resourceRevision == revision, !Task.isCancelled else { return }
+                    let playbackError = self.audio?.error
+                    let actionableMessage: String? = if let playbackError {
+                        Self.actionableEngineErrorMessage(for: playbackError)
+                    } else {
+                        Self.actionablePlaybackErrorMessage(for: error)
+                    }
+                    if actionableMessage == nil, !replacementSwapped,
+                       self.playbackRetryCount < self.playbackRetryDelays.count {
+                        let delay = self.playbackRetryDelays[self.playbackRetryCount]
+                        self.playbackRetryCount += 1
+                        AppLogger.playback.notice("player.resource.retry attempt=\(self.playbackRetryCount)")
+                        do {
+                            try await Task.sleep(for: delay)
+                        } catch {
+                            guard self.resourceRevision == revision else { return }
+                            self.resolvingResource = false; self.resourceTask = nil
+                            self.syncTransport()
+                            return
                         }
-                    }, shouldResume: { self.isPlaying })
-                    guard self.resourceRevision == revision, !Task.isCancelled else { return }
-                } else {
-                    self.configuringAudio = true
-                    self.loadedEntry = entry
-                    self.loadedResourceURL = resource.url
-                    self.ensureAudioEngine().load(resource: resource, position: resume, autoplay: autoplay)
-                    self.configuringAudio = false
+                        guard self.resourceRevision == revision, !Task.isCancelled, self.hasCurrent,
+                              self.occurrences[self.currentIndex].id == entry else { return }
+                        continue
+                    }
+                    AppLogger.playback.notice("player.resource.failed")
+                    self.resolvingResource = false; self.resourceTask = nil
+                    if !replacing { self.isPlaying = false; self.loadedEntry = nil }
+                    if replacementSwapped {
+                        let failedPosition = self.elapsed
+                        self.configuringAudio = true
+                        self.audio?.stop()
+                        self.loadedEntry = nil
+                        self.actualQuality = nil
+                        self.storedElapsed = failedPosition
+                        self.isPlaying = false
+                        self.configuringAudio = false
+                    }
+                    if let onReplacementFailure, !replacementSwapped, playbackError == nil {
+                        onReplacementFailure(actionableMessage ?? "请稍后重试。")
+                    } else {
+                        self.errorMessage = actionableMessage ?? Self.unifiedPlaybackErrorMessage
+                    }
+                    self.updateNowPlaying(); self.saveQueue()
+                    return
                 }
-                AppLogger.playback.notice("player.resource.ready replacing=\(replacing) resume=\(resume > 0)")
-                self.resolvingResource = false
-                self.actualQuality = resource.quality
-                self.resourceTask = nil
-                self.syncTransport(); self.saveQueue()
-            } catch is CancellationError {
-                guard let self, self.resourceRevision == revision else { return }
-                self.resolvingResource = false; self.resourceTask = nil
-                self.syncTransport()
-            } catch {
-                guard let self, self.resourceRevision == revision, !Task.isCancelled else { return }
-                AppLogger.playback.notice("player.resource.failed")
-                self.resolvingResource = false; self.resourceTask = nil
-                let playbackError = self.audio?.error
-                if !replacing { self.isPlaying = false; self.loadedEntry = nil }
-                if replacementSwapped {
-                    let failedPosition = self.elapsed
-                    self.configuringAudio = true
-                    self.audio?.stop()
-                    self.loadedEntry = nil
-                    self.actualQuality = nil
-                    self.storedElapsed = failedPosition
-                    self.isPlaying = false
-                    self.configuringAudio = false
-                }
-                if let onReplacementFailure, !replacementSwapped, playbackError == nil {
-                    onReplacementFailure(error.localizedDescription)
-                } else {
-                    self.errorMessage = playbackError ?? error.localizedDescription
-                }
-                self.updateNowPlaying(); self.saveQueue()
             }
         }
     }
@@ -871,6 +947,7 @@ final class NowPlayingModel {
             self.loadedEntry = entry
             self.loadedResourceURL = resource?.url
             self.actualQuality = resource?.quality
+            self.cancelPlaybackRetry()
             self.errorMessage = nil
             self.syncTransport()
             if self.resolveResource == nil { self.prepareNext() }
@@ -960,6 +1037,10 @@ final class NowPlayingModel {
     private func syncTransport(publishNowPlaying: Bool = true) {
         guard !configuringAudio, let audio else { return }
         if resolvingResource, !hasCurrent || loadedEntry != occurrences[currentIndex].id { return }
+        if let error = audio.error {
+            handleEnginePlaybackError(error, audio: audio)
+            return
+        }
         let stopped = isPlaying && !audio.isPlaying && !audio.isActivating
         if abs(elapsed - audio.elapsed) > 0.0001 {
             updatingTime = true
@@ -969,6 +1050,7 @@ final class NowPlayingModel {
         if !audio.isActivating, isPlaying != audio.isPlaying { isPlaying = audio.isPlaying }
         if audio.isPlaybackConfirmed, !audio.isLoading, !resolvingResource, hasCurrent,
            let loadedEntry, loadedEntry == currentEntryID {
+            playbackRetryCount = 0
             history.record(historySong(), generation: playbackGeneration,
                            entry: loadedEntry, owner: resolvedOnlineOwnerID)
             if recommendedEntries.contains(loadedEntry) {
@@ -984,13 +1066,55 @@ final class NowPlayingModel {
             }
         }
         if resolveResource != nil { prepareNext() }
-        if let error = audio.error { errorMessage = error }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
         let rate = timelineAnchor.rate
         let rateChanged = lastPublishedPlaybackRate.map { last in
             (rate == 0) != (last == 0) || abs(rate - last) > 0.05
         } ?? true
         if publishNowPlaying || rateChanged { updateNowPlaying() }
+    }
+
+    private func handleEnginePlaybackError(_ error: String, audio: LocalPlaybackEngine) {
+        let resumePosition = max(0, audio.elapsed)
+        if abs(elapsed - resumePosition) > 0.0001 {
+            updatingTime = true
+            elapsed = resumePosition
+            updatingTime = false
+        }
+        let shouldResume = isPlaying
+        let actionable = Self.actionableEngineErrorMessage(for: error)
+        if actionable == nil, hasCurrent, playbackRetryCount < playbackRetryDelays.count {
+            let delay = playbackRetryDelays[playbackRetryCount]
+            playbackRetryCount += 1
+            let entry = occurrences[currentIndex].id
+            let generation = playbackGeneration
+            AppLogger.playback.notice("player.engine.retry attempt=\(self.playbackRetryCount)")
+            configuringAudio = true
+            audio.stop()
+            loadedEntry = nil
+            configuringAudio = false
+            isPlaying = shouldResume
+            errorMessage = nil
+            retryingPlayback = true
+            playbackRetryTask?.cancel()
+            playbackRetryTask = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled, let self,
+                      self.hasCurrent,
+                      self.occurrences[self.currentIndex].id == entry,
+                      self.playbackGeneration == generation else { return }
+                self.playbackRetryTask = nil
+                self.retryingPlayback = false
+                self.startCurrent(at: resumePosition, resetRetries: false)
+            }
+            updateNowPlaying()
+            return
+        }
+        cancelPlaybackRetry(resetCount: false)
+        isPlaying = false
+        errorMessage = actionable ?? Self.unifiedPlaybackErrorMessage
+        saveQueue()
+        updateNowPlaying()
     }
 
     private func historySong() -> LibrarySongItem {
@@ -1008,7 +1132,12 @@ final class NowPlayingModel {
         saveQueue(); updateNowPlaying()
     }
     func startCurrent(at position: Double = 0) {
-        if resolveResource != nil { resolveCurrent(at: position); return }
+        startCurrent(at: position, resetRetries: true)
+    }
+
+    private func startCurrent(at position: Double, resetRetries: Bool) {
+        cancelPlaybackRetry(resetCount: resetRetries)
+        if resolveResource != nil { resolveCurrent(at: position, resetRetries: resetRetries); return }
         guard let resolveURL else { return }
         let autoplay = isPlaying
         configuringAudio = true
@@ -1327,7 +1456,8 @@ final class NowPlayingModel {
         if hasCurrent, unavailableIDs.contains(current.id), !unavailable.contains(current.id) { errorMessage = nil }
         if unavailable != unavailableIDs { unavailableIDs = unavailable }
         if hasCurrent && unavailableIDs.contains(current.id) {
-            let interruptedPlayback = isPlaying || resolvingResource
+            let interruptedPlayback = isPlaying || resolvingResource || retryingPlayback
+            cancelPlaybackRetry()
             resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation()
             resourceTask = nil; resolvingResource = false
             audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil
@@ -1343,6 +1473,7 @@ final class NowPlayingModel {
     }
 
     func shutdownPlayback() {
+        cancelPlaybackRetry()
         pendingRecommendation = nil
         recommendationTask?.cancel(); recommendationTask = nil
         pendingCollection = nil

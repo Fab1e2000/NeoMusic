@@ -755,6 +755,83 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
         await model.flushQueuePersistence()
     }
+
+    func testTransientResourceFailureAutoRetriesAndSucceedsSilently() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("tone.wav"), seconds: 4)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false,
+                                    playbackRetryDelays: [.milliseconds(10), .milliseconds(10)])
+        model.repeatMode = .off
+        defer { model.shutdownPlayback() }
+        var attempts = 0
+        model.configurePlayback(resolveResource: { _ in
+            attempts += 1
+            if attempts < 3 { throw URLError(.networkConnectionLost) }
+            return PlaybackResource(url: url)
+        }, persistenceURL: root.appendingPathComponent("queue.json"))
+        model.startCurrent()
+        await model.waitForResourceResolution()
+        XCTAssertEqual(attempts, 3)
+        XCTAssertNil(model.errorMessage)
+        await model.flushQueuePersistence()
+    }
+
+    func testRepeatedTransientFailuresShowUnifiedMessageAndManualRetryRecovers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("tone.wav"), seconds: 4)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: true,
+                                    playbackRetryDelays: [.milliseconds(10), .milliseconds(10)])
+        model.repeatMode = .off
+        defer { model.shutdownPlayback() }
+        var attempts = 0
+        var shouldFail = true
+        model.configurePlayback(resolveResource: { _ in
+            attempts += 1
+            if shouldFail { throw URLError(.timedOut) }
+            return PlaybackResource(url: url)
+        }, persistenceURL: root.appendingPathComponent("queue.json"))
+        model.startCurrent()
+        await model.waitForResourceResolution()
+        XCTAssertEqual(attempts, 3)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.errorMessage, NowPlayingModel.unifiedPlaybackErrorMessage)
+
+        shouldFail = false
+        model.retryCurrentPlayback()
+        await model.waitForResourceResolution()
+        XCTAssertEqual(attempts, 4)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.isPlaying)
+        await model.flushQueuePersistence()
+    }
+
+    func testActionableErrorsSkipAutoRetryAndShowSpecificReason() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cases: [(Error, String)] = [
+            (NeteaseAccountError.authenticationRequired, "请登录网易云音乐。"),
+            (NeteaseMusicError.unavailable, "此歌曲当前没有可用的完整音源。"),
+            (CocoaError(.fileReadNoSuchFile), "文件已移除或不可用"),
+        ]
+        for (error, expected) in cases {
+            let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: true,
+                                        playbackRetryDelays: [.milliseconds(10), .milliseconds(10)])
+            defer { model.shutdownPlayback() }
+            var attempts = 0
+            model.configurePlayback(resolveResource: { _ in
+                attempts += 1
+                throw error
+            }, persistenceURL: root.appendingPathComponent("queue-\(UUID().uuidString).json"))
+            model.startCurrent()
+            await model.waitForResourceResolution()
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(model.errorMessage, expected)
+            XCTAssertFalse(model.isPlaying)
+        }
+    }
 }
 
 private final class ArtworkRequestBox: @unchecked Sendable {

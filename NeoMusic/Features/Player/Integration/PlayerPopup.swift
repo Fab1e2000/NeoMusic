@@ -1,3 +1,4 @@
+import FrontAMPlayer
 import FrontAMPopup
 import SwiftUI
 
@@ -10,10 +11,18 @@ struct PlayerPopup: ViewModifier {
     var openToastRoute: (LibraryRoute) -> Void = { _ in }
     var onPresentationColorSchemeChange: ((ColorScheme) -> Void)? = nil
     @Environment(\.artworkLoadAction) private var loadArtwork
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(PlayerState.self) private var player
+
+    private var volumeSessionTaskID: Bool { isPresented && scenePhase == .active }
 
     func body(content: Content) -> some View {
         content
             .environment(\.songPlaybackIndicatorsActive, !isPresented)
+            .task(id: volumeSessionTaskID) {
+                guard volumeSessionTaskID else { return }
+                await LocalPlaybackEngine.prepareVolumeSessionIfNeeded(isPlaying: player.isPlaying)
+            }
             .modifier(FrontAMPlayerPopup(
                 isPresented: $isPresented,
                 isSuppressed: isSuppressed,

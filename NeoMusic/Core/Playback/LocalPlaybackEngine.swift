@@ -472,6 +472,19 @@ struct PlaybackResource: Sendable {
         pause()
     }
 
+    @concurrent static func prepareVolumeSessionIfNeeded(isPlaying: Bool) async {
+        let session = AVAudioSession.sharedInstance()
+        if isPlaying, session.category == .playback { return }
+        do {
+            if session.category != .ambient || session.mode != .default {
+                try session.setCategory(.ambient, mode: .default)
+            }
+            try session.setActive(true)
+        } catch {
+            AppLogger.failure(AppLogger.playback, "engine.session.prepare_volume", error: error)
+        }
+    }
+
     @concurrent private static func activateAudioSession() async throws -> Bool {
         try Task.checkCancellation()
         let session = AVAudioSession.sharedInstance()
