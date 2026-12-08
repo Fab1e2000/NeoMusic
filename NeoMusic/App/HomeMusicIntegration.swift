@@ -47,7 +47,7 @@ import Observation
     static let featuredCards: [(action: HomeQuickAction, subtitle: String)] = [
         (.dailySongs, ""),
         (.heartMode, "播放心动推荐"),
-        (.hotSongs, "网易云音乐热歌榜"),
+        (.hotSongs, ""),
         (.privateRoaming, "开始漫游播放")
     ]
 
@@ -426,6 +426,7 @@ import Observation
                                   session: home.sessionRevision, cover: feedPlaylistArtwork(id: number, home: home))
         let route = "home:playlist:\(number)"
         if detailLibrary.playlist(route) != nil { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
+        if number == home.hotChartID { publishQuickActions() }
         retainReferencedSongs()
         syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
         refreshRetainedArtwork(contentChanged: true)
@@ -812,7 +813,12 @@ import Observation
             let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
             let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
             let expiration = cover != nil && action == .dailySongs ? home?.dailyArtworkExpiresAt : nil
-            let subtitle = action == .dailySongs && matches ? home?.dailyArtistSubtitle ?? "" : card.subtitle
+            let subtitle: String
+            switch card.action {
+            case .dailySongs: subtitle = matches ? home?.dailyArtistSubtitle ?? "" : ""
+            case .hotSongs: subtitle = matches ? home?.hotChartArtistSubtitle ?? "" : ""
+            default: subtitle = card.subtitle
+            }
             return .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration)
         }
         if model.quickActions != items { model.quickActions = items }

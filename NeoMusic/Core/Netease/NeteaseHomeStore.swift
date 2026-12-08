@@ -352,7 +352,15 @@ import Observation
     }
 
     var dailyArtistSubtitle: String {
-        guard let songs = currentDailySnapshot?.songs else { return "" }
+        Self.artistSubtitle(from: currentDailySnapshot?.songs ?? [])
+    }
+
+    var hotChartArtistSubtitle: String {
+        guard let id = hotChart?.numericID, let songs = cache.details[id]?.songs else { return "" }
+        return Self.artistSubtitle(from: songs)
+    }
+
+    private static func artistSubtitle(from songs: [NeteaseMusicSong]) -> String {
         var names: [String] = []
         for song in songs.prefix(5) {
             let credits = (song.artists ?? []).map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -379,26 +387,28 @@ import Observation
 
     private func refreshQuickActionCovers(force: Bool) async {
         let hotID = hotChart?.numericID, radarID = radarPlaylist?.numericID
-        async let hot: Void = refreshFirstTrackCover(id: hotID, force: force)
-        async let radar: Void = refreshFirstTrackCover(id: radarID == hotID ? nil : radarID, force: force)
+        async let hot: Void = refreshQuickActionPreview(id: hotID, trackLimit: 5, force: force)
+        async let radar: Void = refreshQuickActionPreview(id: radarID == hotID ? nil : radarID, trackLimit: 1, force: force)
         _ = await (hot, radar)
     }
 
-    private func refreshFirstTrackCover(id: Int64?, force: Bool) async {
+    private func refreshQuickActionPreview(id: Int64?, trackLimit: Int, force: Bool) async {
         guard let id else { return }
         let revision = generation, credential = credential
         do {
             _ = try await restoreCachedDetail(id: id)
             if try await joinDetail(id) == nil {
-                if !force, cache.details[id] != nil, let date = refreshedDetails[id], Date().timeIntervalSince(date) < 300 { return }
+                let cached = cache.details[id]
+                let hasEnoughTracks = cached.map { $0.nextOffset >= min(trackLimit, $0.orderedTrackIDs.count) } ?? false
+                if !force, hasEnoughTracks, let date = refreshedDetails[id], Date().timeIntervalSince(date) < 300 { return }
                 let previous = cache.details[id]
                 _ = try await fetchDetail(id: id, refresh: true, preloadArtwork: false) { [client] in
-                    let first = try await client.detail(id: id, credential: credential, trackLimit: 1)
-                    guard let previous, previous.orderedTrackIDs == first.orderedTrackIDs, previous.nextOffset > first.nextOffset else { return first }
-                    let replacement = Dictionary(first.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                    return NeteasePlaylistDetail(playlist: first.playlist,
-                        songs: previous.songs.map { replacement[$0.id] ?? $0 }, addedTimes: first.addedTimes,
-                        trackIDs: first.orderedTrackIDs, loadedTrackCount: previous.nextOffset)
+                    let preview = try await client.detail(id: id, credential: credential, trackLimit: trackLimit)
+                    guard let previous, previous.orderedTrackIDs == preview.orderedTrackIDs, previous.nextOffset > preview.nextOffset else { return preview }
+                    let replacement = Dictionary(preview.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    return NeteasePlaylistDetail(playlist: preview.playlist,
+                        songs: previous.songs.map { replacement[$0.id] ?? $0 }, addedTimes: preview.addedTimes,
+                        trackIDs: preview.orderedTrackIDs, loadedTrackCount: previous.nextOffset)
                 }
             }
             try Task.checkCancellation()
