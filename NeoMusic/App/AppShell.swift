@@ -35,6 +35,7 @@ struct AppShell<Library: View>: View {
     @Environment(\.artistMusicIntegration) private var artists
     @Environment(\.searchMusicIntegration) private var search
     @Environment(NeteaseAccount.self) private var account
+    @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
     private var detailNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .library) }
     private var playlistTabItems: [AppTabPlaylist] {
         playlistLibrary.playlists.compactMap { item in
@@ -114,6 +115,7 @@ struct AppShell<Library: View>: View {
             .environment(referencePlayer)
             .environment(referenceLibrary)
             .environment(playlistLibrary)
+            .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
             .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login)) })
             .environment(playerActionsCache.resolve(
                 hasAudioQuality: account.music != nil,

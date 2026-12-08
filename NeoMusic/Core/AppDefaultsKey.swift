@@ -17,6 +17,7 @@ enum AppDefaultsKey {
     static let neteaseCellularQuality = "netease.quality.cellular"
     static let neteaseDownloadQuality = "netease.download.quality"
     static let neteaseDownloadCellular = "netease.download.cellular"
+    static let immersiveModeEnabled = "appearance.immersiveModeEnabled"
 
     static func onlineSearchHistory(owner: String) -> String {
         "search.history.\(owner).online"

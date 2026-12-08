@@ -11,6 +11,7 @@ struct AccountPage: View {
     private let onLoginCompleted: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
+    @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
     @State private var path: [AccountRoute]
 
     init(account: NeteaseAccount, initialRoute: AccountRoute? = nil, authenticationEnabled: Bool = true,
@@ -54,6 +55,12 @@ struct AccountPage: View {
                 Section {
                     NavigationLink("标签页", value: AccountRoute.tabs)
                         .accessibilityIdentifier("account.tabs")
+                }
+                Section {
+                    Toggle("沉浸模式", isOn: $immersiveModeEnabled)
+                        .accessibilityIdentifier("account.immersiveMode")
+                } footer: {
+                    Text("开启后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面（默认关闭）。")
                 }
                 #if DEBUG
                 Section { AccountDiagnosticsExportRow() }

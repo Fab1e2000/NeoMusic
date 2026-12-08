@@ -1,3 +1,4 @@
+import FrontAMCore
 import FrontAMPlayer
 import FrontAMPopup
 import SwiftUI
@@ -11,6 +12,7 @@ struct PlayerPopup: ViewModifier {
     var openToastRoute: (LibraryRoute) -> Void = { _ in }
     var onPresentationColorSchemeChange: ((ColorScheme) -> Void)? = nil
     @Environment(\.artworkLoadAction) private var loadArtwork
+    @Environment(\.immersiveCollectionDetailEnabled) private var immersiveModeEnabled
     @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerState.self) private var player
 
@@ -38,6 +40,7 @@ struct PlayerPopup: ViewModifier {
             } expandedContent: { active, dismiss in
                 PlayerNowPlayingHostView(onDismiss: dismiss, isActive: active,
                                          onPresentationColorSchemeChange: onPresentationColorSchemeChange)
+                    .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
                     .modifier(OptionalPlayerToastModifier(toasts: active ? toasts : nil, openRoute: openToastRoute))
             })
     }
