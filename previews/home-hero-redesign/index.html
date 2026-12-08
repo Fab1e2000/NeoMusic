@@ -1,0 +1,2305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoMusic · 首页四卡最终定稿与动态美术资产归档</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: rgba(255, 255, 255, 0.86);
+      --surface-solid: #ffffff;
+      --surface-subtle: rgba(120, 120, 128, 0.12);
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --accent: #fa2d48;
+      --accent-fg: #ffffff;
+      --phone-bg: #ffffff;
+      --phone-frame: #e2e2e7;
+      --divider: rgba(60, 60, 67, 0.14);
+      --shadow-card: 0 14px 28px -8px rgba(0, 0, 0, 0.20), 0 4px 10px -2px rgba(0, 0, 0, 0.08);
+      --tag-locked-bg: rgba(16, 185, 129, 0.12);
+      --tag-locked-fg: #059669;
+      --tag-orig-bg: rgba(120, 120, 128, 0.16);
+      --tag-orig-fg: #3a3a3c;
+      --tag-active-bg: rgba(250, 45, 72, 0.12);
+      --tag-active-fg: #e11d48;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0d0d0f;
+      --surface: rgba(28, 28, 32, 0.86);
+      --surface-solid: #1c1c1e;
+      --surface-subtle: rgba(120, 120, 128, 0.24);
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --phone-bg: #000000;
+      --phone-frame: #2c2c2e;
+      --divider: rgba(84, 84, 88, 0.45);
+      --shadow-card: 0 18px 34px -8px rgba(0, 0, 0, 0.58), 0 4px 12px -2px rgba(0, 0, 0, 0.36);
+      --tag-locked-bg: rgba(52, 211, 153, 0.16);
+      --tag-locked-fg: #6ee7b7;
+      --tag-orig-bg: rgba(255, 255, 255, 0.14);
+      --tag-orig-fg: #e5e5ea;
+      --tag-active-bg: rgba(255, 77, 106, 0.20);
+      --tag-active-fg: #ff758f;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.25s ease, color 0.25s ease;
+      padding: 22px 20px 60px;
+    }
+
+    .page {
+      max-width: 1140px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .header h1 {
+      margin: 0;
+      font-size: 22.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .header p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn-primary, .btn-ghost {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+      box-shadow: 0 4px 14px rgba(250, 45, 72, 0.28);
+    }
+
+    .btn-ghost {
+      background: var(--surface);
+      color: var(--text);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+    }
+
+    .btn-primary:active, .btn-ghost:active {
+      transform: scale(0.97);
+    }
+
+    .toast-status {
+      font-size: 12.5px;
+      color: var(--accent);
+      font-weight: 600;
+      min-height: 18px;
+    }
+
+    .control-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 15px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+    }
+
+    .control-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+    }
+
+    .control-row + .control-row {
+      padding-top: 10px;
+      border-top: 0.5px solid var(--border);
+    }
+
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .control-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--surface-subtle);
+      gap: 2px;
+      flex-wrap: wrap;
+    }
+
+    .seg button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+      white-space: nowrap;
+    }
+
+    .seg button.active {
+      background: var(--surface-solid);
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.10);
+    }
+
+    .seg.accent button.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    /* Hero Card Exact Specs: 248 x 330, radius 16 */
+    .hero-card {
+      position: relative;
+      width: 248px;
+      height: 330px;
+      flex: 0 0 auto;
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: var(--shadow-card);
+      cursor: pointer;
+      user-select: none;
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
+    }
+
+    .hero-card:active {
+      transform: scale(0.974);
+    }
+
+    .hero-card.is-selected {
+      box-shadow: 0 0 0 3px var(--accent), var(--shadow-card);
+    }
+
+    .hero-card canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .brand-neo {
+      pointer-events: none;
+      position: absolute;
+      top: 8px;
+      right: 11px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif;
+      font-size: 15px;
+      line-height: 1;
+      font-weight: 800;
+      letter-spacing: -0.5px;
+      color: #ffffff;
+      transform: scaleX(1.2);
+      transform-origin: right center;
+      opacity: 0.96;
+    }
+
+    .featured-center-title {
+      pointer-events: none;
+      position: absolute;
+      inset: 0 16px 3% 16px;
+      display: grid;
+      place-items: center;
+      text-align: center;
+      font-size: 40px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: #ffffff;
+      line-height: 1.08;
+    }
+
+    .card-bottom-credits {
+      pointer-events: none;
+      position: absolute;
+      left: 16px;
+      right: 14px;
+      bottom: 16px;
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 17px;
+      color: rgb(156, 156, 160);
+      mix-blend-mode: plus-lighter;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .card-bottom-standard {
+      pointer-events: none;
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .card-eyebrow {
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 17px;
+      color: rgb(156, 156, 160);
+      mix-blend-mode: plus-lighter;
+    }
+
+    .card-std-title {
+      font-size: 15px;
+      font-weight: 600;
+      line-height: 20px;
+      color: #ffffff;
+      letter-spacing: -0.01em;
+    }
+
+    .card-inner-rim {
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: 16px;
+      box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.16);
+    }
+
+    .section-heading {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+
+    .section-heading h2 {
+      margin: 0;
+      font-size: 16.5px;
+      font-weight: 700;
+    }
+
+    .section-heading span {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .shelf-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 248px);
+      gap: 20px;
+      justify-content: space-between;
+      padding: 4px 4px 10px;
+    }
+
+    .heart-gallery {
+      display: grid;
+      grid-template-columns: repeat(3, 248px);
+      gap: 24px 36px;
+      justify-content: center;
+      padding: 6px 4px 12px;
+    }
+
+    .card-column {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 248px;
+    }
+
+    .card-meta-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 11px 13px;
+      border-radius: 13px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      transition: border-color 0.18s ease;
+    }
+
+    .card-meta-bar.is-selected {
+      border-color: var(--accent);
+    }
+
+    .card-meta-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .card-meta-name {
+      font-size: 13.5px;
+      font-weight: 700;
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .badge.locked {
+      background: var(--tag-locked-bg);
+      color: var(--tag-locked-fg);
+    }
+
+    .badge.orig {
+      background: var(--tag-orig-bg);
+      color: var(--tag-orig-fg);
+    }
+
+    .badge.active {
+      background: var(--tag-active-bg);
+      color: var(--tag-active-fg);
+    }
+
+    .card-meta-desc {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.48;
+    }
+
+    .heart-divider {
+      margin-top: 6px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* iPhone Mockup View */
+    .phone-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      padding: 8px 0;
+    }
+
+    .iphone-frame {
+      width: 393px;
+      max-width: 100%;
+      border-radius: 46px;
+      padding: 12px;
+      background: var(--phone-frame);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.22);
+    }
+
+    .iphone-screen {
+      background: var(--phone-bg);
+      border-radius: 36px;
+      overflow: hidden;
+      padding-bottom: 18px;
+      position: relative;
+    }
+
+    .ios-statusbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 26px 8px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .ios-island {
+      width: 108px;
+      height: 30px;
+      border-radius: 20px;
+      background: #000;
+    }
+
+    .ios-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 20px 12px;
+    }
+
+    .ios-nav h3 {
+      margin: 0;
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .ios-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #fa2d48, #ff7a59);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+
+    .ios-hero-shelf {
+      display: flex;
+      gap: 12px;
+      overflow-x: auto;
+      padding: 4px 20px 22px;
+      scroll-snap-type: x mandatory;
+      scrollbar-width: none;
+    }
+
+    .ios-hero-shelf::-webkit-scrollbar { display: none; }
+    .ios-hero-shelf .hero-card { scroll-snap-align: start; }
+
+    .ios-sub-shelf {
+      padding: 4px 20px 8px;
+    }
+
+    .ios-sub-shelf h4 {
+      margin: 0 0 12px;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .ios-song-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      height: 58px;
+    }
+
+    .ios-song-cover {
+      width: 46px;
+      height: 46px;
+      border-radius: 7px;
+      flex: 0 0 46px;
+    }
+
+    .ios-song-info {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      border-bottom: 0.5px solid var(--divider);
+    }
+
+    .ios-song-row:last-child .ios-song-info { border-bottom: none; }
+
+    .ios-song-title {
+      font-size: 15px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ios-song-artist {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    /* Focus View */
+    .focus-stage {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 36px;
+      padding: 18px 0;
+    }
+
+    .focus-card-wrap {
+      transform: scale(1.22);
+      transform-origin: center center;
+      margin: 36px 28px;
+    }
+
+    .focus-inspector {
+      width: 396px;
+      max-width: 100%;
+      padding: 20px;
+      border-radius: 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .focus-inspector h3 {
+      margin: 0;
+      font-size: 18.5px;
+      font-weight: 700;
+    }
+
+    .focus-inspector p {
+      margin: 6px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+
+    .scrubber-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .scrubber-row input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .time-badge {
+      font-variant-numeric: tabular-nums;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 82px;
+      text-align: right;
+    }
+
+    @media (max-width: 1080px) {
+      .shelf-grid { justify-content: flex-start; overflow-x: auto; }
+      .heart-gallery { grid-template-columns: repeat(2, 248px); }
+    }
+    @media (max-width: 600px) {
+      .heart-gallery { grid-template-columns: 248px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div>
+        <h1>首页头图重设计 · 四卡最终定稿与全套候选美术资产归档</h1>
+        <p>定稿方案：每日推荐（晨曦丝流 · 清透樱粉玫）、心动模式（心源圆澜 · 实测暖金珊瑚）、热歌（熔金流霞 · 舞台霓虹紫红金）、漫游（潮汐折面 · 原版紫罗兰↔宝蓝↔翡翠青）｜节奏 0.58×。</p>
+      </div>
+      <div class="header-actions">
+        <span id="toast-status" class="toast-status" role="status"></span>
+        <div class="seg" id="seg-theme" aria-label="页面背景外观">
+          <button type="button" data-theme="light">浅色背景</button>
+          <button type="button" data-theme="dark">深色背景</button>
+        </div>
+        <button id="btn-copy" type="button" class="btn-primary">复制最终四卡定稿方案</button>
+      </div>
+    </header>
+
+    <section class="control-panel" aria-label="美术资产浏览控制栏">
+      <div class="control-row">
+        <div class="control-group">
+          <span class="control-label">资产视图</span>
+          <div class="seg" id="seg-view">
+            <button type="button" data-view="grid" class="active">首页四卡定稿 + 漫游方案库</button>
+            <button type="button" data-view="heart">心动模式 6 款几何方案库</button>
+            <button type="button" data-view="phone">iPhone 首页实景</button>
+            <button type="button" data-view="focus">放大与逐帧时间轴</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">动效节奏</span>
+          <div class="seg" id="seg-speed">
+            <button type="button" data-speed="0.58" class="active">更慢 (0.58× 定稿)</button>
+            <button type="button" data-speed="0.75">舒缓 (0.75×)</button>
+            <button type="button" data-speed="1">原版原速 (1.0×)</button>
+          </div>
+          <button id="btn-play" type="button" class="btn-ghost" style="padding:5px 12px;border-radius:8px;font-size:12.5px;">暂停</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <div class="control-group">
+          <span class="control-label">漫游几何切换</span>
+          <div class="seg accent" id="seg-roam">
+            <button type="button" data-roam="ORIG_FAN">0 · 原版折扇</button>
+            <button type="button" data-roam="TIDAL" class="active">1 · 潮汐折面（已定稿）</button>
+            <button type="button" data-roam="ASYM_FAN">2 · 右枢斜扇</button>
+            <button type="button" data-roam="DOME">3 · 星穹圆澜</button>
+            <button type="button" data-roam="STRATA">4 · 极光斜阶</button>
+            <button type="button" data-roam="SAIL">5 · 远航弧帆</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">漫游色盘</span>
+          <div class="seg accent" id="seg-palette">
+            <button type="button" data-palette="aurora" class="active">原版紫罗兰 ↔ 宝蓝 ↔ 翡翠青（已定稿）</button>
+            <button type="button" data-palette="aqua">清透宝蓝 ↔ 极光青翠（备选归档）</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div id="view-grid">
+      <section>
+        <div class="section-heading">
+          <h2>首页四卡最终定稿总览</h2>
+          <span>每日推荐（晨曦丝流）、心动模式（心源圆澜）、热歌（熔金流霞）、漫游（潮汐折面 · 紫罗兰↔宝蓝↔翡翠青）</span>
+        </div>
+        <div class="shelf-grid" id="shelf-container"></div>
+      </section>
+
+      <section class="heart-divider">
+        <div class="section-heading">
+          <h2>「漫游」美术资产归档（原版折扇对照 + 5 款几何方案，支持上方双色盘切换）</h2>
+          <span>点击任意卡片可临时代入上方首页第 4 卡预览搭配效果</span>
+        </div>
+        <div class="heart-gallery" id="roam-gallery"></div>
+      </section>
+    </div>
+
+    <section id="view-heart" hidden>
+      <div class="section-heading">
+        <h2>「心动模式」美术资产归档（原版折角对照 + 5 款同源实测色阶几何方案）</h2>
+        <span>正式应用已锁定采用「2 · 心源圆澜」，其余候选几何方案完整保留归档</span>
+      </div>
+      <div class="heart-gallery" id="heart-archive-gallery"></div>
+    </section>
+
+    <!-- View 2: Realistic iPhone Homepage Shelf -->
+    <section id="view-phone" hidden>
+      <div class="phone-stage">
+        <span style="font-size:12.5px;color:var(--muted);">左右滑动顶部四张大卡，在真实主页尺寸下对比四卡搭配效果（上方仍可随时切换漫游造型与色盘）</span>
+        <div class="iphone-frame">
+          <div class="iphone-screen">
+            <div class="ios-statusbar">
+              <span>9:41</span>
+              <div class="ios-island"></div>
+              <span style="font-size:12px;">5G 100%</span>
+            </div>
+            <div class="ios-nav">
+              <h3>主页</h3>
+              <div class="ios-avatar">EL</div>
+            </div>
+            <div class="ios-hero-shelf" id="phone-shelf"></div>
+            <div class="ios-sub-shelf">
+              <h4>根据你喜欢的歌曲推荐</h4>
+              <div class="ios-song-row">
+                <div class="ios-song-cover" style="background:linear-gradient(135deg,#3b5bdb,#74c0fc);"></div>
+                <div class="ios-song-info">
+                  <div class="ios-song-title">before light</div>
+                  <div class="ios-song-artist">keeno</div>
+                </div>
+              </div>
+              <div class="ios-song-row">
+                <div class="ios-song-cover" style="background:linear-gradient(135deg,#c2255c,#fcc2d7);"></div>
+                <div class="ios-song-info">
+                  <div class="ios-song-title">束花线</div>
+                  <div class="ios-song-artist">花譜</div>
+                </div>
+              </div>
+              <div class="ios-song-row">
+                <div class="ios-song-cover" style="background:linear-gradient(135deg,#0ca678,#96f2d7);"></div>
+                <div class="ios-song-info">
+                  <div class="ios-song-title">溶けきれない背景</div>
+                  <div class="ios-song-artist">kiyuu</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 3: Roam Zoom & Timeline Scrubber -->
+    <section id="view-focus" hidden>
+      <div class="focus-stage">
+        <div class="focus-card-wrap" id="focus-card-mount"></div>
+        <div class="focus-inspector">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h3 id="focus-title">漫游</h3>
+              <span class="badge active" id="focus-palette-badge">清透宝蓝 ↔ 极光青翠</span>
+            </div>
+            <p id="focus-desc"></p>
+          </div>
+          <div>
+            <span class="control-label" style="display:block;margin-bottom:6px;">切换原版与 5 款几何方案细看</span>
+            <div class="seg accent" id="focus-roam-picker" style="gap:4px;"></div>
+          </div>
+          <div>
+            <span class="control-label" style="display:block;margin-bottom:6px;">切换色盘细看区块色差与轮询光效</span>
+            <div class="seg accent" id="focus-palette-picker" style="gap:4px;">
+              <button type="button" data-palette="aqua" class="active">清透宝蓝 ↔ 极光青翠</button>
+              <button type="button" data-palette="aurora">原版紫罗兰 ↔ 宝蓝 ↔ 翡翠青</button>
+            </div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+              <span class="control-label">双幕完整时间轴（拖动逐帧检查流光色差与换底衔接）</span>
+              <span id="focus-time" class="time-badge">0.0s / 11.1s</span>
+            </div>
+            <div class="scrubber-row">
+              <input id="focus-scrubber" type="range" min="0" max="1000" value="0" aria-label="拖动检查任意时刻画面" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      const TAU = Math.PI * 2;
+      const W = 248;
+      const H = 330;
+      const stationDuration = 640 / 60; // 10.6667s exact original cycle
+      const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const smooth = (a, b, x) => {
+        const t = clamp01((x - a) / (b - a));
+        return t * t * (3 - 2 * t);
+      };
+      const quintic = (a, b, x) => {
+        const t = clamp01((x - a) / (b - a));
+        return t * t * t * (t * (t * 6 - 15) + 10);
+      };
+      const hexToRGB = (hex) => [
+        parseInt(hex.slice(1, 3), 16),
+        parseInt(hex.slice(3, 5), 16),
+        parseInt(hex.slice(5, 7), 16)
+      ];
+      const lerpRGB = (c1, c2, t) => {
+        const k = clamp01(t);
+        return [
+          Math.round(lerp(c1[0], c2[0], k)),
+          Math.round(lerp(c1[1], c2[1], k)),
+          Math.round(lerp(c1[2], c2[2], k))
+        ];
+      };
+      const lerpColor = (c1, c2, t) => {
+        const k = clamp01(t);
+        return [lerp(c1[0], c2[0], k), lerp(c1[1], c2[1], k), lerp(c1[2], c2[2], k)];
+      };
+      const rgbStr = (c) => `rgb(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])})`;
+
+
+      // Verbatim measured motion & 80-sample x 9-layer x 9-stop lightFrames from 01-personal-station.html
+      const motion = [
+        [0, [1]],
+        [96, [0.6563, 0.659, 0.668, 0.698, 0.748, 0.83, 0.912, 0.962, 0.988, 1]],
+        [104, [0.3962, 0.398, 0.409, 0.439, 0.505, 0.624, 0.781, 0.897, 0.962, 0.992, 1, 1.212, 1.486, 1.684, 1.812, 1.898, 1.952, 1.986, 2]],
+        [112, [0.1819, 0.182, 0.193, 0.225, 0.283, 0.367, 0.477, 0.616, 0.782, 0.954, 1.13, 1.334, 1.51, 1.654, 1.772, 1.866, 1.934, 1.98, 2]],
+        [200, [0, 0.016, 0.068, 0.176, 0.372, 0.628, 0.824, 0.93, 0.984, 1]],
+        [216, [0, 0.011, 0.044, 0.116, 0.244, 0.412, 0.54, 0.61, 0.644, 0.6563]],
+        [232, [0, 0.011, 0.044, 0.102, 0.196, 0.292, 0.35, 0.382, 0.394, 0.3962]],
+        [248, [0, 0.009, 0.036, 0.078, 0.124, 0.154, 0.172, 0.18, 0.1819]]
+      ];
+
+      const lightFrames = [
+        ["f4950dfd8246fd8246fb7e43fc7138fb622afd541ffd4c1aeb4d1b", "fca30effa702fda301fd9c01fd9401fd8a01fe7d01fe7603f77a01", "ff7f4dfd803bfd7d38fc7634fc712ffd6828fe561bfd4a11fd480f", "ff6e69fd6e61fc695cfc6355fc5a49fc4937fe3925fe2f19f72a10", "ef5970f8546cf64f66f4445bf13950f22e45f1233bec1e36ee1a31", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3950bfd8246fd8246fd7e43fc7239fb632bfd5520fd4c1aeb4d1b", "fca30efea702fda201fd9b01fd9201fd8901fe7a01fe7600f87b00", "ff7f4bfd803bfd7c38fd7633fc702ffd6627fe551afd4a11fd4811", "ff6f6afd6e61fc6a5dfc6355fc5a4afd4936fe3925fe2f19f72a10", "ef586ef8546bf64f66f4455cf13950f12e45f0233bed1e36ee1a31", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3920bfd8246fd8246fe7f44fd733afb642bfe5521fc4d1beb4d1b", "fba20ffda600fda001fd9901fe9001fd8501fe7701fe7600f87c01", "ff7f4bfd7f3bfc7c38fc7532fc6f2efd6526fd5319ff4911fd4710", "ff6f6afc6d60fc695dfc6355fc5949fd4836fe3925fd2e18f82a11", "ef586ef8546bf65066f4455cf1384ff22e45f0233bed1e36ee1a33", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3920bfc8244fd8246fe7f44fd743afc652dfe5521fc4e1beb4d1b", "fea014fca401fd9d01fd9401fe8b01fd8000fe7501fd7401f97d01", "ff7f4dfd7f3afc7b37fc7230fc6b2bfd6123fe5117ff4911fa470f", "ff6f6bfb6c5ffc685bfc6153fc5747fc4735fe3722fd2e18f92a12", "ef586ef7546bf64e65f4435af1374ef12d45f0223bed1e36ec1a33", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f5920bfc8145fd8246fe7f44fe743bfb652dfd5722fc4e1beb4e1b", "fd9f0ffea201fd9a01fd8f00fd8501fd7901fe7302fe7600f98000", "ff7e4dfc7e39fd7835fd702efc6828fe5c1ffd4d14fe4810fc460e", "ff6d68fd6b5efc6659fc5f51fc5545fd4532fe3723fd2d18f82911", "ef576ef75369f54d64f34258f1364cf12b43ef223aee1d34ee1933", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3900dff8045fd8246fe7f44fd753cfc662efd5722fc4e1beb4e1c", "fc9e10fd9d00fd9501fd8a01fe7e01fe7501fe7201ff7603f98201", "ff7e4dfd7c37fc7633fc6b2bfc6324fd561afe4b11fe4710fc460e", "fe6b66fd695bfc6457fc5c4dfc5241fd432ffe3420fd2b16fa280f", "ee576df75268f54961f23e56f0324af02941ef2139ed1c33ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f38e0cfc7f44fd8246fe7f44fd763cfc682ffc5823fd4f1cec4e1c", "fe9c11fd9c01fd9000fd8501fe7a01fe7302fe7101fd7801fa8301", "ff7d4cfd7b37fc7331fc6728fc5d1ffd5217ff4911fe4711fc460e", "ff6965fd6557fc6053fb5949fc4e3cfd402cfd311cfd2a15f9280f", "ee566cf74e65f4465df23951ef2e46f0253dee1e36ed1c33ee1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f48d0bfd7e43fd8246fc8044fd773dfc682ffc5923fd4f1cec4e1c", "fd9b12fd9b01fd8f01fd8100fe7801fe7101fe7101fe7801f98400", "ff7b49fe7937fc712ffc6425fd591dfd4e15fe4810fe4711fc460f", "ff6660fe6255fc5c4efc5443fd4937fd3b28fd2f19ff2915fb2810", "ed5369f64960f34057f1344bef2941ef2139ee1c33ed1b33ec172f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f38c0afb7c41fd8246fc8145fd773efd6932fc5a24fd501dec4e1c", "fd9b12fc9a00fe8d01fd8100fe7701fe7101fe7101fe7802f78401", "ff7b4bfd7836fc6e2dfc6123fd571bfe4d14fe4810fe4711fc4610", "ff635efd5f50fc5a49fc513ffd4632fd3824fd2e18fe2814fa270e", "ec4f65f54259f2384ff02d44ee233bee1e35ee1b33ed1a31ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f58a09fd7b41fe8146fc8145fe783ffc6a32fc5b25fd501dec4e1b", "fd9b10fc9901fd8d01fd8000fe7701fe7101fe7101fe7801f88501", "ff7b49fc7735fd6d2cfd6123fd5519fe4b12fe4810fe4710fc460f", "ff615bfd5d4ffc5747fc4e3cfd4430fd3622fd2d17ff2812fc260f", "ea4a60f43c53f03249ef283eee2037ee1c34ee1a32ed1a30ed182e", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f38a07fd793ffd8145fc8145fe7940fc6b34fb5b25fd501dec4e1b", "fd9b12fd9901fe8c01fd8000fd7701fe7101fe7101fe7801f88601", "ff7b49fc7734fc6c2cfc6022fd5519fe4b12fe4710fe4711fd4710", "ff605afc5b4dfb5644fc4c39fd422ffd3620fd2c17ff2812fb270f", "e9465bf3374eef2e45ee243bed1e36ee1b33ee1a31ee1a30ec182f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f28908fd773dfd8045fc8145fd7a3ffb6c34fb5c25fb511dea4e1a", "fd9d10fd9c01fe9000fd8300fd7901fe7101fe7101fd7801f98500", "ff7b49fd7734fd6c2cfc5f22fd5419fd4b11fe4710fe470ffc460e", "ff5f5afc5c4bfc5544fc4c3afd412efd341ffd2b16ff2812fb260e", "e84358f2354cef2b42ee223aee1d35ee1b32ef1a30ee1931ee1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["ee8c03fc763cfc7f43fc8145fd7a40fb6d35fb5d26fb511dea4e1a", "fca310fda600fd9b01fd8e00fe8000fd7601fe7101fd7401f87f00", "ff7b49fd7734fd6c2cfc5f21fd5418fd4b11fe470ffe460ffc460e", "ff5f57fd5c4cfc5443fd4a38fd402dfd341ffd2b16ff2812f9260f", "e94157f23349ef2a40ee2037ed1c33ee1b32ef1a30ee1930ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["ed8d04fc7539fe7f43fc8145fc7b40fb6e36fc5e27fb511deb4f1b", "fca713ffad03fea801fd9c01fe8d01fe7e00fe7302fe7201f77a00", "ff814efd813efd7835fd6a2afe5d20fe5116fe4810fe4610fb450f", "ff5f59fd5c4bfc5443fd4a37fd412dfd341ffe2b16ff2812f7260d", "e84055f23148ef283fee2037ee1c33ee1b32ef1a30ee1930ed1830", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["eb8d01fc7239fc7e42fc8145fb7c41fb6e36fc5f28fc521eeb4f1b", "ffac1cfdb001fdaf01fea801fe9c02fe8c01fd7b01fe7302f77400", "ff8855fd8a45fc8740fd7f3bfd7330fd6123fe5016fe4810fd460f", "ff665efd6153fc5a4afc513ffd4632fe3622fd2d18ff2912f6280e", "e93f54f23148ef283fee2038ee1b33ee1a31ef1a30ef1930ec172f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["eb8d01fc7136fb7c41fc8145fb7c41fb6f35fb5f29fc531deb4f1b", "ffa62cfdb002fbb100fdaf01fea801fd9b00fe8a02fe7901f87200", "fe875bfe8b44fd8a43fd8a44fc843ffd7733fe6022fd4d14f8470d", "ff7e7afc7c73fd786efd6f62fc6457fc5341fe412dfd321dfa2a13", "e83f54f23148ef283fee2038ed1c33ee1b32ef1a30ef1930ec172f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e98b00fb6d35fd7a3ffc8044fc7d42fc7138fb622afd541eeb4f1b", "fcac11fbb100fdb000fbb100fdaf01fea801fd9a02fd8602f97500", "fe8a48fd8a45fd8a43fd8a43fd8a45fd8540fc7331fe591df9480f", "ff8385fe857ffd857efd847dfe8079fe756bfe6457fc503efc3c28", "eb4a5ff43b53f23148f0273eef1f37ee1c33ef1a31ee1931dd1b30", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e58500fc642bfc7239fc7d42fe7e43fe773dfd682ffb5a24eb511d", "fdad10fdae10fdb002fdb000fdb000fdaf01ffa801fd9601f78200", "fe885efd8a44fe8a44fd8a44fd8a43fd8a45fd7f3bfd6224fa4a11", "fc8881fe857ffe857ffe857ffe857ffe847dfe7c75ff6b5ffa5543", "ef556df7506af64961f23d56f23047ef263eee1d34ee1b32e21a2f", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e57d04fa5a24fc6831fe773dfe7f43fb7c41fc6e37fb5f29eb5420", "fca61cf9a319feb103fdb001fdb000fdb000ffae01fca500f79100", "fe8b46fe8b44fe8b44fe8b44fd8a44fd8a44fd8540fd6c2cfc5017", "ff8487fe857ffe857ffe857ffe857ffe857ffd837cfd756bf55e45", "ee5370f85474fa5878f95878f75171f4415df02e48ef223ae31c31", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e77516fb511dfc5e27fc6d36fd7a40fc7d42fe753bfc672eec5824", "fca61cfca61cfca61cffa926fdb006fdaf09fcb001fdae03f6a000", "fd875dfc8b48fe8b45fe8b44fe8b44fd8a45fd8a45fc7e3bed6111", "ff8483fe857ffe857ffe857ffe857ffe857ffe847efc746af95a42", "ed5070f95275f9587bfa5d84fb6089fb5e87f95174f23958ed243d", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e86c27fc4b19fd541ffb622afb7138fb7c41fd7a40fc6e37ec5e29", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fd896afe8769fe8a4afe8b44fe8b45fe8b44fd8a45fe8a45f4752c", "ff818dfe857ffe857ffe857ffe857ffe857ffe857ffe7a73ee6238", "ed4d6ff94e78f95682fa5b8bfc5f91fa6294fb6093f9527dea3d5c", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["e7693bfa4915fc4e19fd5722fb662dfe743bfd7a40fe743beb642f", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff778dfd857ffe867ffe857ffd867ffe857ffe857ffd837cf3734a", "ec4a72f84d7cfa5489fc5a92fc5d95fe6099fe6099fb598fef4970", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["ea6645fa4814fc4a16fc4e1bfb5923fd6831fe743bfe773eec6a34", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7f93fd8582fe857ffe867ffe857ffd867ffe867ffe857ff77d72", "ec4972f84f7ffb568dfb5c95fd5e97fd5f98fd5e98fb5990f34573", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f3605dfa4816fa4814fc4a16fd4f1cfc5a24fd6933fe743bec6e38", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "f87680f87680fe8382ff7e90fe877ffd8581fd867ffe867ff8827a", "ec4871f84f7ffb568bfb5991fb5a92fc5a92fb5a92fa5285e3435e", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fc4816fc4816fc4816fa4814fc4a16fd501dfc5c25fe6a34ed6d37", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7d54ff7d54fe7e4afe7e4afe7e49fe7d4afe7e49ff7768fe7852", "ec456df84978f84f80f95284f95285fa5285fa5285f84f80f2406c", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fb4915fb4915fb4915fb4915fb4915f94b18fc521efc5f28ec6732", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7372ff7372ff7372ff7372fe7e4afe7e4afe7e4afd7d4aff6a6f", "e94166f6416bf64470f74571f74571f74571f74571f64470f23f6a", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fd4c1afd4c1afd4c1afd4c1afd4c1afd4c1afc4e1afc5923ec6430", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7a5fff7a5fff7a5fff7a5fff7a5ffe7e4afe7e4afe7e4aff7462", "e03e61f6375df3375bf4355af4355af4355af4355af4355ae43858", "ea3d61ea3d61ea3d61ea3d61f73960f73960f73960f73960f73960", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f8541ff8541ff8541ff8541ff8541ff8541ff8541ffc5721ec622d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7b5aff7b5aff7b5aff7b5aff7b5aff7b5afe7e4afe7e4aff7464", "f63359f33051f12a48f12746f12746f12746f12746f12746e32e4f", "ea3d61f73960f53b62f53b64f53c65f63d67f64069f6406df6406d", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["fc5a24fc5a24fc5a24fc5a24fc5a24fc5a24fc5a24fc5a24ec612b", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "fc7e48fc7e48fc7e48fc7e48fc7e48fc7e48fc7e48fe7e4afb7b4c", "f03156f02947f1223cee1f39ee1f39ee1f39ee1f39ef203ae42942", "ea4568f5385df53b64f63f6af7426ef84673f94978f84d7cfb4f7d", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f8602af8602af8602af8602af8602af8602af8602af8602aec612b", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7c52ff7c52ff7c52ff7c52ff7c52ff7c52ff7c52ff7c52ff7361", "f13459f22b4bf0213bee1b34ee1b34ee1a34ee1a34ee1b34e3253d", "f53b62f4365bf63d66f84572f84c7cf85287fa578dfd5b93fe5d8f", "f2475bf2475bff455afd455afd455afe465bfe475cfc485dfc485d", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "fd7f4efd7f4efd7f4efd7f4efd7f4efd7f4efd7f4efd7f4ef87b48", "f33a63f23257f1233fed1c35ef1a32ee1931ee1931ef1a34e3253d", "f53757f4355af53d66f84a7af95489fc5b93fd5e97fd6099fc619b", "f05262fc4357fd455afd475cfc485efc4b60fd4e62fd5166fc5368", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "f8426af43b64f22b4bef203aee1b34ee1931f01931ef1a34e2243c", "f02e4ef23055f4395df74674fa5388fc5c95fd5f98fe6099ff5885", "fe495dfd4357fd4356fd495dfd4d62fd5369fd596efd5e75ff617a", "f05b45f05b45ff564cfd574cfe574cfd584dfd594efd5a4dfd5a4d", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "f84770f54673f33459f0243fee1c35ef1a32ee1931ef1a34e4253d", "e82941f22c4cf33358f53d65f84b7afb5991fd5f98fc5d96fd5887", "f9434dfd4053fd3f53fc485cfe5165fc5b71fe637bfd687fff6a85", "ee6450f9593bfd564cfe584dfd5b4ffd5d52fd6054fc6356fc6356", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff496ef8507ff73e67f12e4ff0213bee1b34ef1931ef1a33e4253d", "ed243def2844f12e4ef4385df6426dfa5285fd5c95fc5c95f65181", "f43e47fd3c50fd3d50fc4154fd4c62fc5970fe637bfe6882ff6a88", "fd5b4ffd554afd5549fd5a4efc5e53fd6458fd675cfc6d62fd6e67", "f46e3af46e3afd6c32fe6b32fc6a31fc6a30fe6a2ffe6a2ffe6a2f"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4367fc568df84978f4385df12744ef1e38f11a32f11a34e4253d", "eb2539f12540f12a48f33256f53b64f84a7afb5990fc5a92f34e7e", "f33840fd394cfd3a4efd3f53fc465bfe5369fe6076fd687ffc6d87", "fb553ffe5346fd5247fd584cfd6054fe665bfc6d64fe726bfe766e", "f46c38fd6a31fd6d34fc6f36fc7036fc7137fd7339fe773bfe773b"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4365fd5b93f85285f5426ef33152ef223cee1b34ef1a34e4253d", "ed2239ef243df12744f22f50f4385df74571f9548bfb5a91f24f7e", "fc3344fd364afd384cfc3e51fd4357fd4e63fd5d74fc677efd6b86", "fa4f41fd5144fd5244fe5448fd5d51fd665bfd6d65fd756cfe7a73", "f26633fb672efb6b32fc6f37fd7238fd763cfd7a40fe7f44fe8145"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4365fb5d96fa5a91f84c7cf43a61f12a48ee1f39ee1b34e4253d", "ef223af0233df02641f22e4ef3355af6416bf85285fb5991f04f7e", "f5343dfc3548fd3749fd3c51fd4155fc4b60fd5a71fd667dfd6a85", "fb4b3bfc4e41fd5042fd5347fe5b4ffe6459fd6d64fd756bff7873", "f2632ffc622afb682efb6c34fd7239fc783efc7d42fc8145fb8246"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4367fd5e97fe5c96fa5489f74470f23257f1243eee1d36e4253d", "ef223aef223cf12542f22c4cf33459f64067f95182fc5991f2507f", "f6353cfe3447fd3649fd3b4efd4053fc495efd586efd647cfd6a83", "f94938fd4c3ffd4e41fd5245fe594efe6357fe6c63fe736afc7870", "f2612ffb5f28fc642cfb6a32fd7036fd783efb7e42fd8245fd8648"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4367fd5e97fb5d96f9568af74775f33459f12540ee1d37e4253e", "ee233aee223cf02540f22c4cf33459f63f67f85181fa5890f1507f", "f5343bfc3345fd3648fd3b4efd3f52fc485dfd566bfe637bfc6982", "f74c34fd4c3ffd4e41fe5144fd564bfe6155fd6b61fe726bff7872", "f2602efb5e27fc622afc6930fc6f36fc773dfd7d41fd8246fd8447"],
+        ["f26630f26630f26630f26630f26630f26630f26630f26630eb612d", "ffa42dffa42dffa42dffa42dffa42dffa42dffa62affac22fea315", "fc8a51fc8a51fc8a51fd8958fc8c42fd8b47fc8c44fe8b44f7843b", "ff7955ff7955ff7955ff7955ff7955ff7955ff7955ff7955f37d4b", "ff4365fd5e96fc5e96fa568cf84877f3365bf22641ef1e37e5263e", "ef223aee223cf02541f22c4cf33358f64068f95181fa5890f34f7f", "f5353afc3346fd3648fd3b4efd3f53fc485dfd566cfe647cfc6982", "f74b35fd4c3efe4e41fe5143fe564afe6155fc6b61fe726bfe7771", "f2602efb5e27fc612afd672efd6e36fc763cfb7d42fd8146fc8346"],
+        ["ff4365fc5d96fb5d96fa578df84878f4375df02643ee1f39e02139", "ef223aef223cf02541f32d4df33459f7416bf95284fb5990f34f7f", "f5353afc3346fd3649fd3b4efd3f53fd485efd576cff647cfc6982", "fa4b34fd4c3efe4e40fe5143fe564afe6155fd6b61fe726bfe7772", "f2602efb5e27fc6029fd662efd6e36fc753bfb7d41fd8145fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4265fb5d96fc5e97fb578ef94a79f4385df12744ee1f39e0213b", "ef223af0233df02744f32e50f4365bf7426ff95287fb5991f24e7e", "f6353afc3346fe3649fe3b4efe4054fd4a5ffd596eff647cfc6982", "f84c34fd4c3ffe4e41fe5143fe564afe6155fd6b62fe726bfe7671", "f2602efb5e27fc6029fd662efe6e36fc743bfc7d41fd8146fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4164fd5d96fc5e97fb588ef94a7af53960f12746ee1f39e0213b", "f0233bf0243ef22744f33053f5395ff84674fa558bfb5991f04d7e", "f53439fd3346fe374afe3c50fe4155fd4a60fe5a70fe657dfc6a83", "f84c34fd4c3ffe4e40fe5143fe564cfe6155fd6b61fe726bfe7770", "f2602efc5e27fc6029fd662efe6e36fc753bfc7d41fd8145fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4164fb5c93fc5e97fb5991f94b7bf63a61f22947ee1f39e0213b", "f0233bf0253ff12a4af43258f63e67f94b7bfb5991fb5991f34b7d", "f53439fd3346fe384afe3d52fe4357fd4d62fd5b73fc677efb6b84", "f84b35fd4c3ffe4e41fe5144fe564cfe6155fd6b62fe726bfe7770", "f2602efc5e27fc6029fd672ffe6f37fd763cfc7d42fd8145fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4164fb5b94fc5e97fb5991f84d7cf53a63f12a48ef203ae0213b", "f0253cf32742f32f51f5385ef84472fa5285fc5b93fb5991f24979", "f53439fd3346fe384cfe3f53fe465bfd5064fd5e74fd687ffd6b86", "f84c34fd4d40fe4e41fe5246fe574cfe6155fe6c62fe726bfc7871", "f2602efc5e27fd622afd682ffe6f37fd773dfc7e42fd8146fc8346", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4166fa5b92fc5e97fb5991f94e7ef53b64f22b49f0213be0213b", "f1263ff22947f43157f73e68f84b7bfb578efb5d94fb588ff04775", "f53439fc3646fe3a4dfd4155fd485efe5369fe617bfe6982fc6b86", "f84c35fe4d40fe4e41fe5247fe584dfe6258fe6c64fe736cfd7970", "f2602efc5f28fd632bfd6a31fe7239fd793ffd7f43fd8246fb8446", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4268f95a91fc5e97fb5a91f84f80f53c65f22b4bf0213be0213b", "f32841f22b49f5365bf7436ff95081fb5a92fb5d96fa568df14674", "f5353afd3649fe3c4ffe4357fe4b60fd576cff647cfc6a83fb6c86", "f74e37fe4e41fe5042fe5347fe594ffe6459fd6d65fd756dfd7971", "f3602ffc6129fd652dfd6d35fe753bfd7b41fd8045fd8246fb8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4367fb588efc5e97fa5b92f94f81f63e67f32d4ef0213be1223c", "f22942f12d4df4395ef84673f95286fc5b93fc5d96fa568cf0436f", "f4343bfd374bfe3d51fe455afe4d62fd5a70fe657dfd6a85fb6c85", "f94e37fc4f41fe5144fe5549fe5b50fe655bfd6e67fe766efc7a73", "f36330fc642cfd6a31fe7138fe793ffc7e43fd8246fd8347fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ff4065fa568bfc5e97fa5b92f95081f73f6af32d4ff0223ce1223c", "f22942f12e4ff53a61f84877fa5388fc5c94fc5e97f9568cf1446f", "f5353cfe384afe3d52fd465bfe4f64fd5b73fe677efd6b86fc6c86", "f64f38fd5042fe5246fe564afe5d51fe665cfe6f68fe766ffe7a73", "f46532fc682ffd6e36fe763cfe7c42fd8045fc8246fd8346fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fc4062f85488fb5c95fc5b93f95182f7406bf22f50ef223ce1223c", "f32a43f22f4ef53b62f94978fa5489fb5c94fd5e97f9558cf0426f", "f6363ffd3749fe3e52fe475cfe5165fe5d73fc677efd6b86fd6b85", "f55038fd4f44fe5347fe564bfe5d52fe675cfe6f69fe766fff7872", "f46835fc6c35fd7339fe7940fd7f44fc8245fd8347fc8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fc4062f85287fb5c95fd5b93fa5285f6416cf33052ef233de1223c", "f02943f22f50f63a61f84978fa548afc5d94fd5e97f9558cf1426d", "f2353dfd384afd3f52fd485dfe5165fe5d74fd677efe6c87fb6c86", "f6513bfe4f44fe5347fe574cfe5e52fe675dfe7069fe7670fd7972", "f56a37fc6f36fe753cfe7d42fd8145fd8246fc8447fc8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb3d5df95282fa5b92fd5b95fa5285f7426ef43054f0233de1223d", "f12742f22b49f4375cf84572fa5285fd5b93fd5e97fa578df0436e", "f2353bfc384afe3f53fd485dfe5165fd5e74fc677efe6c87fe6c87", "f4513bfd5045fe5447fe584dfe5e53fe685dfe7069fd7670fd7972", "f56c39fc7138fd773efd7e43fd8145fc8346fc8448fc8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb3958f74e7ffb5a91fd5b95f95388f64370f33054f1243ee2233d", "ee2139ef233cf22b4bf6395ef84978fb568cfc5d96fb5991f24a78", "f2353bfd384afe3e53fe485dfe5165fd5e74fc677ffe6c86fc6d85", "f4513bfd5045fe5447fe584dfe5f53fe685efe7069fd766ffc7972", "f56e3afc7239fd783ffd7f43fd8146fd8347fc8447fb8447fa8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb3551f84c7bfb5991fd5b95fa5489f74471f43157f1233fe1233d", "ee1d34ee1b34ef213bf12a48f53a61f94c7bfb5a91fd5b93f35082", "f03037fe2f41fd374afe4054fd495ffe566bff647cfc6983fe6c85", "f55038fd5045fe5447fe584dfe5e54fe685efe7168fe776ffe7a71", "f56e3afc7239fd7940fd7f43fd8246fd8347fd8447fc8447fb8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fb344ef74a79fb578efd5b95fa5489f74673f33358f0243fe1233d", "ee192ded1a31ee1b34ef203af02a48f53b62f95081fd5b93f7558a", "ee292ffc2839fd2b3bfd3143fd3b4efc485dfd586dfe657dfb6b84", "f55038fb4e40fd5143fe5549fe5c50fd665bfd6f66fe766efe7973", "f46e3afb7339fc7a3ffd7f44fd8246fd8347fd8448fc8447fc8547", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fa334dfa4775f9568cfd5b95fa558bf64775f33459f12540e1233d", "ee1a2bee192fee1931ee1b34ef203af12b4af54069f95387f6578d", "f12629fd2434fe2535fd2839fd2d3ffd384afc495ffd5b70fd667d", "ef432bfd4233fd4434fc4739fd4d40fe564afd6257fe6c62fd746c", "f46e3afb7339fd793ffd7f43fd8246fd8347fd8448fc8448fc8648", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["fa2e49f7436ff85287fc5a92fa568df84978f4385df12744e2243e", "ef1a30ed1931ee1931ee1931ee1b33ef203af22e4ff74470f45385", "fb2231fd2333fe2433fe2434fe2638fd2c3efe3c4ffc4f63fd627a", "ea3e22fc3a29fd3b2bfd3d2dfd4031fd4739fd5144fd5d51fe695e", "f36835fc6b33fc7339fc7b40fc7f43fd8246fd8447fd8448ff844d", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f62943f3395cf94a79fa578dfb5991f85081f53f67f12e4fe12641", "ee192fed1830ee1931ee1931f01931ee1b32f0223cf43155f44570", "f52626fd2333fd2333fd2333fe2434fe2839fd3346fd495efd5e73", "fc3928fc3a29fc3a29fc3a29fc3b2bfd3e2efd4536fd5145fd6053", "f2612efb5f28fc632bfd6a31fc7339fd7b41fd8145fd8347ff844a", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f32239f42d4ff53f69f95081fb5991fa5489f84674f33459e22a48", "f11c30f31d2eee1930ee1931ee1931ef1931ee1b34f0233df13356", "f92331fd2333fd2333fd2333fd2333fe2434fc2c3efe4155fd596d", "f63b20fc3a29fc3a29fc3a29fc3a29fd3b2cfd4233fe4e41ff5e58", "f15f2dfa5a24fb5822fb5822fc5c26fc672efd7339fc7d42ff8149", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f21d31f1233ff43157f94370f85287fa568df94e7df53c65e42e51", "f01b2ff01b2ff01b2ff01a2bea1930ed182ded192fec1c34ec2543", "f22726fc2332fd2333fd2333fd2333fd2333ff2738ff3447ff4a60", "f93b27fd3a2bfc3a29fc3a29fc3a29fc3a29fe4133fe5245f95e57", "f15f2dfb5923fc5621fc511dfd4f1cfd501dfc5a24fc6b32fe7b41", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f21e2def1e37f12744f5375cfa4979fa5489f95287f74571e63559", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f52a26f52a28fa2432fd2333fd2333fd2333fe2434fd293bfb3a4f", "f23e20fc3a29fc3a29fc3a2afc3a29fc3a29fd3e2efd5042ff575b", "f15f2dfc5722fc531efd4f1cfc4b19fc4a16fa4b19fd5521ff6430", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef2223ee1b32ee1f39f32948f53b64f84c7bf95388f84d7ce53d64", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "f0411cfc3a2afd3a29fc3a29fc3a2afc3a29fc3a29ff4435ff4c4d", "f15f2dfc5621fd501dfc4b19fc4a16fa4915fa4815fc4d19fd5927", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef2423eb1a31ec1b32f0213bf32d4df63e67f94e7df95182e74571", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "f03d1dfa3a28fc392afc3a2afc3a29fc3a29fc3a29fe3c2df84639", "f25f2dfd5420fc4e1bfc4a16fa4815fa4816fa4816fd4c1afc5a22", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["e62c17eb1a30ed1a30ed1c34f0223cf32f50f6406af94d7ce74a78", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "fd4026fd4026fc3b26f93d1efc3929fc3a29fc3a29fc3928f83a2c", "f25f2dfc531efc4b19fb4915fa4816fa4816fa4816fe501dff5e34", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ee1931ee1931ee1931ee1a31ed1c35f1223cf43054f7416be84a76", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7d48ff7d48fe7e4afd7e49fe7e4afd7d49fe7e4aff7a45fe7550", "f25f2dfc521ef94b18fa4816fa4816fa4816fa4816fb4a16f75923", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ee1931ee1931ee1931ee1931ee1931ee1c35f1243ff43459e7426d", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7640ff7640ff7640ff7640fe7e4afe7e4afe7e4afe7e48ff713a", "f15f2dfc531df94b18fa4816fa4816fa4816fa4816fb4915f7511c", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef1d39ef1d39ef1d39ef1d39ef1d39ef1d39f0213bf32d4de53d64", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7c48ff7c48ff7c48ff7c48ff7c48fe7e4afe7e4afe7e4aff7843", "e96029fc531ef94b18fa4816fa4816fa4816fa4816fb4915ef511e", "f7930df7930df7930df7930dff9106ff9106ff9106ff9106ff9106", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["e92839e92839e92839e92839e92839e92839e92839f12a48e53a60", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7e47ff7e47ff7e47ff7e47ff7e47ff7e47fe7e4afe7e4aff7942", "fa5b1efc531ef94b18fa4816fa4816fa4816fa4816fb4915ed511d", "f7920dff9000fd8f01fd8e00fd8e00fe8d00fd8c00fd8b00fd8b00", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["f32c51f32c51f32c51f32c51f32c51f32c51f32c51f32c51e4385e", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "fc7e4afc7e4afc7e4afc7e4afc7e4afc7e4afc7e4afe7e4afa7c4b", "f35e16fc531efa4b18fa4816fa4816fa4816fa4816fb4915ee521e", "f68c14fd9200fd8e01fe8c01fd8a01fd8701fd8200fd8000ff7e07", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ef3458ef3458ef3458ef3458ef3458ef3458ef3458ef3458e4385e", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7d49ff7d49ff7d49ff7d49ff7d49ff7d49ff7d49ff7d49ff7843", "f26316fc5722fc4e1bfd4915fa4816fa4816fa4816fa4816f05220", "ff8f00fd9301fd8d00fd8701fe8001fd7b01fd7801fd7401ff7205", "f56e34f56e34fe6b2afd6b2cfc6b2bfc6b2bfe6a2cfc692bfc692b", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "fd7e4afd7e4afd7e4afd7e4afd7e4afd7e4afd7e4afd7e4af77c47", "f86525fc5e25fd511dfc4a16fa4816fa4816fa4816fb4915f05220", "ff9014fd9400fd8d01fe8101fd7901fe7403fe7101fc7100fc7100", "f5632ffd6f2cfd6e2dfc6a2afd6829fe6527fd6224fd5f23fa5b20", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f76e27fb662dfd5722fc4e1bfd4915fa4816fa4816fb4916f0521f", "fc9c03fe9701fd9101fd8601fe7901fe7201fd7000fd7000ff6f0f", "ff6626fd702ffd702ffd6929fe6325fe5d20fd571bfd5017f54f0d", "f75a56f75a56fd5848fd5747fc5848fc5647fc5645fb5344fb5344", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f87b26fc6e36fb5f28fc521efb4a16fa4816fa4816fb4915f15220", "ff9925fd9c00fd9601fe8d01fe8101fd7601fe7101fd7201fe780a", "ff6d37fd7632fe7734fe6c2cfd6123fe561bfd4d14fc4910f44808", "f54d44ff5758fe5949fc5545fd5241fd4e3dfc4b38fe4635fe4534", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f0860efc763afd6831fb5923fc4e1bfd4915fa4816fb4915f05220", "fda609fda100fd9b01fe9101fe8901fe7c01fe7302fe7406f97c04", "ff7641fd7835fd7836fe7432fd6627fe571dfd4d14fe4810ec4c00", "ff5241fe5a4afe5a4cfe5242fe4c3afe4431fe3e2bfd3622fd3421", "e84055e84055f53b52f43c53f43d55f54058f33f58f33f58f33f58"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f2910cfb7c40fb7138fb6229fd541efc4b19fa4816fb4915f05220", "ff9a30fda401fd9f01fd9601fe8e01fe8201fe7600fd7401f87c01", "ff7a44fd7b37fd7936fd7433fe6d2efd5d20fd5016ff4911fc450e", "ff5c51fc6151fe6052fc5747fe4937fd402cfe3622fd2e18f42b12", "ea455af53f57f23a52f1384ff3364df2344bf13148ef2c44ef2c44"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f5940dfc8144fc793efc6c34fc5c26fd501dfc4a16fb4915f05220", "fea60dfda500fda201fd9a01fe9101fd8701fd7901fd7401f87b00", "fd813efd7d39fd7b37fd7533fd6f2efe6224fe5217ff4911fe4611", "fd6658fc6456fd6254fc5c4efc4f3efe412dfd3521fd2d17fb2511", "ec4d62f5455cf43d54f3364ef13349ef2d45ef283fee2139ed1e36"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f4950dfb8246fe7f43fd743afc652dfc5621fc4d1afc4915f05220", "fca30efda702fda300fd9b01fd9401fd8a01fe7c01fe7600f87b00", "fe7f4afc7e3afc7d39fc7633fc712ffd6627fe551afd4a11fb480d", "fc6d61fc685afd6558fd5f50fc5342fd4330fd3622fd2d17f12910", "ee536af54c63f5445bf33c53f0334bf12b41ee243bee1f37eb1c34"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f5960efc8346fd8246fc7b40fc6d36fc5e27fd501dfb4a16f05220", "fca310fda701fda301fd9c01fe9501fd8b01fe7d01fe7600f87b00", "ff804cfd803dfc7e39fc7734fd7230fd6728fe561bfe4b11fb470e", "ff7166fd6b5ffd685bfc6053fc5644fd4632fd3723fd2e18fd2712", "ef566df75168f54860f43f55f1364def2a42f0223aed1d36eb182e"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f3940efc8346fd8246fb7c41fc6f37fb6029fd531efc4b17f05220", "fca310fda701fca401fd9d01fe9501fd8b01fe7d01fe7701f87b00", "ff7f4dfc7f3bfc7e39fd7734fd7230fe6829fe571cfe4b12fc470f", "fe6e6afc6d60fd695bfc6355fc5949fd4836fe3824fd2e18f82911", "f0576ef85369f64d64f34259f3384ff12c43ef243bee1d36e91830"],
+        ["ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62ea3c62e13b55", "f0192df0192df0192df0192df0192df0192dee182cea192ee41e34", "f7272ef7272ef7272ef5252afb2334fc2332fc2333fc2434f62a39", "ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47ff7a47f37d4d", "f5950cfb8345fc8245fb7d41fc7036fb6129fd531efc4b19f15321", "fca312fea701fda300fd9c01fd9501fe8a01fe7d01fd7701f77a00", "ff7f4dfd803cfc7d39fd7734fd7230fe6828fe571bfe4b12fb470e", "fe6e68fd6e61fc695cfc6356fc594afd4936fe3925fd2e18f92a12", "f0586ef8546af74e65f4445bf1384ef12d45ef233bee1d36ed1932"]
+      ].map(row => row.map(hex => hex.match(/.{6}/g).map(stop =>
+        [0, 2, 4].map(offset => parseInt(stop.slice(offset, offset + 2), 16))
+      )));
+
+      for (const seam of [0, lightFrames.length / 2]) {
+        const before = lightFrames[(seam + lightFrames.length - 1) % lightFrames.length];
+        const after = lightFrames[seam + 1];
+        for (let layer = 0; layer < 5; layer++) {
+          lightFrames[seam][layer] = before[layer + 4].map((color, stop) =>
+            color.map((channel, i) => (channel + after[layer][stop][i]) / 2)
+          );
+        }
+      }
+
+
+      // =========================================================================
+      // APPLE ORIGINAL STATION ENGINE + 5 LAMINAR GEOMETRIC TOPOLOGIES
+      //
+      // Why motion[0..7] only works directly on ORIG (the right-wall chevron):
+      // In ORIG, u=1.0 is the physical right border of the card, so layer 1 staying at u=1
+      // and layer 2 stopping at u=1 look like their tips exited off-screen right.
+      // On circles, arcs, fans, and diagonals, mapping u=1 inside the card caused outer layers
+      // to freeze in mid-screen while inner layers overtook them with a sharp kink at u=1!
+      //
+      // Fix for the 5 new shapes: Laminar order-preserving wave (w in 0..1 where 1 = full exit
+      // past all 4 corners). Outer layer leads -> inner layers follow in parallel lockstep,
+      // synchronized to the exact frame with lightFrames (launch 92..112, full cover 248,
+      // incoming bloom 200..314), with gradient endpoints gliding continuously with w!
+      // =========================================================================
+
+      // Clean, occlusion-artifact-free light table for the 5 new laminar geometries (ORIG keeps raw lightFrames verbatim).
+      // Raw lightFrames was video-fitted to the chevron, so once Layers 0..3 became hidden behind Layer 4 (around phase 184..192)
+      // or Layer 5 overlapped Layer 4's middle (phase 176..248), raw lightFrames contains abrupt 70-78 RGB jumps in occluded regions.
+      const LAMINAR_REST = [0.72, 0.51, 0.32, 0.16];
+      const LAMINAR_OUT = [
+        [92, 172],  // Layer 1 (outermost): leads smoothly off far corner
+        [100, 196], // Layer 2: follows parallel behind Layer 1
+        [106, 222], // Layer 3: follows parallel behind Layer 2
+        [112, 248]  // Layer 4 (innermost): reaches 1.0 full-card cover at exact frame 248
+      ];
+      const LAMINAR_IN = [
+        [200, 274], // Layer 5 -> 0.72
+        [216, 288], // Layer 6 -> 0.51
+        [232, 302], // Layer 7 -> 0.32
+        [248, 314]  // Layer 8 -> 0.16
+      ];
+
+      // Smooth S-curve matching Apple's measured velocity profile (soft start, brisk middle, plush land)
+      function appleGlide(startFrame, endFrame, phase) {
+        const t = clamp01((phase - startFrame) / (endFrame - startFrame));
+        const s3 = t * t * (3 - 2 * t);
+        const s5 = t * t * t * (t * (t * 6 - 15) + 10);
+        return 0.45 * s3 + 0.55 * s5;
+      }
+
+      const cloneStops = (stops) => stops.map((rgb) => [rgb[0], rgb[1], rgb[2]]);
+      const lerpStops = (stopsA, stopsB, t) =>
+        stopsA.map((rgb, i) => [
+          lerp(rgb[0], stopsB[i][0], t),
+          lerp(rgb[1], stopsB[i][1], t),
+          lerp(rgb[2], stopsB[i][2], t)
+        ]);
+
+      const laminarLightFrames = (() => {
+        const out = lightFrames.map((row) => row.map(cloneStops));
+        const cleanCutoffs = [
+          [15, 17, 16, 18], // Act 0 last unoccluded sample for Layers 0..3
+          [15, 16, 16, 18]  // Act 1 last unoccluded sample for Layers 0..3
+        ];
+
+        for (let act = 0; act < 2; act++) {
+          const base = act * 40;
+          const nextBase = (1 - act) * 40;
+
+          // 1. Outgoing Layers 0..3: preserve exact resting + pre-launch polling wave, hold clean post-poll state
+          //    instead of snapping 70-78 RGB when occluded in the original chevron, with C2 temporal smoothing.
+          for (let lyr = 0; lyr < 4; lyr++) {
+            const hk = cleanCutoffs[act][lyr];
+            let seq = Array.from({ length: 40 }, (_, k) => cloneStops(lightFrames[base + Math.min(k, hk)][lyr]));
+            const passes = lyr === 3 ? 6 : 3;
+            for (let p = 0; p < passes; p++) {
+              const nextSeq = [cloneStops(seq[0])];
+              for (let k = 1; k < 39; k++) {
+                nextSeq.push(
+                  seq[k].map((rgb, i) => [
+                    0.25 * seq[k - 1][i][0] + 0.5 * rgb[0] + 0.25 * seq[k + 1][i][0],
+                    0.25 * seq[k - 1][i][1] + 0.5 * rgb[1] + 0.25 * seq[k + 1][i][1],
+                    0.25 * seq[k - 1][i][2] + 0.5 * rgb[2] + 0.25 * seq[k + 1][i][2]
+                  ])
+                );
+              }
+              nextSeq.push(cloneStops(seq[39]));
+              seq = nextSeq;
+            }
+            for (let k = 0; k < 40; k++) {
+              out[base + k][lyr] = seq[k];
+            }
+          }
+
+          // 2. Layer 4: smooth unoccluded poise (k=0..14), then single monotonic glide directly into Next Act Layer 0
+          let l4Pre = Array.from({ length: 15 }, (_, k) => cloneStops(lightFrames[base + k][4]));
+          for (let p = 0; p < 2; p++) {
+            const nextPre = [cloneStops(l4Pre[0])];
+            for (let k = 1; k < 14; k++) {
+              nextPre.push(
+                l4Pre[k].map((rgb, i) => [
+                  0.25 * l4Pre[k - 1][i][0] + 0.5 * rgb[0] + 0.25 * l4Pre[k + 1][i][0],
+                  0.25 * l4Pre[k - 1][i][1] + 0.5 * rgb[1] + 0.25 * l4Pre[k + 1][i][1],
+                  0.25 * l4Pre[k - 1][i][2] + 0.5 * rgb[2] + 0.25 * l4Pre[k + 1][i][2]
+                ])
+              );
+            }
+            nextPre.push(cloneStops(l4Pre[14]));
+            l4Pre = nextPre;
+          }
+          const targetBg = cloneStops(lightFrames[nextBase][0]);
+          for (let k = 0; k < 40; k++) {
+            if (k <= 14) {
+              out[base + k][4] = l4Pre[k];
+            } else {
+              out[base + k][4] = lerpStops(l4Pre[14], targetBg, appleGlide(112, 256, k * 8));
+            }
+          }
+
+          // 3. Incoming Layers 5..8: authentic flat entry color -> smooth monotonic bloom into Next Act Layers 1..4
+          for (let idxIn = 0; idxIn < 4; idxIn++) {
+            const lyr = 5 + idxIn;
+            const [sIn, eIn] = LAMINAR_IN[idxIn];
+            const flatEntry = cloneStops(lightFrames[base][lyr]);
+            const targetRest = cloneStops(lightFrames[nextBase][idxIn + 1]);
+            for (let k = 0; k < 40; k++) {
+              out[base + k][lyr] = lerpStops(flatEntry, targetRest, appleGlide(sIn, eIn, k * 8));
+            }
+          }
+        }
+        return out;
+      })();
+
+      function laminarExtent(layer, phase) {
+        if (layer === 0) return 1.0;
+        if (layer <= 4) {
+          const i = layer - 1;
+          const [s, e] = LAMINAR_OUT[i];
+          return lerp(LAMINAR_REST[i], 1.0, appleGlide(s, e, phase));
+        }
+        const i = layer - 5;
+        const [s, e] = LAMINAR_IN[i];
+        return LAMINAR_REST[i] * appleGlide(s, e, phase);
+      }
+
+      function traceOrigChevron(ctx, u) {
+        ctx.beginPath();
+        if (u <= 0.0005) return false;
+        if (u >= 1.9995) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        const midY = H * 0.5;
+        if (u <= 1.0) {
+          ctx.moveTo(0, 0);
+          ctx.lineTo(u * W, midY);
+          ctx.lineTo(0, H);
+          ctx.closePath();
+        } else {
+          const anchorX = (u - 1.0) * W;
+          ctx.moveTo(0, 0);
+          ctx.lineTo(anchorX, 0);
+          ctx.lineTo(W, midY);
+          ctx.lineTo(anchorX, H);
+          ctx.lineTo(0, H);
+          ctx.closePath();
+        }
+        return true;
+      }
+
+      function traceLaminarShape(mode, ctx, w) {
+        ctx.beginPath();
+        if (w <= 0.0005) return false;
+        if (w >= 0.9995) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+
+        if (mode === 'ARC') {
+          // 1. 左起圆弧: Constant-curvature circle (R = 260) translating smoothly left -> right!
+          // At xTip = 308, cx = 48, and distance from (48, 165) to (248, 0) is hypot(200,165) = 259.3 < 260!
+          const R = 260;
+          const xTip = w * 308;
+          const cx = xTip - R;
+          ctx.arc(cx, H * 0.5, R, 0, TAU);
+          return true;
+        }
+
+        if (mode === 'CORNER') {
+          // 2. 心源圆澜: Single smooth radial expansion from lower-left (0, 0.78H) past top-right (W, 0)
+          const oy = H * 0.78;
+          const maxR = Math.hypot(W, oy) + 4; // ~361.5 px
+          ctx.arc(0, oy, w * maxR, 0, TAU);
+          return true;
+        }
+
+        if (mode === 'DIAG') {
+          // 3. 对角斜阶: Parallel diagonal planes sweeping smoothly from (0,H) to (W,0) at uniform velocity
+          const v = w * 2.0;
+          if (v <= 1.0) {
+            ctx.moveTo(0, H);
+            ctx.lineTo(0, H * (1 - v));
+            ctx.lineTo(v * W, H);
+            ctx.closePath();
+          } else {
+            const k = v - 1.0;
+            ctx.moveTo(0, H);
+            ctx.lineTo(0, 0);
+            ctx.lineTo(k * W, 0);
+            ctx.lineTo(W, H * (1 - k));
+            ctx.lineTo(W, H);
+            ctx.closePath();
+          }
+          return true;
+        }
+
+        if (mode === 'FAN') {
+          // 4. 左缘折扇: Single smooth angular sweep from +90° (bottom-left) to -90° (top-left)
+          const py = H * 0.74;
+          const R = Math.hypot(W, H) * 1.25;
+          const deg = lerp(90, -90.5, w);
+          ctx.moveTo(0, py);
+          ctx.arc(0, py, R, (deg * Math.PI) / 180, (90.5 * Math.PI) / 180, false);
+          ctx.closePath();
+          return true;
+        }
+
+        if (mode === 'ECC') {
+          const [cx, cy, r] = eccCircleGeometry(w);
+          ctx.arc(cx, cy, r, 0, TAU);
+          return true;
+        }
+
+        return true;
+      }
+
+      function eccCircleGeometry(w) {
+        const r = 114 * w + 98 * w * w * w;
+        const s = Math.sin(w * Math.PI * 0.5);
+        const cx = lerp(84, 132, s) - 8 * (w * w * w);
+        const cy = lerp(162, 128, s) + 37 * (w * w * w);
+        return [cx, cy, r];
+      }
+
+      function laminarGradientEndpoints(mode, w) {
+        const k = clamp01(Math.max(0.005, w));
+        if (mode === 'ARC') {
+          return [0, 0, lerp(2, W, k), 0];
+        }
+        if (mode === 'CORNER') {
+          const oy = H * 0.78;
+          return [0, oy, k * W, lerp(oy, 0, k)];
+        }
+        if (mode === 'DIAG') {
+          return [0, H, k * W, H * (1 - k)];
+        }
+        if (mode === 'FAN') {
+          const py = H * 0.74;
+          return [0, py, k * W, lerp(py, H * 0.18, k)];
+        }
+        // ECC: span across each floating circle's actual diameter and land smoothly on (0, 0.58H) -> (W, 0.30H) at w = 1
+        const [cx, cy, r] = eccCircleGeometry(k);
+        const rr = Math.max(2, r);
+        const blend = k * k;
+        return [
+          lerp(cx - rr * 0.92, 0, blend),
+          lerp(cy + rr * 0.36, H * 0.58, blend),
+          lerp(cx + rr * 0.92, W, blend),
+          lerp(cy - rr * 0.36, H * 0.30, blend)
+        ];
+      }
+
+      function drawHeartStationEngine(ctx, seconds, mode) {
+        const frame = (((seconds % stationDuration) + stationDuration) % stationDuration) * 60;
+        const phase = frame % 320;
+        const sample = Math.floor(frame / 8);
+        const mix = (frame % 8) / 8;
+        const frameTable = mode === 'ORIG' ? lightFrames : laminarLightFrames;
+        const current = frameTable[sample];
+        const nextRow = frameTable[(sample + 1) % frameTable.length];
+
+        for (let layer = 0; layer < current.length; layer++) {
+          let gx0 = 0, gy0 = 0, gx1 = W, gy1 = 0;
+
+          if (mode === 'ORIG') {
+            let u = 1;
+            if (layer > 0) {
+              const [start, keys] = motion[layer - 1];
+              const pos = Math.max(0, Math.min(keys.length - 1, (phase - start) / 8));
+              const index = Math.floor(pos);
+              u = lerp(keys[index], keys[Math.min(index + 1, keys.length - 1)], pos - index);
+              if (!traceOrigChevron(ctx, u)) continue;
+            }
+            gx1 = Math.max(1, Math.min(1, u) * W);
+          } else {
+            const w = laminarExtent(layer, phase);
+            if (layer > 0 && !traceLaminarShape(mode, ctx, w)) continue;
+            [gx0, gy0, gx1, gy1] = laminarGradientEndpoints(mode, w);
+          }
+
+          const next = sample % 40 === 39
+            ? (layer >= 5 ? nextRow[layer - 4] : layer === 4 ? nextRow[0] : current[layer])
+            : nextRow[layer];
+
+          const gradient = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+          current[layer].forEach((color, i, stops) => {
+            gradient.addColorStop(i / (stops.length - 1), rgbStr(lerpRGB(color, next[i], mix)));
+          });
+          ctx.fillStyle = gradient;
+          if (layer === 0) ctx.fillRect(0, 0, W, H);
+          else ctx.fill();
+        }
+      }
+
+      // =========================================================================
+      // LOCKED CARDS: 每日推荐, 热歌, 漫游 (Clean unidirectional falloff, zero cheap stripes)
+      // =========================================================================
+      const DAILY_PAL = {
+        baseTop: hexToRGB('#eb215c'),
+        baseBot: hexToRGB('#bd0f44'),
+        streams: ['#ff8fad', '#f73b6c', '#ffa6c0', '#d1114b'].map(hexToRGB),
+        waves: ['#f55882', '#ab0c3e'].map(hexToRGB)
+      };
+
+      const HOT_PAL = {
+        baseTop: hexToRGB('#d41c4b'),
+        baseBot: hexToRGB('#8a1053'),
+        streams: ['#ffc22e', '#fc621d', '#f23064', '#990f5c'].map(hexToRGB),
+        waves: ['#f58020', '#750b4b'].map(hexToRGB)
+      };
+
+      const FW = 96;
+      const FH = 128;
+      const gaussianLUT = Float32Array.from({ length: 2049 }, (_, i) => Math.exp(-i / 256));
+      const fastExpNeg = (val) => gaussianLUT[Math.min(2048, Math.max(0, Math.round(val * 256)))];
+      const fluidBuffers = {};
+
+      function getFluidSurface(key) {
+        if (!fluidBuffers[key]) {
+          const c = document.createElement('canvas');
+          c.width = FW;
+          c.height = FH;
+          const fctx = c.getContext('2d');
+          const img = fctx.createImageData(FW, FH);
+          fluidBuffers[key] = { canvas: c, ctx: fctx, img, lastStamp: '' };
+        }
+        return fluidBuffers[key];
+      }
+
+      function evalSpline4(k0, k1, k2, k3, u) {
+        const s0 = 6 * (k0 - 2 * k1 + k2);
+        const s1 = 6 * (k1 - 2 * k2 + k3);
+        const m1 = (4 * s0 - s1) / 15;
+        const m2 = (4 * s1 - s0) / 15;
+        const seg = Math.min(2, Math.floor(u * 3));
+        const v = u * 3 - seg;
+        const w = 1 - v;
+        const knots = [k0, k1, k2, k3];
+        const sec = [0, m1, m2, 0];
+        return w * knots[seg] + v * knots[seg + 1] + ((w * w * w - w) * sec[seg] + (v * v * v - v) * sec[seg + 1]) / 6;
+      }
+
+      function renderGaussianField(ctx, cacheKey, stampKey, baseTop, baseBot, ribbons, vertical) {
+        const buf = getFluidSurface(cacheKey);
+        if (buf.lastStamp !== stampKey) {
+          buf.lastStamp = stampKey;
+          const data = buf.img.data;
+          const rows = vertical ? FH : FW;
+          const rowProfiles = new Array(rows);
+          for (let r = 0; r < rows; r++) {
+            const u = r / (rows - 1);
+            rowProfiles[r] = ribbons.map((rb) => {
+              const pos = evalSpline4(rb.knots[0], rb.knots[1], rb.knots[2], rb.knots[3], u);
+              const invW = 1 / lerp(rb.w0, rb.w1, u);
+              const du = (u - rb.center) / rb.spread;
+              const longEnv = rb.alpha * fastExpNeg(0.5 * du * du);
+              return [pos, invW, longEnv, rb.asymLeft || 1, rb.asymRight || 1, rb.color[0], rb.color[1], rb.color[2]];
+            });
+          }
+          for (let y = 0; y < FH; y++) {
+            const fy = y / (FH - 1);
+            const br0 = lerp(baseTop[0], baseBot[0], fy);
+            const bg0 = lerp(baseTop[1], baseBot[1], fy);
+            const bb0 = lerp(baseTop[2], baseBot[2], fy);
+            for (let x = 0; x < FW; x++) {
+              const fx = x / (FW - 1);
+              const profs = vertical ? rowProfiles[y] : rowProfiles[x];
+              const coord = vertical ? fx : fy;
+              let r = br0, g = bg0, b = bb0;
+              for (let i = 0; i < profs.length; i++) {
+                const p = profs[i];
+                if (p[2] < 0.0004) continue;
+                const d = (coord - p[0]) * p[1] * (coord < p[0] ? p[3] : p[4]);
+                const a = p[2] * fastExpNeg(0.5 * d * d);
+                r += a * (p[5] - r);
+                g += a * (p[6] - g);
+                b += a * (p[7] - b);
+              }
+              const idx = (y * FW + x) * 4;
+              data[idx] = r; data[idx + 1] = g; data[idx + 2] = b; data[idx + 3] = 255;
+            }
+          }
+          buf.ctx.putImageData(buf.img, 0, 0);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(buf.canvas, 0, 0, W, H);
+      }
+
+      function drawDailyLocked(ctx, t) {
+        const period = 9.6;
+        const p = ((t % period) + period) % period / period;
+        const th = p * TAU;
+        const ribbons = [
+          {
+            knots: [0.78 + 0.16 * Math.cos(th), 0.56 + 0.18 * Math.sin(th), 0.36 + 0.16 * Math.cos(th + 1.1), 0.18 + 0.15 * Math.sin(th + 1.1)],
+            w0: 0.22, w1: 0.17, center: 0.48 + 0.16 * Math.sin(th - 0.5), spread: 0.56, alpha: 0.76,
+            asymLeft: 0.85, asymRight: 1.25, color: DAILY_PAL.waves[0]
+          },
+          {
+            knots: [0.18 + 0.15 * Math.sin(th + 0.8), 0.40 + 0.16 * Math.cos(th + 0.4), 0.66 - 0.15 * Math.sin(th), 0.88 - 0.14 * Math.cos(th)],
+            w0: 0.18, w1: 0.22, center: 0.68 + 0.12 * Math.cos(th), spread: 0.52, alpha: 0.78,
+            asymLeft: 1.2, asymRight: 0.85, color: DAILY_PAL.waves[1]
+          }
+        ];
+        for (let i = 0; i < 4; i++) {
+          const s = (i + p) / 4;
+          const life = Math.pow(Math.sin(Math.PI * s), 1.35);
+          const sweep = lerp(1.16, -0.14, s);
+          const waveA = 0.16 * Math.sin(s * TAU * 1.5 + 0.4);
+          const waveB = 0.18 * Math.cos(s * TAU * 1.5 - 0.3);
+          const cIdx = s * 3;
+          const seg = Math.min(2, Math.floor(cIdx));
+          const col = lerpColor(DAILY_PAL.streams[seg], DAILY_PAL.streams[seg + 1], cIdx - seg);
+          ribbons.push({
+            knots: [sweep + 0.28 + waveA, sweep + 0.10 + waveB, sweep - 0.10 - waveA * 0.8, sweep - 0.28 + waveB * 0.6],
+            w0: lerp(0.15, 0.09, s), w1: lerp(0.09, 0.16, s),
+            center: lerp(0.82, 0.20, s) + 0.08 * Math.sin(s * TAU), spread: 0.46,
+            alpha: 0.94 * life, asymLeft: 1.32, asymRight: 0.76, color: col
+          });
+        }
+        renderGaussianField(ctx, 'daily', p.toFixed(4), DAILY_PAL.baseTop, DAILY_PAL.baseBot, ribbons, true);
+      }
+
+      function drawHotLocked(ctx, t) {
+        const period = 9.2;
+        const p = ((t % period) + period) % period / period;
+        const th = p * TAU;
+        const ribbons = [
+          {
+            knots: [0.62 + 0.12 * Math.cos(th), 0.48 + 0.14 * Math.sin(th), 0.54 + 0.12 * Math.cos(th + 1.3), 0.42 + 0.12 * Math.sin(th + 1.3)],
+            w0: 0.22, w1: 0.20, center: 0.50 + 0.18 * Math.cos(th), spread: 0.58, alpha: 0.72, color: HOT_PAL.waves[0]
+          },
+          {
+            knots: [0.84 + 0.08 * Math.sin(th), 0.76 + 0.10 * Math.cos(th), 0.82 - 0.08 * Math.sin(th), 0.88 - 0.08 * Math.cos(th)],
+            w0: 0.22, w1: 0.22, center: 0.52 - 0.14 * Math.sin(th), spread: 0.64, alpha: 0.78, color: HOT_PAL.waves[1]
+          }
+        ];
+        for (let i = 0; i < 4; i++) {
+          const s = (i + p) / 4;
+          const life = Math.pow(Math.sin(Math.PI * s), 1.3);
+          const yPos = lerp(1.10, -0.08, s);
+          const crestA = 0.15 * Math.sin(s * TAU * 1.6 + 0.3);
+          const crestB = 0.16 * Math.cos(s * TAU * 1.6 - 0.5);
+          const cIdx = (1 - s) * 3;
+          const seg = Math.min(2, Math.floor(cIdx));
+          const col = lerpColor(HOT_PAL.streams[seg], HOT_PAL.streams[seg + 1], cIdx - seg);
+          ribbons.push({
+            knots: [yPos + 0.10 + crestA, yPos + 0.03 - crestB, yPos - 0.04 + crestA * 0.8, yPos - 0.11 - crestB * 0.7],
+            w0: lerp(0.16, 0.10, s), w1: lerp(0.11, 0.15, s),
+            center: 0.50 + 0.22 * Math.sin(s * TAU + 0.7), spread: 0.56,
+            alpha: 0.94 * life, asymLeft: 1.30, asymRight: 0.78, color: col
+          });
+        }
+        renderGaussianField(ctx, 'hot', p.toFixed(4), HOT_PAL.baseTop, HOT_PAL.baseBot, ribbons, false);
+      }
+
+      // =========================================================================
+      // ROAMING DISCOVERY ENGINE (RoamingFan.metal Verbatim Dual-Ink Aurora Flow + 5 New Geometries)
+      //
+      // Exact formula from RoamingFan.metal:
+      //   period = 11.06s (2 acts x 5.53s); 11.06 / 2.765 = 4.0000 exact cosine cycles!
+      //   weight = 0.5 - 0.48 * cos(2*pi*(1.1*coord - time/2.765) + layer*0.87)
+      //   color  = mix(fanInks[palette][layer][0], fanInks[palette][layer][1], weight)
+      // =========================================================================
+      const ROAM_PERIOD = 11.06;
+      const ROAM_HALF = 5.53;
+      const ORIG_FAN_ANGLES = [45, 55, 69.5, 82, 90];
+      const ASYM_FAN_ANGLES = [23, 36, 50, 66, 90];
+
+      const ROAM_PALETTES = {
+        aqua: {
+          id: 'aqua',
+          short: '清透宝蓝 ↔ 极光青翠',
+          label: '清透宝蓝 ↔ 极光青翠（纯粹青蓝）',
+          inks: [
+            [
+              ['#22b89a', '#1d72c9'].map(hexToRGB),
+              ['#109c93', '#1a5eb8'].map(hexToRGB),
+              ['#13308a', '#1578c8'].map(hexToRGB),
+              ['#1e5ac2', '#14297a'].map(hexToRGB),
+              ['#1c439e', '#0e1d63'].map(hexToRGB)
+            ],
+            [
+              ['#1d45a1', '#0e1d63'].map(hexToRGB),
+              ['#152c82', '#1c62c4'].map(hexToRGB),
+              ['#13348c', '#1382c9'].map(hexToRGB),
+              ['#129e94', '#1b60ba'].map(hexToRGB),
+              ['#21b699', '#1e73c9'].map(hexToRGB)
+            ]
+          ]
+        },
+        aurora: {
+          id: 'aurora',
+          short: '紫罗兰 ↔ 宝蓝 ↔ 翡翠青',
+          label: '原版紫罗兰 ↔ 宝蓝 ↔ 翡翠青（跨色域极光）',
+          // Verbatim hex table from RoamingFan.metal fanInks[2][5][2]
+          inks: [
+            [
+              ['#399d89', '#2c69b2'].map(hexToRGB),
+              ['#219779', '#2862ae'].map(hexToRGB),
+              ['#2e1979', '#2b4ca4'].map(hexToRGB),
+              ['#2b51aa', '#2e267e'].map(hexToRGB),
+              ['#502695', '#30136c'].map(hexToRGB)
+            ],
+            [
+              ['#55269a', '#2b1267'].map(hexToRGB),
+              ['#421698', '#2955b4'].map(hexToRGB),
+              ['#301980', '#2a58b0'].map(hexToRGB),
+              ['#1f977c', '#2864aa'].map(hexToRGB),
+              ['#399b85', '#2d6cad'].map(hexToRGB)
+            ]
+          ]
+        }
+      };
+
+      function fullCardAxisEndpoints(angleDeg) {
+        const rad = (angleDeg * Math.PI) / 180;
+        const ux = Math.cos(rad);
+        const uy = Math.sin(rad);
+        const halfSpan = 0.5 * (Math.abs(ux) * W + Math.abs(uy) * H);
+        return [
+          W * 0.5 - ux * halfSpan,
+          H * 0.5 - uy * halfSpan,
+          W * 0.5 + ux * halfSpan,
+          H * 0.5 + uy * halfSpan
+        ];
+      }
+
+      const ROAM_AXES = {
+        ORIG_FAN: [0, 0, W, 0],
+        TIDAL: fullCardAxisEndpoints(16),
+        ASYM_FAN: fullCardAxisEndpoints(18),
+        DOME: fullCardAxisEndpoints(142),
+        STRATA: fullCardAxisEndpoints(-24),
+        SAIL: fullCardAxisEndpoints(164)
+      };
+
+      function evalRoamLeafColor(inksTable, actIdx, layerIdx, coord, globalTime) {
+        const weight = 0.5 - 0.48 * Math.cos(TAU * (1.1 * coord - globalTime / 2.765) + layerIdx * 0.87);
+        const pair = inksTable[actIdx][layerIdx];
+        return lerpColor(pair[0], pair[1], weight);
+      }
+
+      function makeRoamAuroraGradient(ctx, axisEndpoints, inksTable, actIdx, layerIdx, globalTime) {
+        const [gx0, gy0, gx1, gy1] = axisEndpoints;
+        const g = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+        const N = 16;
+        for (let s = 0; s <= N; s++) {
+          const coord = s / N;
+          g.addColorStop(coord, rgbStr(evalRoamLeafColor(inksTable, actIdx, layerIdx, coord, globalTime)));
+        }
+        return g;
+      }
+
+      function makeRoamCrossfadeGradient(ctx, axisEndpoints, inksTable, actA, layerA, actB, layerB, blend, globalTime) {
+        const [gx0, gy0, gx1, gy1] = axisEndpoints;
+        const g = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+        const N = 16;
+        for (let s = 0; s <= N; s++) {
+          const coord = s / N;
+          const cA = evalRoamLeafColor(inksTable, actA, layerA, coord, globalTime);
+          const cB = evalRoamLeafColor(inksTable, actB, layerB, coord, globalTime);
+          g.addColorStop(coord, rgbStr(lerpColor(cA, cB, blend)));
+        }
+        return g;
+      }
+
+      function traceOrigFanWedge(ctx, angleDeg) {
+        ctx.beginPath();
+        if (angleDeg <= 0.02) return false;
+        if (angleDeg >= 89.98) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        const midY = H * 0.5;
+        const T = Math.tan((angleDeg * Math.PI) / 180);
+        if (T <= 1.0) {
+          ctx.moveTo(W, midY);
+          ctx.lineTo(0, midY * (1 - T));
+          ctx.lineTo(0, midY * (1 + T));
+          ctx.closePath();
+        } else {
+          const xWall = W * (1 - 1 / T);
+          ctx.moveTo(W, midY);
+          ctx.lineTo(xWall, 0);
+          ctx.lineTo(0, 0);
+          ctx.lineTo(0, H);
+          ctx.lineTo(xWall, H);
+          ctx.closePath();
+        }
+        return true;
+      }
+
+      function traceOrigFanComplement(ctx, angleDeg) {
+        ctx.beginPath();
+        if (angleDeg >= 89.98) return false;
+        if (angleDeg <= 0.02) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        const midY = H * 0.5;
+        const T = Math.tan((angleDeg * Math.PI) / 180);
+        if (T <= 1.0) {
+          const yTop = midY * (1 - T);
+          const yBot = midY * (1 + T);
+          ctx.moveTo(W, midY);
+          ctx.lineTo(W, 0);
+          ctx.lineTo(0, 0);
+          ctx.lineTo(0, yTop);
+          ctx.closePath();
+          ctx.moveTo(W, midY);
+          ctx.lineTo(0, yBot);
+          ctx.lineTo(0, H);
+          ctx.lineTo(W, H);
+          ctx.closePath();
+        } else {
+          const xWall = W * (1 - 1 / T);
+          ctx.moveTo(W, midY);
+          ctx.lineTo(W, 0);
+          ctx.lineTo(xWall, 0);
+          ctx.closePath();
+          ctx.moveTo(W, midY);
+          ctx.lineTo(xWall, H);
+          ctx.lineTo(W, H);
+          ctx.closePath();
+        }
+        return true;
+      }
+
+      function traceAsymFanWedge(ctx, angleDeg) {
+        ctx.beginPath();
+        if (angleDeg <= 0.02) return false;
+        if (angleDeg >= 89.98) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        const T = Math.tan((angleDeg * Math.PI) / 180);
+        if (T <= 1.0) {
+          ctx.moveTo(W, 0);
+          ctx.lineTo(0, 0);
+          ctx.lineTo(0, T * H);
+          ctx.closePath();
+        } else {
+          const xBot = W * (1 - 1 / T);
+          ctx.moveTo(W, 0);
+          ctx.lineTo(0, 0);
+          ctx.lineTo(0, H);
+          ctx.lineTo(xBot, H);
+          ctx.closePath();
+        }
+        return true;
+      }
+
+      function traceAsymFanComplement(ctx, angleDeg) {
+        ctx.beginPath();
+        if (angleDeg >= 89.98) return false;
+        if (angleDeg <= 0.02) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        const T = Math.tan((angleDeg * Math.PI) / 180);
+        if (T <= 1.0) {
+          ctx.moveTo(W, 0);
+          ctx.lineTo(0, T * H);
+          ctx.lineTo(0, H);
+          ctx.lineTo(W, H);
+          ctx.closePath();
+        } else {
+          const xBot = W * (1 - 1 / T);
+          ctx.moveTo(W, 0);
+          ctx.lineTo(xBot, H);
+          ctx.lineTo(W, H);
+          ctx.closePath();
+        }
+        return true;
+      }
+
+      function traceRoamLaminarPlane(mode, ctx, w) {
+        ctx.beginPath();
+        if (w <= 0.0005) return false;
+        if (w >= 0.9995) {
+          ctx.rect(0, 0, W, H);
+          return true;
+        }
+        if (mode === 'DOME') {
+          const oy = H * 0.14;
+          const maxR = Math.hypot(W, H - oy) + 4;
+          ctx.arc(W, oy, w * maxR, 0, TAU);
+          return true;
+        }
+        if (mode === 'STRATA') {
+          const v = w * 2.0;
+          if (v <= 1.0) {
+            ctx.moveTo(0, 0);
+            ctx.lineTo(v * W, 0);
+            ctx.lineTo(0, v * H);
+            ctx.closePath();
+          } else {
+            const k = v - 1.0;
+            ctx.moveTo(0, 0);
+            ctx.lineTo(W, 0);
+            ctx.lineTo(W, k * H);
+            ctx.lineTo(k * W, H);
+            ctx.lineTo(0, H);
+            ctx.closePath();
+          }
+          return true;
+        }
+        if (mode === 'SAIL') {
+          const R = 275;
+          const xLeft = W - w * 316;
+          ctx.arc(xLeft + R, H * 0.48, R, 0, TAU);
+          return true;
+        }
+        return true;
+      }
+
+      function drawRoamEngine(ctx, seconds, mode, paletteKey) {
+        const inksTable = (ROAM_PALETTES[paletteKey] || ROAM_PALETTES.aqua).inks;
+        const axis = ROAM_AXES[mode] || ROAM_AXES.ORIG_FAN;
+        const gt = ((seconds % ROAM_PERIOD) + ROAM_PERIOD) % ROAM_PERIOD;
+        const side = gt >= ROAM_HALF ? 1 : 0;
+        const other = 1 - side;
+        const t = gt - side * ROAM_HALF;
+
+        if (mode === 'ORIG_FAN' || mode === 'ASYM_FAN') {
+          const angles = mode === 'ORIG_FAN' ? ORIG_FAN_ANGLES : ASYM_FAN_ANGLES;
+          const traceWedge = mode === 'ORIG_FAN' ? traceOrigFanWedge : traceAsymFanWedge;
+          const traceComp = mode === 'ORIG_FAN' ? traceOrigFanComplement : traceAsymFanComplement;
+
+          ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, other, 0, gt);
+          ctx.fillRect(0, 0, W, H);
+
+          const close = smooth(3.26, 3.78, t);
+          for (let i = 4; i >= 0; i--) {
+            const fold = smooth(2.26 + i * 0.09, 3.04 + i * 0.11, t);
+            const angle = lerp(angles[i], angles[0], fold) * (1 - close);
+            if (!traceWedge(ctx, angle)) continue;
+            ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, side, i, gt);
+            ctx.fill();
+          }
+
+          for (let i = 1; i < 5; i++) {
+            const settle = smooth(3.37 + i * 0.10, 4.99 + i * 0.07, t);
+            const angle = lerp(90, angles[i - 1], settle);
+            if (!traceComp(ctx, angle)) continue;
+            ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, other, i, gt);
+            ctx.fill();
+          }
+          return;
+        }
+
+        // Laminar 5-Zone Engine for TIDAL, DOME, STRATA, SAIL (0.000 seam diff at 5.53s & 11.06s)
+        ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, side, 4, gt);
+        ctx.fillRect(0, 0, W, H);
+
+        if (mode === 'TIDAL') {
+          const R = 390;
+          const restY = [56, 112, 168, 224];
+          const baseTilts = [56, -50, 44, -36];
+          const pol = side === 0 ? 1 : -1;
+          const nextPol = -pol;
+
+          for (let i = 0; i < 4; i++) {
+            const lyr = 3 - i;
+            const sOut = 1.68 + i * 0.22;
+            const surge = appleGlide(sOut, sOut + 1.72, t);
+            const tiltX = lerp(baseTilts[i] * pol, 0, surge);
+            const topY = lerp(restY[i], -80, surge);
+
+            ctx.beginPath();
+            if (surge >= 0.9995) ctx.rect(0, 0, W, H);
+            else ctx.arc(W * 0.5 + tiltX, topY + R, R, 0, TAU);
+
+            if (i === 3) {
+              const ripen = appleGlide(1.95, 3.98, t);
+              ctx.fillStyle = makeRoamCrossfadeGradient(ctx, axis, inksTable, side, 0, other, 4, ripen, gt);
+            } else {
+              ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, side, lyr, gt);
+            }
+            ctx.fill();
+          }
+
+          for (let i = 0; i < 4; i++) {
+            const lyr = 3 - i;
+            const sIn = 2.96 + i * 0.22;
+            if (t <= sIn) continue;
+            const crest = appleGlide(sIn, sIn + 1.82, t);
+            if (crest <= 0.0005) continue;
+            const targetTiltX = baseTilts[i] * nextPol;
+            const tiltX = lerp(targetTiltX * 1.3, targetTiltX, crest);
+            const topY = lerp(H + 14, restY[i], crest);
+
+            ctx.beginPath();
+            ctx.arc(W * 0.5 + tiltX, topY + R, R, 0, TAU);
+            ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, other, lyr, gt);
+            ctx.fill();
+          }
+          return;
+        }
+
+        const wRest = [0.76, 0.57, 0.39, 0.21];
+        for (let i = 0; i < 4; i++) {
+          const lyr = 3 - i;
+          const sOut = 1.68 + i * 0.22;
+          const surge = appleGlide(sOut, sOut + 1.72, t);
+          const w = lerp(wRest[i], 1.0, surge);
+          if (!traceRoamLaminarPlane(mode, ctx, w)) continue;
+
+          if (i === 3) {
+            const ripen = appleGlide(1.95, 3.98, t);
+            ctx.fillStyle = makeRoamCrossfadeGradient(ctx, axis, inksTable, side, 0, other, 4, ripen, gt);
+          } else {
+            ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, side, lyr, gt);
+          }
+          ctx.fill();
+        }
+
+        for (let i = 0; i < 4; i++) {
+          const lyr = 3 - i;
+          const sIn = 2.96 + i * 0.22;
+          if (t <= sIn) continue;
+          const crest = appleGlide(sIn, sIn + 1.82, t);
+          const w = wRest[i] * crest;
+          if (!traceRoamLaminarPlane(mode, ctx, w)) continue;
+          ctx.fillStyle = makeRoamAuroraGradient(ctx, axis, inksTable, other, lyr, gt);
+          ctx.fill();
+        }
+      }
+
+      // =========================================================================
+      // ROAM CANDIDATE REGISTRY (Original #0 + Polished Tidal #1 + 4 New Geometries)
+      // =========================================================================
+      const ROAM_CANDIDATES = [
+        {
+          id: 'ORIG_FAN',
+          short: '0 · 原版折扇（原动图对照）',
+          name: '原版折扇（原动图基准）',
+          isOrig: true,
+          desc: '100% 原始实测的漫游折扇动图：以右侧中点为轴心的五叶对称折扇，注意看每片扇叶内部自然游走的双墨色差与错峰轮询流光。'
+        },
+        {
+          id: 'TIDAL',
+          short: '1 · 潮汐折面（精修版）',
+          name: '潮汐折面（精修流光版）',
+          isOrig: false,
+          desc: '在你之前选中的「潮汐折面」上补齐原版同源的双墨极光流转与逐层错峰轮询光效，静置时层层海平线自有呼吸色差，起伏换底零突变。'
+        },
+        {
+          id: 'ASYM_FAN',
+          short: '2 · 右枢斜扇',
+          name: '右枢斜扇（右上单侧阔扇）',
+          isOrig: false,
+          desc: '继承原版漫游经典的「收拢闭合 → 外缘展扇」开合韵律，但把轴心移至右上角做成更现代的非对称斜向阔扇，左下角文字区更通透。'
+        },
+        {
+          id: 'DOME',
+          short: '3 · 星穹圆澜',
+          name: '星穹圆澜（右上偏心巨弧）',
+          isOrig: false,
+          desc: '以右上角为天际圆心向左下层层铺开的巨型穹顶圆弧，与第二张「心动模式 · 心源圆澜」（左下向右上）在首页形成一暖一冷的对角呼应。'
+        },
+        {
+          id: 'STRATA',
+          short: '4 · 极光斜阶',
+          name: '极光斜阶（平行斜切折面）',
+          isOrig: false,
+          desc: '沿左上至右下整齐铺开的五层平行斜切色带，极光色差在每道斜切面内部顺滑游走，换幕时依次向右下平推并从左上层叠落位。'
+        },
+        {
+          id: 'SAIL',
+          short: '5 · 远航弧帆',
+          name: '远航弧帆（右起竖向弧幕）',
+          isOrig: false,
+          desc: '四道饱满的竖向凸弧如鼓风船帆从右缘向左舒展，左侧留出沉稳开阔的深海底面托住「漫游」标题，契合探索远航的意象。'
+        }
+      ];
+
+      const SHELF_CARDS = [
+        {
+          id: 'daily',
+          name: '每日推荐 · 晨曦丝流',
+          statusText: '已锁定 · 清透樱粉玫',
+          locked: true,
+          layout: 'featured',
+          title: '每日推荐',
+          credits: 'P*Light、巡音ルカ、ilem、不凋花project、MOCKER44.、星尘',
+          desc: '已锁定：晨曦丝流 · 清透樱粉玫。'
+        },
+        {
+          id: 'heart',
+          name: '心动模式 · 心源圆澜',
+          statusText: '已锁定 · 原版暖金珊瑚',
+          locked: true,
+          layout: 'standard',
+          eyebrow: '从喜欢出发',
+          title: '心动模式',
+          desc: '已锁定：心源圆澜 · 原版实测暖金珊瑚色阶。'
+        },
+        {
+          id: 'hot',
+          name: '热歌 · 熔金流霞',
+          statusText: '已锁定 · 舞台霓虹紫红金',
+          locked: true,
+          layout: 'featured',
+          title: '热歌',
+          credits: '周杰伦、林俊杰、陈奕迅、邓紫棋、陶喆、方大同',
+          desc: '已锁定：熔金流霞 · 舞台霓虹紫红金。'
+        },
+        {
+          id: 'roam',
+          name: '漫游',
+          statusText: '与原动图对比中',
+          locked: false,
+          layout: 'standard',
+          eyebrow: '探索更多音乐',
+          title: '漫游',
+          desc: ''
+        }
+      ];
+
+      const state = {
+        view: 'grid',
+        roamId: 'TIDAL',
+        roamPalette: 'aurora',
+        speed: 0.58,
+        playing: true,
+        theme: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+      };
+
+      const dpr = Math.max(2, Math.min(3, window.devicePixelRatio || 2));
+      const activeCanvases = [];
+
+      function createCardElement(cardSpec, renderBinding) {
+        const el = document.createElement('div');
+        el.className = 'hero-card';
+        el.setAttribute('role', 'button');
+        el.setAttribute('tabindex', '0');
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+        const ctx = canvas.getContext('2d', { alpha: false });
+        el.appendChild(canvas);
+
+        const brand = document.createElement('span');
+        brand.className = 'brand-neo';
+        brand.textContent = 'NeoMusic';
+        el.appendChild(brand);
+
+        if (cardSpec.layout === 'featured') {
+          const title = document.createElement('div');
+          title.className = 'featured-center-title';
+          title.textContent = cardSpec.title;
+          el.appendChild(title);
+
+          const credits = document.createElement('div');
+          credits.className = 'card-bottom-credits';
+          credits.textContent = cardSpec.credits;
+          el.appendChild(credits);
+        } else {
+          const block = document.createElement('div');
+          block.className = 'card-bottom-standard';
+
+          const eyebrow = document.createElement('div');
+          eyebrow.className = 'card-eyebrow';
+          eyebrow.textContent = cardSpec.eyebrow;
+          block.appendChild(eyebrow);
+
+          const title = document.createElement('div');
+          title.className = 'card-std-title';
+          title.textContent = cardSpec.title;
+          block.appendChild(title);
+
+          el.appendChild(block);
+        }
+
+        const rim = document.createElement('div');
+        rim.className = 'card-inner-rim';
+        el.appendChild(rim);
+
+        activeCanvases.push({ canvas, ctx, ...renderBinding });
+        return el;
+      }
+
+      // 1. Build 6-Card Roam Comparison Gallery (Original #0 first, followed by 5 Geometries)
+      const roamGallery = document.getElementById('roam-gallery');
+      const galleryRefs = {};
+      const roamSpec = SHELF_CARDS[3];
+
+      ROAM_CANDIDATES.forEach((cand) => {
+        const col = document.createElement('div');
+        col.className = 'card-column';
+
+        const cardEl = createCardElement(roamSpec, { kind: 'roam-fixed', fixedRoamId: cand.id });
+        cardEl.addEventListener('click', () => selectRoam(cand.id));
+        col.appendChild(cardEl);
+
+        const meta = document.createElement('div');
+        meta.className = 'card-meta-bar';
+        meta.style.cursor = 'pointer';
+        meta.addEventListener('click', () => selectRoam(cand.id));
+
+        const top = document.createElement('div');
+        top.className = 'card-meta-top';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'card-meta-name';
+        nameEl.textContent = cand.short;
+        top.appendChild(nameEl);
+
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        top.appendChild(badge);
+        meta.appendChild(top);
+
+        const descEl = document.createElement('div');
+        descEl.className = 'card-meta-desc';
+        descEl.textContent = cand.desc;
+        meta.appendChild(descEl);
+
+        col.appendChild(meta);
+        roamGallery.appendChild(col);
+        galleryRefs[cand.id] = { cardEl, meta, badge, isOrig: cand.isOrig };
+      });
+
+      const HEART_ARCHIVE_CANDIDATES = [
+        {
+          id: 'ORIG',
+          short: '0 · 原版折角（原动图对照）',
+          status: '原动图基准',
+          badgeClass: 'orig',
+          desc: '100% 原始实测的心动模式右侧折角动图，提供 80 帧实测色盘与出发前逐层轮询提亮时序基准。'
+        },
+        {
+          id: 'ARC',
+          short: '1 · 左起圆弧',
+          status: '候选归档',
+          badgeClass: '',
+          desc: '保持从左向右推进轴线与实测色阶，将尖锐折角替换为饱满纯圆凸弧。'
+        },
+        {
+          id: 'CORNER',
+          short: '2 · 心源圆澜（正式定稿）',
+          status: '已定稿采用',
+          badgeClass: 'locked',
+          desc: '圆心锚定在左下角「从喜欢出发」，由原版实测暖金珊瑚色阶与轮询时序驱动四层大圆弧向右上舒展换底。'
+        },
+        {
+          id: 'DIAG',
+          short: '3 · 对角斜阶',
+          status: '候选归档',
+          badgeClass: '',
+          desc: '沿左下至右上铺开的平行斜切色带，出发前逐层轮询点亮并平推换底。'
+        },
+        {
+          id: 'FAN',
+          short: '4 · 左缘折扇',
+          status: '候选归档',
+          badgeClass: '',
+          desc: '以左下边缘为轴点的四片放射几何扇叶，单向柔和衰减且无高光条。'
+        },
+        {
+          id: 'ECC',
+          short: '5 · 偏心圆幕',
+          status: '候选归档',
+          badgeClass: '',
+          desc: '悬浮于中上舞台的四层偏心圆，轮询提亮后向外铺满换底。'
+        }
+      ];
+
+      // 1b. Build 6-Card Heart Archive Gallery
+      const heartArchiveGallery = document.getElementById('heart-archive-gallery');
+      const heartArchiveSpec = SHELF_CARDS[1];
+      HEART_ARCHIVE_CANDIDATES.forEach((cand) => {
+        const col = document.createElement('div');
+        col.className = 'card-column';
+        const cardEl = createCardElement(heartArchiveSpec, { kind: 'heart-fixed', fixedHeartId: cand.id });
+        if (cand.id === 'CORNER') cardEl.classList.add('is-selected');
+        col.appendChild(cardEl);
+
+        const meta = document.createElement('div');
+        meta.className = `card-meta-bar${cand.id === 'CORNER' ? ' is-selected' : ''}`;
+        const top = document.createElement('div');
+        top.className = 'card-meta-top';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'card-meta-name';
+        nameEl.textContent = cand.short;
+        top.appendChild(nameEl);
+        const badge = document.createElement('span');
+        badge.className = `badge ${cand.badgeClass}`.trim();
+        badge.textContent = cand.status;
+        top.appendChild(badge);
+        meta.appendChild(top);
+        const descEl = document.createElement('div');
+        descEl.className = 'card-meta-desc';
+        descEl.textContent = cand.desc;
+        meta.appendChild(descEl);
+        col.appendChild(meta);
+        heartArchiveGallery.appendChild(col);
+      });
+
+      // 2. Build 4-Card Homepage Shelf (Cards 1..3 locked, Card 4 linked to active Roam)
+      const shelfContainer = document.getElementById('shelf-container');
+      let shelfRoamNameEl = null;
+      let shelfRoamDescEl = null;
+      let shelfRoamBadgeEl = null;
+
+      SHELF_CARDS.forEach((card) => {
+        const col = document.createElement('div');
+        col.className = 'card-column';
+
+        const binding = card.id === 'roam'
+          ? { kind: 'roam-active' }
+          : card.id === 'heart'
+            ? { kind: 'heart-locked' }
+            : { kind: card.id };
+        const cardEl = createCardElement(card, binding);
+        if (card.id === 'roam') {
+          cardEl.addEventListener('click', () => setView('focus'));
+        }
+        col.appendChild(cardEl);
+
+        const meta = document.createElement('div');
+        meta.className = `card-meta-bar${card.id === 'roam' ? ' is-selected' : ''}`;
+
+        const top = document.createElement('div');
+        top.className = 'card-meta-top';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'card-meta-name';
+        nameEl.textContent = card.name;
+        top.appendChild(nameEl);
+
+        const badge = document.createElement('span');
+        badge.className = `badge ${card.locked ? 'locked' : 'active'}`;
+        badge.textContent = card.statusText;
+        top.appendChild(badge);
+        meta.appendChild(top);
+
+        const descEl = document.createElement('div');
+        descEl.className = 'card-meta-desc';
+        descEl.textContent = card.desc;
+        meta.appendChild(descEl);
+
+        if (card.id === 'roam') {
+          shelfRoamNameEl = nameEl;
+          shelfRoamDescEl = descEl;
+          shelfRoamBadgeEl = badge;
+        }
+
+        col.appendChild(meta);
+        shelfContainer.appendChild(col);
+      });
+
+      // 3. Build iPhone Shelf
+      const phoneShelf = document.getElementById('phone-shelf');
+      SHELF_CARDS.forEach((card) => {
+        const binding = card.id === 'roam'
+          ? { kind: 'roam-active' }
+          : card.id === 'heart'
+            ? { kind: 'heart-locked' }
+            : { kind: card.id };
+        phoneShelf.appendChild(createCardElement(card, binding));
+      });
+
+      // 4. Build Focus View
+      const focusMount = document.getElementById('focus-card-mount');
+      focusMount.appendChild(createCardElement(roamSpec, { kind: 'roam-active' }));
+      const focusTitle = document.getElementById('focus-title');
+      const focusDesc = document.getElementById('focus-desc');
+      const focusPaletteBadge = document.getElementById('focus-palette-badge');
+      const focusPicker = document.getElementById('focus-roam-picker');
+      const focusScrubber = document.getElementById('focus-scrubber');
+      const focusTime = document.getElementById('focus-time');
+
+      ROAM_CANDIDATES.forEach((cand) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.dataset.roam = cand.id;
+        b.textContent = cand.isOrig ? '0 · 原版对照' : cand.short;
+        b.addEventListener('click', () => selectRoam(cand.id));
+        focusPicker.appendChild(b);
+      });
+
+      function applyTheme(theme) {
+        state.theme = theme;
+        document.documentElement.setAttribute('data-theme', theme);
+        document.querySelectorAll('#seg-theme button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.theme === theme);
+        });
+      }
+      applyTheme(state.theme);
+      document.querySelectorAll('#seg-theme button').forEach((btn) => {
+        btn.addEventListener('click', () => applyTheme(btn.dataset.theme));
+      });
+
+      function setView(view) {
+        state.view = view;
+        document.getElementById('view-grid').hidden = view !== 'grid';
+        document.getElementById('view-heart').hidden = view !== 'heart';
+        document.getElementById('view-phone').hidden = view !== 'phone';
+        document.getElementById('view-focus').hidden = view !== 'focus';
+        document.querySelectorAll('#seg-view button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.view === view);
+        });
+      }
+      document.querySelectorAll('#seg-view button').forEach((btn) => {
+        btn.addEventListener('click', () => setView(btn.dataset.view));
+      });
+
+      function syncRoamMetaUI() {
+        const cand = ROAM_CANDIDATES.find((c) => c.id === state.roamId);
+        const pal = ROAM_PALETTES[state.roamPalette];
+
+        shelfRoamNameEl.textContent = `漫游 · ${cand.name.split('（')[0]}`;
+        shelfRoamBadgeEl.textContent = `对比中 · ${pal.short}`;
+        shelfRoamDescEl.textContent = `${cand.desc}（当前色盘：${pal.short}）`;
+        focusTitle.textContent = `漫游 · ${cand.name}`;
+        focusPaletteBadge.textContent = pal.short;
+        focusDesc.textContent = cand.desc;
+
+        document.querySelectorAll('#seg-roam button, #focus-roam-picker button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.roam === state.roamId);
+        });
+
+        document.querySelectorAll('#seg-palette button, #focus-palette-picker button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.palette === state.roamPalette);
+        });
+
+        ROAM_CANDIDATES.forEach((c) => {
+          const ref = galleryRefs[c.id];
+          const selected = c.id === state.roamId;
+          ref.cardEl.classList.toggle('is-selected', selected);
+          ref.meta.classList.toggle('is-selected', selected);
+          if (selected) {
+            ref.badge.className = 'badge active';
+            ref.badge.textContent = '当前选入首页';
+          } else if (ref.isOrig) {
+            ref.badge.className = 'badge orig';
+            ref.badge.textContent = '原动图基准';
+          } else {
+            ref.badge.className = 'badge';
+            ref.badge.textContent = '点击选入';
+          }
+        });
+      }
+
+      function selectRoam(id) {
+        state.roamId = id;
+        syncRoamMetaUI();
+      }
+
+      function selectPalette(palKey) {
+        state.roamPalette = palKey;
+        syncRoamMetaUI();
+      }
+
+      syncRoamMetaUI();
+
+      document.querySelectorAll('#seg-roam button').forEach((btn) => {
+        btn.addEventListener('click', () => selectRoam(btn.dataset.roam));
+      });
+
+      document.querySelectorAll('#seg-palette button, #focus-palette-picker button').forEach((btn) => {
+        btn.addEventListener('click', () => selectPalette(btn.dataset.palette));
+      });
+
+      document.querySelectorAll('#seg-speed button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.speed = Number(btn.dataset.speed);
+          document.querySelectorAll('#seg-speed button').forEach((b) => {
+            b.classList.toggle('active', b === btn);
+          });
+        });
+      });
+
+      const btnPlay = document.getElementById('btn-play');
+      btnPlay.addEventListener('click', () => {
+        state.playing = !state.playing;
+        btnPlay.textContent = state.playing ? '暂停' : '播放';
+      });
+
+      const btnCopy = document.getElementById('btn-copy');
+      const toastEl = document.getElementById('toast-status');
+      btnCopy.addEventListener('click', async () => {
+        const cand = ROAM_CANDIDATES.find((c) => c.id === state.roamId);
+        const pal = ROAM_PALETTES[state.roamPalette];
+        const speedLabel = state.speed === 1 ? '原版原速 (1.0×)' : state.speed === 0.75 ? '舒缓 (0.75×)' : '更慢 (0.58×)';
+        const summary = `首页头图四卡最终定稿 —— 每日推荐：晨曦丝流（清透樱粉玫）；心动模式：心源圆澜（原版暖金珊瑚）；热歌：熔金流霞（舞台霓虹紫红金）；漫游：${cand.name}（${pal.short}）｜节奏：${speedLabel}`;
+        try {
+          await navigator.clipboard.writeText(summary);
+          toastEl.textContent = '已复制四卡最终定稿方案，可直接粘贴发给我';
+        } catch {
+          toastEl.textContent = summary;
+        }
+        setTimeout(() => { toastEl.textContent = ''; }, 4200);
+      });
+
+      let elapsedSeconds = 0;
+      let lastFrameTime = performance.now();
+      let isScrubbing = false;
+
+      focusScrubber.addEventListener('pointerdown', () => { isScrubbing = true; });
+      window.addEventListener('pointerup', () => { isScrubbing = false; });
+      window.addEventListener('pointercancel', () => { isScrubbing = false; });
+
+      focusScrubber.addEventListener('input', () => {
+        elapsedSeconds = (Number(focusScrubber.value) / 1000) * ROAM_PERIOD;
+        renderAll(elapsedSeconds);
+      });
+
+      function renderAll(timeSec) {
+        for (const item of activeCanvases) {
+          if (item.canvas.offsetParent === null) continue;
+          const { ctx, canvas, kind, fixedRoamId, fixedHeartId } = item;
+          ctx.save();
+          ctx.scale(canvas.width / W, canvas.height / H);
+          if (kind === 'daily') drawDailyLocked(ctx, timeSec);
+          else if (kind === 'heart-locked') drawHeartStationEngine(ctx, timeSec, 'CORNER');
+          else if (kind === 'heart-fixed') drawHeartStationEngine(ctx, timeSec, fixedHeartId);
+          else if (kind === 'hot') drawHotLocked(ctx, timeSec);
+          else if (kind === 'roam-active') drawRoamEngine(ctx, timeSec, state.roamId, state.roamPalette);
+          else if (kind === 'roam-fixed') drawRoamEngine(ctx, timeSec, fixedRoamId, state.roamPalette);
+          ctx.restore();
+        }
+
+        if (state.view === 'focus') {
+          const local = ((timeSec % ROAM_PERIOD) + ROAM_PERIOD) % ROAM_PERIOD;
+          if (!isScrubbing) {
+            focusScrubber.value = String(Math.round((local / ROAM_PERIOD) * 1000));
+          }
+          focusTime.textContent = `${local.toFixed(1)}s / ${ROAM_PERIOD.toFixed(1)}s`;
+        }
+      }
+
+      function loop(now) {
+        const dt = Math.min(0.1, Math.max(0, (now - lastFrameTime) / 1000));
+        lastFrameTime = now;
+        if (state.playing && !isScrubbing) {
+          elapsedSeconds += dt * state.speed;
+        }
+        renderAll(elapsedSeconds);
+        requestAnimationFrame(loop);
+      }
+
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
