@@ -1017,9 +1017,16 @@ extension AppContainer {
             } else { ContentUnavailableView("专辑已不可用", systemImage: "square.stack") }
         case .downloadedPlaylist(let id):
             let tracks = downloadedPlaylistSongs(id)
-            PlaylistDetailView(playlistID: id, library: playlistLibrary, songs: [],
-                               loadsOnlineDetailOnAppearance: false, downloadedTracks: tracks)
-                .environment(\.collectionMenuActions, downloadedMenuActions)
+            RadarPlaylistDetailScope(
+                playlistID: id,
+                library: playlistLibrary,
+                fallbackTheme: nil,
+                disabled: false
+            ) {
+                PlaylistDetailView(playlistID: id, library: self.playlistLibrary, songs: [],
+                                   loadsOnlineDetailOnAppearance: false, downloadedTracks: tracks)
+                    .environment(\.collectionMenuActions, self.downloadedMenuActions)
+            }
         case .downloadedArtist(let id):
             if let artist = downloadedArtists.first(where: { $0.id == id }) {
                 LibraryArtistDetailView(artist: artist, beginPlay: { shuffled in
@@ -1051,10 +1058,17 @@ extension AppContainer {
         case .playlist(let id):
             if id == "favorites" { LocalFavoritesDetail(container: self) }
             else {
-                PlaylistDetailView(playlistID: id, library: playlistLibrary, songs: [], availableSongs: { self.allSongs },
-                                   prepareAddition: { present in
-                    self.withCollection(.playlist(id)) { present($0.songs) }
-                })
+                RadarPlaylistDetailScope(
+                    playlistID: id,
+                    library: playlistLibrary,
+                    fallbackTheme: nil,
+                    disabled: false
+                ) {
+                    PlaylistDetailView(playlistID: id, library: self.playlistLibrary, songs: [], availableSongs: { self.allSongs },
+                                       prepareAddition: { present in
+                        self.withCollection(.playlist(id)) { present($0.songs) }
+                    })
+                }
             }
         case .artist, .artistSection, .searchCategory: EmptyView()
         }

@@ -479,7 +479,7 @@ final class OnlineLibraryIntegration {
         for song in allValues {
             if let url = song.artworkURL { urls.insert(url) }
         }
-        for playlist in content.playlists where playlist.creatorID == content.owner {
+        for playlist in content.playlists {
             if let url = playlist.artworkURL { urls.insert(url) }
         }
         return .full(content: content, order: order, artworkSongs: artworkIndex.byURL,
@@ -540,16 +540,13 @@ final class OnlineLibraryIntegration {
 
             let songsChanged = container.songLibrary.replaceOnline(songs)
             let playlists = music.playlists.filter { !$0.isFavorites }.enumerated().map { index, value in
-                let cover: Artwork
-                if value.creatorID == owner {
-                    cover = artwork(value.artworkURL, music: music, placeholder: .playlist, cachedCovers: cachedCovers)
-                } else if let remote = music.loadedPlaylistCover(id: value.id) {
-                    cover = artwork(remote, music: music, placeholder: .playlist, cachedCovers: cachedCovers)
-                } else {
-                    let key = DeferredArtworkKey(domain: .libraryPlaylist, session: music.sessionRevision, playlistID: value.id)
-                    cover = .deferred(id: key.rawValue, placeholder: .playlist)
-                }
-                let title = value.creatorID == owner ? value.title : NeteasePlaylistTitle.display(value.title, creator: value.creator, category: account.home?.officialPlaylistCategory(id: value.id))
+                let category = account.home?.officialPlaylistCategory(id: value.id)
+                let radarCover = value.creatorID == owner
+                    ? nil
+                    : RadarPlaylistTheme.match(title: value.title, creator: value.creator, category: category)
+                        .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+                let cover = radarCover ?? artwork(value.artworkURL, music: music, placeholder: .playlist, cachedCovers: cachedCovers)
+                let title = value.creatorID == owner ? value.title : NeteasePlaylistTitle.display(value.title, creator: value.creator, category: category)
                 var item = LibraryPlaylistItem(id: PlaylistRouteIdentity.accountID(owner: owner, playlistID: value.id), title: title,
                     artwork: cover, addedOrder: music.playlists.count - index,
                     sourceOwnerID: ownerID, subtitle: value.creator)
@@ -701,8 +698,9 @@ final class OnlineLibraryIntegration {
         }
         var covers: [String: Artwork] = [:]
         for item in music.playlists {
-            let remote = item.creatorID == owner ? item.artworkURL : music.loadedPlaylistCover(id: item.id)
-            if let remote, urls.contains(remote) {
+            let isRadar = item.creatorID != owner &&
+                RadarPlaylistTheme.match(title: item.title, creator: item.creator, category: account.home?.officialPlaylistCategory(id: item.id)) != nil
+            if !isRadar, let remote = item.artworkURL, urls.contains(remote) {
                 covers[PlaylistRouteIdentity.accountID(owner: owner, playlistID: item.id)] = artwork(remote, music: music, placeholder: .playlist)
             }
         }

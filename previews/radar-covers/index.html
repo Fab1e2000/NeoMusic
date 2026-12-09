@@ -1,0 +1,3034 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoMusic · 极简单线雷达封面预览（韩系 & 兜底专项发散版）</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: rgba(255, 255, 255, 0.88);
+      --surface-solid: #ffffff;
+      --surface-subtle: rgba(120, 120, 128, 0.12);
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1d1d1f;
+      --muted: #86868b;
+      --accent: #fa2d48;
+      --accent-fg: #ffffff;
+      --phone-bg: #ffffff;
+      --phone-frame: #e2e2e7;
+      --divider: rgba(60, 60, 67, 0.13);
+      --card-shadow: 0 6px 16px -8px rgba(0, 0, 0, 0.14);
+      --badge-new-bg: rgba(250, 45, 72, 0.12);
+      --badge-new-fg: #e11d48;
+      --badge-ok-bg: rgba(16, 185, 129, 0.12);
+      --badge-ok-fg: #059669;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0c0c0e;
+      --surface: rgba(28, 28, 32, 0.88);
+      --surface-solid: #1c1c1e;
+      --surface-subtle: rgba(120, 120, 128, 0.24);
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --phone-bg: #000000;
+      --phone-frame: #2c2c2e;
+      --divider: rgba(84, 84, 88, 0.45);
+      --card-shadow: 0 12px 24px -8px rgba(0, 0, 0, 0.52);
+      --badge-new-bg: rgba(255, 77, 106, 0.22);
+      --badge-new-fg: #ff758f;
+      --badge-ok-bg: rgba(52, 211, 153, 0.16);
+      --badge-ok-fg: #6ee7b7;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.22s ease, color 0.22s ease;
+      padding: 24px 20px 72px;
+    }
+
+    .page {
+      max-width: 1240px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .header h1 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .header p {
+      margin: 5px 0 0;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.52;
+      max-width: 790px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .toast-status {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
+      min-height: 18px;
+    }
+
+    .btn-primary, .btn-ghost {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+    }
+
+    .btn-ghost {
+      background: var(--surface);
+      color: var(--text);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+    }
+
+    .btn-primary:active, .btn-ghost:active { transform: scale(0.97); }
+
+    .control-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 13px 16px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      position: sticky;
+      top: 12px;
+      z-index: 30;
+    }
+
+    .control-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 16px;
+    }
+
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .control-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--surface-subtle);
+      gap: 2px;
+      flex-wrap: wrap;
+    }
+
+    .seg button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .seg button.active {
+      background: var(--surface-solid);
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.10);
+    }
+
+    .seg.accent button.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    /* Section Groups */
+    .tier-section {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .tier-section + .tier-section {
+      margin-top: 14px;
+      padding-top: 22px;
+      border-top: 0.5px solid var(--border);
+    }
+
+    .tier-heading {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .tier-heading h2 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tier-count {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+
+    .tier-heading p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* Cover Grid */
+    .cover-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 20px 18px;
+    }
+
+    .cover-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s ease;
+      cursor: pointer;
+    }
+
+    .cover-card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(250, 45, 72, 0.32);
+    }
+
+    .cover-card.is-flagged {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+
+    .cover-art-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: var(--card-shadow);
+      -webkit-mask-image: -webkit-radial-gradient(white, black);
+    }
+
+    .cover-art-wrap::after {
+      content: "";
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: 12px;
+      box-shadow: inset 0 0 0 0.75px rgba(0, 0, 0, 0.06);
+    }
+
+    html[data-theme="dark"] .cover-art-wrap::after {
+      box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.10);
+    }
+
+    .cover-art-wrap canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .cover-info {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 0 2px;
+      flex: 1;
+    }
+
+    .cover-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .cover-name {
+      font-size: 14.5px;
+      font-weight: 600;
+      line-height: 1.25;
+      color: var(--text);
+    }
+
+    .status-pill {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-pill.updated {
+      background: var(--badge-new-bg);
+      color: var(--badge-new-fg);
+    }
+
+    .status-pill.approved {
+      background: var(--badge-ok-bg);
+      color: var(--badge-ok-fg);
+    }
+
+    .cover-sub {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .variant-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 3px;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+    }
+
+    .variant-bar button {
+      flex: 1 1 28%;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 5px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .variant-bar button.active {
+      background: var(--surface-solid);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
+    }
+
+    .cover-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: auto;
+      padding-top: 7px;
+      border-top: 0.5px solid var(--border);
+    }
+
+    .mini-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-solid);
+      color: var(--text);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+
+    .mini-btn.flagged {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .fallback-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 13px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .fallback-bar input {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-solid);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      width: 220px;
+      outline: none;
+    }
+
+    .fallback-bar input:focus { border-color: var(--accent); }
+
+    /* View 2: Realistic Apple Music iPhone Shelf */
+    .phone-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      padding: 6px 0;
+    }
+
+    .phone-hint {
+      font-size: 12.5px;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .iphone-frame {
+      width: 393px;
+      max-width: 100%;
+      border-radius: 48px;
+      padding: 12px;
+      background: var(--phone-frame);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.22);
+    }
+
+    .iphone-screen {
+      background: var(--phone-bg);
+      border-radius: 37px;
+      overflow: hidden;
+      min-height: 770px;
+      max-height: 800px;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    .ios-statusbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 26px 8px;
+      font-size: 14px;
+      font-weight: 600;
+      position: relative;
+      z-index: 4;
+    }
+
+    .ios-island {
+      width: 108px;
+      height: 30px;
+      border-radius: 20px;
+      background: #000;
+    }
+
+    .ios-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding-bottom: 28px;
+      scrollbar-width: none;
+    }
+    .ios-scroll::-webkit-scrollbar { display: none; }
+
+    .ios-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 20px 8px;
+    }
+
+    .ios-nav h3 {
+      margin: 0;
+      font-size: 31px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .ios-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #fa2d48, #ff7a59);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+
+    .ios-section-title {
+      margin: 16px 20px 11px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .ios-radar-shelf {
+      display: flex;
+      gap: 12px;
+      overflow-x: auto;
+      padding: 2px 20px 8px;
+      scrollbar-width: none;
+    }
+    .ios-radar-shelf::-webkit-scrollbar { display: none; }
+
+    .ios-radar-card {
+      flex: 0 0 164px;
+      width: 164px;
+      cursor: pointer;
+      user-select: none;
+      transition: transform 0.16s ease;
+    }
+    .ios-radar-card:active { transform: scale(0.96); }
+
+    .ios-radar-cover {
+      width: 164px;
+      height: 164px;
+      border-radius: 12px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .ios-radar-cover::after {
+      content: "";
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: 12px;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+    }
+
+    .ios-radar-cover canvas { display: block; width: 100%; height: 100%; }
+
+    .ios-radar-label {
+      margin-top: 7px;
+      font-size: 13.5px;
+      font-weight: 500;
+      line-height: 1.25;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ios-radar-sublabel {
+      margin-top: 2px;
+      font-size: 12.5px;
+      font-weight: 400;
+      line-height: 1.25;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ios-list-section { padding: 4px 20px 0; }
+
+    .ios-list-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 0;
+      cursor: pointer;
+    }
+
+    .ios-list-thumb {
+      width: 52px;
+      height: 52px;
+      border-radius: 8px;
+      overflow: hidden;
+      flex: 0 0 52px;
+      position: relative;
+    }
+
+    .ios-list-thumb::after {
+      content: "";
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: 8px;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+    }
+
+    .ios-list-thumb canvas { display: block; width: 100%; height: 100%; }
+
+    .ios-list-meta {
+      flex: 1;
+      min-width: 0;
+      padding: 8px 0;
+      border-bottom: 0.5px solid var(--divider);
+    }
+
+    .ios-list-row:last-child .ios-list-meta { border-bottom: none; }
+    .ios-list-name { font-size: 15px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ios-list-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    /* iPhone Detail View */
+    .ios-detail-view {
+      position: absolute;
+      inset: 0;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      background: var(--phone-bg);
+      overflow-y: auto;
+      scrollbar-width: none;
+    }
+    .ios-detail-view::-webkit-scrollbar { display: none; }
+
+    .ios-detail-hero {
+      position: relative;
+      padding: 58px 24px 26px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      color: #ffffff;
+      overflow: hidden;
+    }
+
+    .ios-detail-bg {
+      position: absolute;
+      inset: -32px;
+      background-size: cover;
+      background-position: center;
+      filter: blur(46px) saturate(1.2) brightness(0.76);
+      transform: scale(1.2);
+      z-index: 0;
+    }
+
+    .ios-detail-scrim {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, rgba(0, 0, 0, 0.12) 0%, rgba(0, 0, 0, 0.24) 68%, rgba(0, 0, 0, 0.50) 100%);
+      z-index: 1;
+    }
+
+    .ios-detail-back {
+      position: absolute;
+      top: 52px;
+      left: 16px;
+      z-index: 3;
+      appearance: none;
+      border: none;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.22);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      color: #fff;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+
+    .ios-detail-cover {
+      position: relative;
+      z-index: 2;
+      width: 226px;
+      height: 226px;
+      border-radius: 14px;
+      overflow: hidden;
+      margin-top: 26px;
+      box-shadow: 0 22px 44px -10px rgba(0, 0, 0, 0.36);
+    }
+
+    .ios-detail-cover canvas { display: block; width: 100%; height: 100%; }
+    .ios-detail-title { position: relative; z-index: 2; margin: 18px 0 4px; font-size: 21px; font-weight: 700; }
+    .ios-detail-subtitle { position: relative; z-index: 2; font-size: 13px; opacity: 0.85; }
+
+    .ios-detail-btns {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      gap: 12px;
+      width: 100%;
+      margin-top: 18px;
+    }
+
+    .ios-glass-btn {
+      flex: 1;
+      height: 44px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.22);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14.5px;
+      font-weight: 600;
+      color: #fff;
+    }
+
+    .ios-detail-tracks { padding: 8px 20px 26px; background: var(--phone-bg); }
+    .ios-track-row { display: flex; align-items: center; gap: 12px; height: 56px; }
+    .ios-track-art { width: 44px; height: 44px; border-radius: 6px; flex: 0 0 44px; }
+    .ios-track-info {
+      flex: 1; min-width: 0; height: 100%;
+      display: flex; flex-direction: column; justify-content: center;
+      border-bottom: 0.5px solid var(--divider);
+    }
+    .ios-track-name { font-size: 14.5px; font-weight: 500; }
+    .ios-track-artist { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    /* View 3: Focus Inspector */
+    .focus-stage {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 32px;
+      padding: 10px 0;
+    }
+
+    .focus-visual-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+
+    .focus-master {
+      width: 348px;
+      height: 348px;
+      max-width: 90vw;
+      max-height: 90vw;
+      border-radius: 20px;
+      overflow: hidden;
+      position: relative;
+      box-shadow: 0 20px 44px -14px rgba(0, 0, 0, 0.24);
+    }
+
+    .focus-master::after {
+      content: "";
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+      border-radius: 20px;
+      box-shadow: inset 0 0 0 0.75px rgba(0, 0, 0, 0.06);
+    }
+
+    .focus-master canvas { display: block; width: 100%; height: 100%; }
+
+    .size-strip {
+      display: flex;
+      align-items: flex-end;
+      gap: 18px;
+      padding: 14px 18px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .size-sample { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+    .size-sample-box { overflow: hidden; position: relative; }
+    .size-sample-box::after { content: ""; pointer-events: none; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.08); }
+    .size-sample-box canvas { display: block; width: 100%; height: 100%; }
+    .size-sample span { font-size: 11px; color: var(--muted); }
+
+    .focus-inspector {
+      width: 452px;
+      max-width: 100%;
+      padding: 20px;
+      border-radius: 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .focus-inspector h3 { margin: 0; font-size: 21px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .focus-sub { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
+    .focus-desc { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.58; }
+
+    .palette-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .palette-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 9px; border-radius: 8px;
+      background: var(--surface-solid); border: 1px solid var(--border);
+      font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .palette-chip i { width: 12px; height: 12px; border-radius: 4px; display: inline-block; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.16); }
+
+    .focus-picker-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+    .focus-picker-grid button {
+      appearance: none; border: 1px solid var(--border);
+      background: var(--surface-solid); color: var(--muted);
+      font: inherit; font-size: 12px; font-weight: 600;
+      padding: 5px 9px; border-radius: 8px; cursor: pointer;
+    }
+    .focus-picker-grid button.active {
+      background: var(--accent); border-color: var(--accent); color: #fff;
+    }
+
+    .focus-actions { display: flex; flex-wrap: wrap; gap: 10px; padding-top: 4px; }
+
+    @media (max-width: 640px) {
+      .cover-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .cover-card { padding: 8px; border-radius: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div>
+        <h1>NeoMusic · 极简单线雷达封面（韩系 & 兜底专项发散版）</h1>
+        <p>其余 17 张已按你的初步选定方案设为默认；针对<strong>韩系私人雷达</strong>与<strong>通用雷达兜底</strong>，分别升级与发散出 <strong>A / B / C / D / E</strong> 共 5 套高完成度极简单线方案，可直接点选切换并实时预览手机货架效果。</p>
+      </div>
+      <div class="header-actions">
+        <span id="toast-status" class="toast-status" role="status"></span>
+        <div class="seg" id="seg-theme">
+          <button type="button" data-theme="light" class="active">浅色背景</button>
+          <button type="button" data-theme="dark">深色背景</button>
+        </div>
+        <button id="btn-copy-notes" type="button" class="btn-primary">复制审定结果</button>
+      </div>
+    </header>
+
+    <section class="control-panel">
+      <div class="control-row">
+        <div class="control-group">
+          <span class="control-label">预览视角</span>
+          <div class="seg accent" id="seg-view">
+            <button type="button" data-view="grid" class="active">全套总览</button>
+            <button type="button" data-view="phone">iPhone 首页货架实景</button>
+            <button type="button" data-view="focus">单张放大与小图实测</button>
+          </div>
+        </div>
+
+        <div class="control-group" id="filter-group">
+          <span class="control-label">筛选范围</span>
+          <div class="seg" id="seg-filter">
+            <button type="button" data-filter="all" class="active">全部 19 张</button>
+            <button type="button" data-filter="updated">只看本轮发散（2 张）</button>
+            <button type="button" data-filter="approved">其余已初定（17 张）</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">线条粗细</span>
+          <div class="seg" id="seg-weight">
+            <button type="button" data-weight="11.5">纤细</button>
+            <button type="button" data-weight="14" class="active">标准（Apple 原味）</button>
+            <button type="button" data-weight="17.5">加粗</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">角标 / 文字</span>
+          <div class="seg" id="seg-layout">
+            <button type="button" data-layout="badge" class="active">仅右上角标</button>
+            <button type="button" data-layout="pure">纯图形</button>
+            <button type="button" data-layout="editorial">加左上标题</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <main id="view-grid"></main>
+
+    <section id="view-phone" hidden>
+      <div class="phone-stage">
+        <div class="phone-hint">卡片上选中的 A/B/C 方案实时同步到下方 iPhone 货架；<strong>点任意一张</strong>查看详情页。</div>
+        <div class="iphone-frame">
+          <div class="iphone-screen">
+            <div class="ios-statusbar">
+              <span>9:41</span>
+              <div class="ios-island"></div>
+              <span style="font-size:12px;">5G 100%</span>
+            </div>
+
+            <div class="ios-scroll">
+              <div class="ios-nav">
+                <h3>主页</h3>
+                <div class="ios-avatar">EL</div>
+              </div>
+              <div class="ios-section-title">你的雷达歌单</div>
+              <div class="ios-radar-shelf" id="phone-radar-shelf"></div>
+
+              <div class="ios-section-title" style="margin-top:22px;">语种与专属推荐</div>
+              <div class="ios-radar-shelf" id="phone-extra-shelf"></div>
+
+              <div class="ios-section-title" style="margin-top:22px;">资料库 / 搜索小图实测</div>
+              <div class="ios-list-section" id="phone-list-section"></div>
+            </div>
+
+            <div class="ios-detail-view" id="phone-detail-view" hidden>
+              <div class="ios-detail-hero">
+                <div class="ios-detail-bg" id="detail-bg"></div>
+                <div class="ios-detail-scrim"></div>
+                <button type="button" class="ios-detail-back" id="btn-detail-back">‹ 主页</button>
+                <div class="ios-detail-cover"><canvas id="detail-cover-canvas"></canvas></div>
+                <div class="ios-detail-title" id="detail-title">青春回声</div>
+                <div class="ios-detail-subtitle" id="detail-subtitle">云音乐私人雷达</div>
+                <div class="ios-detail-btns">
+                  <div class="ios-glass-btn">▶ 播放</div>
+                  <div class="ios-glass-btn">⇄ 随机播放</div>
+                </div>
+              </div>
+              <div class="ios-detail-tracks">
+                <div class="ios-track-row">
+                  <div class="ios-track-art" style="background:#f03e3e;"></div>
+                  <div class="ios-track-info">
+                    <div class="ios-track-name">LOSTSCAPES</div>
+                    <div class="ios-track-artist">Empty old City</div>
+                  </div>
+                </div>
+                <div class="ios-track-row">
+                  <div class="ios-track-art" style="background:#3b5bdb;"></div>
+                  <div class="ios-track-info">
+                    <div class="ios-track-name">before light</div>
+                    <div class="ios-track-artist">keeno</div>
+                  </div>
+                </div>
+                <div class="ios-track-row">
+                  <div class="ios-track-art" style="background:#d6336c;"></div>
+                  <div class="ios-track-info">
+                    <div class="ios-track-name">束花线</div>
+                    <div class="ios-track-artist">花譜</div>
+                  </div>
+                </div>
+                <div class="ios-track-row">
+                  <div class="ios-track-art" style="background:#0ca678;"></div>
+                  <div class="ios-track-info">
+                    <div class="ios-track-name">溶けきれない背景</div>
+                    <div class="ios-track-artist">kiyuu</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-focus" hidden>
+      <div class="focus-stage">
+        <div class="focus-visual-col">
+          <div class="focus-master"><canvas id="focus-master-canvas"></canvas></div>
+          <div class="size-strip">
+            <div class="size-sample">
+              <div class="size-sample-box" style="width:128px;height:128px;border-radius:10px;"><canvas id="size-128"></canvas></div>
+              <span>首页货架</span>
+            </div>
+            <div class="size-sample">
+              <div class="size-sample-box" style="width:60px;height:60px;border-radius:8px;"><canvas id="size-60"></canvas></div>
+              <span>资料库行</span>
+            </div>
+            <div class="size-sample">
+              <div class="size-sample-box" style="width:40px;height:40px;border-radius:6px;"><canvas id="size-40"></canvas></div>
+              <span>迷你缩略</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="focus-inspector">
+          <div>
+            <h3><span id="focus-title">青春回声</span> <span id="focus-status-pill" class="status-pill updated">本轮精修</span></h3>
+            <div class="focus-sub" id="focus-sub">云音乐私人雷达 · 年少流行</div>
+          </div>
+
+          <div id="focus-variant-wrap" hidden>
+            <span class="control-label" style="display:block;margin-bottom:6px;">切换该封面备选图形</span>
+            <div class="seg accent" id="focus-variant-seg"></div>
+          </div>
+
+          <p class="focus-desc" id="focus-desc"></p>
+          <div>
+            <span class="control-label" style="display:block;margin-bottom:8px;">底色 + 线条双色值</span>
+            <div class="palette-row" id="focus-palette"></div>
+          </div>
+          <div id="focus-custom-title-wrap" hidden>
+            <span class="control-label" style="display:block;margin-bottom:6px;">实时试看兜底歌单名称</span>
+            <input id="focus-custom-title" type="text" value="车载私人雷达" style="width:100%;padding:8px 11px;border-radius:9px;border:1px solid var(--border);background:var(--surface-solid);color:var(--text);font:inherit;font-size:13.5px;" />
+          </div>
+          <div>
+            <span class="control-label" style="display:block;margin-bottom:8px;">切换全部 19 张封面（★ 为本轮重点发散的 2 张）</span>
+            <div class="focus-picker-grid" id="focus-picker"></div>
+          </div>
+          <div class="focus-actions">
+            <button type="button" class="btn-ghost" id="btn-focus-prev">← 上一张</button>
+            <button type="button" class="btn-ghost" id="btn-focus-next">下一张 →</button>
+            <button type="button" class="btn-ghost" id="btn-focus-flag">标记待微调</button>
+            <button type="button" class="btn-primary" id="btn-export-png">导出 1024px PNG</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      const TAU = Math.PI * 2;
+
+      function setupPaper(ctx, paperHex, strokeHex, lineWidth) {
+        ctx.fillStyle = paperHex;
+        ctx.fillRect(0, 0, 1000, 1000);
+        ctx.strokeStyle = strokeHex;
+        ctx.lineWidth = lineWidth;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([]);
+      }
+
+      function strokeRoundRect(ctx, x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.arcTo(x + w, y, x + w, y + h, rr);
+        ctx.arcTo(x + w, y + h, x, y + h, rr);
+        ctx.arcTo(x, y + h, x, y, rr);
+        ctx.arcTo(x, y, x + w, y, rr);
+        ctx.closePath();
+        ctx.stroke();
+      }
+
+      function traceConcaveStar4(ctx, cx, cy, R, pinch = 0.24) {
+        ctx.beginPath();
+        for (let i = 0; i < 4; i++) {
+          const a0 = -Math.PI / 2 + i * (Math.PI / 2);
+          const a1 = a0 + Math.PI / 2;
+          const am = a0 + Math.PI / 4;
+          const x0 = cx + R * Math.cos(a0), y0 = cy + R * Math.sin(a0);
+          const x1 = cx + R * Math.cos(a1), y1 = cy + R * Math.sin(a1);
+          const rc = R * pinch * Math.SQRT2;
+          const xm = cx + rc * Math.cos(am), ym = cy + rc * Math.sin(am);
+          if (i === 0) ctx.moveTo(x0, y0);
+          ctx.quadraticCurveTo(xm, ym, x1, y1);
+        }
+        ctx.closePath();
+      }
+
+      function strokeConcaveStar4(ctx, cx, cy, R, pinch = 0.24) {
+        ctx.save();
+        ctx.lineJoin = 'miter';
+        ctx.miterLimit = 6;
+        traceConcaveStar4(ctx, cx, cy, R, pinch);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function strokeRotatedRoundedSquare(ctx, cx, cy, side, radius) {
+        const x = -side / 2, y = -side / 2, r = radius;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(Math.PI / 4);
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + side, y, x + side, y + side, r);
+        ctx.arcTo(x + side, y + side, x, y + side, r);
+        ctx.arcTo(x, y + side, x, y, r);
+        ctx.arcTo(x, y, x + side, y, r);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Precision 3D occluded paper dart helper (aerodynamic swept delta wings + tucked 3D keel)
+      function stroke3DPaperDart(ctx, ox, oy, sc, rounded = false) {
+        const pt = (x, y) => [ox + (x - 500) * sc, oy + (y - 500) * sc];
+        const N  = pt(864, 196); // Nose
+        const WL = pt(116, 434); // Left wingtip
+        const C1 = pt(346, 574); // Left spine fold
+        const K  = pt(372, 772); // Bottom keel tip (cleanly above WR.y!)
+        const C2 = pt(426, 642); // Right spine fold (sleek narrow V-channel)
+        const WR = pt(646, 882); // Right wingtip
+
+        // Exact line-line intersection where keel bottom edge K -> N tucks BEHIND right wing C2 -> WR
+        const dx1 = N[0] - K[0], dy1 = N[1] - K[1];
+        const dx2 = WR[0] - C2[0], dy2 = WR[1] - C2[1];
+        const denom = dx1 * dy2 - dy1 * dx2;
+        const t = ((C2[0] - K[0]) * dy2 - (C2[1] - K[1]) * dx2) / denom;
+        const U = [K[0] + t * dx1, K[1] + t * dy1];
+
+        ctx.save();
+        if (rounded) {
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+        } else {
+          ctx.lineJoin = 'miter';
+          ctx.miterLimit = 7;
+        }
+
+        // 1. Upper-left wing triangle (N -> WL -> C1 -> N)
+        ctx.beginPath();
+        ctx.moveTo(N[0], N[1]);
+        ctx.lineTo(WL[0], WL[1]);
+        ctx.lineTo(C1[0], C1[1]);
+        ctx.closePath();
+        ctx.stroke();
+
+        // 2. Lower-right foreground wing triangle (N -> C2 -> WR -> N)
+        ctx.beginPath();
+        ctx.moveTo(N[0], N[1]);
+        ctx.lineTo(C2[0], C2[1]);
+        ctx.lineTo(WR[0], WR[1]);
+        ctx.closePath();
+        ctx.stroke();
+
+        // 3. Center 3D keel pocket: drops from C1 to K, and its bottom spine rises toward N
+        // until it disappears cleanly behind the right wing trailing edge at U!
+        ctx.beginPath();
+        ctx.moveTo(C1[0], C1[1]);
+        ctx.lineTo(K[0], K[1]);
+        ctx.lineTo(U[0], U[1]);
+        ctx.stroke();
+
+        // Tail fold connecting keel K up into inner fold C2
+        ctx.beginPath();
+        ctx.moveTo(K[0], K[1]);
+        ctx.lineTo(C2[0], C2[1]);
+        ctx.stroke();
+
+        ctx.restore();
+        return { N, WL, C1, K, C2, WR };
+      }
+
+      // Exact Apple Music Heart geometry (for locked covers)
+      function traceHeartHalf(ctx, side) {
+        const cx = 500 + side * 198, cy = 360, r = 212, bx = 500, by = 884;
+        const dxCleft = -side * 198;
+        const dyCleft = -Math.sqrt(r * r - 198 * 198);
+        const aCleft = Math.atan2(dyCleft, dxCleft);
+        const vx = bx - cx, vy = by - cy;
+        const D = Math.hypot(vx, vy);
+        const alpha = Math.acos(r / D);
+        const phi = Math.atan2(vy, vx);
+        const aTan = phi - side * alpha;
+        ctx.arc(cx, cy, r, aCleft, aTan, side < 0);
+        ctx.lineTo(bx, by);
+      }
+
+      function drawSolidHeart(ctx) {
+        const cxL = 302, cxR = 698, cy = 360, r = 212, bx = 500, by = 884;
+        const dyCleft = -Math.sqrt(r * r - 198 * 198);
+        const aCleftR = Math.atan2(dyCleft, -198);
+        const aCleftL = Math.atan2(dyCleft, 198);
+        const D = Math.hypot(bx - cxR, by - cy);
+        const alpha = Math.acos(r / D);
+        const aTanR = Math.atan2(by - cy, bx - cxR) - alpha;
+        const aTanL = Math.atan2(by - cy, bx - cxL) + alpha;
+        ctx.lineJoin = 'miter';
+        ctx.miterLimit = 6;
+        ctx.beginPath();
+        ctx.arc(cxR, cy, r, aCleftR, aTanR, false);
+        ctx.lineTo(bx, by);
+        ctx.lineTo(cxL + r * Math.cos(aTanL), cy + r * Math.sin(aTanL));
+        ctx.arc(cxL, cy, r, aTanL, aCleftL, false);
+        ctx.closePath();
+        ctx.stroke();
+      }
+
+      function drawDashedHeart(ctx) {
+        const r = 212;
+        const dyCleft = -Math.sqrt(r * r - 198 * 198);
+        const aCleftR = Math.atan2(dyCleft, -198);
+        const D = Math.hypot(500 - 698, 884 - 360);
+        const alpha = Math.acos(r / D);
+        const aTanR = Math.atan2(884 - 360, 500 - 698) - alpha;
+        const arcLen = r * (aTanR - aCleftR);
+        const segLen = Math.sqrt(D * D - r * r);
+        const halfLen = arcLen + segLen;
+        const pitch = halfLen / 9;
+        const dash = pitch * 0.60, gap = pitch - dash;
+
+        ctx.save();
+        ctx.lineCap = 'butt';
+        ctx.setLineDash([dash, gap]);
+        ctx.lineDashOffset = dash / 2;
+        ctx.beginPath(); traceHeartHalf(ctx, 1); ctx.stroke();
+        ctx.beginPath(); traceHeartHalf(ctx, -1); ctx.stroke();
+
+        ctx.setLineDash([]);
+        ctx.lineJoin = 'miter';
+        ctx.miterLimit = 6;
+        const tipArm = 26, cleftY = 360 + dyCleft;
+        const tCleftR = aCleftR + Math.PI / 2;
+        ctx.beginPath();
+        ctx.moveTo(500 - Math.cos(tCleftR) * tipArm, cleftY + Math.sin(tCleftR) * tipArm);
+        ctx.lineTo(500, cleftY);
+        ctx.lineTo(500 + Math.cos(tCleftR) * tipArm, cleftY + Math.sin(tCleftR) * tipArm);
+        ctx.stroke();
+
+        const txR = 698 + r * Math.cos(aTanR), tyR = 360 + r * Math.sin(aTanR);
+        const ux = (txR - 500) / segLen, uy = (tyR - 884) / segLen;
+        ctx.beginPath();
+        ctx.moveTo(500 - ux * tipArm, 884 + uy * tipArm);
+        ctx.lineTo(500, 884);
+        ctx.lineTo(500 + ux * tipArm, 884 + uy * tipArm);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // =========================================================================
+      // ALL 19 COVERS (13 APPROVED + 6 NEWLY RE-IMAGINED WITH A/B/C VARIANTS)
+      // =========================================================================
+      const COVERS = [
+        // -------------------- 一、核心雷达（9 张） --------------------
+        {
+          id: 'private_radar',
+          tier: 'core',
+          status: 'approved',
+          motif: '三环同心声波',
+          title: '私人雷达',
+          titleLines: ['私人雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 每日更新',
+          paper: '#F5314B',
+          stroke: '#FFA8B4',
+          desc: '【已定】珊瑚红底 + 浅粉三道等距居中同心圆环。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            for (const r of [144, 272, 400]) {
+              ctx.beginPath(); ctx.arc(500, 508, r, 0, TAU); ctx.stroke();
+            }
+          }
+        },
+        {
+          id: 'new_song_radar',
+          tier: 'core',
+          status: 'approved',
+          motif: '内凹四角星芒',
+          title: '新歌雷达',
+          titleLines: ['新歌雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 新鲜发行',
+          paper: '#18B83E',
+          stroke: '#A3F5B5',
+          desc: '【已定】鲜翠绿底 + 巨幅内凹四角星芒单线轮廓。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            strokeConcaveStar4(ctx, 500, 508, 408, 0.24);
+          }
+        },
+        {
+          id: 'time_radar',
+          tier: 'core',
+          status: 'approved',
+          motif: '无尽沙漏双环',
+          title: '时光雷达',
+          titleLines: ['时光雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 重温旧爱',
+          paper: '#F78808',
+          stroke: '#FFD299',
+          desc: '【已定】暖橙底 + 一笔贯通的竖置无尽「8」字沙漏单线曲线。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            ctx.beginPath();
+            ctx.moveTo(500, 508);
+            ctx.bezierCurveTo(792, 312, 775, 114, 500, 114);
+            ctx.bezierCurveTo(225, 114, 208, 312, 500, 508);
+            ctx.bezierCurveTo(792, 704, 775, 902, 500, 902);
+            ctx.bezierCurveTo(225, 902, 208, 704, 500, 508);
+            ctx.closePath();
+            ctx.stroke();
+          }
+        },
+        {
+          id: 'treasure_radar',
+          tier: 'core',
+          status: 'approved',
+          motif: '极简钻石切面',
+          title: '宝藏雷达',
+          titleLines: ['宝藏雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 小众遗珠',
+          paper: '#0AA6B8',
+          stroke: '#9CF3FC',
+          desc: '【已定】湖青色底 + 经典明亮式钻石极简线框。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            const topY = 195, midY = 395, botY = 885;
+            const topL = 290, topR = 710, midL = 112, midR = 888;
+            ctx.beginPath();
+            ctx.moveTo(topL, topY); ctx.lineTo(topR, topY); ctx.lineTo(midR, midY);
+            ctx.lineTo(500, botY); ctx.lineTo(midL, midY); ctx.closePath(); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(midL, midY); ctx.lineTo(midR, midY); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(topL, topY); ctx.lineTo(355, midY); ctx.lineTo(500, botY);
+            ctx.moveTo(topR, topY); ctx.lineTo(645, midY); ctx.lineTo(500, botY);
+            ctx.moveTo(355, midY); ctx.lineTo(500, topY); ctx.lineTo(645, midY);
+            ctx.stroke();
+          }
+        },
+        {
+          id: 'fan_radar',
+          tier: 'core',
+          status: 'approved',
+          motif: '双环交扣共振',
+          title: '乐迷雷达',
+          titleLines: ['乐迷雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 同好共鸣',
+          paper: '#214CE0',
+          stroke: '#99C2FF',
+          desc: '【已定】皇家钴蓝底 + 两枚大尺度等圆水平相交扣合。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            ctx.beginPath(); ctx.arc(358, 508, 256, 0, TAU); ctx.stroke();
+            ctx.beginPath(); ctx.arc(642, 508, 256, 0, TAU); ctx.stroke();
+          }
+        },
+        {
+          id: 'mystery_radar',
+          tier: 'core',
+          status: 'approved',
+          title: '神秘雷达',
+          titleLines: ['神秘雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 未知惊喜',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 神秘星瞳',
+              motif: '星芒之瞳（探索未知）',
+              paper: '#5B2BE0',
+              stroke: '#CDB8FF',
+              desc: '【全新创意 A】告别照搬「心情有点 Blue」的旋涡弹簧：两道大圆弧交出神秘双鱼眼廓，虹膜中央悬浮一枚四角星瞳，寓意洞察未知好歌的神秘之眼。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508;
+                const R = 476.32, d = 252.32, half = 1.0125;
+                // Upper & lower almond arcs (exact Vesica Piscis)
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+                ctx.beginPath();
+                ctx.arc(cx, cy + d, R, -Math.PI / 2 - half, -Math.PI / 2 + half, false);
+                ctx.arc(cx, cy - d, R, Math.PI / 2 - half, Math.PI / 2 + half, false);
+                ctx.closePath();
+                ctx.stroke();
+
+                // Iris circle + 4-point concave star pupil
+                ctx.beginPath(); ctx.arc(cx, cy, 192, 0, TAU); ctx.stroke();
+                strokeConcaveStar4(ctx, cx, cy, 114, 0.22);
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 不可能三角',
+              motif: '彭罗斯不可能三角',
+              paper: '#5B2BE0',
+              stroke: '#CDB8FF',
+              desc: '【全新创意 B】以精确等轴几何构建经典的彭罗斯「不可能三角」视错觉悖论符号，纯粹极简的理性神秘感。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const u = 110, cx = 500, cy = 588;
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+                const basePts = [
+                  [-1.0, 0.57735],
+                  [0.5, -2.02073],
+                  [3.0, 2.30940],
+                  [-3.0, 2.30940],
+                  [-3.5, 1.44338]
+                ];
+                for (let k = 0; k < 3; k++) {
+                  const ang = (k * TAU) / 3;
+                  const cos = Math.cos(ang), sin = Math.sin(ang);
+                  ctx.beginPath();
+                  basePts.forEach(([px, py], idx) => {
+                    const rx = (px * cos - py * sin) * u + cx;
+                    const ry = (px * sin + py * cos) * u + cy;
+                    if (idx === 0) ctx.moveTo(rx, ry); else ctx.lineTo(rx, ry);
+                  });
+                  ctx.stroke();
+                }
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 月食星相环',
+              motif: '三重月食星相轨迹',
+              paper: '#5B2BE0',
+              stroke: '#CDB8FF',
+              desc: '【全新创意 C】居中满月圆环与左右两轮弯月轨道对称相切穿插，并配上下两枚微型引路星芒，静谧深邃。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508;
+                // Left & right outer crescent arcs occluded behind central full moon
+                ctx.beginPath(); ctx.arc(286, cy, 198, 0.84, -0.84, false); ctx.stroke();
+                ctx.beginPath(); ctx.arc(714, cy, 198, -Math.PI + 0.84, Math.PI - 0.84, false); ctx.stroke();
+                // Central full moon + inner eclipse crescent
+                ctx.beginPath(); ctx.arc(cx, cy, 242, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(cx + 58, cy, 184, 0, TAU); ctx.stroke();
+              }
+            }
+          ]
+        },
+        {
+          id: 'hot_radar',
+          tier: 'core',
+          status: 'approved',
+          motif: '巨幅单线闪电',
+          title: '热点雷达',
+          titleLines: ['热点雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 最新热点',
+          paper: '#F0411E',
+          stroke: '#FFA896',
+          desc: '【已定】炽烈朱红底 + 居中满幅单线空心闪电轮廓。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+            ctx.beginPath();
+            ctx.moveTo(495, 175); ctx.lineTo(805, 175); ctx.lineTo(560, 482);
+            ctx.lineTo(795, 482); ctx.lineTo(235, 880); ctx.lineTo(445, 552);
+            ctx.lineTo(205, 552); ctx.closePath(); ctx.stroke();
+          }
+        },
+        {
+          id: 'nostalgia_radar',
+          tier: 'core',
+          status: 'approved',
+          title: '怀旧雷达',
+          titleLines: ['怀旧雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 重温经典',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 极简复古磁带',
+              motif: '极简复古卡带轮廓',
+              paper: '#F59E00',
+              stroke: '#FFE49E',
+              desc: '【全新创意 A】告别蚊香式螺旋线：仅用圆角外框、底部梯形磁头口与中央双卷轴视窗 5 个基础几何体勾勒复古磁带，0.1 秒唤醒音乐怀旧记忆。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                // Clean rounded cassette shell
+                strokeRoundRect(ctx, 104, 244, 792, 528, 68);
+
+                // Bottom trapezoidal tape-head lip
+                ctx.beginPath();
+                ctx.moveTo(256, 772);
+                ctx.lineTo(304, 672);
+                ctx.lineTo(696, 672);
+                ctx.lineTo(744, 772);
+                ctx.stroke();
+
+                // Central stadium spool window + twin tape reels
+                strokeRoundRect(ctx, 212, 366, 576, 204, 102);
+                ctx.beginPath(); ctx.arc(320, 468, 56, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(680, 468, 56, 0, TAU); ctx.stroke();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 博朗复古收音机',
+              motif: '极简博朗便携收音机',
+              paper: '#F59E00',
+              stroke: '#FFE49E',
+              desc: '【全新创意 B】致敬 Dieter Rams 博朗收音机工业设计：圆角机身、斜拉天线、右侧大调频旋钮与左侧三道扬声器横栅，极简隽永。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                // Radio body
+                strokeRoundRect(ctx, 118, 344, 764, 492, 68);
+                // Telescopic antenna + tip pip
+                ctx.beginPath();
+                ctx.moveTo(226, 344);
+                ctx.lineTo(724, 154);
+                ctx.stroke();
+                ctx.beginPath(); ctx.arc(744, 146, 20, 0, TAU); ctx.stroke();
+
+                // Large tuning dial on right
+                ctx.beginPath(); ctx.arc(656, 590, 134, 0, TAU); ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(656, 590);
+                ctx.lineTo(656 + 92 * Math.cos(-0.75), 590 + 92 * Math.sin(-0.75));
+                ctx.stroke();
+
+                // Three crisp speaker grille lines on left
+                for (const y of [498, 590, 682]) {
+                  ctx.beginPath();
+                  ctx.moveTo(214, y);
+                  ctx.lineTo(436, y);
+                  ctx.stroke();
+                }
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 开盘母带双轮',
+              motif: '开盘机双轮与交叉磁带',
+              paper: '#F59E00',
+              stroke: '#FFE49E',
+              desc: '【全新创意 C】两枚大尺寸模拟开盘母带盘与下方导向滚轮通过紧绷磁带切线相连，纯粹模拟黄金年代。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const yR = 440, rOut = 186, rHub = 56;
+                // Left & right master reels
+                for (const cx of [292, 708]) {
+                  ctx.beginPath(); ctx.arc(cx, yR, rOut, 0, TAU); ctx.stroke();
+                  ctx.beginPath(); ctx.arc(cx, yR, rHub, 0, TAU); ctx.stroke();
+                }
+                // Lower tape capstan head + threaded magnetic tape lines
+                ctx.beginPath(); ctx.arc(500, 774, 48, 0, TAU); ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(292 - 148, yR + 112);
+                ctx.lineTo(500 - 38, 774 + 30);
+                ctx.moveTo(500 + 38, 774 + 30);
+                ctx.lineTo(708 + 148, yR + 112);
+                ctx.stroke();
+              }
+            }
+          ]
+        },
+        {
+          id: 'vip_radar',
+          tier: 'core',
+          status: 'approved',
+          title: '会员雷达',
+          titleLines: ['会员雷达'],
+          sublabel: '云音乐 VIP',
+          creator: '云音乐 VIP · 黑胶专属',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 黑胶唱针',
+              motif: '黑胶唱盘与唱针',
+              paper: '#1B1A20',
+              stroke: '#F0D394',
+              brandColor: '#F0D394',
+              desc: '【已定 · 可切换】黑曜底配香槟金唱盘、高光声槽弧与右侧极简折角唱臂。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 452, cy = 524;
+                ctx.beginPath(); ctx.arc(cx, cy, 344, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(cx, cy, 118, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(cx, cy, 24, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(cx, cy, 232, -2.55, -1.35, false); ctx.stroke();
+                ctx.beginPath(); ctx.arc(cx, cy, 232, 0.59, 1.79, false); ctx.stroke();
+                ctx.beginPath(); ctx.arc(854, 224, 38, 0, TAU); ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(854, 262); ctx.lineTo(854, 558); ctx.lineTo(732, 696);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 极简皇冠',
+              motif: '极简三峰皇冠',
+              paper: '#1B1A20',
+              stroke: '#F0D394',
+              brandColor: '#F0D394',
+              desc: '【备选 B】居中满幅三峰皇冠单线轮廓 + 悬浮底线。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+                ctx.beginPath();
+                ctx.moveTo(212, 705); ctx.lineTo(132, 295); ctx.lineTo(344, 505);
+                ctx.lineTo(500, 198); ctx.lineTo(656, 505); ctx.lineTo(868, 295);
+                ctx.lineTo(788, 705); ctx.closePath(); ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(224, 804); ctx.lineTo(776, 804); ctx.stroke();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 暖金底星徽',
+              motif: '流金八芒星徽',
+              paper: '#C98A14',
+              stroke: '#FFEAA8',
+              desc: '【备选 C】琥珀香槟金纯色底 + 八角星徽轮廓。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                ctx.save(); ctx.translate(500, 508);
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+                const R1 = 412, R2 = 178;
+                ctx.beginPath();
+                for (let i = 0; i < 16; i++) {
+                  const r = i % 2 === 0 ? R1 : R2;
+                  const a = -Math.PI / 2 + (i * TAU) / 16;
+                  const x = r * Math.cos(a), y = r * Math.sin(a);
+                  if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                }
+                ctx.closePath(); ctx.stroke(); ctx.restore();
+              }
+            }
+          ]
+        },
+
+        // -------------------- 二、语种私人雷达（4 张） --------------------
+        {
+          id: 'mandopop_radar',
+          tier: 'language',
+          status: 'approved',
+          title: '华语私人雷达',
+          titleLines: ['华语', '私人雷达'],
+          sublabel: '云音乐官方歌单',
+          creator: '云音乐官方歌单 · 华语红金极简',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 方胜双菱扣',
+              motif: '东方方胜双菱扣',
+              paper: '#DF2029',
+              stroke: '#FFD98A',
+              desc: '【已定 · 可切换】经典中式「方胜纹」（两枚 45° 圆角方菱水平连环相扣）。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                strokeRotatedRoundedSquare(ctx, 382, 508, 430, 52);
+                strokeRotatedRoundedSquare(ctx, 618, 508, 430, 52);
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 圆月山水弧',
+              motif: '圆窗山水远岫',
+              paper: '#DF2029',
+              stroke: '#FFD98A',
+              desc: '【备选 B】中式满月圆窗内，两道写意远山圆弧与明月相映。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508, R = 398;
+                ctx.save();
+                ctx.beginPath(); ctx.arc(cx, cy, R - 1, 0, TAU); ctx.clip();
+                ctx.beginPath(); ctx.arc(615, 365, 96, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(270, 960, 500, 0, TAU); ctx.stroke();
+                ctx.beginPath(); ctx.arc(760, 1020, 485, 0, TAU); ctx.stroke();
+                ctx.restore();
+                ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 如意盘长结',
+              motif: '一笔盘长中国结',
+              paper: '#DF2029',
+              stroke: '#FFD98A',
+              desc: '【备选 C】一笔贯通的四耳如意盘长中国结。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const a = 104;
+                ctx.save();
+                ctx.translate(500, 508); ctx.rotate(Math.PI / 4);
+                ctx.beginPath();
+                ctx.arc(2 * a, -2 * a, a, Math.PI / 2, -Math.PI, true);
+                ctx.arc(2 * a, 2 * a, a, Math.PI, -Math.PI / 2, true);
+                ctx.arc(-2 * a, 2 * a, a, -Math.PI / 2, 0, true);
+                ctx.arc(-2 * a, -2 * a, a, 0, Math.PI / 2, true);
+                ctx.closePath(); ctx.stroke(); ctx.restore();
+              }
+            }
+          ]
+        },
+        {
+          id: 'western_radar',
+          tier: 'language',
+          status: 'approved',
+          title: '欧美私人雷达',
+          titleLines: ['欧美', '私人雷达'],
+          sublabel: '云音乐官方歌单',
+          creator: '云音乐官方歌单 · 欧美流行极简',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 复古录音麦',
+              motif: '经典录音棚电容麦',
+              paper: '#1B47D4',
+              stroke: '#A6CEFF',
+              desc: '【全新创意 A】告别普通五角星贴纸：以纯粹圆弧与直线勾勒经典格莱美/录音棚复古电容麦克风（胶囊网头 + U 型悬架 + 立杆），欧美流行与灵魂乐标志感拉满。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                // Vertical stadium capsule microphone head
+                strokeRoundRect(ctx, 374, 134, 252, 444, 126);
+                // Equator ring & two clean grille slots
+                ctx.beginPath();
+                ctx.moveTo(374, 356); ctx.lineTo(626, 356);
+                ctx.moveTo(432, 236); ctx.lineTo(568, 236);
+                ctx.moveTo(414, 296); ctx.lineTo(586, 296);
+                ctx.stroke();
+
+                // U-cradle yoke + side pivot pins + stand stem & base
+                ctx.beginPath();
+                ctx.arc(500, 452, 204, 0, Math.PI, false);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.moveTo(296, 452); ctx.lineTo(334, 452);
+                ctx.moveTo(666, 452); ctx.lineTo(704, 452);
+                ctx.moveTo(500, 656); ctx.lineTo(500, 868);
+                ctx.moveTo(332, 868); ctx.lineTo(668, 868);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 大西洋罗盘星',
+              motif: '大西洋穿插罗盘星环',
+              paper: '#1B47D4',
+              stroke: '#A6CEFF',
+              desc: '【全新创意 B】与华语方胜、日系朝日海浪同级的文化几何符号：修长锐利的四芒航海罗盘星穿插遮挡圆环，象征欧美大西洋音乐风向标。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508, R = 416, w = 62, rc = 272;
+                // Circle occluded cleanly behind the 4 slender compass arms
+                const gap = 0.145;
+                for (let k = 0; k < 4; k++) {
+                  const a0 = (k * Math.PI) / 2 + gap;
+                  const a1 = ((k + 1) * Math.PI) / 2 - gap;
+                  ctx.beginPath();
+                  ctx.arc(cx, cy, rc, a0, a1, false);
+                  ctx.stroke();
+                }
+
+                // Razor-sharp 4-point slender compass star
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 8;
+                ctx.beginPath();
+                ctx.moveTo(cx, cy - R);
+                ctx.lineTo(cx + w, cy - w);
+                ctx.lineTo(cx + R, cy);
+                ctx.lineTo(cx + w, cy + w);
+                ctx.lineTo(cx, cy + R);
+                ctx.lineTo(cx - w, cy + w);
+                ctx.lineTo(cx - R, cy);
+                ctx.lineTo(cx - w, cy - w);
+                ctx.closePath();
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 监听头戴耳机',
+              motif: '极简录音室头戴耳机',
+              paper: '#1B47D4',
+              stroke: '#A6CEFF',
+              desc: '【全新创意 C】宽幅半圆头梁与两枚饱满圆角耳罩构成的极简头戴监听耳机，现代干净、在小尺寸下识别度极高。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                // Sweeping headband arch
+                ctx.beginPath();
+                ctx.arc(500, 504, 344, Math.PI * 1.03, -Math.PI * 0.03, false);
+                ctx.stroke();
+
+                // Left & right rounded earcups + inner cushion lines
+                strokeRoundRect(ctx, 146, 512, 128, 272, 64);
+                strokeRoundRect(ctx, 726, 512, 128, 272, 64);
+                ctx.beginPath();
+                ctx.moveTo(274, 576); ctx.lineTo(274, 720);
+                ctx.moveTo(726, 576); ctx.lineTo(726, 720);
+                ctx.stroke();
+              }
+            }
+          ]
+        },
+        {
+          id: 'jpop_radar',
+          tier: 'language',
+          status: 'approved',
+          title: '日系私人雷达',
+          titleLines: ['日系', '私人雷达'],
+          sublabel: '云音乐官方歌单',
+          creator: '云音乐官方歌单 · 日系极简美学',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 圆窗朝日海浪',
+              motif: '朝日与双层海浪圆窗',
+              paper: '#F23D5E',
+              stroke: '#FFC2CE',
+              desc: '【已定 · 可切换】正圆画框内两道正弦海浪托起半轮初升朝日。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508, R = 398;
+                const waveY = (x, base) => base + 34 * Math.sin(((x - 500) / 398) * Math.PI * 1.5);
+                ctx.save();
+                ctx.beginPath(); ctx.arc(cx, cy, R - 1, 0, TAU); ctx.clip();
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(80, 80); ctx.lineTo(920, 80);
+                for (let x = 920; x >= 80; x -= 8) ctx.lineTo(x, waveY(x, 600));
+                ctx.closePath(); ctx.clip();
+                ctx.beginPath(); ctx.arc(500, 578, 198, 0, TAU); ctx.stroke();
+                ctx.restore();
+                for (const base of [600, 722]) {
+                  ctx.beginPath();
+                  for (let x = 90; x <= 910; x += 6) {
+                    const y = waveY(x, base);
+                    if (x === 90) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                  }
+                  ctx.stroke();
+                }
+                ctx.restore();
+                ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 纯圆弧五瓣花',
+              motif: '纯圆弧饱满梅樱纹',
+              paper: '#F23D5E',
+              stroke: '#FFC2CE',
+              desc: '【备选 B】5 段纯正圆弧精确相交的日式五瓣梅樱家纹。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 514, d = 224, rp = 168, beta = 1.5290;
+                ctx.beginPath();
+                for (let k = 0; k < 5; k++) {
+                  const a = -Math.PI / 2 + (k * TAU) / 5;
+                  ctx.arc(cx + d * Math.cos(a), cy + d * Math.sin(a), rp, a - beta, a + beta, false);
+                }
+                ctx.closePath(); ctx.stroke();
+                ctx.beginPath(); ctx.arc(cx, cy, 74, 0, TAU); ctx.stroke();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 极简和风折扇',
+              motif: '圆规几何和风折扇',
+              paper: '#F23D5E',
+              stroke: '#FFC2CE',
+              desc: '【备选 C】纯圆规与直线构成的 104° 日式折扇轮廓。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const px = 500, py = 782, R1 = 512, R2 = 186;
+                const a0 = -Math.PI * 0.79, a1 = -Math.PI * 0.21;
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+                ctx.beginPath(); ctx.moveTo(px, py); ctx.arc(px, py, R1, a0, a1, false); ctx.closePath(); ctx.stroke();
+                ctx.beginPath(); ctx.arc(px, py, R2, a0, a1, false); ctx.stroke();
+                for (const t of [0.25, 0.5, 0.75]) {
+                  const a = a0 + (a1 - a0) * t;
+                  ctx.beginPath();
+                  ctx.moveTo(px + R2 * Math.cos(a), py + R2 * Math.sin(a));
+                  ctx.lineTo(px + R1 * Math.cos(a), py + R1 * Math.sin(a));
+                  ctx.stroke();
+                }
+              }
+            }
+          ]
+        },
+        {
+          id: 'kpop_radar',
+          tier: 'language',
+          status: 'updated',
+          title: '韩系私人雷达',
+          titleLines: ['韩系', '私人雷达'],
+          sublabel: '云音乐官方歌单',
+          creator: '云音乐官方歌单 · 韩系潮流极简',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 应援灯球',
+              motif: 'K-Pop 极简应援棒',
+              paper: '#7C2AE8',
+              stroke: '#DFC2FF',
+              desc: '【发散创意 A】全球辨识度最高的 K-Pop 音乐符号——透明球形应援棒：斜握圆顶灯罩、内嵌星光核与极简开关握柄，0.1 秒直指韩流现场感。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                ctx.save();
+                ctx.translate(500, 518);
+                ctx.rotate(0.46);
+
+                const hy = -156, hr = 202, halfNeck = 66;
+                const colTop = hy + Math.sqrt(hr * hr - halfNeck * halfNeck);
+                const aRight = Math.atan2(colTop - hy, halfNeck);
+                const aLeft = Math.atan2(colTop - hy, -halfNeck);
+
+                // Full top spherical dome opening cleanly into collar
+                ctx.beginPath();
+                ctx.arc(0, hy, hr, aLeft, aRight, false);
+                ctx.stroke();
+
+                // Center glowing star core suspended on slender stem
+                ctx.beginPath();
+                ctx.moveTo(0, colTop);
+                ctx.lineTo(0, hy + 94);
+                ctx.stroke();
+
+                ctx.save();
+                ctx.lineJoin = 'miter'; ctx.miterLimit = 6;
+                traceConcaveStar4(ctx, 0, hy, 96, 0.28);
+                ctx.stroke();
+                ctx.restore();
+
+                // Subtle inner dome highlight arc
+                ctx.beginPath();
+                ctx.arc(0, hy, 148, -Math.PI * 0.78, -Math.PI * 0.22, false);
+                ctx.stroke();
+
+                // Collar band + tapered rounded handle + power button pip
+                strokeRoundRect(ctx, -78, colTop, 156, 52, 24);
+                ctx.beginPath();
+                ctx.moveTo(-54, colTop + 52);
+                ctx.lineTo(-42, 332);
+                ctx.arc(0, 332, 42, Math.PI, 0, true);
+                ctx.lineTo(54, colTop + 52);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.arc(0, colTop + 128, 18, 0, TAU);
+                ctx.stroke();
+
+                ctx.restore();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 三太极旋核',
+              motif: '精修韩鼓三太极旋核',
+              paper: '#7C2AE8',
+              stroke: '#DFC2FF',
+              desc: '【初选精修 B】在你初步选定的「三太极」基础上升级：加入精准相切的中心圆核，让三道旋弧有了视觉中心与旋转黑胶般的韵律感，缩成小图也极稳。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508, R = 396, r0 = 66;
+                ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
+                const rArc = (R + r0) / 2;
+                const dMid = (R - r0) / 2;
+                for (let k = 0; k < 3; k++) {
+                  const a = -Math.PI / 2 + (k * TAU) / 3;
+                  const mx = cx + dMid * Math.cos(a), my = cy + dMid * Math.sin(a);
+                  ctx.beginPath();
+                  ctx.arc(mx, my, rArc, a + Math.PI, a, false);
+                  ctx.stroke();
+                }
+                ctx.save();
+                ctx.beginPath(); ctx.arc(cx, cy, r0, 0, TAU);
+                ctx.fillStyle = this.paper; ctx.fill();
+                ctx.stroke();
+                ctx.restore();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C Y2K双星轨',
+              motif: 'Y2K 立体交织双星轨',
+              paper: '#7C2AE8',
+              stroke: '#DFC2FF',
+              desc: '【发散创意 C】保留五代 K-Pop 标志性的千禧未来感，同时去掉容易撞车的四角星：两道对称椭圆轨道精确上下穿插编织，环绕中央星核，干净利落。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508, rx = 422, ry = 166, tilt = 0.56;
+                const paramT = (phi) => Math.atan2(Math.sin(phi) / ry, Math.cos(phi) / rx);
+
+                const drawSeg = (ang, t0, t1, mask = false) => {
+                  ctx.save();
+                  ctx.translate(cx, cy);
+                  ctx.rotate(ang);
+                  if (mask) {
+                    ctx.beginPath();
+                    ctx.ellipse(0, 0, rx, ry, 0, t0, t1, false);
+                    ctx.lineCap = 'butt';
+                    ctx.strokeStyle = this.paper;
+                    ctx.lineWidth = lw * 2.8;
+                    ctx.stroke();
+                  }
+                  ctx.beginPath();
+                  ctx.ellipse(0, 0, rx, ry, 0, t0, t1, false);
+                  ctx.lineCap = 'round';
+                  ctx.strokeStyle = this.stroke;
+                  ctx.lineWidth = lw;
+                  ctx.stroke();
+                  ctx.restore();
+                };
+
+                drawSeg(-tilt, 0, TAU, false);
+                drawSeg(tilt, 0, TAU, false);
+
+                const dt = 0.16;
+                for (const worldA of [-Math.PI / 2, Math.PI / 2]) {
+                  const t = paramT(worldA - tilt);
+                  drawSeg(tilt, t - dt, t + dt, true);
+                }
+                for (const worldA of [0, Math.PI]) {
+                  const t = paramT(worldA + tilt);
+                  drawSeg(-tilt, t - dt, t + dt, true);
+                }
+
+                ctx.save();
+                ctx.beginPath(); ctx.arc(cx, cy, 74, 0, TAU);
+                ctx.fillStyle = this.paper; ctx.fill();
+                ctx.stroke();
+                ctx.restore();
+              }
+            },
+            {
+              key: 'd',
+              label: 'D 千禧蝴蝶',
+              motif: 'K-Pop 千禧对称蝶翼',
+              paper: '#7C2AE8',
+              stroke: '#DFC2FF',
+              desc: '【发散创意 D】当代韩系流行/女团高频使用的千禧蝴蝶图腾：一笔对称舒展，没有外圆框束缚，和「华语盘长结」「日系五瓣花」摆在一起极其舒展和谐。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 516;
+                const drawHalf = (s) => {
+                  ctx.beginPath();
+                  ctx.moveTo(cx, cy - 52);
+                  ctx.bezierCurveTo(cx + s * 110, cy - 322, cx + s * 426, cy - 336, cx + s * 412, cy - 106);
+                  ctx.bezierCurveTo(cx + s * 404, cy + 34, cx + s * 240, cy + 52, cx + s * 128, cy + 36);
+                  ctx.bezierCurveTo(cx + s * 350, cy + 68, cx + s * 342, cy + 342, cx + s * 148, cy + 328);
+                  ctx.bezierCurveTo(cx + s * 48, cy + 320, cx + s * 16, cy + 210, cx, cy + 148);
+                  ctx.stroke();
+
+                  ctx.beginPath();
+                  ctx.moveTo(cx, cy - 116);
+                  ctx.quadraticCurveTo(cx + s * 28, cy - 224, cx + s * 86, cy - 262);
+                  ctx.stroke();
+                };
+                drawHalf(1);
+                drawHalf(-1);
+
+                ctx.beginPath();
+                ctx.moveTo(cx, cy - 116);
+                ctx.lineTo(cx, cy + 206);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'e',
+              label: 'E 韩屋映月',
+              motif: '首尔韩屋重檐映月',
+              paper: '#7C2AE8',
+              stroke: '#DFC2FF',
+              desc: '【发散创意 E】以韩国传统韩屋极具辨识度的上翘双飞檐托起一轮满月，建筑线条简洁克制，与中式盘长结、日式樱花形成文化三部曲。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500;
+
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(0, 0); ctx.lineTo(1000, 0); ctx.lineTo(1000, 450);
+                ctx.lineTo(884, 444);
+                ctx.quadraticCurveTo(688, 434, cx, 326);
+                ctx.quadraticCurveTo(312, 434, 116, 444);
+                ctx.lineTo(0, 450);
+                ctx.closePath();
+                ctx.clip();
+                ctx.beginPath(); ctx.arc(cx, 386, 178, 0, TAU); ctx.stroke();
+                ctx.restore();
+
+                ctx.beginPath();
+                ctx.moveTo(116, 444);
+                ctx.quadraticCurveTo(312, 434, cx, 326);
+                ctx.quadraticCurveTo(688, 434, 884, 444);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.moveTo(164, 520);
+                ctx.quadraticCurveTo(340, 508, cx, 422);
+                ctx.quadraticCurveTo(660, 508, 836, 520);
+                ctx.stroke();
+
+                const baseY = 796;
+                ctx.beginPath();
+                ctx.moveTo(176, baseY); ctx.lineTo(824, baseY);
+                ctx.moveTo(256, 514); ctx.lineTo(256, baseY);
+                ctx.moveTo(418, 462); ctx.lineTo(418, baseY);
+                ctx.moveTo(582, 462); ctx.lineTo(582, baseY);
+                ctx.moveTo(744, 514); ctx.lineTo(744, baseY);
+                ctx.stroke();
+              }
+            }
+          ]
+        },
+
+        // -------------------- 三、同源衍生个性歌单（5 张） --------------------
+        {
+          id: 'youth_echo',
+          tier: 'derived',
+          status: 'approved',
+          title: '青春回声',
+          titleLines: ['青春回声'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 年少流行',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 精绘立体纸飞机',
+              motif: '3D 遮挡折纸飞机',
+              paper: '#1AA8F8',
+              stroke: '#A6E8FF',
+              desc: '【重绘精修 A】彻底修正旧版机翼干瘪与底龙骨下垂变形：按真实折纸三维透视重算左右大掠角三角翼、收窄中央折槽，并做出龙骨下缘精确隐入右翼后方的真实遮挡关系。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                stroke3DPaperDart(ctx, 496, 496, 1.0, false);
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 纸飞机+回旋航迹',
+              motif: '纸飞机与回声航迹环',
+              paper: '#1AA8F8',
+              stroke: '#A6E8FF',
+              desc: '【重绘精修 B】同一架立体遮挡纸飞机飞向右上晴空，机尾自然延伸出一圈流畅回旋航迹曲线，同时点题「青春（纸飞机）」与「回声（回旋余韵）」。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                stroke3DPaperDart(ctx, 578, 424, 0.76, false);
+
+                // Silky-smooth looping flight contrail from tail down-left
+                ctx.beginPath();
+                ctx.moveTo(435, 558);
+                ctx.bezierCurveTo(285, 675, 175, 595, 255, 515);
+                ctx.bezierCurveTo(335, 435, 465, 565, 345, 735);
+                ctx.bezierCurveTo(265, 845, 175, 868, 108, 848);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 圆润折角纸飞机',
+              motif: '柔和圆角立体纸飞机',
+              paper: '#1AA8F8',
+              stroke: '#A6E8FF',
+              desc: '【重绘精修 C】保留相同三维透视与龙骨遮挡比例，将尖锐折角改为圆润接合（Round Join），气质更温和亲切。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                stroke3DPaperDart(ctx, 496, 496, 1.0, true);
+              }
+            }
+          ]
+        },
+        {
+          id: 'hot_comments',
+          tier: 'derived',
+          status: 'approved',
+          motif: '极简对话气泡',
+          title: '热评好歌推荐',
+          titleLines: ['热评好歌', '推荐'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 云村热评',
+          paper: '#F76425',
+          stroke: '#FFC7AD',
+          desc: '【已定】柿子橙底 + 一笔闭合的饱满单线对话气泡轮廓。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            const cx = 508, cy = 486, rx = 386, ry = 338, aStart = 2.38, aEnd = 1.84;
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, rx, ry, 0, aStart, aEnd, false);
+            ctx.quadraticCurveTo(285, 878, 178, 882);
+            ctx.quadraticCurveTo(222, 800, cx + rx * Math.cos(aStart), cy + ry * Math.sin(aStart));
+            ctx.closePath();
+            ctx.stroke();
+          }
+        },
+        {
+          id: 'hot_favorites',
+          tier: 'derived',
+          status: 'approved',
+          motif: '巨幅实线心形',
+          title: '热门红心推荐',
+          titleLines: ['热门红心', '推荐'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 红心热歌',
+          paper: '#FA4CA4',
+          stroke: '#FFB8DC',
+          desc: '【已定】玫瑰粉底 + 满幅实线心形轮廓。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            drawSolidHeart(ctx);
+          }
+        },
+        {
+          id: 'past_favorites',
+          tier: 'derived',
+          status: 'approved',
+          motif: '对称虚线心迹',
+          title: '你曾经听过的好歌',
+          titleLines: ['你曾经', '听过的好歌'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 记忆回溯',
+          paper: '#3E45D6',
+          stroke: '#AEB5FF',
+          desc: '【已定】暮色蓝紫底 + 顶底双 V 镜像对称虚线心形。',
+          draw(ctx, lw) {
+            setupPaper(ctx, this.paper, this.stroke, lw);
+            drawDashedHeart(ctx);
+          }
+        },
+        {
+          id: 'weekly_picks',
+          tier: 'derived',
+          status: 'approved',
+          title: '本周为你精选',
+          titleLines: ['本周为你', '精选'],
+          sublabel: '云音乐私人雷达',
+          creator: '云音乐私人雷达 · 每周定制',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 七日连续声波',
+              motif: '一笔连续七峰音频波',
+              paper: '#0FB87A',
+              stroke: '#9EF5D4',
+              desc: '【已定 · 可切换】一笔连续不断、由竖线与半圆弯头精确相切而成的 7 峰音频律动波。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                ctx.beginPath();
+                ctx.moveTo(92, 508); ctx.lineTo(116, 508);
+                ctx.arc(116, 472, 36, Math.PI / 2, 0, true);
+                ctx.arc(210, 330, 58, Math.PI, 0, false);
+                ctx.arc(326, 736, 58, Math.PI, 0, true);
+                ctx.arc(442, 186, 58, Math.PI, 0, false);
+                ctx.arc(558, 824, 58, Math.PI, 0, true);
+                ctx.arc(674, 248, 58, Math.PI, 0, false);
+                ctx.arc(790, 686, 58, Math.PI, 0, true);
+                ctx.arc(884, 544, 36, Math.PI, -Math.PI / 2, false);
+                ctx.lineTo(908, 508);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 七柱圆角音轨',
+              motif: '七枚对称空心胶囊音轨',
+              paper: '#0FB87A',
+              stroke: '#9EF5D4',
+              desc: '【备选 B】七枚居中对称的空心圆头胶囊音柱。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const heights = [210, 410, 300, 720, 510, 610, 250];
+                const w = 68, r = 34, gap = 116, startX = 152 - r;
+                heights.forEach((h, i) => {
+                  const cx = startX + r + i * gap, half = (h - w) / 2;
+                  ctx.beginPath();
+                  ctx.arc(cx, 508 - half, r, Math.PI, 0, false);
+                  ctx.arc(cx, 508 + half, r, 0, Math.PI, false);
+                  ctx.closePath(); ctx.stroke();
+                });
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 三重流淌弦波',
+              motif: '三重平行正弦声浪',
+              paper: '#0FB87A',
+              stroke: '#9EF5D4',
+              desc: '【备选 C】上下平行舒展的三道光滑正弦旋律曲线。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                for (const cy of [308, 508, 708]) {
+                  ctx.beginPath();
+                  for (let x = 112; x <= 888; x += 6) {
+                    const u = (x - 112) / 776;
+                    const y = cy - 68 * Math.sin(u * TAU * 1.5);
+                    if (x === 112) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                  }
+                  ctx.stroke();
+                }
+              }
+            }
+          ]
+        },
+
+        // -------------------- 四、通用兜底样式（1 套 · 5 方案专项发散） --------------------
+        {
+          id: 'generic_radar',
+          tier: 'fallback',
+          status: 'updated',
+          title: '通用雷达兜底',
+          titleLines: ['车载私人', '雷达'],
+          sublabel: '云音乐私人雷达',
+          creator: '通用雷达模板 · 自动适配未知新雷达',
+          variants: [
+            {
+              key: 'a',
+              label: 'A 3D抛物面天线',
+              motif: '精修 3D 遮挡抛物面雷达',
+              paper: '#0E7FE0',
+              stroke: '#A3DCFF',
+              desc: '【初选精修 A】在你喜欢的「抛物面雷达天线」基础上全面重构：重心居中避开右上角标、天线杆从碟心长出并做出穿越后沿的真实 3D 遮挡、底座改为稳重对称支架。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const dx = 472, dy = 554, tilt = 0.72, R = 252, ry = 78;
+
+                // Clean balanced observatory pedestal anchored to lower dish back
+                const baseCX = 388, baseY = 858;
+                const aL = Math.PI / 2 + 0.46;
+                const aR = Math.PI / 2 + 0.02;
+                ctx.beginPath();
+                ctx.moveTo(dx + R * Math.cos(aL), dy + R * Math.sin(aL));
+                ctx.lineTo(baseCX - 108, baseY);
+                ctx.moveTo(dx + R * Math.cos(aR), dy + R * Math.sin(aR));
+                ctx.lineTo(baseCX + 108, baseY);
+                ctx.moveTo(baseCX - 154, baseY);
+                ctx.lineTo(baseCX + 154, baseY);
+                ctx.stroke();
+
+                ctx.save();
+                ctx.translate(dx, dy);
+                ctx.rotate(tilt);
+
+                // Dish bowl semicircle + full elliptical rim
+                ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI, false); ctx.stroke();
+                ctx.beginPath(); ctx.ellipse(0, 0, R, ry, 0, 0, TAU); ctx.stroke();
+
+                // Feed horn mast emerging from inside dish center, passing IN FRONT OF back rim
+                ctx.save();
+                ctx.lineCap = 'butt';
+                ctx.strokeStyle = this.paper; ctx.lineWidth = lw * 2.9;
+                ctx.beginPath(); ctx.moveTo(0, -18); ctx.lineTo(0, -156); ctx.stroke();
+                ctx.restore();
+                ctx.beginPath(); ctx.moveTo(0, 22); ctx.lineTo(0, -172); ctx.stroke();
+
+                // Focal receiver orb
+                ctx.save();
+                ctx.beginPath(); ctx.arc(0, -204, 32, 0, TAU);
+                ctx.fillStyle = this.paper; ctx.fill();
+                ctx.stroke();
+                ctx.restore();
+
+                // Two crisp outgoing radio wave arcs well clear of NeoMusic badge
+                ctx.beginPath(); ctx.arc(0, -204, 114, -Math.PI * 0.74, -Math.PI * 0.26, false); ctx.stroke();
+                ctx.beginPath(); ctx.arc(0, -204, 198, -Math.PI * 0.72, -Math.PI * 0.28, false); ctx.stroke();
+
+                ctx.restore();
+              }
+            },
+            {
+              key: 'b',
+              label: 'B 声呐广播塔',
+              motif: '绝对对称声呐发射塔',
+              paper: '#0E7FE0',
+              stroke: '#A3DCFF',
+              desc: '【发散创意 B】Apple 原生语言风格的绝对对称信号发射塔：顶部球形发射核 + 两侧双道对称电波弧 + 极简 A 字塔架，极度工整中性，缩成迷你小图也无比稳当。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, ny = 376, nr = 44;
+
+                ctx.beginPath(); ctx.arc(cx, ny, nr, 0, TAU); ctx.stroke();
+
+                for (const r of [162, 290]) {
+                  ctx.beginPath(); ctx.arc(cx, ny, r, -0.78, 0.78, false); ctx.stroke();
+                  ctx.beginPath(); ctx.arc(cx, ny, r, Math.PI - 0.78, Math.PI + 0.78, false); ctx.stroke();
+                }
+
+                const aLeg = 0.42;
+                const lx0 = cx - nr * Math.sin(aLeg), ly0 = ny + nr * Math.cos(aLeg);
+                const rx0 = cx + nr * Math.sin(aLeg), ry0 = ny + nr * Math.cos(aLeg);
+                const baseY = 856, lx1 = 338, rx1 = 662;
+                const lerp = (a, b, t) => a + (b - a) * t;
+                ctx.beginPath();
+                ctx.moveTo(lx0, ly0); ctx.lineTo(lx1, baseY);
+                ctx.moveTo(rx0, ry0); ctx.lineTo(rx1, baseY);
+                ctx.moveTo(lerp(lx0, lx1, 0.46), lerp(ly0, baseY, 0.46));
+                ctx.lineTo(lerp(rx0, rx1, 0.46), lerp(ry0, baseY, 0.46));
+                ctx.moveTo(lerp(lx0, lx1, 0.76), lerp(ly0, baseY, 0.76));
+                ctx.lineTo(lerp(rx0, rx1, 0.76), lerp(ry0, baseY, 0.76));
+                ctx.moveTo(268, baseY); ctx.lineTo(732, baseY);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'c',
+              label: 'C 精修扫描屏',
+              motif: '纯净雷达扫描扇窗',
+              paper: '#0E7FE0',
+              stroke: '#A3DCFF',
+              desc: '【发散精修 C】去掉此前打架拥挤的四向刻度，只留外环、64° 扫描扇区、两道等距留白断弧与一枚捕获目标回波圆点，经典纯粹。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const cx = 500, cy = 508, R = 396;
+                ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
+
+                const s0 = -1.326, s1 = -0.209;
+                ctx.beginPath();
+                ctx.moveTo(cx, cy);
+                ctx.arc(cx, cy, R, s0, s1, false);
+                ctx.closePath();
+                ctx.stroke();
+
+                for (const r of [248, 118]) {
+                  const g = 46 / r;
+                  ctx.beginPath();
+                  ctx.arc(cx, cy, r, s1 + g, TAU + s0 - g, false);
+                  ctx.stroke();
+                }
+
+                const bm = (s0 + s1) / 2;
+                ctx.beginPath();
+                ctx.arc(cx + 252 * Math.cos(bm), cy + 252 * Math.sin(bm), 34, 0, TAU);
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'd',
+              label: 'D 声呐脉冲扇',
+              motif: '极简四笔探测波束',
+              paper: '#0E7FE0',
+              stroke: '#A3DCFF',
+              desc: '【发散创意 D】彻底跳出“整圆”框架，杜绝与私人雷达撞脸：左下信号源向右上展开三道 90° 同心探测波束与扫描指针，极简度与小图清晰度最高。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                const ox = 208, oy = 800;
+                ctx.beginPath(); ctx.arc(ox, oy, 54, 0, TAU); ctx.stroke();
+
+                for (const r of [208, 392, 576]) {
+                  ctx.beginPath();
+                  ctx.arc(ox, oy, r, -Math.PI / 2, 0, false);
+                  ctx.stroke();
+                }
+
+                ctx.beginPath();
+                ctx.moveTo(ox + 54 * Math.cos(-Math.PI / 4), oy + 54 * Math.sin(-Math.PI / 4));
+                ctx.lineTo(ox + 576 * Math.cos(-Math.PI / 4), oy + 576 * Math.sin(-Math.PI / 4));
+                ctx.stroke();
+              }
+            },
+            {
+              key: 'e',
+              label: 'E 轨道探测星',
+              motif: '极简轨道探测卫星',
+              paper: '#0E7FE0',
+              stroke: '#A3DCFF',
+              desc: '【发散创意 E】45° 对角舒展的极简轨道探测卫星：双翼太阳能帆板 + 碟形探头 + 两道下行探测波，现代感与趣味性兼备，跟复古磁带、立体纸飞机同属一脉。',
+              draw(ctx, lw) {
+                setupPaper(ctx, this.paper, this.stroke, lw);
+                ctx.save();
+                ctx.translate(474, 474);
+                ctx.rotate(-Math.PI / 4);
+
+                strokeRoundRect(ctx, -78, -96, 156, 192, 34);
+                ctx.beginPath();
+                ctx.moveTo(-78, 0); ctx.lineTo(-124, 0);
+                ctx.moveTo(78, 0); ctx.lineTo(124, 0);
+                ctx.stroke();
+
+                strokeRoundRect(ctx, -354, -74, 230, 148, 22);
+                strokeRoundRect(ctx, 124, -74, 230, 148, 22);
+                ctx.beginPath();
+                ctx.moveTo(-239, -74); ctx.lineTo(-239, 74);
+                ctx.moveTo(239, -74); ctx.lineTo(239, 74);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.moveTo(0, 96); ctx.lineTo(0, 146);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(0, 214, 68, -Math.PI * 0.85, -Math.PI * 0.15, false);
+                ctx.stroke();
+
+                ctx.beginPath(); ctx.arc(0, 222, 118, Math.PI * 0.28, Math.PI * 0.72, false); ctx.stroke();
+                ctx.beginPath(); ctx.arc(0, 222, 206, Math.PI * 0.30, Math.PI * 0.70, false); ctx.stroke();
+
+                ctx.restore();
+              }
+            }
+          ]
+        }
+      ];
+
+      const TIERS = [
+        { key: 'core', title: '一、核心雷达', desc: '全部 9 张已按你的初步方案锁定默认显示（神秘：不可能三角 · 怀旧：复古磁带 · 会员：极简皇冠）。' },
+        { key: 'language', title: '二、语种私人雷达', desc: '华语（盘长结）、欧美（罗盘星）、日系（五瓣花）已初步锁定；「韩系私人雷达」已扩展为 A/B/C/D/E 五套深度发散方案。' },
+        { key: 'derived', title: '三、同源衍生个性歌单', desc: '全部 5 张已初步锁定默认显示（青春回声：圆润折角纸飞机 · 本周精选：七日连续声波）。' },
+        { key: 'fallback', title: '四、通用兜底样式', desc: '已扩展为 A/B/C/D/E 五套方案：含初选「抛物面雷达天线」的 3D 居中精修版，以及声呐塔、纯净扫描屏、脉冲扇、探测卫星。' }
+      ];
+
+      const state = {
+        theme: 'light',
+        view: 'grid',
+        filter: 'all',
+        layout: 'badge',
+        lineWidth: 14,
+        focusId: 'kpop_radar',
+        detailId: null,
+        customFallbackTitle: '车载私人雷达',
+        selectedVariants: {
+          mystery_radar: 'b',
+          nostalgia_radar: 'a',
+          vip_radar: 'b',
+          mandopop_radar: 'c',
+          western_radar: 'b',
+          jpop_radar: 'b',
+          kpop_radar: 'c',
+          youth_echo: 'c',
+          weekly_picks: 'a',
+          generic_radar: 'b'
+        },
+        flagged: new Set()
+      };
+
+      function resolveCoverSpec(cover) {
+        if (!cover.variants) return cover;
+        const vKey = state.selectedVariants[cover.id] || cover.variants[0].key;
+        const v = cover.variants.find((item) => item.key === vKey) || cover.variants[0];
+        return {
+          ...cover,
+          motif: v.motif,
+          paper: v.paper,
+          stroke: v.stroke,
+          brandColor: v.brandColor,
+          desc: v.desc,
+          draw: v.draw
+        };
+      }
+
+      function splitCustomTitle(text) {
+        const clean = (text || '专属雷达').trim();
+        if (clean.length <= 4) return [clean];
+        if (clean.length <= 6 && clean.endsWith('雷达')) {
+          return [clean.slice(0, clean.length - 2), '雷达'];
+        }
+        if (clean.length <= 9) {
+          const cut = Math.min(4, Math.floor(clean.length / 2));
+          return [clean.slice(0, cut), clean.slice(cut)];
+        }
+        return [clean.slice(0, 4), clean.slice(4, 9)];
+      }
+
+      function renderCover(canvas, rawCover, opts) {
+        const cover = resolveCoverSpec(rawCover);
+        const { layout, lineWidth, customFallbackTitle, pixelSize } = opts;
+        const size = pixelSize || Math.max(256, Math.round((canvas.clientWidth || 220) * Math.min(window.devicePixelRatio || 2, 3)));
+        if (canvas.width !== size || canvas.height !== size) {
+          canvas.width = size;
+          canvas.height = size;
+        }
+        const ctx = canvas.getContext('2d', { alpha: false });
+        ctx.save();
+        ctx.scale(size / 1000, size / 1000);
+
+        cover.draw(ctx, lineWidth);
+
+        if (layout === 'badge' || layout === 'editorial') {
+          ctx.save();
+          ctx.translate(944, 46);
+          ctx.scale(1.08, 1);
+          ctx.font = '700 40px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif';
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = cover.brandColor || '#FFFFFF';
+          ctx.fillText('NeoMusic', 0, 0);
+          ctx.restore();
+        }
+
+        if (layout === 'editorial') {
+          const lines = cover.id === 'generic_radar'
+            ? splitCustomTitle(customFallbackTitle)
+            : cover.titleLines;
+
+          ctx.save();
+          ctx.font = '700 96px -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = cover.brandColor || '#FFFFFF';
+          let y = 58;
+          lines.forEach((line) => {
+            ctx.fillText(line, 60, y);
+            y += 110;
+          });
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+
+      // =========================================================================
+      // UI Builders & Interactions
+      // =========================================================================
+      let gridRegistry = [];
+      let phoneRegistry = [];
+      const gridContainer = document.getElementById('view-grid');
+      const phoneView = document.getElementById('view-phone');
+      const focusView = document.getElementById('view-focus');
+      const toastEl = document.getElementById('toast-status');
+      let toastTimer = null;
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toastEl.textContent = ''; }, 2800);
+      }
+
+      function syncFallbackLabels() {
+        document.querySelectorAll('[data-fallback-label]').forEach((el) => {
+          el.textContent = state.customFallbackTitle;
+        });
+        if (state.detailId === 'generic_radar') {
+          document.getElementById('detail-title').textContent = state.customFallbackTitle;
+        }
+      }
+
+      function setVariant(coverId, variantKey) {
+        state.selectedVariants[coverId] = variantKey;
+        document.querySelectorAll(`.variant-bar[data-cover="${coverId}"] button`).forEach((b) => {
+          b.classList.toggle('active', b.dataset.v === variantKey);
+        });
+        if (state.focusId === coverId) {
+          selectFocus(coverId);
+        }
+        renderAll();
+      }
+
+      function buildGrid() {
+        gridContainer.innerHTML = '';
+        gridRegistry = [];
+
+        TIERS.forEach((tier) => {
+          let items = COVERS.filter((c) => c.tier === tier.key);
+          if (state.filter === 'updated') items = items.filter((c) => c.status === 'updated');
+          if (state.filter === 'approved') items = items.filter((c) => c.status === 'approved');
+          if (items.length === 0) return;
+
+          const sec = document.createElement('section');
+          sec.className = 'tier-section';
+          sec.innerHTML = `
+            <div class="tier-heading">
+              <h2>${tier.title} <span class="tier-count">${items.length} 张</span></h2>
+              <p>${tier.desc}</p>
+            </div>
+          `;
+
+          if (tier.key === 'fallback') {
+            const bar = document.createElement('div');
+            bar.className = 'fallback-bar';
+            bar.innerHTML = `
+              <span class="control-label">输入任意歌单名试看兜底卡片：</span>
+              <input id="grid-fallback-input" type="text" value="${state.customFallbackTitle}" placeholder="例如：深夜雷达 / 车载私人雷达" />
+            `;
+            sec.appendChild(bar);
+            bar.querySelector('input').addEventListener('input', (e) => {
+              state.customFallbackTitle = e.target.value || '专属雷达';
+              const fi = document.getElementById('focus-custom-title');
+              if (fi && fi.value !== state.customFallbackTitle) fi.value = state.customFallbackTitle;
+              syncFallbackLabels();
+              renderAll();
+            });
+          }
+
+          const grid = document.createElement('div');
+          grid.className = 'cover-grid';
+
+          items.forEach((cover) => {
+            const card = document.createElement('article');
+            card.className = 'cover-card';
+            card.dataset.id = cover.id;
+
+            const displayTitle = cover.id === 'generic_radar' ? state.customFallbackTitle : cover.title;
+            const statusHtml = cover.status === 'updated'
+              ? '<span class="status-pill updated">本轮发散</span>'
+              : '<span class="status-pill approved">已初定</span>';
+
+            let variantHtml = '';
+            if (cover.variants) {
+              const cur = state.selectedVariants[cover.id] || 'a';
+              variantHtml = `<div class="variant-bar" data-cover="${cover.id}">` +
+                cover.variants.map((v) =>
+                  `<button type="button" data-v="${v.key}" class="${v.key === cur ? 'active' : ''}">${v.label}</button>`
+                ).join('') +
+                `</div>`;
+            }
+
+            card.innerHTML = `
+              <div class="cover-art-wrap"><canvas></canvas></div>
+              <div class="cover-info">
+                <div class="cover-title-row">
+                  <span class="cover-name"${cover.id === 'generic_radar' ? ' data-fallback-label="1"' : ''}>${displayTitle}</span>
+                  ${statusHtml}
+                </div>
+                <div class="cover-sub">${cover.sublabel}</div>
+                ${variantHtml}
+                <div class="cover-footer">
+                  <button type="button" class="mini-btn btn-inspect">放大细看</button>
+                  <button type="button" class="mini-btn btn-flag">标记微调</button>
+                </div>
+              </div>
+            `;
+
+            gridRegistry.push({ canvas: card.querySelector('canvas'), cover, pixelSize: 512 });
+
+            card.querySelectorAll('.variant-bar button').forEach((vbtn) => {
+              vbtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setVariant(cover.id, vbtn.dataset.v);
+              });
+            });
+
+            card.addEventListener('click', (e) => {
+              if (e.target.closest('.btn-flag') || e.target.closest('.variant-bar')) return;
+              openFocus(cover.id);
+            });
+
+            card.querySelector('.btn-flag').addEventListener('click', (e) => {
+              e.stopPropagation();
+              toggleFlag(cover.id);
+            });
+
+            grid.appendChild(card);
+          });
+
+          sec.appendChild(grid);
+          gridContainer.appendChild(sec);
+        });
+
+        syncFlagUI();
+      }
+
+      function buildPhone() {
+        const coreShelf = document.getElementById('phone-radar-shelf');
+        const extraShelf = document.getElementById('phone-extra-shelf');
+        const listSec = document.getElementById('phone-list-section');
+        coreShelf.innerHTML = '';
+        extraShelf.innerHTML = '';
+        listSec.innerHTML = '';
+        phoneRegistry = [];
+
+        const addShelfCard = (container, cover) => {
+          const el = document.createElement('div');
+          el.className = 'ios-radar-card';
+          el.innerHTML = `
+            <div class="ios-radar-cover"><canvas></canvas></div>
+            <div class="ios-radar-label"${cover.id === 'generic_radar' ? ' data-fallback-label="1"' : ''}>${cover.id === 'generic_radar' ? state.customFallbackTitle : cover.title}</div>
+            <div class="ios-radar-sublabel">${cover.sublabel}</div>
+          `;
+          phoneRegistry.push({ canvas: el.querySelector('canvas'), cover, pixelSize: 492 });
+          el.addEventListener('click', () => openPhoneDetail(cover.id));
+          container.appendChild(el);
+        };
+
+        COVERS.filter((c) => c.tier === 'core').forEach((c) => addShelfCard(coreShelf, c));
+        COVERS.filter((c) => c.tier !== 'core').forEach((c) => addShelfCard(extraShelf, c));
+
+        ['youth_echo', 'mystery_radar', 'nostalgia_radar', 'western_radar', 'kpop_radar', 'generic_radar', 'vip_radar', 'mandopop_radar', 'jpop_radar', 'weekly_picks', 'private_radar'].forEach((id) => {
+          const cover = COVERS.find((c) => c.id === id);
+          const row = document.createElement('div');
+          row.className = 'ios-list-row';
+          row.innerHTML = `
+            <div class="ios-list-thumb"><canvas></canvas></div>
+            <div class="ios-list-meta">
+              <div class="ios-list-name">${cover.title}</div>
+              <div class="ios-list-sub">${cover.creator}</div>
+            </div>
+          `;
+          phoneRegistry.push({ canvas: row.querySelector('canvas'), cover, pixelSize: 156 });
+          row.addEventListener('click', () => openPhoneDetail(cover.id));
+          listSec.appendChild(row);
+        });
+      }
+
+      function openPhoneDetail(id) {
+        const cover = COVERS.find((c) => c.id === id);
+        if (!cover) return;
+        state.detailId = id;
+        const detailView = document.getElementById('phone-detail-view');
+        const detailCanvas = document.getElementById('detail-cover-canvas');
+        renderCover(detailCanvas, cover, {
+          layout: state.layout,
+          lineWidth: state.lineWidth,
+          customFallbackTitle: state.customFallbackTitle,
+          pixelSize: 678
+        });
+        document.getElementById('detail-bg').style.backgroundImage = `url(${detailCanvas.toDataURL('image/jpeg', 0.88)})`;
+        document.getElementById('detail-title').textContent = cover.id === 'generic_radar' ? state.customFallbackTitle : cover.title;
+        document.getElementById('detail-subtitle').textContent = cover.creator;
+        detailView.hidden = false;
+        detailView.scrollTop = 0;
+      }
+
+      document.getElementById('btn-detail-back').addEventListener('click', () => {
+        state.detailId = null;
+        document.getElementById('phone-detail-view').hidden = true;
+      });
+
+      const focusMasterCanvas = document.getElementById('focus-master-canvas');
+      const size128 = document.getElementById('size-128');
+      const size60 = document.getElementById('size-60');
+      const size40 = document.getElementById('size-40');
+
+      function buildFocusPicker() {
+        const picker = document.getElementById('focus-picker');
+        picker.innerHTML = '';
+        COVERS.forEach((cover) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.id = cover.id;
+          btn.textContent = (cover.status === 'updated' ? '★ ' : '') + cover.title;
+          btn.addEventListener('click', () => selectFocus(cover.id));
+          picker.appendChild(btn);
+        });
+      }
+
+      function selectFocus(id) {
+        const raw = COVERS.find((c) => c.id === id) || COVERS[0];
+        const cover = resolveCoverSpec(raw);
+        state.focusId = raw.id;
+        document.getElementById('focus-title').textContent = cover.title;
+        const pill = document.getElementById('focus-status-pill');
+        pill.className = 'status-pill ' + raw.status;
+        pill.textContent = raw.status === 'updated' ? cover.motif : `已确认 · ${cover.motif}`;
+        document.getElementById('focus-sub').textContent = cover.creator;
+        document.getElementById('focus-desc').textContent = cover.desc;
+        document.getElementById('focus-palette').innerHTML = [
+          `<span class="palette-chip"><i style="background:${cover.paper}"></i>底色 ${cover.paper}</span>`,
+          `<span class="palette-chip"><i style="background:${cover.stroke}"></i>线条 ${cover.stroke}</span>`
+        ].join('');
+        document.getElementById('focus-custom-title-wrap').hidden = raw.id !== 'generic_radar';
+
+        const vWrap = document.getElementById('focus-variant-wrap');
+        const vSeg = document.getElementById('focus-variant-seg');
+        if (raw.variants) {
+          vWrap.hidden = false;
+          const cur = state.selectedVariants[raw.id] || 'a';
+          vSeg.innerHTML = raw.variants.map((v) =>
+            `<button type="button" data-v="${v.key}" class="${v.key === cur ? 'active' : ''}">${v.label}</button>`
+          ).join('');
+          vSeg.querySelectorAll('button').forEach((b) => {
+            b.addEventListener('click', () => setVariant(raw.id, b.dataset.v));
+          });
+        } else {
+          vWrap.hidden = true;
+          vSeg.innerHTML = '';
+        }
+
+        document.querySelectorAll('#focus-picker button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.id === raw.id);
+        });
+        syncFlagUI();
+        renderFocus();
+      }
+
+      function openFocus(id) {
+        selectFocus(id);
+        setView('focus');
+      }
+
+      function renderFocus() {
+        const raw = COVERS.find((c) => c.id === state.focusId) || COVERS[0];
+        const opts = {
+          layout: state.layout,
+          lineWidth: state.lineWidth,
+          customFallbackTitle: state.customFallbackTitle
+        };
+        renderCover(focusMasterCanvas, raw, { ...opts, pixelSize: 1024 });
+        renderCover(size128, raw, { ...opts, pixelSize: 384 });
+        renderCover(size60, raw, { ...opts, pixelSize: 180 });
+        renderCover(size40, raw, { ...opts, pixelSize: 120 });
+      }
+
+      document.getElementById('focus-custom-title').addEventListener('input', (e) => {
+        state.customFallbackTitle = e.target.value || '专属雷达';
+        const gi = document.getElementById('grid-fallback-input');
+        if (gi && gi.value !== state.customFallbackTitle) gi.value = state.customFallbackTitle;
+        syncFallbackLabels();
+        renderAll();
+      });
+
+      document.getElementById('btn-focus-prev').addEventListener('click', () => {
+        const idx = COVERS.findIndex((c) => c.id === state.focusId);
+        selectFocus(COVERS[(idx - 1 + COVERS.length) % COVERS.length].id);
+      });
+
+      document.getElementById('btn-focus-next').addEventListener('click', () => {
+        const idx = COVERS.findIndex((c) => c.id === state.focusId);
+        selectFocus(COVERS[(idx + 1) % COVERS.length].id);
+      });
+
+      document.getElementById('btn-focus-flag').addEventListener('click', () => toggleFlag(state.focusId));
+
+      document.getElementById('btn-export-png').addEventListener('click', () => {
+        const raw = COVERS.find((c) => c.id === state.focusId) || COVERS[0];
+        const out = document.createElement('canvas');
+        renderCover(out, raw, {
+          layout: state.layout,
+          lineWidth: state.lineWidth,
+          customFallbackTitle: state.customFallbackTitle,
+          pixelSize: 1024
+        });
+        const vTag = raw.variants ? `-${state.selectedVariants[raw.id] || 'a'}` : '';
+        const a = document.createElement('a');
+        a.download = `NeoMusic-${raw.id}${vTag}-${state.layout}.png`;
+        a.href = out.toDataURL('image/png');
+        a.click();
+        showToast(`已导出「${raw.title}」1024×1024 PNG`);
+      });
+
+      function toggleFlag(id) {
+        if (state.flagged.has(id)) state.flagged.delete(id);
+        else state.flagged.add(id);
+        syncFlagUI();
+      }
+
+      function syncFlagUI() {
+        document.querySelectorAll('.cover-card').forEach((card) => {
+          const flagged = state.flagged.has(card.dataset.id);
+          card.classList.toggle('is-flagged', flagged);
+          const btn = card.querySelector('.btn-flag');
+          if (btn) {
+            btn.classList.toggle('flagged', flagged);
+            btn.textContent = flagged ? '已标微调' : '标记微调';
+          }
+        });
+        const fbtn = document.getElementById('btn-focus-flag');
+        const isF = state.flagged.has(state.focusId);
+        fbtn.textContent = isF ? '取消微调标记' : '标记待微调';
+        fbtn.style.borderColor = isF ? 'var(--accent)' : '';
+        fbtn.style.color = isF ? 'var(--accent)' : '';
+      }
+
+      document.getElementById('btn-copy-notes').addEventListener('click', async () => {
+        const layoutMap = { badge: '仅右上角标', pure: '纯图形', editorial: '加左上标题' };
+        const chosen = COVERS.filter((c) => c.variants).map((c) => {
+          const v = c.variants.find((x) => x.key === state.selectedVariants[c.id]) || c.variants[0];
+          return `${c.title}：${v.label}`;
+        }).join(' · ');
+        const flaggedNames = COVERS.filter((c) => state.flagged.has(c.id)).map((c) => c.title);
+        const statusLine = flaggedNames.length
+          ? `仍需微调（${flaggedNames.length} 张）：${flaggedNames.join('、')}`
+          : '全部 19 张已确认，可接入 NeoMusic。';
+        const text = `雷达封面方向：心情主场极简单线 · 线宽 ${state.lineWidth}px · ${layoutMap[state.layout]}\n选定方案：${chosen}\n${statusLine}`;
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast('已复制审定结果（含选定方案）到剪贴板');
+        } catch {
+          showToast(text);
+        }
+      });
+
+      function setView(view) {
+        state.view = view;
+        gridContainer.hidden = view !== 'grid';
+        phoneView.hidden = view !== 'phone';
+        focusView.hidden = view !== 'focus';
+        document.getElementById('filter-group').hidden = view !== 'grid';
+        document.querySelectorAll('#seg-view button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+        renderAll();
+      }
+
+      document.querySelectorAll('#seg-theme button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.theme = btn.dataset.theme;
+          document.documentElement.dataset.theme = state.theme === 'dark' ? 'dark' : '';
+          document.querySelectorAll('#seg-theme button').forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      document.querySelectorAll('#seg-view button').forEach((btn) => {
+        btn.addEventListener('click', () => setView(btn.dataset.view));
+      });
+
+      document.querySelectorAll('#seg-filter button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.filter = btn.dataset.filter;
+          document.querySelectorAll('#seg-filter button').forEach((b) => b.classList.toggle('active', b === btn));
+          buildGrid();
+          renderAll();
+        });
+      });
+
+      document.querySelectorAll('#seg-weight button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.lineWidth = Number(btn.dataset.weight);
+          document.querySelectorAll('#seg-weight button').forEach((b) => b.classList.toggle('active', b === btn));
+          renderAll();
+        });
+      });
+
+      document.querySelectorAll('#seg-layout button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.layout = btn.dataset.layout;
+          document.querySelectorAll('#seg-layout button').forEach((b) => b.classList.toggle('active', b === btn));
+          renderAll();
+        });
+      });
+
+      function renderAll() {
+        const opts = {
+          layout: state.layout,
+          lineWidth: state.lineWidth,
+          customFallbackTitle: state.customFallbackTitle
+        };
+        if (state.view === 'grid') {
+          for (const entry of gridRegistry) {
+            renderCover(entry.canvas, entry.cover, { ...opts, pixelSize: entry.pixelSize });
+          }
+        }
+        if (state.view === 'phone') {
+          for (const entry of phoneRegistry) {
+            renderCover(entry.canvas, entry.cover, { ...opts, pixelSize: entry.pixelSize });
+          }
+          if (state.detailId) {
+            const cover = COVERS.find((c) => c.id === state.detailId);
+            if (cover) {
+              const dc = document.getElementById('detail-cover-canvas');
+              renderCover(dc, cover, { ...opts, pixelSize: 678 });
+              document.getElementById('detail-bg').style.backgroundImage = `url(${dc.toDataURL('image/jpeg', 0.88)})`;
+            }
+          }
+        }
+        if (state.view === 'focus') {
+          renderFocus();
+        }
+      }
+
+      buildGrid();
+      buildPhone();
+      buildFocusPicker();
+      selectFocus('kpop_radar');
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

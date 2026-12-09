@@ -418,12 +418,40 @@ import Observation
         }
     }
 
+    private func radarTheme(for id: Int64, title: String? = nil, creator: String? = nil, category: NeteaseHomeCategory? = nil, home: NeteaseHomeStore? = nil) -> RadarPlaylistTheme? {
+        let resolvedHome = home ?? account.home
+        let resolvedCategory = category ?? resolvedHome?.officialPlaylistCategory(id: id)
+        if let detail = resolvedHome?.cachedDetail(id: id),
+           let matched = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: resolvedCategory) {
+            return matched
+        }
+        if let title, let matched = RadarPlaylistTheme.match(title: title, creator: creator ?? "", category: resolvedCategory) {
+            return matched
+        }
+        if let blocks = resolvedHome?.displayFeedBlocks {
+            for block in blocks {
+                if let res = block.resources.first(where: { $0.numericID == id }) {
+                    let sub = res.uiElement?.subTitle?.title ?? ""
+                    if let matched = RadarPlaylistTheme.match(title: res.title, creator: sub, category: block.category ?? resolvedCategory) {
+                        return matched
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     private func publishDetail(_ number: Int64) {
         guard let home = account.home, home.userID == effectiveOwnerID,
               owner == effectiveOwnerID.map(String.init),
               let detail = home.cachedDetail(id: number) else { return }
-        feedPlaylistCovers.update(playlist: number, remote: detail.displayArtworkURL(ownerID: home.userID),
-                                  session: home.sessionRevision, cover: feedPlaylistArtwork(id: number, home: home))
+        if let radar = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) {
+            feedPlaylistCovers.update(playlist: number, remote: nil,
+                                      session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
+        } else {
+            feedPlaylistCovers.update(playlist: number, remote: detail.playlist.artworkURL,
+                                      session: home.sessionRevision, cover: artwork(detail.playlist.artworkURL))
+        }
         let route = "home:playlist:\(number)"
         if detailLibrary.playlist(route) != nil { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
         if number == home.hotChartID { publishQuickActions() }
@@ -554,7 +582,9 @@ import Observation
         var covers: [String: Artwork] = [:]
         for (id, value) in loaded {
             if id.hasPrefix("home:playlist:"), let number = Int64(id.split(separator: ":").last ?? ""),
-               let remote = home.cachedDetail(id: number)?.displayArtworkURL(ownerID: home.userID), urls.contains(remote) {
+               let detail = home.cachedDetail(id: number),
+               RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil,
+               let remote = detail.displayArtworkURL(ownerID: home.userID), urls.contains(remote) {
                 let cover = artwork(remote)
                 if value.0.artwork != cover { loaded[id]?.0.artwork = cover; covers[id] = cover }
             }
@@ -616,7 +646,9 @@ import Observation
             let playlistMatches = detail.displayArtworkURL(ownerID: home.userID).map { urls?.contains($0) != false } == true
             let songMatches = detail.songs.contains { $0.artworkURL.map { urls?.contains($0) != false } == true }
             guard playlistMatches || songMatches else { continue }
-            if let remote = detail.displayArtworkURL(ownerID: home.userID), urls?.contains(remote) != false {
+            if let radar = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) {
+                covers[item.id] = RadarPlaylistArtworkStore.cardArtwork(for: radar)
+            } else if let remote = detail.displayArtworkURL(ownerID: home.userID), urls?.contains(remote) != false {
                 if let file = home.cachedArtworkURL(remote: remote) { covers[item.id] = .file(file) }
                 else if urls?.contains(remote) == true {
                     covers[item.id] = .deferred(id: "home:\(home.sessionRevision.uuidString):\(remote.absoluteString)", placeholder: .playlist)
@@ -639,10 +671,9 @@ import Observation
         }
     }
 
-    private func feedPlaylistArtwork(id: Int64, home: NeteaseHomeStore?) -> Artwork {
-        if let home, let detail = home.cachedDetail(id: id),
-           detail.playlist.creatorID == home.userID || detail.orderedTrackIDs.isEmpty || detail.nextOffset > 0 {
-            return artwork(detail.displayArtworkURL(ownerID: home.userID))
+    private func feedPlaylistArtwork(id: Int64, fallback: URL?, home: NeteaseHomeStore?) -> Artwork {
+        if let remote = home?.cachedDetail(id: id)?.playlist.artworkURL ?? fallback {
+            return artwork(remote)
         }
         return Self.playlistArtwork(id: id, home: home)
     }
@@ -655,7 +686,7 @@ import Observation
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(matches ? displayFeed : nil, issues: issues, ownerID: owner,
             playlistCreator: { home?.cachedDetail(id: $0)?.playlist.creator },
-            artwork: { self.artwork($0) }, playlistArtwork: { self.feedPlaylistArtwork(id: $0, home: home) })
+            artwork: { self.artwork($0) }, playlistArtwork: { self.feedPlaylistArtwork(id: $0, fallback: $1, home: home) })
         let session = matches ? home?.sessionRevision : nil
         if feedPlaylistCovers.session != session || model.sections != sections { model.sections = sections }
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
@@ -668,8 +699,11 @@ import Observation
                 for resource in block.resources {
                     guard let item = itemsByID[resource.id] else { continue }
                     if case .navigate(.playlist) = item.action, let id = resource.numericID {
-                        let remote = home.cachedDetail(id: id)?.displayArtworkURL(ownerID: home.userID)
-                        feedPlaylistCovers.register(item.$artwork, playlist: id, remote: remote)
+                        let creator = home.cachedDetail(id: id)?.playlist.creator ?? resource.uiElement?.subTitle?.title ?? ""
+                        if RadarPlaylistTheme.match(title: resource.title, creator: creator, category: block.category) == nil {
+                            let remote = home.cachedDetail(id: id)?.playlist.artworkURL ?? resource.artworkURL
+                            feedPlaylistCovers.register(item.$artwork, playlist: id, remote: remote)
+                        }
                     } else if let remote = resource.artworkURL {
                         feedArtwork[remote, default: []].append(item.$artwork)
                     }
@@ -698,7 +732,7 @@ import Observation
 
     static func feedSections(_ feed: NeteaseHomeFeed?, issues: [HomeFeedIssue] = [], ownerID: String? = nil,
                              playlistCreator: (Int64) -> String? = { _ in nil },
-                             artwork: (URL?) -> Artwork, playlistArtwork: ((Int64) -> Artwork)? = nil) -> [HomeContentSection] {
+                             artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         let sections: [HomeContentSection] = (feed?.blocks ?? []).compactMap { block in
             guard let category = block.category, !block.title.isEmpty else { return nil }
             var seen = Set<String>()
@@ -731,9 +765,14 @@ import Observation
                                      artwork: artwork(resource.artworkURL), action: .navigate(.artist("catalog:artist:\(id)")))
                     case "list", "playlist":
                         seen.insert(resource.id)
-                        let title = NeteasePlaylistTitle.display(resource.title, creator: playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? "", category: category)
+                        let creator = playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
+                        let title = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
+                        let cover = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
+                            .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+                            ?? playlistArtwork?(id, resource.artworkURL)
+                            ?? artwork(resource.artworkURL)
                         return .init(id: resource.id, title: title, subtitle: "",
-                                     artwork: playlistArtwork?(id) ?? artwork(resource.artworkURL), action: .navigate(.playlist("home:playlist:\(id)")))
+                                     artwork: cover, action: .navigate(.playlist("home:playlist:\(id)")))
                     default: return nil
                     }
                 }
@@ -893,12 +932,19 @@ import Observation
                     let cover = sameSnapshotArtwork ?? self.artwork(snapshot.songs.first?.artworkURL)
                     self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover, albumBackdrop: HomeMetrics.dailyDetailBackdrop))
                 case .playlist(let playlist):
-                    var preview = LibraryNavigationPreview(route: .playlist("home:playlist:\(playlist.id)"), ownerID: userID.map(String.init),
-                        title: playlist.title, subtitle: playlist.creator,
-                        artwork: action == .privateRadar ? .playlist : (self.model.quickActions.first(where: { $0.action == action })?.artwork ?? self.artwork(playlist.artworkURL)),
-                        albumBackdrop: action == .hotSongs ? HomeMetrics.hotChartBackdrop :
-                            (action == .privateRadar ? AlbumArtworkBackdrop(red: 1, green: 114 / 255, blue: 52 / 255) : nil))
-                    preview.usesPlaceholderCover = action == .privateRadar
+                    let radarTheme: RadarPlaylistTheme? = action == .privateRadar
+                        ? (RadarPlaylistTheme.match(title: playlist.title, creator: playlist.creator, category: .radarPlaylists) ?? .privateRadar)
+                        : RadarPlaylistTheme.match(title: playlist.title, creator: playlist.creator, category: home.officialPlaylistCategory(id: playlist.id))
+                    let previewArtwork = radarTheme.map(RadarPlaylistArtworkStore.cardArtwork(for:))
+                        ?? (self.model.quickActions.first(where: { $0.action == action })?.artwork ?? self.artwork(playlist.artworkURL))
+                    let previewBackdrop: AlbumArtworkBackdrop? = action == .hotSongs
+                        ? HomeMetrics.hotChartBackdrop
+                        : radarTheme?.detailBackdrop
+                    let preview = LibraryNavigationPreview(route: .playlist("home:playlist:\(playlist.id)"), ownerID: userID.map(String.init),
+                        title: NeteasePlaylistTitle.display(playlist.title, creator: playlist.creator, category: action == .privateRadar ? .radarPlaylists : home.officialPlaylistCategory(id: playlist.id)),
+                        subtitle: playlist.creator,
+                        artwork: previewArtwork,
+                        albumBackdrop: previewBackdrop)
                     self.publishNavigation(preview)
                 case .songs(let songs):
                     guard !songs.isEmpty, let userID else { return }
@@ -1066,8 +1112,11 @@ import Observation
         detailLibrary.setExternalCollection(item: item, songs: songs.map(mapSong), error: clearError ? nil : detailLibrary.onlineErrors[id])
     }
     private func applyDetail(_ detail: NeteasePlaylistDetail, id: String, clearError: Bool) {
-        let cover = Self.playlistArtwork(id: detail.playlist.id, home: account.home)
-        let title = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: account.home?.officialPlaylistCategory(id: detail.playlist.id))
+        let category = account.home?.officialPlaylistCategory(id: detail.playlist.id)
+        let cover = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: category)
+            .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+            ?? artwork(detail.playlist.artworkURL)
+        let title = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: category)
         var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, sourceOwnerID: owner, subtitle: detail.playlist.creator)
         item.description = detail.playlist.description ?? ""
         item.updatedAt = detail.playlist.updateTime
@@ -1187,11 +1236,28 @@ import Observation
         } else {
             featuredByline = isHotChart ? profileByline : nil
         }
-        return AnyView(HomeCollectionDetailView(playlistID: id, library: detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
-            .environment(\.isHotChartDetail, isHotChart)
-            .environment(\.dailyRecommendationByline, featuredByline)
-            .modifier(HomeCollectionLifecycle(id: id, integration: self))
-            .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, songActions(forPlaylist: id)))
+        let fallbackRadarTheme: RadarPlaylistTheme?
+        if case .homePlaylist(let number) = routeIdentity, !isHotChart {
+            fallbackRadarTheme = radarTheme(for: number)
+        } else {
+            fallbackRadarTheme = nil
+        }
+        let isDaily: Bool
+        if case .daily = routeIdentity { isDaily = true } else { isDaily = false }
+        let resolvedSongActions = songActions(forPlaylist: id)
+        return AnyView(RadarPlaylistDetailScope(
+            playlistID: id,
+            library: detailLibrary,
+            fallbackTheme: fallbackRadarTheme,
+            nickname: account.profile?.nickname,
+            disabled: isHotChart || isDaily
+        ) {
+            HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
+                .environment(\.isHotChartDetail, isHotChart)
+                .environment(\.dailyRecommendationByline, featuredByline)
+                .modifier(HomeCollectionLifecycle(id: id, integration: self))
+                .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)
+        })
     }
 
     func songActions(forPlaylist id: String) -> SongMenuActions {

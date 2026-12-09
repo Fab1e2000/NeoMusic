@@ -381,8 +381,12 @@ final class DownloadMusicIntegration {
                 guard let record = store.records[value] else { return .unavailable(identity) }
                 return song(record, id: identity, isAvailable: plan.availableSongIDs.contains(value))
             }
-            let title = NeteasePlaylistTitle.display(collection.title, creator: collection.artist, category: account.home?.officialPlaylistCategory(id: collection.id))
-            var item = LibraryPlaylistItem(id: id, title: title, artwork: songs.first?.artwork ?? .playlist, subtitle: collection.artist)
+            let category = account.home?.officialPlaylistCategory(id: collection.id)
+            let title = NeteasePlaylistTitle.display(collection.title, creator: collection.artist, category: category)
+            let cover = RadarPlaylistTheme.match(title: collection.title, creator: collection.artist, category: category)
+                .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+                ?? songs.first?.artwork ?? .playlist
+            var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, subtitle: collection.artist)
             item.isDownloadedSnapshot = true
             items.append(container.playlistLibrary.applyingDownloadedPreference(to: item)); contents[id] = songs
             if let owner = account.music?.userID, owner == collection.ownerID { aliases[id] = "netease-playlist:\(owner):\(collection.id)" }

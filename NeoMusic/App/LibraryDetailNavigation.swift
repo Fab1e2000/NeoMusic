@@ -18,9 +18,16 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
                 if page.route?.isArtist == true {
                     page.view.backgroundColor = .black
                 } else if let preview, preview.route == page.route,
-                          preview.matches(owner: environment[NeteaseAccount.self]?.profile.map { String($0.userID) }),
-                          let backdrop = preview.albumBackdrop {
-                    page.chrome.setAlbumBackdrop(backdrop)
+                          preview.matches(owner: environment[NeteaseAccount.self]?.profile.map { String($0.userID) }) {
+                    if let backdrop = preview.albumBackdrop {
+                        page.chrome.setAlbumBackdrop(backdrop)
+                    } else if case .playlist = preview.route,
+                              let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
+                        page.chrome.setAlbumBackdrop(radar.detailBackdrop)
+                    } else if case .downloadedPlaylist = preview.route,
+                              let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
+                        page.chrome.setAlbumBackdrop(radar.detailBackdrop)
+                    }
                 }
             },
             decoratePage: { content, environment, navigation, page, preview in

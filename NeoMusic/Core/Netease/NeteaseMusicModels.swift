@@ -41,10 +41,8 @@ struct NeteasePlaylistDetail: Codable, Sendable {
     var loadedTrackCount: Int? = nil
 
     var orderedTrackIDs: [Int64] { trackIDs ?? songs.map(\.id) }
-    func displayArtworkURL(ownerID: Int64?) -> URL? {
-        if playlist.creatorID == ownerID { return playlist.artworkURL }
-        guard let first = orderedTrackIDs.first else { return nil }
-        return songs.first(where: { $0.id == first })?.artworkURL
+    func displayArtworkURL(ownerID: Int64? = nil) -> URL? {
+        playlist.artworkURL
     }
     static let initialPageSize = 100
     var initialPageCount: Int { min(Self.initialPageSize, orderedTrackIDs.count) }

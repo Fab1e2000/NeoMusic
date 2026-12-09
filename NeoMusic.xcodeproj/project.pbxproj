@@ -86,6 +86,7 @@
 		6A226F35571222EBAFFAFCDD /* LocalLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93D0F1FA60D02AC5C67F45EA /* LocalLibrary.swift */; };
 		6F60E59ED5B6D8AA3FF82352 /* NowPlayingModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F077DBB5EA2C541872FC6A58 /* NowPlayingModel.swift */; };
 		7092DB45AA947898CFBE9D2E /* DiagnosticsLogExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 419B256C8A3282294B89DBCA /* DiagnosticsLogExporter.swift */; };
+		715EF8537A6E3D71CBC67B99 /* RadarPlaylistArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67097BD656E2764D98E394B0 /* RadarPlaylistArtwork.swift */; };
 		7216A6ADCC6ACE0FBD162BFD /* ThirdPartyLicenses.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7C3B50303AEE57C8F768CD23 /* ThirdPartyLicenses.txt */; };
 		749C5C1B5FEC7E42F2399296 /* NeteaseDownloadClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77744BE81A8BF29E1817F296 /* NeteaseDownloadClient.swift */; };
 		768234A144768E569D25B545 /* NeteaseSongPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81AB9EA7A0EE0F61662FDF28 /* NeteaseSongPayload.swift */; };
@@ -275,6 +276,7 @@
 		6508E430869D8D6F0715BA5E /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
 		650E5EF26207348DF6EF3E78 /* QueuePersistenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuePersistenceTests.swift; sourceTree = "<group>"; };
 		6598F7DBDFE4235D5A621F16 /* LibraryTabConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTabConfiguration.swift; sourceTree = "<group>"; };
+		67097BD656E2764D98E394B0 /* RadarPlaylistArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadarPlaylistArtwork.swift; sourceTree = "<group>"; };
 		696093878832B3C67E23A099 /* AutoMixNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = AutoMixNotices.txt; sourceTree = "<group>"; };
 		7083C426A196A4BA9F3DAE76 /* NeteaseCredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseCredentialStoreTests.swift; sourceTree = "<group>"; };
 		713451666C0B853EC8B5E7DE /* OnlineMusicIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnlineMusicIntegration.swift; sourceTree = "<group>"; };
@@ -662,6 +664,7 @@
 				D5744E210F4E2AF79B80C5DA /* OnlineLibraryShellPreview.swift */,
 				713451666C0B853EC8B5E7DE /* OnlineMusicIntegration.swift */,
 				D35F672382597C184114AA6D /* OnlineSongProjection.swift */,
+				67097BD656E2764D98E394B0 /* RadarPlaylistArtwork.swift */,
 				DEE15B5058FC456B578B1675 /* SearchMusicIntegration.swift */,
 				1C8C3CC42C1997964C46474B /* SearchPreviewRoot.swift */,
 			);
@@ -1058,6 +1061,7 @@
 				C1C81FF67D8DDC07164A22EB /* PlaylistLibraryOnlineCollections.swift in Sources */,
 				316A2017B97B6131F0A76FA4 /* PlaylistLibraryPresentation.swift in Sources */,
 				323DA23E7CC0DD1705C3C53C /* PlaylistLocalTracks.swift in Sources */,
+				715EF8537A6E3D71CBC67B99 /* RadarPlaylistArtwork.swift in Sources */,
 				019CA34A23CBCF80EAAFF6BD /* ReferenceNowPlayingView.swift in Sources */,
 				FF434D0182977067AD846646 /* ReferencePlayerActions.swift in Sources */,
 				D8AF362F6497E27EA9051A1F /* ReferencePlayerState.swift in Sources */,

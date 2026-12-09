@@ -338,9 +338,9 @@ import Observation
     func quickActionArtwork(_ action: NeteaseHomeQuickAction) -> URL? {
         switch action {
         case .dailySongs: currentDailySnapshot?.songs.first?.artworkURL
-        case .hotSongs: hotChart?.numericID.flatMap(firstTrackArtwork)
+        case .hotSongs: hotChart?.artworkURL
         case .heartMode: likedSeedID.flatMap { likedSongs[$0]?.artworkURL }
-        case .privateRadar: radarPlaylist?.numericID.flatMap(firstTrackArtwork)
+        case .privateRadar: radarPlaylist?.artworkURL
         case .privateRoaming: roamingCache?.songs.first?.artworkURL
         case .similarSongs: nil
         }
@@ -380,16 +380,8 @@ import Observation
         return Self.shanghaiCalendar.dateInterval(of: .day, for: date)?.end
     }
 
-    private func firstTrackArtwork(_ id: Int64) -> URL? {
-        guard let detail = cache.details[id], let firstID = detail.orderedTrackIDs.first else { return nil }
-        return detail.songs.first(where: { $0.id == firstID })?.artworkURL
-    }
-
     private func refreshQuickActionCovers(force: Bool) async {
-        let hotID = hotChart?.numericID, radarID = radarPlaylist?.numericID
-        async let hot: Void = refreshQuickActionPreview(id: hotID, trackLimit: 5, force: force)
-        async let radar: Void = refreshQuickActionPreview(id: radarID == hotID ? nil : radarID, trackLimit: 1, force: force)
-        _ = await (hot, radar)
+        await refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 5, force: force)
     }
 
     private func refreshQuickActionPreview(id: Int64?, trackLimit: Int, force: Bool) async {

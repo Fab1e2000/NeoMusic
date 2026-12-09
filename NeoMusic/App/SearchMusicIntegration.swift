@@ -277,7 +277,7 @@ final class SearchMusicIntegration {
             resourceIDsByArtworkURL[url, default: []].insert(resource.id)
         }
         let kind = MusicSearchKind(rawValue: resource.kind.rawValue) ?? .song
-        let cover = resource.kind == .playlist ? HomeMusicIntegration.playlistArtwork(id: resource.resourceID, home: account.home) : artwork(resource.artworkURL, id: resource.id)
+        let cover = artwork(resource.artworkURL, id: resource.id, placeholder: resource.kind == .playlist ? .playlist : .missing)
         var song: LibrarySongItem?
         if let value = resource.song {
             let favorite = account.songFavorite(value.id, owner: store?.sessionOwnerID.flatMap(Int64.init)) ?? .unliked
@@ -308,19 +308,24 @@ final class SearchMusicIntegration {
         case .playlist: route = .playlist(PlaylistRouteIdentity.homePlaylistID(resource.resourceID))
         default: route = nil
         }
+        let playlistCategory = resource.kind == .playlist ? account.home?.officialPlaylistCategory(id: resource.resourceID) : nil
+        let radarCover = resource.kind == .playlist
+            ? RadarPlaylistTheme.match(title: resource.title, creator: resource.subtitle, category: playlistCategory)
+                .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+            : nil
         let title = resource.kind == .playlist
-            ? NeteasePlaylistTitle.display(resource.title, creator: resource.subtitle, category: account.home?.officialPlaylistCategory(id: resource.resourceID))
+            ? NeteasePlaylistTitle.display(resource.title, creator: resource.subtitle, category: playlistCategory)
             : resource.title
         return .init(id: resource.id, kind: kind, title: title, subtitle: resource.subtitle,
-                     artwork: song?.artwork ?? cover, song: song, route: route)
+                     artwork: radarCover ?? song?.artwork ?? cover, song: song, route: route)
     }
 
-    private func artwork(_ remote: URL?, id: String) -> Artwork {
-        guard let remote else { return .missing }
+    private func artwork(_ remote: URL?, id: String, placeholder: ArtworkPlaceholder = .missing) -> Artwork {
+        guard let remote else { return placeholder == .playlist ? .playlist : .missing }
         let key = DeferredArtworkKey(domain: .search, session: sessionID?.uuidString ?? "guest", payload: id).rawValue
         artworkURLs[key] = remote
         if let file = store?.cachedArtwork(remote) { return .file(file) }
-        return .deferred(id: key, placeholder: .missing)
+        return .deferred(id: key, placeholder: placeholder)
     }
     func requestArtwork(for id: String) {
         guard let store, let sessionID, sessionID == store.sessionID,
