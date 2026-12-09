@@ -1,0 +1,1315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoMusic · 每日推荐 &amp; 热歌 透光轻纱动态预览</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: rgba(255, 255, 255, 0.90);
+      --surface-solid: #ffffff;
+      --surface-subtle: rgba(120, 120, 128, 0.12);
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --accent: #fa2d48;
+      --phone-bg: #ffffff;
+      --phone-frame: #e2e2e7;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0c0c0e;
+      --surface: rgba(28, 28, 32, 0.90);
+      --surface-solid: #1c1c1e;
+      --surface-subtle: rgba(120, 120, 128, 0.24);
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --phone-bg: #000000;
+      --phone-frame: #2c2c2e;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.22s ease, color 0.22s ease;
+      padding: 24px 20px 72px;
+    }
+
+    .page {
+      max-width: 1260px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .header h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+    .header p { margin: 5px 0 0; font-size: 13.5px; color: var(--muted); line-height: 1.52; max-width: 820px; }
+    .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .toast-status { font-size: 12.5px; font-weight: 600; color: var(--accent); min-height: 18px; }
+
+    .btn-primary, .btn-ghost {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+    .btn-ghost { background: var(--surface); color: var(--text); }
+
+    .control-panel {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 18px;
+      padding: 13px 16px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      position: sticky;
+      top: 12px;
+      z-index: 30;
+    }
+
+    .control-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .control-label { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--surface-subtle);
+      gap: 2px;
+      flex-wrap: wrap;
+    }
+    .seg button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg button.active {
+      background: var(--surface-solid);
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.10);
+    }
+    .seg.accent button.active { background: var(--accent); color: #ffffff; }
+
+    .speed-wrap { display: flex; align-items: center; gap: 8px; }
+    .speed-wrap input[type="range"] { width: 120px; accent-color: var(--accent); cursor: pointer; }
+    .speed-val { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; min-width: 38px; }
+
+    .studio-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    @media (max-width: 960px) { .studio-grid { grid-template-columns: 1fr; } }
+
+    .studio-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .panel-head h2 { margin: 0; font-size: 19px; font-weight: 700; }
+    .panel-tag { font-size: 12px; font-weight: 600; color: var(--muted); }
+
+    .hero-stage { display: flex; align-items: center; justify-content: center; gap: 20px; flex-wrap: wrap; }
+
+    .hero-card {
+      position: relative;
+      width: 264px;
+      height: 356px;
+      border-radius: 17px;
+      overflow: hidden;
+      flex-shrink: 0;
+      box-shadow: 0 20px 38px -12px rgba(0, 0, 0, 0.24);
+      user-select: none;
+      cursor: pointer;
+    }
+    .hero-card canvas { display: block; width: 100%; height: 100%; }
+
+    .hero-badge {
+      position: absolute;
+      top: 12px;
+      right: 13px;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      transform: scaleX(1.12);
+      transform-origin: right top;
+      color: #ffffff;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.08);
+      pointer-events: none;
+    }
+
+    .hero-center-title {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 16px 14px;
+      font-size: 40px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+      pointer-events: none;
+    }
+
+    .hero-credits {
+      position: absolute;
+      left: 15px;
+      right: 15px;
+      bottom: 14px;
+      font-size: 12px;
+      line-height: 1.42;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.90);
+      pointer-events: none;
+    }
+
+    .hero-meta-col { flex: 1; min-width: 215px; display: flex; flex-direction: column; gap: 13px; }
+    .group-title { font-size: 11.5px; font-weight: 700; color: var(--muted); margin-bottom: 6px; }
+    .pill-col { display: flex; flex-direction: column; gap: 6px; }
+
+    .choice-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-solid);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 8px 10px;
+      border-radius: 10px;
+      cursor: pointer;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .choice-btn small { font-size: 11px; font-weight: 500; color: var(--muted); }
+    .choice-btn.active { border-color: var(--accent); background: rgba(250, 45, 72, 0.08); }
+    .choice-btn.active strong { color: var(--accent); }
+
+    .palette-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+
+    .pal-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-solid);
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 9px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pal-btn.active { border-color: var(--accent); background: rgba(250, 45, 72, 0.08); }
+    .pal-swatch {
+      width: 22px; height: 22px; border-radius: 7px; flex-shrink: 0;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12);
+    }
+    .pal-text { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+    .pal-text small { font-size: 10px; font-weight: 500; color: var(--muted); }
+
+    .tuner-strip {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 16px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px 24px;
+    }
+    .tuner-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); font-weight: 600; }
+    .tuner-item input[type="range"] { width: 110px; accent-color: var(--accent); cursor: pointer; }
+    .tuner-item b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 34px; }
+
+    /* Phone View */
+    .phone-stage { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 6px 0; }
+    .phone-hint { font-size: 13px; color: var(--muted); text-align: center; }
+    .phone-dual-wrap { display: flex; flex-wrap: wrap; justify-content: center; gap: 28px; align-items: flex-start; }
+    .iphone-col { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+    .iphone-col-title { font-size: 13px; font-weight: 700; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+
+    .iphone-frame {
+      width: 393px; height: 822px; max-width: 94vw; border-radius: 52px; padding: 11px;
+      background: var(--phone-frame); box-shadow: 0 26px 60px -18px rgba(0, 0, 0, 0.34);
+    }
+    .iphone-screen {
+      position: relative; width: 100%; height: 100%; border-radius: 42px; overflow: hidden;
+      background: var(--phone-bg); display: flex; flex-direction: column;
+    }
+    .ios-statusbar {
+      position: relative; z-index: 20; height: 50px; padding: 14px 26px 0;
+      display: flex; align-items: center; justify-content: space-between; font-size: 14px; font-weight: 600; flex-shrink: 0;
+    }
+    .ios-island {
+      position: absolute; top: 11px; left: 50%; transform: translateX(-50%);
+      width: 114px; height: 31px; border-radius: 999px; background: #000000;
+    }
+    .ios-scroll { flex: 1; overflow-y: auto; padding-bottom: 28px; scrollbar-width: none; }
+    .ios-scroll::-webkit-scrollbar { display: none; }
+    .ios-nav { display: flex; align-items: center; justify-content: space-between; padding: 8px 20px 8px; }
+    .ios-nav h3 { margin: 0; font-size: 31px; font-weight: 700; letter-spacing: -0.02em; }
+    .ios-avatar {
+      width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #fa2d48, #ff7a59);
+      color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center;
+    }
+    .ios-section-title { margin: 14px 20px 10px; font-size: 19px; font-weight: 700; }
+    .ios-hero-shelf { display: flex; gap: 12px; overflow-x: auto; padding: 2px 20px 10px; scrollbar-width: none; }
+    .ios-hero-shelf::-webkit-scrollbar { display: none; }
+    .ios-hero-card {
+      position: relative; flex: 0 0 218px; width: 218px; height: 294px; border-radius: 15px; overflow: hidden;
+      cursor: pointer; box-shadow: 0 12px 24px -10px rgba(0, 0, 0, 0.22);
+    }
+    .ios-hero-card canvas { display: block; width: 100%; height: 100%; }
+    .ios-hero-card .hero-badge { font-size: 11.5px; top: 10px; right: 11px; }
+    .ios-hero-card .hero-center-title { font-size: 33px; }
+    .ios-hero-card .hero-credits { font-size: 11px; left: 12px; right: 12px; bottom: 11px; }
+
+    .ios-std-caption { position: absolute; left: 12px; right: 12px; bottom: 11px; color: #fff; pointer-events: none; }
+    .ios-std-caption small { display: block; font-size: 11px; opacity: 0.78; }
+    .ios-std-caption strong { display: block; font-size: 14px; font-weight: 700; margin-top: 2px; }
+
+    .ios-radar-strip { display: flex; gap: 10px; overflow-x: auto; padding: 2px 20px 6px; scrollbar-width: none; }
+    .ios-radar-strip::-webkit-scrollbar { display: none; }
+    .ios-radar-mini { flex: 0 0 132px; width: 132px; }
+    .ios-radar-mini-box { width: 132px; height: 132px; border-radius: 11px; display: grid; place-items: center; }
+    .ios-radar-mini-lbl { margin-top: 5px; font-size: 12.5px; font-weight: 600; }
+
+    /* Detail Phone */
+    .detail-screen-body { position: relative; flex: 1; overflow-y: auto; scrollbar-width: none; margin-top: -50px; }
+    .detail-screen-body::-webkit-scrollbar { display: none; }
+    .detail-hero-area { position: relative; width: 100%; height: 368px; overflow: hidden; }
+    .detail-hero-area canvas { display: block; width: 100%; height: 100%; }
+    .detail-hero-fade { position: absolute; inset: 0; pointer-events: none; }
+    .detail-topbar {
+      position: absolute; top: 52px; left: 16px; right: 16px;
+      display: flex; justify-content: space-between; align-items: center; z-index: 5;
+    }
+    .detail-circle-pill {
+      height: 34px; padding: 0 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.24);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: #fff;
+    }
+    .detail-header-info { position: relative; margin-top: -54px; padding: 0 20px 18px; text-align: center; z-index: 4; }
+    .detail-header-info h4 { margin: 0; font-size: 22px; font-weight: 700; }
+    .detail-byline { margin-top: 4px; font-size: 16px; font-weight: 500; opacity: 0.92; }
+    .detail-date { margin-top: 4px; font-size: 11px; font-weight: 600; opacity: 0.78; }
+    .detail-actions { margin-top: 15px; display: flex; align-items: center; justify-content: center; gap: 12px; }
+    .detail-round-btn {
+      width: 44px; height: 44px; border-radius: 50%; background: rgba(255, 255, 255, 0.24);
+      display: grid; place-items: center; font-size: 16px; font-weight: 700;
+    }
+    .detail-play-btn {
+      width: 152px; height: 44px; border-radius: 999px; background: #ffffff;
+      display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 15px; font-weight: 700;
+    }
+    .detail-tracks { padding: 0 20px 18px; }
+    .detail-track-row {
+      display: flex; align-items: center; gap: 12px; padding: 8px 0;
+      border-top: 0.5px solid rgba(255, 255, 255, 0.24);
+    }
+    .detail-track-thumb { width: 44px; height: 44px; border-radius: 6px; flex-shrink: 0; }
+    .detail-track-meta { flex: 1; min-width: 0; text-align: left; }
+    .detail-track-meta b { display: block; font-size: 14px; font-weight: 600; }
+    .detail-track-meta span { display: block; font-size: 12px; opacity: 0.80; margin-top: 1px; }
+    .detail-artists-bar { padding: 16px 20px 26px; }
+    .detail-artists-bar h5 { margin: 0 0 12px; font-size: 15px; font-weight: 700; }
+    .detail-artists-row { display: flex; gap: 12px; overflow-x: auto; scrollbar-width: none; }
+    .detail-artists-row::-webkit-scrollbar { display: none; }
+    .detail-artist-chip { flex: 0 0 72px; text-align: center; }
+    .detail-artist-circle { width: 72px; height: 72px; border-radius: 50%; margin-bottom: 5px; }
+    .detail-artist-chip span { font-size: 11px; opacity: 0.92; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div>
+        <h1>NeoMusic · 每日推荐 &amp; 热歌 透光轻纱动态预览</h1>
+        <p>复刻 Apple Music「音乐新发现」的立体透光轻纱质感：多层薄纱随风翻折，重叠与折痕处透出饱满浓郁的色彩，下半部分柔和虚化以衬托标题与艺人信息。</p>
+      </div>
+      <div class="header-actions">
+        <span id="toast-status" class="toast-status" role="status"></span>
+        <div class="seg" id="seg-theme">
+          <button type="button" data-theme="light" class="active">浅色背景</button>
+          <button type="button" data-theme="dark">深色背景</button>
+        </div>
+        <button id="btn-copy" type="button" class="btn-primary">复制选定方案</button>
+      </div>
+    </header>
+
+    <section class="control-panel">
+      <div class="control-group">
+        <span class="control-label">预览视角</span>
+        <div class="seg accent" id="seg-view">
+          <button type="button" data-view="studio" class="active">双卡轻纱对比台</button>
+          <button type="button" data-view="phone">iPhone 首页 &amp; 详情页实景</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="control-label">飘动速度</span>
+        <div class="speed-wrap">
+          <input id="speed-slider" type="range" min="0.2" max="1.8" step="0.05" value="0.75" />
+          <span id="speed-val" class="speed-val">0.75×</span>
+          <button id="btn-pause" type="button" class="btn-ghost" style="padding:5px 10px;font-size:12px;">暂停</button>
+        </div>
+      </div>
+    </section>
+
+    <main id="view-studio">
+      <div class="studio-grid">
+        <section class="studio-panel">
+          <div class="panel-head">
+            <h2>每日推荐</h2>
+            <span class="panel-tag" id="tag-daily">S1 垂坠 V 折轻纱 · 绯红轻纱</span>
+          </div>
+          <div class="hero-stage">
+            <div class="hero-card" id="card-daily" title="点击查看详情页实景">
+              <canvas id="gl-daily"></canvas>
+              <div class="hero-badge">NeoMusic</div>
+              <div class="hero-center-title">每日推荐</div>
+              <div class="hero-credits">花譜、Empty old City、keeno、<br />kiyuu、ヨルシカ 和以及其他</div>
+            </div>
+            <div class="hero-meta-col">
+              <div>
+                <div class="group-title">轻纱飘动形态</div>
+                <div class="pill-col" id="forms-daily"></div>
+              </div>
+              <div>
+                <div class="group-title">轻纱配色</div>
+                <div class="palette-grid" id="palettes-daily"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="studio-panel">
+          <div class="panel-head">
+            <h2>热歌</h2>
+            <span class="panel-tag" id="tag-hot">S3 流风斜绸 · 晴海琉璃纱</span>
+          </div>
+          <div class="hero-stage">
+            <div class="hero-card" id="card-hot" title="点击查看详情页实景">
+              <canvas id="gl-hot"></canvas>
+              <div class="hero-badge">NeoMusic</div>
+              <div class="hero-center-title">热歌</div>
+              <div class="hero-credits">周杰伦、林俊杰、邓紫棋、<br />陈奕迅、陶喆 和以及其他</div>
+            </div>
+            <div class="hero-meta-col">
+              <div>
+                <div class="group-title">轻纱飘动形态</div>
+                <div class="pill-col" id="forms-hot"></div>
+              </div>
+              <div>
+                <div class="group-title">轻纱配色</div>
+                <div class="palette-grid" id="palettes-hot"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="tuner-strip" style="margin-top:18px;">
+        <span style="font-size:13px;font-weight:700;">细节手感微调：</span>
+        <label class="tuner-item">
+          布料起伏
+          <input id="sl-amp" type="range" min="0.6" max="1.5" step="0.05" value="1.05" />
+          <b id="val-amp">1.05</b>
+        </label>
+        <label class="tuner-item">
+          柔和虚化
+          <input id="sl-dof" type="range" min="0.3" max="1.6" step="0.05" value="1.00" />
+          <b id="val-dof">1.00</b>
+        </label>
+        <label class="tuner-item">
+          折痕深浅
+          <input id="sl-sat" type="range" min="0.6" max="1.5" step="0.05" value="1.05" />
+          <b id="val-sat">1.05</b>
+        </label>
+      </section>
+    </main>
+
+    <section id="view-phone" hidden>
+      <div class="phone-stage">
+        <div class="phone-hint">左侧：首页顶部 4 张大卡并排实景（含原版心动模式 &amp; 私人漫游）；右侧：点选每日推荐/热歌看全屏原色衔接详情页。</div>
+        <div class="phone-dual-wrap">
+          <div class="iphone-col">
+            <div class="iphone-col-title">首页四卡并排实景</div>
+            <div class="iphone-frame">
+              <div class="iphone-screen">
+                <div class="ios-statusbar">
+                  <span>9:41</span>
+                  <div class="ios-island"></div>
+                  <span style="font-size:12px;">5G 92%</span>
+                </div>
+                <div class="ios-scroll">
+                  <div class="ios-nav"><h3>主页</h3><div class="ios-avatar">EL</div></div>
+                  <div class="ios-section-title">为你精选</div>
+                  <div class="ios-hero-shelf">
+                    <div class="ios-hero-card" id="phone-card-daily">
+                      <canvas id="gl-phone-daily"></canvas>
+                      <div class="hero-badge">NeoMusic</div>
+                      <div class="hero-center-title">每日推荐</div>
+                      <div class="hero-credits">花譜、Empty old City、<br />keeno、kiyuu 和以及其他</div>
+                    </div>
+                    <div class="ios-hero-card" id="phone-card-hot">
+                      <canvas id="gl-phone-hot"></canvas>
+                      <div class="hero-badge">NeoMusic</div>
+                      <div class="hero-center-title">热歌</div>
+                      <div class="hero-credits">周杰伦、林俊杰、<br />邓紫棋、陈奕迅 和以及其他</div>
+                    </div>
+                    <div class="ios-hero-card" style="cursor:default;">
+                      <canvas id="cv-phone-heart"></canvas>
+                      <div class="hero-badge">NeoMusic</div>
+                      <div class="ios-std-caption"><small>从你喜欢的音乐出发</small><strong>心动模式</strong></div>
+                    </div>
+                    <div class="ios-hero-card" style="cursor:default;">
+                      <canvas id="cv-phone-roam"></canvas>
+                      <div class="hero-badge">NeoMusic</div>
+                      <div class="ios-std-caption"><small>无限探索电台</small><strong>私人漫游</strong></div>
+                    </div>
+                  </div>
+                  <div class="ios-section-title" style="margin-top:16px;">你的雷达歌单（清新果昔）</div>
+                  <div class="ios-radar-strip">
+                    <div class="ios-radar-mini">
+                      <div class="ios-radar-mini-box" style="background:#FF3E6C;">
+                        <svg width="86" height="86" viewBox="0 0 100 100" fill="none" stroke="#FFC2D1" stroke-width="2.2"><circle cx="50" cy="50" r="14"/><circle cx="50" cy="50" r="27"/><circle cx="50" cy="50" r="40"/></svg>
+                      </div>
+                      <div class="ios-radar-mini-lbl">私人雷达</div>
+                    </div>
+                    <div class="ios-radar-mini">
+                      <div class="ios-radar-mini-box" style="background:#22C978;">
+                        <svg width="86" height="86" viewBox="0 0 100 100" fill="none" stroke="#C2F7DC" stroke-width="2.2"><path d="M50 10 Q59 41 90 50 Q59 59 50 90 Q41 59 10 50 Q41 41 50 10 Z"/></svg>
+                      </div>
+                      <div class="ios-radar-mini-lbl">新歌雷达</div>
+                    </div>
+                    <div class="ios-radar-mini">
+                      <div class="ios-radar-mini-box" style="background:#A06BFF;">
+                        <svg width="86" height="86" viewBox="0 0 100 100" fill="none" stroke="#E7D8FF" stroke-width="2.2"><ellipse cx="50" cy="50" rx="40" ry="16" transform="rotate(32 50 50)"/><ellipse cx="50" cy="50" rx="40" ry="16" transform="rotate(-32 50 50)"/><circle cx="50" cy="50" r="7" fill="#A06BFF"/></svg>
+                      </div>
+                      <div class="ios-radar-mini-lbl">韩系私人雷达</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="iphone-col">
+            <div class="iphone-col-title">
+              <span>详情页衔接实景</span>
+              <div class="seg" id="seg-detail-target">
+                <button type="button" data-detail="daily" class="active">每日推荐</button>
+                <button type="button" data-detail="hot">热歌</button>
+              </div>
+            </div>
+            <div class="iphone-frame">
+              <div class="iphone-screen" id="detail-screen" style="color:#fff;">
+                <div class="ios-statusbar"><span>9:41</span><div class="ios-island"></div><span style="font-size:12px;">5G 92%</span></div>
+                <div class="detail-screen-body" id="detail-body">
+                  <div class="detail-hero-area">
+                    <canvas id="gl-detail"></canvas>
+                    <div class="detail-hero-fade" id="detail-hero-fade"></div>
+                    <div class="detail-topbar">
+                      <span class="detail-circle-pill">‹ 主页</span>
+                      <span class="detail-circle-pill">↑ &nbsp; •••</span>
+                    </div>
+                  </div>
+                  <div class="detail-header-info">
+                    <h4 id="detail-title">每日推荐</h4>
+                    <div class="detail-byline">n01515M3 的 NeoMusic</div>
+                    <div class="detail-date">今天更新</div>
+                    <div class="detail-actions">
+                      <div class="detail-round-btn">⇄</div>
+                      <div class="detail-play-btn" id="detail-play-btn">▶ 播放</div>
+                      <div class="detail-round-btn">+</div>
+                    </div>
+                  </div>
+                  <div class="detail-tracks">
+                    <div class="detail-track-row"><div class="detail-track-thumb" style="background:linear-gradient(135deg,#ff9a9e,#fad0c4);"></div><div class="detail-track-meta"><b>LOSTSCAPES</b><span>Empty old City</span></div></div>
+                    <div class="detail-track-row"><div class="detail-track-thumb" style="background:linear-gradient(135deg,#a1c4fd,#c2e9fb);"></div><div class="detail-track-meta"><b>before light</b><span>keeno</span></div></div>
+                    <div class="detail-track-row"><div class="detail-track-thumb" style="background:linear-gradient(135deg,#fbc2eb,#a6c1ee);"></div><div class="detail-track-meta"><b>束花线</b><span>花譜</span></div></div>
+                    <div class="detail-track-row"><div class="detail-track-thumb" style="background:linear-gradient(135deg,#84fab0,#8fd3f4);"></div><div class="detail-track-meta"><b>溶けきれない背景</b><span>kiyuu</span></div></div>
+                  </div>
+                  <div class="detail-artists-bar" id="detail-artists-bar">
+                    <h5>精选艺人 ›</h5>
+                    <div class="detail-artists-row">
+                      <div class="detail-artist-chip"><div class="detail-artist-circle" style="background:linear-gradient(135deg,#ff9a9e,#fecfef);"></div><span>花譜</span></div>
+                      <div class="detail-artist-chip"><div class="detail-artist-circle" style="background:linear-gradient(135deg,#89f7fe,#66a6ff);"></div><span>keeno</span></div>
+                      <div class="detail-artist-chip"><div class="detail-artist-circle" style="background:linear-gradient(135deg,#f6d365,#fda085);"></div><span>ヨルシカ</span></div>
+                      <div class="detail-artist-chip"><div class="detail-artist-circle" style="background:linear-gradient(135deg,#c3cfe2,#f5f7fa);"></div><span>kiyuu</span></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      // =========================================================================
+      // TRUE 3D BEER-LAMBERT TRANSLUCENT MULTI-LAYER SILK + MACRO BOKEH DOF
+      // =========================================================================
+      // Pass 1: 3D Gerstner billowing silk mesh rendered with additive optical
+      // thickness accumulation (zero hard opaque cutoffs; self-overlapping folds
+      // naturally double/triple optical thickness just like backlit sheer chiffon!)
+      const CLOTH_VERT = `
+        attribute vec2 aGrid;
+        uniform float uTime;
+        uniform float uAspect;
+        uniform float uAmp;
+        uniform int uMode;
+        uniform float uLayer;
+
+        varying vec3 vNormal;
+        varying vec3 vViewDir;
+        varying float vDepth;
+        varying float vHeight;
+
+        const float TAU = 6.28318530718;
+
+        vec3 clothPos(vec2 uv, float ph, int mode, float layerShift) {
+          float th = ph * TAU;
+          float amp = uAmp * mix(1.0, 0.78, layerShift);
+
+          // Oversized silk drape so mesh boundaries never appear inside frame
+          float x = (uv.x - 0.5) * 4.20;
+          float y = (uv.y - 0.5) * 5.10;
+          float z = mix(0.0, -0.34, layerShift);
+
+          if (mode == 0) {
+            // S1: Apple Music「音乐新发现」sculpted sweeping V/S translucent silk drape
+            // Voluptuous curved ribbon fold sweeps down from upper-left into center-left V-valley
+            // and rises smoothly toward upper-right, with nested translucent waves beneath.
+            float phaseOff = layerShift * 1.38;
+            float bow = -0.64 * cos(x * 1.24 + 0.28 + 0.30 * sin(th + phaseOff));
+            float p1 = (y - 0.34 - bow) * 2.55 + x * 0.56 + 0.52 * sin(x * 1.45 - th + phaseOff);
+            float s1 = sin(p1 - th + phaseOff * 0.45);
+            float c1 = cos(p1 - th + phaseOff * 0.45);
+            x += -0.30 * amp * c1;
+            y += -0.40 * amp * c1;
+            z +=  0.46 * amp * s1;
+
+            // Secondary sinuous counter-drape creating lush layered translucent folds
+            float p2 = -x * 1.92 + y * 2.30 + 0.58 * cos(y * 1.42 + th - phaseOff);
+            float s2 = sin(p2 + th + 0.85 + phaseOff);
+            float c2 = cos(p2 + th + 0.85 + phaseOff);
+            x +=  0.26 * amp * c2;
+            y += -0.22 * amp * c2;
+            z +=  0.32 * amp * s2;
+
+            // Delicate tertiary silk flutter along fold ridges
+            float p3 = x * 3.05 - y * 2.45 + 0.38 * sin(x * 1.75 + th);
+            x += -0.07 * amp * cos(p3 + th * 2.0 + phaseOff);
+            z +=  0.11 * amp * sin(p3 + th * 2.0 + phaseOff);
+
+            // Broad studio pillow lift
+            z += 0.16 * sin(x * 0.95 - th + phaseOff) * cos(y * 0.85 + th);
+          } else if (mode == 1) {
+            // S2: 舒展花瓣丝缎 — broader blooming diagonal curved folds
+            float phaseOff = layerShift * 1.55;
+            float bow = 0.56 * sin(x * 1.12 - 0.25 + 0.30 * cos(th + phaseOff));
+            float p1 = (x * 1.92 - (y - bow) * 1.55) + 0.58 * sin(y * 1.38 - th + phaseOff);
+            x += -0.28 * amp * cos(p1 + th + phaseOff * 0.55);
+            y +=  0.22 * amp * cos(p1 + th + phaseOff * 0.55);
+            z +=  0.44 * amp * sin(p1 + th + phaseOff * 0.55);
+
+            float p2 = x * 1.35 + y * 2.25 + 0.52 * cos(x * 1.55 + th);
+            x += -0.18 * amp * cos(p2 - th + 1.1 + phaseOff);
+            y += -0.22 * amp * cos(p2 - th + 1.1 + phaseOff);
+            z +=  0.30 * amp * sin(p2 - th + 1.1 + phaseOff);
+
+            z += 0.09 * amp * sin(-x * 3.1 - y * 2.1 + th * 2.0);
+          } else {
+            // S3: 流风斜绸 — layered wind-swept diagonal chiffon curtains
+            float phaseOff = layerShift * 1.42;
+            float p1 = x * 2.45 - y * 1.90 + 0.50 * sin(x * 1.35 + y * 1.25 - th + phaseOff);
+            x += -0.36 * amp * cos(p1 - th + phaseOff * 0.5);
+            y +=  0.28 * amp * cos(p1 - th + phaseOff * 0.5);
+            z +=  0.44 * amp * sin(p1 - th + phaseOff * 0.5);
+
+            float p2 = x * 1.45 + y * 2.25 + 0.48 * sin(x * 1.85 - th);
+            x += -0.20 * amp * cos(p2 + th + 0.7 + phaseOff);
+            y += -0.20 * amp * cos(p2 + th + 0.7 + phaseOff);
+            z +=  0.28 * amp * sin(p2 + th + 0.7 + phaseOff);
+
+            z += 0.08 * amp * sin(x * 3.3 - y * 2.7 - th * 2.0);
+          }
+
+          return vec3(x, y, z);
+        }
+
+        void main() {
+          float ph = fract(uTime / 8.8);
+          vec3 P = clothPos(aGrid, ph, uMode, uLayer);
+
+          float e = 0.0055;
+          vec3 Pu = clothPos(aGrid + vec2(e, 0.0), ph, uMode, uLayer);
+          vec3 Pv = clothPos(aGrid + vec2(0.0, e), ph, uMode, uLayer);
+          vec3 N = normalize(cross(Pu - P, Pv - P));
+
+          // Tilt cloth ~32° for natural macro photography perspective
+          float pitch = 0.56;
+          float cp = cos(pitch), sp = sin(pitch);
+          vec3 Pr = vec3(P.x, P.y * cp - P.z * sp, P.y * sp + P.z * cp);
+          vec3 Nr = normalize(vec3(N.x, N.y * cp - N.z * sp, N.y * sp + N.z * cp));
+
+          vec3 camPos = vec3(0.0, -0.10, 2.55);
+          vec3 rel = Pr - camPos;
+          float dist = -rel.z;
+
+          float focal = 1.98;
+          float ndcX = (rel.x * focal) / (dist * uAspect);
+          float ndcY = (rel.y * focal) / dist;
+          float ndcZ = clamp((dist - 2.55) / 2.6, -0.98, 0.98);
+
+          vNormal = Nr;
+          vViewDir = normalize(camPos - Pr);
+          vDepth = dist;
+          vHeight = P.z;
+
+          gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
+        }
+      `;
+
+      const CLOTH_FRAG = `
+        precision highp float;
+        varying vec3 vNormal;
+        varying vec3 vViewDir;
+        varying float vDepth;
+        varying float vHeight;
+
+        uniform float uLayer;
+
+        void main() {
+          vec3 N = normalize(vNormal);
+          vec3 V = normalize(vViewDir);
+          if (dot(N, V) < 0.0) N = -N;
+
+          float ndotv = clamp(dot(N, V), 0.0, 1.0);
+          float layerW = mix(1.0, 0.44, uLayer);
+
+          // Physical Beer-Lambert optical path length through a tilted sheer silk sheet:
+          // Grazing folds (low ndotv) & overlapping 3D layers accumulate high tau -> deep glowing jewel/scarlet!
+          float invCos = 1.0 / max(ndotv, 0.25);
+          vec3 Lkey = normalize(vec3(0.35, 0.62, 0.70));
+          float ndotl = dot(N, Lkey);
+          float shadowBias = mix(1.22, 0.80, smoothstep(-0.25, 0.90, ndotl));
+          float valleyBias = mix(0.88, 1.18, clamp(0.45 - vHeight * 0.95, 0.0, 1.0));
+
+          float tau = layerW * (0.048 + 0.088 * invCos) * shadowBias * valleyBias;
+
+          // Warm softbox satin sheen on broad lit billows (attenuates inside grazing folds)
+          vec3 H = normalize(Lkey + V);
+          float satin = layerW * pow(max(dot(N, H), 0.0), 4.2) * 0.34 * pow(ndotv, 0.75);
+
+          // Focus distance metric weighted by layer contribution
+          float coc = clamp(abs(vDepth - 2.48) * 0.85, 0.0, 1.0);
+
+          gl_FragColor = vec4(tau, satin, coc * layerW * 0.28, layerW * 0.28);
+        }
+      `;
+
+      // Pass 2: Convert accumulated 3D optical thickness into luminous backlit silk colors
+      const POST_VERT = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = aPos * 0.5 + 0.5;
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+      `;
+
+      const SHADE_FRAG = `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D uAccum;
+        uniform float uSat;
+        uniform vec3 uCrest;     // Lit airy blush silk       (#FFA5A3)
+        uniform vec3 uMid;       // Translucent vivid rose    (#FF4B78)
+        uniform vec3 uDeep;      // Glowing hyper-scarlet     (#FC2200)
+        uniform vec3 uHighlight; // Warm backlit satin sheen  (#FFCEC8)
+
+        void main() {
+          vec4 acc = texture2D(uAccum, vUv);
+          float tau = acc.r;
+          float satin = acc.g;
+          float coc = clamp(acc.b / max(acc.a, 0.05), 0.0, 1.0);
+
+          // Nonlinear Beer-Lambert optical absorption curve:
+          // 1 flat layer (tau ~ 0.19) -> airy creamy blush
+          // 2 layers / steep curve (tau ~ 0.38) -> luminous translucent rose
+          // 3+ overlapping grazing folds (tau ~ 0.62..1.0) -> glowing pure scarlet!
+          float density = clamp((tau - 0.175) * 1.72 * uSat, 0.0, 1.40);
+          float tMid = smoothstep(0.05, 0.46, density);
+          float tDeep = smoothstep(0.36, 0.88, density);
+
+          vec3 col = mix(uCrest, uMid, tMid);
+          col = mix(col, uDeep, tDeep);
+
+          // Warm satin studio light on broad billows (attenuates inside deep folds)
+          float sheen = clamp(satin * 0.88 * (1.0 - tDeep * 0.88), 0.0, 0.40);
+          col = mix(col, uHighlight, sheen);
+
+          gl_FragColor = vec4(clamp(col, 0.0, 1.0), coc);
+        }
+      `;
+
+      // Pass 3A & 3B: Macro lens depth-of-field bokeh (blurs true shaded RGB light!)
+      const BOKEH_FRAG = `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D uTex;
+        uniform vec2 uTexel;
+        uniform vec2 uDir;
+        uniform float uDof;
+        uniform int uFinalPass;
+        uniform vec3 uVeil;
+        uniform vec3 uHighlight;
+        uniform vec3 uDeep;
+
+        void main() {
+          float topDownY = 1.0 - vUv.y;
+          vec4 center = texture2D(uTex, vUv);
+
+          // Crisp focal plane across upper sculptural folds (topDownY ~ 0.05..0.42);
+          // smoothly melts into dreamy creamy macro bokeh across lower 55% for white text!
+          float spatialBlur = smoothstep(0.28, 0.92, topDownY) * 1.25;
+          float baseLens = 0.24 + center.a * 0.45 + spatialBlur;
+          float radius = baseLens * 11.0 * uDof;
+
+          vec3 sum = center.rgb * 0.196482;
+          float wSum = 0.196482;
+
+          float offs[4];
+          offs[0] = 1.407333; offs[1] = 3.294215; offs[2] = 5.21; offs[3] = 7.15;
+          float ws[4];
+          ws[0] = 0.296907; ws[1] = 0.094470; ws[2] = 0.036; ws[3] = 0.012;
+
+          for (int i = 0; i < 4; i++) {
+            vec2 stepUv = uDir * uTexel * (offs[i] * radius * 0.30);
+            sum += texture2D(uTex, clamp(vUv + stepUv, 0.002, 0.998)).rgb * ws[i];
+            sum += texture2D(uTex, clamp(vUv - stepUv, 0.002, 0.998)).rgb * ws[i];
+            wSum += ws[i] * 2.0;
+          }
+          vec3 col = sum / wSum;
+
+          if (uFinalPass == 1) {
+            // Subtle upper-left dramatic crimson fold warmth + upper-right studio softbox lift
+            float tl = smoothstep(0.56, 0.0, length(vec2(vUv.x, topDownY) - vec2(0.04, 0.04))) * 0.34;
+            col = mix(col, uDeep, tl);
+
+            float tr = smoothstep(0.52, 0.0, length(vec2(vUv.x, topDownY) - vec2(0.92, 0.08))) * 0.22;
+            col = mix(col, uHighlight, tr);
+
+            // Soft dreamy lower veil for effortless white title & artist readability
+            float veilAmt = smoothstep(0.46, 1.02, topDownY) * 0.44;
+            col = mix(col, uVeil, veilAmt);
+
+            // Subtle airy bottom-right pearl lift
+            float br = smoothstep(0.56, 0.0, length(vec2(vUv.x, topDownY) - vec2(0.95, 0.96))) * 0.22;
+            col = mix(col, uHighlight, br);
+
+            // Micro-dither to eliminate 8-bit gradient banding completely
+            float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+            col += (n - 0.5) / 255.0;
+          }
+
+          gl_FragColor = vec4(clamp(col, 0.0, 1.0), center.a);
+        }
+      `;
+
+      function hexVec3(hex) {
+        const v = parseInt(hex.replace('#', ''), 16);
+        return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+      }
+
+      class Silk3DRenderer {
+        constructor(canvas) {
+          this.canvas = canvas;
+          const gl = canvas.getContext('webgl', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: true });
+          this.gl = gl;
+          if (!gl) return;
+
+          const makeProg = (vs, fs) => {
+            const c = (type, src) => {
+              const s = gl.createShader(type);
+              gl.shaderSource(s, src);
+              gl.compileShader(s);
+              if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+              return s;
+            };
+            const p = gl.createProgram();
+            gl.attachShader(p, c(gl.VERTEX_SHADER, vs));
+            gl.attachShader(p, c(gl.FRAGMENT_SHADER, fs));
+            gl.linkProgram(p);
+            return p;
+          };
+
+          this.clothProg = makeProg(CLOTH_VERT, CLOTH_FRAG);
+          this.shadeProg = makeProg(POST_VERT, SHADE_FRAG);
+          this.bokehProg = makeProg(POST_VERT, BOKEH_FRAG);
+
+          // Build 112 x 112 high-resolution 3D silk cloth mesh
+          const N = 112;
+          const verts = new Float32Array((N + 1) * (N + 1) * 2);
+          let ptr = 0;
+          for (let j = 0; j <= N; j++) {
+            for (let i = 0; i <= N; i++) {
+              verts[ptr++] = i / N;
+              verts[ptr++] = j / N;
+            }
+          }
+          const indices = new Uint16Array(N * N * 6);
+          ptr = 0;
+          for (let j = 0; j < N; j++) {
+            for (let i = 0; i < N; i++) {
+              const a = j * (N + 1) + i;
+              const b = a + 1;
+              const c = a + (N + 1);
+              const d = c + 1;
+              indices[ptr++] = a; indices[ptr++] = b; indices[ptr++] = c;
+              indices[ptr++] = b; indices[ptr++] = d; indices[ptr++] = c;
+            }
+          }
+          this.indexCount = indices.length;
+
+          this.clothVBO = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.clothVBO);
+          gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+          this.clothIBO = gl.createBuffer();
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.clothIBO);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+
+          this.quadVBO = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+          const makeTarget = (w, h) => {
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+            const fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            return { fbo, tex, w, h };
+          };
+
+          this.fboAccum = makeTarget(canvas.width, canvas.height);
+          this.fboShaded = makeTarget(canvas.width, canvas.height);
+          this.fboBlurH = makeTarget(canvas.width, canvas.height);
+
+          const gU = (p, n) => gl.getUniformLocation(p, n);
+          this.cu = {
+            aGrid: gl.getAttribLocation(this.clothProg, 'aGrid'),
+            time: gU(this.clothProg, 'uTime'),
+            aspect: gU(this.clothProg, 'uAspect'),
+            amp: gU(this.clothProg, 'uAmp'),
+            mode: gU(this.clothProg, 'uMode'),
+            layer: gU(this.clothProg, 'uLayer')
+          };
+          this.su = {
+            aPos: gl.getAttribLocation(this.shadeProg, 'aPos'),
+            accum: gU(this.shadeProg, 'uAccum'),
+            sat: gU(this.shadeProg, 'uSat'),
+            crest: gU(this.shadeProg, 'uCrest'),
+            mid: gU(this.shadeProg, 'uMid'),
+            deep: gU(this.shadeProg, 'uDeep'),
+            highlight: gU(this.shadeProg, 'uHighlight')
+          };
+          this.bu = {
+            aPos: gl.getAttribLocation(this.bokehProg, 'aPos'),
+            tex: gU(this.bokehProg, 'uTex'),
+            texel: gU(this.bokehProg, 'uTexel'),
+            dir: gU(this.bokehProg, 'uDir'),
+            dof: gU(this.bokehProg, 'uDof'),
+            finalPass: gU(this.bokehProg, 'uFinalPass'),
+            veil: gU(this.bokehProg, 'uVeil'),
+            highlight: gU(this.bokehProg, 'uHighlight'),
+            deep: gU(this.bokehProg, 'uDeep')
+          };
+        }
+
+        render(t, mode, pal, opts) {
+          const gl = this.gl;
+          if (!gl) return;
+          const w = this.canvas.width, h = this.canvas.height;
+
+          // PASS 1: Additive 3D optical thickness accumulation across 2 sheer silk layers
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboAccum.fbo);
+          gl.viewport(0, 0, w, h);
+          gl.disable(gl.DEPTH_TEST);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE);
+          gl.clearColor(0.0, 0.0, 0.0, 0.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+
+          gl.useProgram(this.clothProg);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.clothVBO);
+          gl.enableVertexAttribArray(this.cu.aGrid);
+          gl.vertexAttribPointer(this.cu.aGrid, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.clothIBO);
+
+          gl.uniform1f(this.cu.time, t);
+          gl.uniform1f(this.cu.aspect, w / h);
+          gl.uniform1f(this.cu.amp, opts.amp);
+          gl.uniform1i(this.cu.mode, mode);
+
+          // Draw primary silk drape + subtle translucent companion veil
+          gl.uniform1f(this.cu.layer, 0.0);
+          gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0);
+          gl.uniform1f(this.cu.layer, 1.0);
+          gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0);
+
+          gl.disable(gl.BLEND);
+
+          // PASS 2: Beer-Lambert backlit silk color grading
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboShaded.fbo);
+          gl.viewport(0, 0, w, h);
+          gl.useProgram(this.shadeProg);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
+          gl.enableVertexAttribArray(this.su.aPos);
+          gl.vertexAttribPointer(this.su.aPos, 2, gl.FLOAT, false, 0, 0);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.fboAccum.tex);
+          gl.uniform1i(this.su.accum, 0);
+          gl.uniform1f(this.su.sat, opts.sat);
+          gl.uniform3fv(this.su.crest, pal.vCrest);
+          gl.uniform3fv(this.su.mid, pal.vMid);
+          gl.uniform3fv(this.su.deep, pal.vDeep);
+          gl.uniform3fv(this.su.highlight, pal.vHighlight);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+          // PASS 3A: Horizontal macro optical bokeh
+          gl.useProgram(this.bokehProg);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
+          gl.enableVertexAttribArray(this.bu.aPos);
+          gl.vertexAttribPointer(this.bu.aPos, 2, gl.FLOAT, false, 0, 0);
+
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBlurH.fbo);
+          gl.viewport(0, 0, w, h);
+          gl.bindTexture(gl.TEXTURE_2D, this.fboShaded.tex);
+          gl.uniform1i(this.bu.tex, 0);
+          gl.uniform2f(this.bu.texel, 1 / w, 1 / h);
+          gl.uniform2f(this.bu.dir, 1.0, 0.0);
+          gl.uniform1f(this.bu.dof, opts.dof);
+          gl.uniform1i(this.bu.finalPass, 0);
+          gl.uniform3fv(this.bu.veil, pal.vVeil);
+          gl.uniform3fv(this.bu.highlight, pal.vHighlight);
+          gl.uniform3fv(this.bu.deep, pal.vDeep);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+          // PASS 3B: Vertical macro optical bokeh + dreamy lower veil to screen
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, w, h);
+          gl.bindTexture(gl.TEXTURE_2D, this.fboBlurH.tex);
+          gl.uniform2f(this.bu.dir, 0.0, 1.0);
+          gl.uniform1i(this.bu.finalPass, 1);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+      }
+
+      const FORMS = [
+        { id: 0, label: 'S1 垂坠 V 折轻纱（原版复刻）', desc: '上半部柔美悬垂 V 形叠褶，重叠处透出饱满色彩，下半部温柔虚化，复刻音乐新发现' },
+        { id: 1, label: 'S2 舒展花瓣丝缎',             desc: '更开阔舒展的斜向大绸褶，层次透叠舒缓有呼吸感' },
+        { id: 2, label: 'S3 流风斜绸',                 desc: '从左上向右下顺风起伏的宽幅绸缎波浪，流畅轻盈' }
+      ];
+
+      const DAILY_PALETTES = [
+        {
+          id: 'am_scarlet_silk', label: '绯红轻纱（原版复刻）', tag: '贴近参考视频原色',
+          crest: '#FFA3A4', mid: '#FF4B77', deep: '#FC2200', highlight: '#FFCBC4', veil: '#FE8F98', detail: '#F26C7C'
+        },
+        {
+          id: 'sakura_chiffon', label: '樱花奶绸', tag: '柔美清甜樱花粉',
+          crest: '#FFACC6', mid: '#FF4D8D', deep: '#EB1062', highlight: '#FFD4E2', veil: '#FA8BB0', detail: '#ED6492'
+        },
+        {
+          id: 'peach_organza', label: '蜜桃薄纱', tag: '元气晨曦杏桃',
+          crest: '#FFAE88', mid: '#FF5B40', deep: '#F72200', highlight: '#FFD3BC', veil: '#FA8E6E', detail: '#EE6D4E'
+        },
+        {
+          id: 'sky_cloud_silk', label: '晴空云纱', tag: '清透干净晴空蓝',
+          crest: '#7CCBFF', mid: '#2684FF', deep: '#0044F5', highlight: '#B5E4FF', veil: '#5CB2FA', detail: '#3890EB'
+        }
+      ];
+
+      const HOT_PALETTES = [
+        {
+          id: 'sunset_tangerine', label: '落日橘纱', tag: '热烈鲜活西柚橘',
+          crest: '#FFA878', mid: '#FF4D2E', deep: '#F51500', highlight: '#FFCCA8', veil: '#F88159', detail: '#EB5C3B'
+        },
+        {
+          id: 'aqua_sapphire', label: '晴海琉璃纱', tag: '清澈通透冰川蓝',
+          crest: '#6DD3EE', mid: '#1C85FF', deep: '#0D38F5', highlight: '#A8EAFA', veil: '#4EB2F2', detail: '#2C86E6'
+        },
+        {
+          id: 'lilac_satin', label: '鸢尾丁香纱', tag: '轻盈柔雾紫绸',
+          crest: '#BFA8FF', mid: '#7E45FF', deep: '#490CF5', highlight: '#DED2FF', veil: '#9E7CF8', detail: '#7C54EB'
+        },
+        {
+          id: 'berry_neon_silk', label: '极光莓紫纱', tag: '明快潮流玫紫绸',
+          crest: '#FA96CF', mid: '#F23390', deep: '#B800F5', highlight: '#FFC4E6', veil: '#EE6FB3', detail: '#E04694'
+        }
+      ];
+
+      [...DAILY_PALETTES, ...HOT_PALETTES].forEach((p) => {
+        p.vCrest = hexVec3(p.crest);
+        p.vMid = hexVec3(p.mid);
+        p.vDeep = hexVec3(p.deep);
+        p.vHighlight = hexVec3(p.highlight);
+        p.vVeil = hexVec3(p.veil);
+      });
+
+      function drawHeartNeighbor(ctx, w, h, t) {
+        const bg = ctx.createLinearGradient(0, 0, w, h);
+        bg.addColorStop(0, '#FF4769'); bg.addColorStop(1, '#FF7D45');
+        ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+        const th = (t * 0.58) % 6.283;
+        ['#FF9A6C', '#FF6B5B', '#F53B5E', '#D92652'].forEach((col, i) => {
+          const r = (0.95 - i * 0.18 + 0.08 * Math.sin(th - i * 0.65)) * Math.hypot(w, h);
+          ctx.beginPath(); ctx.arc(w * 0.96, h * 0.04, Math.max(10, r), 0, Math.PI * 2);
+          ctx.fillStyle = col; ctx.globalAlpha = 0.55; ctx.fill();
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      function drawRoamNeighbor(ctx, w, h, t) {
+        const bg = ctx.createLinearGradient(0, 0, w, h);
+        bg.addColorStop(0, '#399D89'); bg.addColorStop(0.55, '#2C69B2'); bg.addColorStop(1, '#421698');
+        ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+        const th = (t * 0.65) % (Math.PI * 2);
+        const R = h * 1.18;
+        ['#219779', '#2862AE', '#2E267E', '#502695'].forEach((col, i) => {
+          const tilt = (i % 2 === 0 ? 1 : -1) * w * 0.18 * Math.cos(th + i * 0.5);
+          const topY = h * (0.18 + i * 0.17 + 0.06 * Math.sin(th + i * 0.7));
+          ctx.beginPath(); ctx.arc(w * 0.5 + tilt, topY + R, R, 0, Math.PI * 2);
+          ctx.fillStyle = col; ctx.globalAlpha = 0.72; ctx.fill();
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      const state = {
+        theme: 'light',
+        view: 'studio',
+        speed: 0.75,
+        paused: false,
+        amp: 1.05,
+        dof: 1.00,
+        sat: 1.05,
+        detailTarget: 'daily',
+        daily: { form: 0, palette: 'am_scarlet_silk' },
+        hot:   { form: 2, palette: 'aqua_sapphire' }
+      };
+
+      const toastEl = document.getElementById('toast-status');
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toastEl.textContent = ''; }, 2800);
+      }
+
+      function getForm(id) { return FORMS.find((f) => f.id === id) || FORMS[0]; }
+      function getPalette(kind, id) {
+        const list = kind === 'daily' ? DAILY_PALETTES : HOT_PALETTES;
+        return list.find((p) => p.id === id) || list[0];
+      }
+
+      function buildChoices(kind) {
+        const fBox = document.getElementById(`forms-${kind}`);
+        const pBox = document.getElementById(`palettes-${kind}`);
+        const pals = kind === 'daily' ? DAILY_PALETTES : HOT_PALETTES;
+        fBox.innerHTML = '';
+        FORMS.forEach((f) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'choice-btn'; b.dataset.id = String(f.id);
+          b.innerHTML = `<strong>${f.label}</strong><small>${f.desc}</small>`;
+          b.addEventListener('click', () => { state[kind].form = f.id; syncUI(); });
+          fBox.appendChild(b);
+        });
+        pBox.innerHTML = '';
+        pals.forEach((p) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'pal-btn'; b.dataset.id = p.id;
+          b.innerHTML = `<span class="pal-swatch" style="background:linear-gradient(135deg,${p.deep},${p.mid},${p.crest})"></span><span class="pal-text"><span>${p.label}</span><small>${p.tag}</small></span>`;
+          b.addEventListener('click', () => { state[kind].palette = p.id; syncUI(); });
+          pBox.appendChild(b);
+        });
+      }
+
+      function syncUI() {
+        for (const kind of ['daily', 'hot']) {
+          const f = getForm(state[kind].form), p = getPalette(kind, state[kind].palette);
+          document.getElementById(`tag-${kind}`).textContent = `${f.label} · ${p.label}`;
+          document.querySelectorAll(`#forms-${kind} button`).forEach((b) => b.classList.toggle('active', Number(b.dataset.id) === f.id));
+          document.querySelectorAll(`#palettes-${kind} button`).forEach((b) => b.classList.toggle('active', b.dataset.id === p.id));
+        }
+        const dk = state.detailTarget, dp = getPalette(dk, state[dk].palette);
+        const base = dp.detail;
+        const v = parseInt(base.replace('#', ''), 16);
+        const r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+        document.getElementById('detail-screen').style.background = base;
+        document.getElementById('detail-body').style.background = base;
+        document.getElementById('detail-hero-fade').style.background =
+          `linear-gradient(180deg, rgba(${r},${g},${b},0) 44%, rgba(${r},${g},${b},0.42) 72%, ${base} 96%)`;
+        document.getElementById('detail-play-btn').style.color = base;
+        document.getElementById('detail-artists-bar').style.background =
+          `rgb(${Math.round(r * 0.91)},${Math.round(g * 0.91)},${Math.round(b * 0.91)})`;
+        document.getElementById('detail-title').textContent = dk === 'daily' ? '每日推荐' : '热歌';
+        document.querySelectorAll('#seg-detail-target button').forEach((btn) => btn.classList.toggle('active', btn.dataset.detail === dk));
+      }
+
+      document.querySelectorAll('#seg-theme button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.theme = btn.dataset.theme;
+          document.documentElement.dataset.theme = state.theme === 'dark' ? 'dark' : '';
+          document.querySelectorAll('#seg-theme button').forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+      function setView(v) {
+        state.view = v;
+        document.getElementById('view-studio').hidden = v !== 'studio';
+        document.getElementById('view-phone').hidden = v !== 'phone';
+        document.querySelectorAll('#seg-view button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+      }
+      document.querySelectorAll('#seg-view button').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.view)));
+      document.querySelectorAll('#seg-detail-target button').forEach((btn) => btn.addEventListener('click', () => { state.detailTarget = btn.dataset.detail; syncUI(); }));
+      document.getElementById('card-daily').addEventListener('click', () => { state.detailTarget = 'daily'; syncUI(); setView('phone'); });
+      document.getElementById('card-hot').addEventListener('click', () => { state.detailTarget = 'hot'; syncUI(); setView('phone'); });
+      document.getElementById('phone-card-daily').addEventListener('click', () => { state.detailTarget = 'daily'; syncUI(); });
+      document.getElementById('phone-card-hot').addEventListener('click', () => { state.detailTarget = 'hot'; syncUI(); });
+
+      const bindSlider = (id, valId, key, suffix = '') => {
+        const el = document.getElementById(id), out = document.getElementById(valId);
+        el.addEventListener('input', (e) => { state[key] = Number(e.target.value); out.textContent = state[key].toFixed(2) + suffix; });
+      };
+      bindSlider('speed-slider', 'speed-val', 'speed', '×');
+      bindSlider('sl-amp', 'val-amp', 'amp');
+      bindSlider('sl-dof', 'val-dof', 'dof');
+      bindSlider('sl-sat', 'val-sat', 'sat');
+
+      const btnPause = document.getElementById('btn-pause');
+      btnPause.addEventListener('click', () => { state.paused = !state.paused; btnPause.textContent = state.paused ? '继续' : '暂停'; });
+
+      document.getElementById('btn-copy').addEventListener('click', async () => {
+        const df = getForm(state.daily.form), dp = getPalette('daily', state.daily.palette);
+        const hf = getForm(state.hot.form),   hp = getPalette('hot', state.hot.palette);
+        const text = `轻纱背景方案 · 速度 ${state.speed.toFixed(2)}× · 起伏 ${state.amp.toFixed(2)} · 虚化 ${state.dof.toFixed(2)} · 折痕深浅 ${state.sat.toFixed(2)}\n每日推荐：${df.label} · ${dp.label}\n热歌：${hf.label} · ${hp.label}`;
+        try { await navigator.clipboard.writeText(text); showToast('已复制选定方案到剪贴板'); } catch { showToast(text); }
+      });
+
+      const setupGL = (id, w, h) => { const c = document.getElementById(id); c.width = w; c.height = h; return new Silk3DRenderer(c); };
+      const glDaily = setupGL('gl-daily', 480, 648);
+      const glHot = setupGL('gl-hot', 480, 648);
+      const glPhoneDaily = setupGL('gl-phone-daily', 420, 566);
+      const glPhoneHot = setupGL('gl-phone-hot', 420, 566);
+      const glDetail = setupGL('gl-detail', 640, 640);
+
+      const cvHeart = document.getElementById('cv-phone-heart');
+      const cvRoam = document.getElementById('cv-phone-roam');
+      cvHeart.width = 420; cvHeart.height = 566;
+      cvRoam.width = 420; cvRoam.height = 566;
+      const ctxHeart = cvHeart.getContext('2d');
+      const ctxRoam = cvRoam.getContext('2d');
+
+      const qs = new URLSearchParams(location.search);
+      if (qs.get('view') === 'phone') setView('phone');
+      if (qs.has('dform')) state.daily.form = Number(qs.get('dform')) || 0;
+      if (qs.has('hform')) state.hot.form = Number(qs.get('hform')) || 0;
+
+      buildChoices('daily');
+      buildChoices('hot');
+      syncUI();
+
+      let simTime = qs.has('t') ? Number(qs.get('t')) : 1.9;
+      let lastTs = performance.now();
+
+      function tick(now) {
+        const dt = Math.min(0.05, (now - lastTs) / 1000);
+        lastTs = now;
+        if (!state.paused) simTime += dt * state.speed;
+
+        const opts = { amp: state.amp, dof: state.dof, sat: state.sat };
+        const dp = getPalette('daily', state.daily.palette);
+        const hp = getPalette('hot', state.hot.palette);
+
+        if (state.view === 'studio') {
+          glDaily.render(simTime, state.daily.form, dp, opts);
+          glHot.render(simTime + 2.4, state.hot.form, hp, opts);
+        } else {
+          glPhoneDaily.render(simTime, state.daily.form, dp, opts);
+          glPhoneHot.render(simTime + 2.4, state.hot.form, hp, opts);
+          drawHeartNeighbor(ctxHeart, cvHeart.width, cvHeart.height, simTime);
+          drawRoamNeighbor(ctxRoam, cvRoam.width, cvRoam.height, simTime);
+          const dk = state.detailTarget, dPal = getPalette(dk, state[dk].palette);
+          glDetail.render(simTime + (dk === 'hot' ? 2.4 : 0), state[dk].form, dPal, opts);
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

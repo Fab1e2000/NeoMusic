@@ -98,54 +98,54 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
 
     var paperRGB: RGB {
         switch self {
-        case .privateRadar:   RGB(hex: 0xF5314B)
-        case .newSongRadar:   RGB(hex: 0x18B83E)
-        case .timeRadar:      RGB(hex: 0xF78808)
-        case .treasureRadar:  RGB(hex: 0x0AA6B8)
-        case .fanRadar:       RGB(hex: 0x214CE0)
-        case .mysteryRadar:   RGB(hex: 0x5B2BE0)
-        case .hotRadar:       RGB(hex: 0xF0411E)
-        case .nostalgiaRadar: RGB(hex: 0xF59E00)
-        case .vipRadar:       RGB(hex: 0x1B1A20)
-        case .mandopopRadar:  RGB(hex: 0xDF2029)
-        case .westernRadar:   RGB(hex: 0x1B47D4)
-        case .jpopRadar:      RGB(hex: 0xF23D5E)
-        case .kpopRadar:      RGB(hex: 0x7C2AE8)
-        case .youthEcho:      RGB(hex: 0x1AA8F8)
-        case .hotComments:    RGB(hex: 0xF76425)
-        case .hotFavorites:   RGB(hex: 0xFA4CA4)
-        case .pastFavorites:  RGB(hex: 0x3E45D6)
-        case .weeklyPicks:    RGB(hex: 0x0FB87A)
-        case .genericRadar:   RGB(hex: 0x0E7FE0)
+        case .privateRadar:   RGB(hex: 0xFF3E6C)
+        case .newSongRadar:   RGB(hex: 0x22C978)
+        case .timeRadar:      RGB(hex: 0xFF9A44)
+        case .treasureRadar:  RGB(hex: 0x18C4CC)
+        case .fanRadar:       RGB(hex: 0x3584FF)
+        case .mysteryRadar:   RGB(hex: 0x7C62FF)
+        case .hotRadar:       RGB(hex: 0xFF5C42)
+        case .nostalgiaRadar: RGB(hex: 0xF2BC38)
+        case .vipRadar:       RGB(hex: 0x2E3240)
+        case .mandopopRadar:  RGB(hex: 0xEB4658)
+        case .westernRadar:   RGB(hex: 0x4C72F5)
+        case .jpopRadar:      RGB(hex: 0xFF78A0)
+        case .kpopRadar:      RGB(hex: 0xA06BFF)
+        case .youthEcho:      RGB(hex: 0x38BCFF)
+        case .hotComments:    RGB(hex: 0xFF7E52)
+        case .hotFavorites:   RGB(hex: 0xF75CA8)
+        case .pastFavorites:  RGB(hex: 0x6378F2)
+        case .weeklyPicks:    RGB(hex: 0x18C99D)
+        case .genericRadar:   RGB(hex: 0x2A9EF5)
         }
     }
 
     var strokeRGB: RGB {
         switch self {
-        case .privateRadar:   RGB(hex: 0xFFA8B4)
-        case .newSongRadar:   RGB(hex: 0xA3F5B5)
-        case .timeRadar:      RGB(hex: 0xFFD299)
-        case .treasureRadar:  RGB(hex: 0x9CF3FC)
-        case .fanRadar:       RGB(hex: 0x99C2FF)
-        case .mysteryRadar:   RGB(hex: 0xCDB8FF)
-        case .hotRadar:       RGB(hex: 0xFFA896)
-        case .nostalgiaRadar: RGB(hex: 0xFFE49E)
-        case .vipRadar:       RGB(hex: 0xF0D394)
-        case .mandopopRadar:  RGB(hex: 0xFFD98A)
-        case .westernRadar:   RGB(hex: 0xA6CEFF)
-        case .jpopRadar:      RGB(hex: 0xFFC2CE)
-        case .kpopRadar:      RGB(hex: 0xDFC2FF)
-        case .youthEcho:      RGB(hex: 0xA6E8FF)
-        case .hotComments:    RGB(hex: 0xFFC7AD)
-        case .hotFavorites:   RGB(hex: 0xFFB8DC)
-        case .pastFavorites:  RGB(hex: 0xAEB5FF)
-        case .weeklyPicks:    RGB(hex: 0x9EF5D4)
-        case .genericRadar:   RGB(hex: 0xA3DCFF)
+        case .privateRadar:   RGB(hex: 0xFFC2D1)
+        case .newSongRadar:   RGB(hex: 0xC2F7DC)
+        case .timeRadar:      RGB(hex: 0xFFE2C7)
+        case .treasureRadar:  RGB(hex: 0xBDF6F9)
+        case .fanRadar:       RGB(hex: 0xC4DDFF)
+        case .mysteryRadar:   RGB(hex: 0xD9D0FF)
+        case .hotRadar:       RGB(hex: 0xFFCEC6)
+        case .nostalgiaRadar: RGB(hex: 0xFFF2C7)
+        case .vipRadar:       RGB(hex: 0xEDE0BC)
+        case .mandopopRadar:  RGB(hex: 0xFFE0C4)
+        case .westernRadar:   RGB(hex: 0xCCD8FF)
+        case .jpopRadar:      RGB(hex: 0xFFD9E5)
+        case .kpopRadar:      RGB(hex: 0xE7D8FF)
+        case .youthEcho:      RGB(hex: 0xCCF0FF)
+        case .hotComments:    RGB(hex: 0xFFDACC)
+        case .hotFavorites:   RGB(hex: 0xFFD1E8)
+        case .pastFavorites:  RGB(hex: 0xD1D9FF)
+        case .weeklyPicks:    RGB(hex: 0xBCF7E8)
+        case .genericRadar:   RGB(hex: 0xC4E7FF)
         }
     }
 
     var brandRGB: RGB {
-        self == .vipRadar ? RGB(hex: 0xF0D394) : RGB(hex: 0xFFFFFF)
+        self == .vipRadar ? RGB(hex: 0xF5E9C8) : RGB(hex: 0xFFFFFF)
     }
 
     /// 详情页正文直接使用封面原色背景，与头图浑然一体
@@ -156,7 +156,7 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     /// 详情页底部「精选艺人」区块承接底色（在封面原色上做极克制的 8% 层次区分）
     var artistsBackground: Color {
         if self == .vipRadar {
-            return RGB(hex: 0x131217).color
+            return RGB(hex: 0x242733).color
         }
         let factor = 0.91
         return Color(.sRGB, red: paperRGB.r * factor, green: paperRGB.g * factor, blue: paperRGB.b * factor)
@@ -164,7 +164,7 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
 }
 
 enum RadarPlaylistArtworkStore {
-    private static let cacheVersion = "v1"
+    private static let cacheVersion = "v2"
     private static let cacheDirectory: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory

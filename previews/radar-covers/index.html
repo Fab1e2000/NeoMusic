@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NeoMusic · 极简单线雷达封面预览（韩系 & 兜底专项发散版）</title>
+  <title>NeoMusic · 极简单线雷达封面预览（清新配色对比版）</title>
   <style>
     :root {
       --bg: #f5f5f7;
@@ -847,8 +847,8 @@
   <div class="page">
     <header class="header">
       <div>
-        <h1>NeoMusic · 极简单线雷达封面（韩系 & 兜底专项发散版）</h1>
-        <p>其余 17 张已按你的初步选定方案设为默认；针对<strong>韩系私人雷达</strong>与<strong>通用雷达兜底</strong>，分别升级与发散出 <strong>A / B / C / D / E</strong> 共 5 套高完成度极简单线方案，可直接点选切换并实时预览手机货架效果。</p>
+        <h1>NeoMusic · 极简单线雷达封面（清新配色方案对比）</h1>
+        <p>19 张图形已全部定稿；现提供 <strong>清新果昔（现代亮彩）</strong>、<strong>柔雾马卡龙（低饱和冰激凌）</strong>、<strong>果雾浅底（极简彩线）</strong> 三套全新清新配色，可与<strong>原版配色</strong>一键切换，并同步查看手机货架与详情页效果。</p>
       </div>
       <div class="header-actions">
         <span id="toast-status" class="toast-status" role="status"></span>
@@ -862,6 +862,16 @@
 
     <section class="control-panel">
       <div class="control-row">
+        <div class="control-group">
+          <span class="control-label">配色风格</span>
+          <div class="seg accent" id="seg-palette">
+            <button type="button" data-palette="fresh" class="active">清新果昔（推荐）</button>
+            <button type="button" data-palette="macaron">柔雾马卡龙</button>
+            <button type="button" data-palette="pastelLine">果雾浅底彩线</button>
+            <button type="button" data-palette="original">原版对照</button>
+          </div>
+        </div>
+
         <div class="control-group">
           <span class="control-label">预览视角</span>
           <div class="seg accent" id="seg-view">
@@ -2487,8 +2497,88 @@
         { key: 'fallback', title: '四、通用兜底样式', desc: '已扩展为 A/B/C/D/E 五套方案：含初选「抛物面雷达天线」的 3D 居中精修版，以及声呐塔、纯净扫描屏、脉冲扇、探测卫星。' }
       ];
 
+      const PALETTE_PRESETS = {
+        fresh: {
+          label: '清新果昔（现代通透亮彩）',
+          colors: {
+            private_radar:   { paper: '#FF3E6C', stroke: '#FFC2D1', brand: '#FFFFFF' }, // 鲜莓玫红
+            new_song_radar:  { paper: '#22C978', stroke: '#C2F7DC', brand: '#FFFFFF' }, // 嫩芽薄荷绿
+            time_radar:      { paper: '#FF9A44', stroke: '#FFE2C7', brand: '#FFFFFF' }, // 暖杏蜜橘
+            treasure_radar:  { paper: '#18C4CC', stroke: '#BDF6F9', brand: '#FFFFFF' }, // 海盐冰青
+            fan_radar:       { paper: '#3584FF', stroke: '#C4DDFF', brand: '#FFFFFF' }, // 晴空蔚蓝
+            mystery_radar:   { paper: '#7C62FF', stroke: '#D9D0FF', brand: '#FFFFFF' }, // 鸢尾梦紫
+            hot_radar:       { paper: '#FF5C42', stroke: '#FFCEC6', brand: '#FFFFFF' }, // 西柚橘红
+            nostalgia_radar: { paper: '#F2BC38', stroke: '#FFF2C7', brand: '#FFFFFF' }, // 蜂蜜向日葵
+            vip_radar:       { paper: '#2E3240', stroke: '#EDE0BC', brand: '#F5E9C8' }, // 柔雾钛黑 + 浅香槟
+            mandopop_radar:  { paper: '#EB4658', stroke: '#FFE0C4', brand: '#FFFFFF' }, // 山楂绯红 + 桃金线
+            western_radar:   { paper: '#4C72F5', stroke: '#CCD8FF', brand: '#FFFFFF' }, // 丹宁晴蓝
+            jpop_radar:      { paper: '#FF78A0', stroke: '#FFD9E5', brand: '#FFFFFF' }, // 樱花桃粉
+            kpop_radar:      { paper: '#A06BFF', stroke: '#E7D8FF', brand: '#FFFFFF' }, // 香芋薰衣草
+            youth_echo:      { paper: '#38BCFF', stroke: '#CCF0FF', brand: '#FFFFFF' }, // 气泡晴空蓝
+            hot_comments:    { paper: '#FF7E52', stroke: '#FFDACC', brand: '#FFFFFF' }, // 蜜桃珊瑚橘
+            hot_favorites:   { paper: '#F75CA8', stroke: '#FFD1E8', brand: '#FFFFFF' }, // 甜心覆盆子粉
+            past_favorites:  { paper: '#6378F2', stroke: '#D1D9FF', brand: '#FFFFFF' }, // 长春花蓝紫
+            weekly_picks:    { paper: '#18C99D', stroke: '#BCF7E8', brand: '#FFFFFF' }, // 冰薄荷青绿
+            generic_radar:   { paper: '#2A9EF5', stroke: '#C4E7FF', brand: '#FFFFFF' }  // 冰川海洋蓝
+          }
+        },
+        macaron: {
+          label: '柔雾马卡龙（低饱和冰激凌）',
+          colors: {
+            private_radar:   { paper: '#F7748B', stroke: '#FFE3E8', brand: '#FFFFFF' }, // 草莓冰沙
+            new_song_radar:  { paper: '#58D69B', stroke: '#E0FAEE', brand: '#FFFFFF' }, // 开心果薄荷
+            time_radar:      { paper: '#FFA86E', stroke: '#FFE8D8', brand: '#FFFFFF' }, // 奶油蜜桃
+            treasure_radar:  { paper: '#50D2DA', stroke: '#DDF9FB', brand: '#FFFFFF' }, // 苏打冰青
+            fan_radar:       { paper: '#69A2FF', stroke: '#E0ECFF', brand: '#FFFFFF' }, // 婴儿晴蓝
+            mystery_radar:   { paper: '#9784FF', stroke: '#E8E3FF', brand: '#FFFFFF' }, // 雾紫丁香
+            hot_radar:       { paper: '#FF806B', stroke: '#FFE2DC', brand: '#FFFFFF' }, // 蜜柚浅橘
+            nostalgia_radar: { paper: '#F5C958', stroke: '#FFF4D4', brand: '#FFFFFF' }, // 奶油柠檬
+            vip_radar:       { paper: '#4B5164', stroke: '#EBE4D2', brand: '#F5EFE0' }, // 月光石板灰
+            mandopop_radar:  { paper: '#F06A78', stroke: '#FFE8D6', brand: '#FFFFFF' }, // 胭脂蜜桃红
+            western_radar:   { paper: '#6E8FF5', stroke: '#E0E8FF', brand: '#FFFFFF' }, // 浅丹宁蓝
+            jpop_radar:      { paper: '#FF91B4', stroke: '#FFE6EE', brand: '#FFFFFF' }, // 樱花牛奶
+            kpop_radar:      { paper: '#B38CFF', stroke: '#EFE6FF', brand: '#FFFFFF' }, // 香芋奶昔
+            youth_echo:      { paper: '#64C8FF', stroke: '#E3F6FF', brand: '#FFFFFF' }, // 气泡晴空
+            hot_comments:    { paper: '#FF9875', stroke: '#FFE6DE', brand: '#FFFFFF' }, // 柑橘冰糕
+            hot_favorites:   { paper: '#FF88C2', stroke: '#FFE3F0', brand: '#FFFFFF' }, // 蜜桃蔷薇
+            past_favorites:  { paper: '#8496F2', stroke: '#E3E8FF', brand: '#FFFFFF' }, // 雾蓝风铃
+            weekly_picks:    { paper: '#4FD6B5', stroke: '#DCF9F2', brand: '#FFFFFF' }, // 青提薄荷
+            generic_radar:   { paper: '#5CB2F7', stroke: '#E0F1FF', brand: '#FFFFFF' }  // 晴雾海蓝
+          }
+        },
+        pastelLine: {
+          label: '果雾浅底彩线（极简通透）',
+          colors: {
+            private_radar:   { paper: '#FFF0F4', stroke: '#FA466A', brand: '#FA466A' },
+            new_song_radar:  { paper: '#EDFCF4', stroke: '#1BB86C', brand: '#1BB86C' },
+            time_radar:      { paper: '#FFF4EC', stroke: '#F58033', brand: '#F58033' },
+            treasure_radar:  { paper: '#ECFAFB', stroke: '#10B0BA', brand: '#10B0BA' },
+            fan_radar:       { paper: '#EEF4FF', stroke: '#3574F2', brand: '#3574F2' },
+            mystery_radar:   { paper: '#F3F0FF', stroke: '#6E54F5', brand: '#6E54F5' },
+            hot_radar:       { paper: '#FFF1EE', stroke: '#F25538', brand: '#F25538' },
+            nostalgia_radar: { paper: '#FFF9E8', stroke: '#E59F17', brand: '#E59F17' },
+            vip_radar:       { paper: '#F5F3EE', stroke: '#7A6845', brand: '#7A6845' },
+            mandopop_radar:  { paper: '#FFF0F2', stroke: '#E63E54', brand: '#E63E54' },
+            western_radar:   { paper: '#EFF3FF', stroke: '#446BE8', brand: '#446BE8' },
+            jpop_radar:      { paper: '#FFF1F6', stroke: '#F25C8B', brand: '#F25C8B' },
+            kpop_radar:      { paper: '#F6F1FF', stroke: '#8B5CF6', brand: '#8B5CF6' },
+            youth_echo:      { paper: '#EDF8FF', stroke: '#1FA6F5', brand: '#1FA6F5' },
+            hot_comments:    { paper: '#FFF3EE', stroke: '#F26D41', brand: '#F26D41' },
+            hot_favorites:   { paper: '#FFF0F7', stroke: '#F04E9D', brand: '#F04E9D' },
+            past_favorites:  { paper: '#F0F2FF', stroke: '#5466E8', brand: '#5466E8' },
+            weekly_picks:    { paper: '#ECFAF6', stroke: '#12B58A', brand: '#12B58A' },
+            generic_radar:   { paper: '#EEF6FF', stroke: '#228BE6', brand: '#228BE6' }
+          }
+        },
+        original: {
+          label: '原版配色（上一版对照）',
+          colors: null
+        }
+      };
+
       const state = {
         theme: 'light',
+        palette: 'fresh',
         view: 'grid',
         filter: 'all',
         layout: 'badge',
@@ -2512,18 +2602,30 @@
       };
 
       function resolveCoverSpec(cover) {
-        if (!cover.variants) return cover;
-        const vKey = state.selectedVariants[cover.id] || cover.variants[0].key;
-        const v = cover.variants.find((item) => item.key === vKey) || cover.variants[0];
-        return {
-          ...cover,
-          motif: v.motif,
-          paper: v.paper,
-          stroke: v.stroke,
-          brandColor: v.brandColor,
-          desc: v.desc,
-          draw: v.draw
-        };
+        let base;
+        if (!cover.variants) {
+          base = { ...cover };
+        } else {
+          const vKey = state.selectedVariants[cover.id] || cover.variants[0].key;
+          const v = cover.variants.find((item) => item.key === vKey) || cover.variants[0];
+          base = {
+            ...cover,
+            motif: v.motif,
+            paper: v.paper,
+            stroke: v.stroke,
+            brandColor: v.brandColor,
+            desc: v.desc,
+            draw: v.draw
+          };
+        }
+        const preset = PALETTE_PRESETS[state.palette];
+        if (preset && preset.colors && preset.colors[cover.id]) {
+          const override = preset.colors[cover.id];
+          base.paper = override.paper;
+          base.stroke = override.stroke;
+          base.brandColor = override.brand;
+        }
+        return base;
       }
 
       function splitCustomTitle(text) {
@@ -2938,7 +3040,7 @@
         const statusLine = flaggedNames.length
           ? `仍需微调（${flaggedNames.length} 张）：${flaggedNames.join('、')}`
           : '全部 19 张已确认，可接入 NeoMusic。';
-        const text = `雷达封面方向：心情主场极简单线 · 线宽 ${state.lineWidth}px · ${layoutMap[state.layout]}\n选定方案：${chosen}\n${statusLine}`;
+        const text = `雷达封面方向：心情主场极简单线 · 配色：${PALETTE_PRESETS[state.palette].label} · 线宽 ${state.lineWidth}px · ${layoutMap[state.layout]}\n选定方案：${chosen}\n${statusLine}`;
         try {
           await navigator.clipboard.writeText(text);
           showToast('已复制审定结果（含选定方案）到剪贴板');
@@ -2956,6 +3058,15 @@
         document.querySelectorAll('#seg-view button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
         renderAll();
       }
+
+      document.querySelectorAll('#seg-palette button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.palette = btn.dataset.palette;
+          document.querySelectorAll('#seg-palette button').forEach((b) => b.classList.toggle('active', b === btn));
+          if (state.view === 'focus') selectFocus(state.focusId);
+          renderAll();
+        });
+      });
 
       document.querySelectorAll('#seg-theme button').forEach((btn) => {
         btn.addEventListener('click', () => {
