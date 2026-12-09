@@ -19,7 +19,8 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
                     page.view.backgroundColor = .black
                 } else if let preview, preview.route == page.route,
                           preview.matches(owner: environment[NeteaseAccount.self]?.profile.map { String($0.userID) }) {
-                    if let backdrop = preview.albumBackdrop {
+                    if let backdrop = preview.albumBackdrop
+                        ?? environment.artworkLoadAction.provider.cachedBackdrop(for: preview.artwork) {
                         page.chrome.setAlbumBackdrop(backdrop)
                     } else if case .playlist = preview.route,
                               let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
