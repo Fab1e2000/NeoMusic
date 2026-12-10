@@ -40,6 +40,17 @@ final class AppContainer {
         pinnedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.pinnedAlbums, defaults: albumDefaults)
         favoriteAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteAlbums, defaults: albumDefaults)
         deletedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.deletedAlbums, defaults: albumDefaults)
+        songLibrary.onFavoriteChange = { [weak player] _, _ in
+            player?.refreshRemoteFavoriteState()
+        }
+        player.resolveFavoriteState = { [weak self] song in
+            guard let self, let resolved = self.playerNavigationSong(id: song.id) else { return nil }
+            return self.resolvingFavorite(resolved).isFavorite
+        }
+        player.toggleFavoriteAction = { [weak self] song in
+            guard let self, let resolved = self.playerNavigationSong(id: song.id) else { return }
+            self.songLibrary.setFavorite(resolved.id, !self.resolvingFavorite(resolved).isFavorite)
+        }
     }
 
     private(set) lazy var runtime = LocalLibraryRuntime(

@@ -490,8 +490,8 @@ struct PlaybackResource: Sendable {
     @concurrent private static func activateAudioSession() async throws -> Bool {
         try Task.checkCancellation()
         let session = AVAudioSession.sharedInstance()
-        if session.category != .playback || session.mode != .default {
-            try session.setCategory(.playback, mode: .default)
+        if session.category != .playback || session.mode != .default || session.routeSharingPolicy != .longFormAudio {
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
         }
         try Task.checkCancellation()
         return try await session.activate()

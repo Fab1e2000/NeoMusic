@@ -832,6 +832,60 @@ final class PlaybackTests: XCTestCase {
             XCTAssertFalse(model.isPlaying)
         }
     }
+
+    func testNowPlayingPublishesQueueProgressPlaybackStateAndFavoriteCommand() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let firstURL = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("first.wav"), seconds: 4)
+        let secondURL = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("second.wav"), seconds: 4)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var favorites: Set<String> = ["first"]
+        let model = NowPlayingModel(queue: [song("first"), song("second")], currentIndex: 0, isPlaying: false)
+        model.resolveFavoriteState = { song in favorites.contains(song.id) }
+        model.toggleFavoriteAction = { song in
+            if favorites.contains(song.id) { favorites.remove(song.id) } else { favorites.insert(song.id) }
+        }
+        model.configurePlayback(resolveURL: { $0 == "first" ? firstURL : secondURL },
+                                persistenceURL: root.appendingPathComponent("queue.json"))
+        defer { model.shutdownPlayback() }
+
+        let center = MPNowPlayingInfoCenter.default()
+        let likeCommand = MPRemoteCommandCenter.shared().likeCommand
+        XCTAssertTrue(likeCommand.isEnabled)
+        XCTAssertTrue(likeCommand.isActive)
+
+        model.togglePlayback()
+        for _ in 0..<100 where !(model.isPlaying && center.playbackState == .playing) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(model.isPlaying)
+        XCTAssertEqual(center.playbackState, .playing)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 0)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int, 2)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double, 1.0)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyMediaType] as? UInt, MPNowPlayingInfoMediaType.audio.rawValue)
+
+        model.togglePlayback()
+        XCTAssertEqual(center.playbackState, .paused)
+
+        favorites.remove("first")
+        model.refreshRemoteFavoriteState()
+        XCTAssertFalse(likeCommand.isActive)
+
+        model.select(1)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 1)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int, 2)
+        XCTAssertFalse(likeCommand.isActive)
+
+        favorites.insert("second")
+        model.refreshRemoteFavoriteState()
+        XCTAssertTrue(likeCommand.isActive)
+
+        model.shutdownPlayback()
+        XCTAssertEqual(center.playbackState, .stopped)
+        XCTAssertFalse(likeCommand.isEnabled)
+        XCTAssertFalse(likeCommand.isActive)
+        await model.flushQueuePersistence()
+    }
 }
 
 private final class ArtworkRequestBox: @unchecked Sendable {

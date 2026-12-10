@@ -567,7 +567,7 @@ extension AppContainer {
         return OnlineSongFavorite(isFavorite: player.current.isFavorite, addedAt: player.current.favoriteAddedAt).applying(to: song)
     }
 
-    private func playerNavigationSong(id: String) -> LibrarySongItem? {
+    func playerNavigationSong(id: String) -> LibrarySongItem? {
         if let indexed = song(id: id) { return indexed }
         let current = player.current
         guard player.hasCurrent, current.id == id, current.unavailabilityReason == nil,

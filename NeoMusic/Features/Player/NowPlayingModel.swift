@@ -583,14 +583,19 @@ final class NowPlayingModel {
         var continuation: PlaybackQueueContinuation? = nil
     }
 
+    @ObservationIgnored var resolveFavoriteState: (@MainActor (LibrarySongItem) -> Bool?)?
+    @ObservationIgnored var toggleFavoriteAction: (@MainActor (LibrarySongItem) -> Void)?
+
     func configurePlayback(resolveURL: @escaping (String) -> URL?, persistenceURL: URL) {
         self.resolveURL = resolveURL
         self.persistenceURL = persistenceURL
         guard mediaSession == nil else { return }
         mediaSession = PlaybackMediaSession(play: { [weak self] in if let self, !self.isPlaying { self.togglePlayback() } },
             pause: { [weak self] in if let self, self.isPlaying { self.togglePlayback() } },
+            togglePlayPause: { [weak self] in self?.togglePlayback() },
             next: { [weak self] in self?.skipForward() }, previous: { [weak self] in self?.skipBackward() },
-            seek: { [weak self] in self?.seek(to: $0, source: .remote) })
+            seek: { [weak self] in self?.seek(to: $0, source: .remote) },
+            toggleFavorite: { [weak self] in self?.toggleCurrentFavoriteFromRemote() })
         updateRemoteCommandAvailability()
     }
 
@@ -1468,7 +1473,7 @@ final class NowPlayingModel {
         if currentBecameAvailableOffline, loadedEntry == currentEntryID, audio?.isStreamingNetwork == true {
             resolveCurrent(at: elapsed, replacing: true, requiringDownloadedFile: true)
         }
-        if changed { updateNowPlaying() }
+        if changed { updateNowPlaying() } else { refreshRemoteFavoriteState() }
         if resolveResource != nil { prepareNext() }
     }
 
@@ -1485,8 +1490,32 @@ final class NowPlayingModel {
         loadedEntry = nil; preparedEntry = nil; isPlaying = false
     }
 
+    func refreshRemoteFavoriteState() {
+        guard let mediaSession else { return }
+        guard hasCurrent, toggleFavoriteAction != nil else {
+            mediaSession.setFavoriteState(enabled: false, isFavorite: false)
+            return
+        }
+        if let resolveFavoriteState {
+            if let isFavorite = resolveFavoriteState(current) {
+                mediaSession.setFavoriteState(enabled: true, isFavorite: isFavorite)
+            } else {
+                mediaSession.setFavoriteState(enabled: false, isFavorite: false)
+            }
+        } else {
+            mediaSession.setFavoriteState(enabled: true, isFavorite: current.isFavorite)
+        }
+    }
+
+    private func toggleCurrentFavoriteFromRemote() {
+        guard hasCurrent, let toggleFavoriteAction else { return }
+        toggleFavoriteAction(current)
+        refreshRemoteFavoriteState()
+    }
+
     private func updateRemoteCommandAvailability() {
         mediaSession?.setCanSkipForward(canSkipForward)
+        refreshRemoteFavoriteState()
     }
 
     private func updateNowPlaying() {
@@ -1495,11 +1524,13 @@ final class NowPlayingModel {
         lastPublishedPlaybackRate = playbackRate
         mediaSession.update(
             .init(title: current.title, artist: current.artist, album: current.album,
-                  artwork: current.artworkData, artworkURL: current.artworkURL),
+                  artwork: current.artworkData, artworkURL: current.artworkURL,
+                  queueIndex: currentIndex, queueCount: occurrences.count),
             elapsed: liveElapsed,
             duration: duration,
             playbackRate: playbackRate
         )
+        refreshRemoteFavoriteState()
     }
 }
 

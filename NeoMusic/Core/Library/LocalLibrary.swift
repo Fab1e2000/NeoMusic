@@ -374,6 +374,7 @@ final class SongLibrary {
     }
 
     @ObservationIgnored var onlineFavoriteAction: (@MainActor (String, Bool) -> Void)?
+    @ObservationIgnored var onFavoriteChange: (@MainActor (String, Bool) -> Void)?
     private let defaults: UserDefaults
     init(songs: [LibrarySongItem], defaults: UserDefaults = .standard) {
         self.songs = []
@@ -477,6 +478,7 @@ final class SongLibrary {
         songs[entry.sourceIndex] = updated
         guard !entry.hasDuplicates, let index = entry.visibleIndex else {
             rebuildCatalog()
+            onFavoriteChange?(id, value)
             return
         }
         retained.updateFavorite(updated, entry: entry, visibleIndex: index)
@@ -492,6 +494,7 @@ final class SongLibrary {
         } else {
             favoriteSongs.removeAll { $0.id == id }
         }
+        onFavoriteChange?(id, value)
     }
 
     func toggleFavorite(_ id: String) {
