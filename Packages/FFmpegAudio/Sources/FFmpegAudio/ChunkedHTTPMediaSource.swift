@@ -30,11 +30,11 @@ public struct StreamCacheConfiguration: Sendable {
 /// Single-channel HTTP Range media source with sparse disk (or bounded memory) chunk caching
 /// designed for FFmpeg's custom `AVIOContext`.
 final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
-    private static let initialProbeBytes: Int64 = 128 * 1024
-    private static let backpressureHighWater: Int64 = 512 * 1024
-    private static let backpressureLowWater: Int64 = 256 * 1024
+    private static let cellularChunkBytes: Int64 = 1536 * 1024       // 1.5 MB per bounded Range request
+    private static let cellularPrefetchLowWater: Int64 = 1024 * 1024 // Trigger next chunk with >= 1 MB ahead
     private static let contiguousWaitWindow: Int64 = 256 * 1024
     private static let maxMemoryCacheBytes: Int = 8 * 1024 * 1024
+    private static let maxConsecutiveRetries: Int = 3
 
     private let url: URL
     private let headers: [String: String]
@@ -56,9 +56,10 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     private var activeGeneration: UInt64 = 0
     private var activeTaskStart: Int64 = 0
     private var activeTaskOffset: Int64 = 0
+    private var activeTaskEnd: Int64 = -1
     private var activeTaskRequestedRange = false
-    private var activeTaskSuspended = false
     private var activeTaskEnded = false
+    private var consecutiveErrors = 0
     private var terminalError: Error?
     private var isInterrupted = false
     private var interruptEpoch: UInt64 = 0
@@ -109,8 +110,8 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
 
     func interrupt(forEpoch epoch: UInt64 = 0) {
         condition.lock()
-        // Ignore stale interrupts from an older seek epoch.
-        if epoch > 0 && epoch < interruptEpoch {
+        // Ignore stale or already-consumed interrupts for this or an older seek epoch.
+        if epoch > 0 && epoch <= interruptEpoch {
             condition.unlock()
             return
         }
@@ -183,7 +184,7 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                 let readCount = readFromStorageLocked(at: cursor, into: buffer, count: toRead)
                 if readCount > 0 {
                     cursor += Int64(readCount)
-                    updateBackpressureLocked()
+                    ensurePrefetchAheadLocked()
                     return Int32(readCount)
                 }
             }
@@ -278,26 +279,37 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                 // Server does not support Range requests: never cancel an in-flight sequential
                 // download that is already progressing toward `offset`.
                 if offset >= activeTaskStart {
-                    if activeTaskSuspended {
-                        activeTaskSuspended = false
-                        task.resume()
-                    }
                     return
                 }
-            } else if offset >= activeTaskStart && offset <= activeTaskOffset + Self.contiguousWaitWindow {
-                if activeTaskSuspended {
-                    activeTaskSuspended = false
-                    task.resume()
+            } else {
+                let withinEnd = (activeTaskEnd < 0) || (offset <= activeTaskEnd)
+                if offset >= activeTaskStart && withinEnd && offset <= activeTaskOffset + Self.contiguousWaitWindow {
+                    return
                 }
-                return
             }
             // Offset jumped far away (user seek or FFmpeg binary search): cancel old task immediately.
             activeTask = nil
             activeGeneration &+= 1
-            activeTaskSuspended = false
             task.cancel()
         }
         startTaskLocked(from: offset, endOffset: nil)
+    }
+
+    private func ensurePrefetchAheadLocked() {
+        // In non-prefetch (cellular data-saver) mode, fetch bounded 1.5 MB chunks ahead of the playhead
+        // cleanly via HTTP Range keep-alive instead of calling `URLSessionDataTask.suspend()` (which causes
+        // TCP Zero Window stalls/resets on cellular networks).
+        guard !cacheConfig.prefetchFullTrack,
+              supportsRange,
+              activeTask == nil,
+              !isClosed,
+              !isInterrupted,
+              terminalError == nil else { return }
+        let ahead = availableCachedBytes(from: cursor) ?? 0
+        guard ahead < Self.cellularPrefetchLowWater else { return }
+        let nextOffset = cursor + ahead
+        if totalLength >= 0, nextOffset >= totalLength { return }
+        startTaskLocked(from: nextOffset, endOffset: nil)
     }
 
     private func startTaskLocked(from startOffset: Int64, endOffset: Int64?) {
@@ -307,8 +319,18 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         activeTaskOffset = startOffset
         activeTaskRequestedRange = false
         activeTaskEnded = false
-        activeTaskSuspended = false
         terminalError = nil
+
+        let resolvedEnd: Int64?
+        if let endOffset {
+            resolvedEnd = endOffset
+        } else if !cacheConfig.prefetchFullTrack && supportsRange {
+            let chunkEnd = startOffset + Self.cellularChunkBytes - 1
+            resolvedEnd = totalLength > 0 ? min(totalLength - 1, chunkEnd) : chunkEnd
+        } else {
+            resolvedEnd = nil
+        }
+        activeTaskEnd = resolvedEnd ?? -1
 
         var request = URLRequest(url: url)
         request.networkServiceType = .avStreaming
@@ -323,8 +345,8 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
             // Always send Range even from offset 0 so CDNs that omit Accept-Ranges on 200
             // still respond with 206 Partial Content and confirm byte-range support.
             activeTaskRequestedRange = true
-            if let endOffset {
-                request.setValue("bytes=\(startOffset)-\(endOffset)", forHTTPHeaderField: "Range")
+            if let resolvedEnd {
+                request.setValue("bytes=\(startOffset)-\(resolvedEnd)", forHTTPHeaderField: "Range")
             } else {
                 request.setValue("bytes=\(startOffset)-", forHTTPHeaderField: "Range")
             }
@@ -334,18 +356,6 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         task.taskDescription = String(generation)
         activeTask = task
         task.resume()
-    }
-
-    private func updateBackpressureLocked() {
-        guard !cacheConfig.prefetchFullTrack, let task = activeTask, !activeTaskEnded else { return }
-        let ahead = activeTaskOffset - cursor
-        if !activeTaskSuspended && ahead >= Self.backpressureHighWater {
-            activeTaskSuspended = true
-            task.suspend()
-        } else if activeTaskSuspended && ahead <= Self.backpressureLowWater {
-            activeTaskSuspended = false
-            task.resume()
-        }
     }
 
     // MARK: - Storage & Range Tracking (must hold `condition`)
@@ -573,7 +583,7 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         let writeOffset = activeTaskOffset
         writeToStorageLocked(at: writeOffset, data: data)
         activeTaskOffset += Int64(data.count)
-        updateBackpressureLocked()
+        consecutiveErrors = 0
         condition.broadcast()
         condition.unlock()
     }
@@ -587,9 +597,11 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         }
         activeTask = nil
         activeTaskEnded = true
-        activeTaskSuspended = false
         if let error = error as NSError?, error.code != NSURLErrorCancelled {
-            terminalError = error
+            consecutiveErrors += 1
+            if consecutiveErrors >= Self.maxConsecutiveRetries {
+                terminalError = error
+            }
         }
         condition.broadcast()
         condition.unlock()
