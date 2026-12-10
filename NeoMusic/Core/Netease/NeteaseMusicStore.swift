@@ -1,3 +1,4 @@
+import FFmpegAudio
 import Foundation
 import Observation
 import Network
@@ -56,6 +57,7 @@ final class NeteaseMusicStore {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let autoMixFiles: NeteaseAutoMixFiles
+    let streamCache: OnlineAudioCacheStore
     @ObservationIgnored private let pages: NeteasePageCache
     @ObservationIgnored private let artworkLoader: ScopedArtworkLoader
     @ObservationIgnored private let cacheWriter: KeyedPageCacheWriter
@@ -83,6 +85,7 @@ final class NeteaseMusicStore {
         self.directory = directory
         pages = NeteasePageCache(directory: directory)
         autoMixFiles = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("AutoMix", isDirectory: true))
+        streamCache = OnlineAudioCacheStore(directory: directory.appendingPathComponent("StreamCache", isDirectory: true), defaults: defaults)
         let artwork = artworkCache ?? artworkSession.map { NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: $0) } ?? .shared
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pages, session: sessionScope)
@@ -118,6 +121,7 @@ final class NeteaseMusicStore {
             guard sessionScope.isCurrent(revision) else { return }
             userID = session.profile.userID; credential = session.credential
             autoMixFiles.open(owner: session.profile.userID)
+            streamCache.open(owner: session.profile.userID)
             let scope = String(session.profile.userID)
             let summary = try? await pages.load(Summary.self, scope: scope, key: "library")
             guard revision == generation, !Task.isCancelled else { return }
@@ -176,6 +180,7 @@ final class NeteaseMusicStore {
         let hadSession = restored || userID != nil
         let priorOwner = userID
         autoMixFiles.revoke()
+        streamCache.revoke()
         let revision = sessionScope.advance()
         credential = nil; userID = nil; restored = false
         var pending = SessionTaskBag()
@@ -190,7 +195,10 @@ final class NeteaseMusicStore {
         if hadSession { onSessionInvalidated?() }
         let drain = sessionScope.cancelAndDrain(pending)
         await drain.value
-        if let priorOwner { autoMixFiles.remove(owner: priorOwner) }
+        if let priorOwner {
+            autoMixFiles.remove(owner: priorOwner)
+            streamCache.remove(owner: priorOwner)
+        }
         guard generation == revision else { return revision }
         confirmedLikes = []; confirmedLikeDates = [:]; hasCompleteLikes = false; individuallyKnownLikes = []
         playlists = []; songs = [:]; playlistTracks = [:]; likedIDs = []; likedAt = [:]; lyricCache = [:]
@@ -686,6 +694,12 @@ final class NeteaseMusicStore {
     func stream(songID: Int64) async throws -> NeteaseMusicStream {
         let quality = playbackQuality
         return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }
+    }
+    func cachedStreamURL(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> URL? {
+        streamCache.cachedFileURL(owner: owner, songID: songID, stream: stream)
+    }
+    func streamCacheConfiguration(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> StreamCacheConfiguration {
+        streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isCellular)
     }
     func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {
         guard NeteaseAutoMixFiles.supports(stream) else { return nil }

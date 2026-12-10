@@ -179,7 +179,7 @@ final class PlaybackAudioBackend {
         self.latestSequence = sequence
         stopInternal(resetGeneration: false)
         currentResource = resource
-        player.load(url: resource.url, position: max(0, position))
+        player.load(url: resource.url, position: max(0, position), streamCache: resource.streamCache)
         prepareNextInternal(next)
         emitSnapshot(force: true)
     }
@@ -209,7 +209,7 @@ final class PlaybackAudioBackend {
                 self.discardAutoMix()
                 self.emitSnapshot(force: true)
             }
-            incoming.load(url: url)
+            incoming.load(url: url, streamCache: resource?.streamCache)
         }
         prepareAutoMix()
     }
@@ -339,7 +339,7 @@ final class PlaybackAudioBackend {
         cancelGapless()
         discardAutoMix()
         let candidate = StreamingPlaybackDeck(graph: graph)
-        candidate.load(url: resource.url)
+        candidate.load(url: resource.url, streamCache: resource.streamCache)
         do {
             try await candidate.waitUntilReady()
         } catch {

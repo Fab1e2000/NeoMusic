@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum AccountRoute: Hashable {
-    case settings, login, quality, tabs
+    case settings, login, quality, cache, tabs
 }
 
 struct AccountPage: View {
@@ -50,6 +50,8 @@ struct AccountPage: View {
                     Section {
                         NavigationLink("音质", value: AccountRoute.quality)
                             .accessibilityIdentifier("account.quality")
+                        NavigationLink("播放缓存", value: AccountRoute.cache)
+                            .accessibilityIdentifier("account.cache")
                     }
                 }
                 Section {
@@ -88,6 +90,8 @@ struct AccountPage: View {
                 switch route {
                 case .quality:
                     if let music = account.music { MusicQualitySettingsPage(music: music, downloads: account.downloads) }
+                case .cache:
+                    if let music = account.music { PlaybackCacheSettingsPage(cache: music.streamCache) }
                 case .settings:
                     AccountSettingsPage(account: account, authenticationEnabled: authenticationEnabled)
                 case .tabs:

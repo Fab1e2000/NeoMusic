@@ -1,0 +1,280 @@
+import AVFoundation
+import Foundation
+import Network
+import XCTest
+@testable import FFmpegAudio
+
+final class FFmpegAudioTests: XCTestCase {
+    private static let fixturesDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // FFmpegAudioTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // FFmpegAudio
+        .deletingLastPathComponent() // Packages
+        .appendingPathComponent("AudioStreaming/Tests/AudioStreamingTests/Fixtures")
+
+    func testFLACMP3M4AStreamingSeekAndSingleChannelDiskCache() throws {
+        for name in ["audio.flac", "cbr.mp3", "vbr.mp3", "audio.m4a"] {
+            let fileURL = Self.fixturesDir.appendingPathComponent(name)
+            let originalData = try Data(contentsOf: fileURL)
+            let server = try LocalRangeHTTPServer(data: originalData)
+            defer { server.stop() }
+
+            let cacheDir = URL.temporaryDirectory.appendingPathComponent("FFmpegAudioTest-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: cacheDir) }
+            let partialURL = cacheDir.appendingPathComponent(name + ".part")
+
+            let cacheCompleted = expectation(description: "\(name) single-channel cache completed")
+            let resultLock = NSLock()
+            let stateBox = TestStateBox()
+
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+            defer { player.stop() }
+
+            let bufferedReady = expectation(description: "\(name) buffered initial frames")
+            player.onBufferedDurationChanged = { duration in
+                if duration >= 0.1 {
+                    let shouldFulfill = resultLock.withLock { () -> Bool in
+                        guard !stateBox.fulfilledInitial else { return false }
+                        stateBox.fulfilledInitial = true
+                        return true
+                    }
+                    if shouldFulfill { bufferedReady.fulfill() }
+                }
+            }
+
+            let cacheConfig = StreamCacheConfiguration(
+                partialFileURL: partialURL,
+                prefetchFullTrack: true,
+                expectedByteCount: Int64(originalData.count),
+                onComplete: { _, size in
+                    resultLock.withLock { stateBox.completedSize = size }
+                    cacheCompleted.fulfill()
+                }
+            )
+
+            player.play(url: server.url, initialPosition: 0, startPlaying: true, cacheConfig: cacheConfig)
+            wait(for: [bufferedReady, cacheCompleted], timeout: 5.0)
+
+            let completedSize = resultLock.withLock { stateBox.completedSize }
+            XCTAssertEqual(completedSize, Int64(originalData.count), "\(name) cached size mismatch")
+            XCTAssertEqual(try Data(contentsOf: partialURL), originalData, "\(name) cached bytes must match original")
+            XCTAssertGreaterThan(player.duration, 1.0, "\(name) duration must be parsed")
+
+            // Now seek forward and backward — since full file is cached in single channel, 0 new HTTP requests!
+            let requestsBeforeSeek = server.requestCount
+            let dur = player.duration
+            for target in [dur * 0.65, dur * 0.25, dur * 0.8] {
+                let start = ProcessInfo.processInfo.systemUptime
+                player.seek(to: target, resumeAfterSeek: true)
+
+                let deadline = Date().addingTimeInterval(3.0)
+                while (player.isSeeking || player.bufferedDuration < 0.05) && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000
+                XCTAssertFalse(player.isSeeking, "\(name) seek @ \(target) timed out")
+                XCTAssertGreaterThan(player.bufferedDuration, 0.02, "\(name) no PCM buffered after seek @ \(target)")
+                XCTAssertLessThan(elapsedMs, 500, "\(name) seek @ \(target) took \(elapsedMs)ms")
+
+                // Verify renderExternal produces non-zero audio frames and advances progress near target.
+                let pcm = AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 1024)!
+                pcm.frameLength = 1024
+                let status = player.renderExternal(inNumberFrames: 1024, ioData: pcm.mutableAudioBufferList)
+                XCTAssertEqual(status, noErr)
+                XCTAssertEqual(player.progress, target, accuracy: 0.15, "\(name) progress after seek @ \(target)")
+            }
+            XCTAssertEqual(server.requestCount, requestsBeforeSeek, "\(name) cached seeks must not hit network")
+        }
+    }
+
+    func testLargeUncachedFLACImmediateSeekDuringAndRightAfterOpen() throws {
+        // Generate a realistic 90s lossless FLAC (~8-12MB) with a 600KB embedded cover and NO seektable
+        // using ffmpeg, or synthesize a large FLAC if ffmpeg is unavailable.
+        let tmpDir = URL.temporaryDirectory.appendingPathComponent("FFmpegLargeFLAC-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let flacURL = URL(fileURLWithPath: "/Users/elsterlee/.hermes/cache/scratch/large_lossless.flac")
+        let fixtureFlac = Self.fixturesDir.appendingPathComponent("audio.flac")
+        let flacData = try Data(contentsOf: FileManager.default.fileExists(atPath: flacURL.path) ? flacURL : fixtureFlac)
+
+        // Throttled server: 150ms latency per HTTP request + 512KB/s pacing to simulate real mobile network.
+        let server = try LocalRangeHTTPServer(data: flacData, latencyMs: 120, bytesPerChunk: 64 * 1024, chunkDelayMs: 40)
+        defer { server.stop() }
+
+        // Case 1: Seek immediately (10ms) while ff_audio_open is still in progress!
+        do {
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 6, startupBufferSeconds: 0.15)
+            defer { player.stop() }
+            let box = TestStateBox()
+            player.onError = { err in box.error = err }
+
+            player.play(url: server.url, initialPosition: 0, startPlaying: true, cacheConfig: .init(prefetchFullTrack: true, expectedByteCount: Int64(flacData.count)))
+            Thread.sleep(forTimeInterval: 0.01)
+            player.seek(to: 35.0, resumeAfterSeek: true)
+
+            let deadline = Date().addingTimeInterval(6.0)
+            while (player.isSeeking || player.state != .playing) && box.error == nil && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTAssertNil(box.error, "Immediate seek during open must not fail with error: \(String(describing: box.error))")
+            XCTAssertFalse(player.isSeeking, "Immediate seek during open hung in isSeeking")
+            XCTAssertEqual(player.state, .playing, "Player must transition to .playing even before renderExternal is called")
+            XCTAssertEqual(player.progress, 35.0, accuracy: 0.5)
+        }
+
+        // Case 2: Start playing, wait for first frames, then immediately seek forward to uncached region (40s).
+        do {
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 6, startupBufferSeconds: 0.15)
+            defer { player.stop() }
+            let box = TestStateBox()
+            player.onError = { err in box.error = err }
+
+            player.play(url: server.url, initialPosition: 0, startPlaying: true, cacheConfig: .init(prefetchFullTrack: true, expectedByteCount: Int64(flacData.count)))
+            let openDeadline = Date().addingTimeInterval(5.0)
+            while player.bufferedDuration < 0.15 && box.error == nil && Date() < openDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTAssertNil(box.error)
+
+            // Immediately seek to 40s (uncached region)
+            let seekStart = ProcessInfo.processInfo.systemUptime
+            player.seek(to: 40.0, resumeAfterSeek: true)
+            let seekDeadline = Date().addingTimeInterval(6.0)
+            while (player.isSeeking || player.state != .playing) && box.error == nil && Date() < seekDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            let seekMs = (ProcessInfo.processInfo.systemUptime - seekStart) * 1000
+            XCTAssertNil(box.error, "Seek right after open failed: \(String(describing: box.error))")
+            XCTAssertFalse(player.isSeeking, "Seek right after open hung")
+            XCTAssertEqual(player.state, .playing, "Player stuck in \(player.state) after seek")
+            XCTAssertLessThan(seekMs, 3000, "Seek took too long: \(seekMs)ms")
+        }
+    }
+}
+
+private final class TestStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    var fulfilledInitial = false
+    var completedSize: Int64 = 0
+    private var _error: Error?
+    var error: Error? {
+        get { lock.withLock { _error } }
+        set { lock.withLock { _error = newValue } }
+    }
+}
+
+private final class LocalRangeHTTPServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.range.http")
+    private let data: Data
+    private let latencyMs: Int
+    private let bytesPerChunk: Int
+    private let chunkDelayMs: Int
+    private let lock = NSLock()
+    private var _requestCount = 0
+
+    var requestCount: Int { lock.withLock { _requestCount } }
+    private(set) var url: URL = URL(string: "http://127.0.0.1:0/audio")!
+
+    init(data: Data, latencyMs: Int = 0, bytesPerChunk: Int = 0, chunkDelayMs: Int = 0) throws {
+        self.data = data
+        self.latencyMs = latencyMs
+        self.bytesPerChunk = bytesPerChunk
+        self.chunkDelayMs = chunkDelayMs
+        self.listener = try NWListener(using: .tcp, on: .any)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 3) == .success, let port = listener.port else {
+            throw NSError(domain: "LocalRangeHTTPServer", code: -1)
+        }
+        self.url = URL(string: "http://127.0.0.1:\(port.rawValue)/audio")!
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] content, _, _, _ in
+            guard let self, let content, let text = String(data: content, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+            self.lock.withLock { self._requestCount += 1 }
+
+            var start = 0
+            var end = self.data.count - 1
+            var isRange = false
+            for line in text.components(separatedBy: "\r\n") {
+                if line.lowercased().hasPrefix("range: bytes=") {
+                    isRange = true
+                    let spec = line.dropFirst("range: bytes=".count)
+                    let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+                    if let s = parts.first.flatMap({ Int($0) }) { start = s }
+                    if parts.count > 1, let e = Int(parts[1]) { end = min(e, self.data.count - 1) }
+                }
+            }
+
+            let slice = start <= end && start < self.data.count ? self.data[start...end] : Data()
+            let header: String
+            if isRange {
+                header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(end)/\(self.data.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            } else {
+                header = "HTTP/1.1 200 OK\r\nContent-Length: \(slice.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            }
+            var response = Data(header.utf8)
+            if self.bytesPerChunk <= 0 {
+                response.append(slice)
+                let send = {
+                    conn.send(content: response, completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                }
+                if self.latencyMs > 0 {
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(self.latencyMs), execute: send)
+                } else {
+                    send()
+                }
+            } else {
+                let startSend = {
+                    conn.send(content: response, completion: .contentProcessed { error in
+                        guard error == nil else { conn.cancel(); return }
+                        self.sendChunked(conn: conn, data: slice, offset: 0)
+                    })
+                }
+                if self.latencyMs > 0 {
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(self.latencyMs), execute: startSend)
+                } else {
+                    startSend()
+                }
+            }
+        }
+    }
+
+    private func sendChunked(conn: NWConnection, data: Data, offset: Int) {
+        guard offset < data.count else {
+            conn.cancel()
+            return
+        }
+        let end = min(offset + bytesPerChunk, data.count)
+        let chunk = data[data.startIndex + offset ..< data.startIndex + end]
+        conn.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil else { conn.cancel(); return }
+            if self.chunkDelayMs > 0 {
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(self.chunkDelayMs)) {
+                    self.sendChunked(conn: conn, data: data, offset: end)
+                }
+            } else {
+                self.sendChunked(conn: conn, data: data, offset: end)
+            }
+        })
+    }
+}

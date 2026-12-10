@@ -1,0 +1,15 @@
+{
+  "originHash" : "cbc20380baf91dec093ce2ec275974976d5faadbce32797f73bb3148a58cbd34",
+  "pins" : [
+    {
+      "identity" : "ffmpeg-kit-spm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/codewithtamim/ffmpeg-kit-spm.git",
+      "state" : {
+        "revision" : "f931c15092b8dc740a1944083e5622a0f1a3ca77",
+        "version" : "1.0.1"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -91,8 +91,13 @@ final class OnlineLibraryIntegration {
                 throw NeteaseAccountError.authenticationRequired
             }
             let stream = try await music.stream(songID: parts.song)
+            if let cached = music.cachedStreamURL(owner: parts.owner, songID: parts.song, stream: stream) {
+                return PlaybackResource(url: cached, quality: stream.quality.rawValue, songID: id)
+            }
+            let cacheConfig = music.streamCacheConfiguration(owner: parts.owner, songID: parts.song, stream: stream)
             return PlaybackResource(url: stream.url, expiresAt: stream.expiresAt, quality: stream.quality.rawValue,
-                                    autoMixSource: music.autoMixSource(owner: parts.owner, songID: parts.song, stream: stream))
+                                    autoMixSource: music.autoMixSource(owner: parts.owner, songID: parts.song, stream: stream),
+                                    streamCache: cacheConfig)
         }
         container.songLibrary.onlineFavoriteAction = { [weak account, weak music, toasts = container.toasts] id, liked in
             guard let account, let music, let parts = OnlineSongIdentity.parse(id),
