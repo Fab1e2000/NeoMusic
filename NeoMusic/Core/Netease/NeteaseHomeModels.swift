@@ -22,6 +22,11 @@ enum NeteaseHomeCategory: String, CaseIterable, Codable, Sendable {
     case charts, followedArtists, scenePlaylists, newSongs
 }
 
+enum NeteaseHomeShelfKind: String, Codable, Sendable, Equatable {
+    case songs
+    case covers
+}
+
 enum NeteasePlaylistTitle {
     private static let editorialCreators: Set<String> = [
         "云音乐官方歌单", "云音乐私人雷达", "云音乐VIP", "云音乐游戏酱",
@@ -95,17 +100,49 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
     }
 
     struct Block: Codable, Sendable, Equatable, Identifiable {
+        private static let excludedBlockCodes: Set<String> = [
+            "HOMEPAGE_BANNER",
+            "HOMEPAGE_BLOCK_OLD_DRAGON_BALL",
+            "HOMEPAGE_BLOCK_HOT_TOPIC",
+            "HOMEPAGE_MUSIC_CALENDAR",
+            "HOMEPAGE_VOICELIST_RCMD",
+            "HOMEPAGE_PODCAST24",
+            "HOMEPAGE_BLOCK_YUNCUN_PRODUCED",
+            "HOMEPAGE_BLOCK_VIDEO_PLAYLIST",
+            "HOMEPAGE_BLOCK_NEW_HOT_COMMENT",
+            "HOMEPAGE_VOICEBOOK_RCMD"
+        ]
+
+        private static let excludedCodeTokens: [String] = [
+            "BANNER", "DRAGON_BALL", "CALENDAR", "TOPIC",
+            "PODCAST", "VOICE", "VIDEO", "YUNCUN",
+            "COMMENT", "LIVE", "KSONG", "AD_", "GAME"
+        ]
+
         var kind: BlockKind? {
             switch blockCode {
             case "HOMEPAGE_BLOCK_TOPLIST": .charts
             case "HOMEPAGE_BLOCK_OLD_SUBSCRIBE_ARTIST_NEW": .followedArtists
+            case "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG_ALBUM": .newReleases
             default: BlockKind(rawValue: blockCode)
             }
         }
         let blockCode: String
         let uiElement: Element?
         let creatives: [Creative]?
+
+        var isNonMusicBlock: Bool {
+            let upper = blockCode.uppercased()
+            if Self.excludedBlockCodes.contains(upper) { return true }
+            if Self.excludedCodeTokens.contains(where: { upper.contains($0) }) { return true }
+            let normalizedTitle = title.filter { !$0.isWhitespace }
+            if normalizedTitle == "视频合辑" || normalizedTitle == "音乐日历" { return true }
+            if normalizedTitle.contains("播客") || normalizedTitle.contains("有声书") { return true }
+            return false
+        }
+
         var category: NeteaseHomeCategory? {
+            guard !isNonMusicBlock else { return nil }
             let normalizedTitle = title.filter { !$0.isWhitespace }
             switch blockCode {
             case "NEOMUSIC_NEW_SONGS": return .newSongs
@@ -118,26 +155,88 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             case .recommendedPlaylists: return .recommendedPlaylists
             case .radarPlaylists: return .radarPlaylists
             case .officialPlaylists: return .scenePlaylists
-            case .newReleases: return normalizedTitle.contains("每周新热趋势") ? .newSongs : nil
+            case .newReleases: return .newSongs
             case .recommendedSongs, .vipSongs:
                 if normalizedTitle.contains("根据你喜欢") || normalizedTitle.contains("根据你喜爱") { return .likedSongs }
-                if normalizedTitle.hasPrefix("根据") { return .songRecommendations }
+                return .songRecommendations
+            case nil:
+                if normalizedTitle.contains("雷达") { return .radarPlaylists }
                 return nil
-            case nil: return nil
             }
         }
-        var contentIdentity: String { blockCode + "/" + (title.isEmpty ? creatives?.first?.creativeId ?? "" : title) }
-        var id: String { category?.rawValue ?? blockCode + "/" + (creatives?.first?.creativeId ?? "") }
-        var title: String { uiElement?.subTitle?.title ?? uiElement?.mainTitle?.title ?? "" }
-        var hasDisplayableResources: Bool {
-            resources.contains { resource in
-                if category == .likedSongs || category == .songRecommendations {
-                    return resource.song != nil && !resource.title.isEmpty
+
+        var shelfKind: NeteaseHomeShelfKind? {
+            guard !isNonMusicBlock,
+                  !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            var songCount = 0
+            var coverCount = 0
+            for resource in resources where resource.isDisplayable {
+                let type = resource.resourceType?.lowercased() ?? ""
+                if type == "song" {
+                    if resource.song != nil { songCount += 1 }
+                } else if ["list", "playlist", "album", "artist"].contains(type) {
+                    coverCount += 1
                 }
-                if resource.resourceType?.lowercased() == "song" { return resource.song != nil && !resource.title.isEmpty }
-                return !resource.title.isEmpty
             }
+            guard songCount + coverCount > 0 else { return nil }
+            if kind == .recommendedSongs || kind == .vipSongs || blockCode == "NEOMUSIC_NEW_SONGS" {
+                return songCount > 0 ? .songs : nil
+            }
+            return songCount > 0 && songCount >= coverCount ? .songs : .covers
         }
+
+        var expandedMusicBlocks: [Block] {
+            guard !isNonMusicBlock else { return [] }
+            guard blockCode == "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG",
+                  let creatives, !creatives.isEmpty else {
+                return hasDisplayableResources ? [self] : []
+            }
+            let songCreatives: [Creative] = creatives.compactMap { creative in
+                let songs = (creative.resources ?? []).filter {
+                    $0.isSupportedMusicResource && $0.isDisplayable && $0.resourceType?.lowercased() == "song" && $0.song != nil
+                }
+                guard !songs.isEmpty else { return nil }
+                return Creative(creativeId: creative.creativeId, creativeType: creative.creativeType,
+                                uiElement: creative.uiElement, resources: songs)
+            }
+            let coverCreatives: [Creative] = creatives.compactMap { creative in
+                let covers = (creative.resources ?? []).filter {
+                    $0.isSupportedMusicResource && $0.isDisplayable && ["album", "list", "playlist", "artist"].contains($0.resourceType?.lowercased() ?? "")
+                }
+                guard !covers.isEmpty else { return nil }
+                return Creative(creativeId: creative.creativeId, creativeType: creative.creativeType,
+                                uiElement: creative.uiElement, resources: covers)
+            }
+            if !songCreatives.isEmpty && !coverCreatives.isEmpty {
+                let baseTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let songTitle = (baseTitle.isEmpty || baseTitle == "新歌新碟") ? "新歌速递" : baseTitle
+                let hasAlbums = coverCreatives.contains { ($0.resources ?? []).contains { $0.resourceType?.lowercased() == "album" } }
+                let coverTitle = hasAlbums ? "新碟上架" : baseTitle
+                let songBlock = Block(
+                    blockCode: "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG",
+                    uiElement: Element(mainTitle: nil, subTitle: .init(title: songTitle), image: nil),
+                    creatives: songCreatives
+                )
+                let coverBlock = Block(
+                    blockCode: "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG_ALBUM",
+                    uiElement: Element(mainTitle: nil, subTitle: .init(title: coverTitle), image: nil),
+                    creatives: coverCreatives
+                )
+                return [songBlock, coverBlock].filter(\.hasDisplayableResources)
+            }
+            return hasDisplayableResources ? [self] : []
+        }
+
+        var contentIdentity: String { blockCode + "/" + (title.isEmpty ? creatives?.first?.creativeId ?? "" : title) }
+        var id: String {
+            if blockCode.hasPrefix("NEOMUSIC_") { return blockCode }
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let anchor = creatives?.first?.creativeId ?? resources.first?.id ?? ""
+            let parts = [blockCode, trimmedTitle, anchor].filter { !$0.isEmpty }
+            return parts.joined(separator: "/")
+        }
+        var title: String { uiElement?.subTitle?.title ?? uiElement?.mainTitle?.title ?? "" }
+        var hasDisplayableResources: Bool { shelfKind != nil }
         var resources: [Resource] {
             var result: [Resource] = []
             var indices: [String: Int] = [:]
@@ -226,4 +325,77 @@ extension NeteaseMusicClient {
         let response: Response = try await read("/api/homepage/block/page", fields, credential)
         return response.data
     }
+
+    #if DEBUG
+    @concurrent func rawHomeFeedReport(credential: NeteaseCredential?) async throws -> String {
+        var lines: [String] = [
+            "登录状态：\(credential == nil ? "未登录（匿名）" : "已登录真实账号")"
+        ]
+        var cursor: String?
+        var seenCursors = Set<String>()
+        var pageIndex = 0
+        var blockIndex = 0
+
+        while pageIndex < 8 {
+            try Task.checkCancellation()
+            pageIndex += 1
+            var fields: [String: any Sendable] = ["refresh": pageIndex == 1]
+            if let cursor, !cursor.isEmpty { fields["cursor"] = cursor }
+            let raw = try await transport.request(path: "/api/homepage/block/page", fields: fields, credential: credential, retryTLS: true)
+            guard let root = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                  let data = root["data"] as? [String: Any] else {
+                lines.append("第 \(pageIndex) 页：无法解析 data 字典")
+                break
+            }
+            if pageIndex == 1 {
+                let pageConfig = data["pageConfig"] as? [String: Any]
+                let mode = (pageConfig?["homepageMode"] as? String) ?? "未知"
+                lines.append("homepageMode：\(mode)")
+                lines.append("data 顶层字段：\(data.keys.sorted().joined(separator: ", "))")
+                lines.append("")
+            }
+            let blocks = (data["blocks"] as? [[String: Any]]) ?? []
+            for block in blocks {
+                blockIndex += 1
+                let code = (block["blockCode"] as? String) ?? "(无代号)"
+                let showType = (block["showType"] as? String) ?? "-"
+                let ui = block["uiElement"] as? [String: Any]
+                let subTitle = (ui?["subTitle"] as? [String: Any])?["title"] as? String
+                let mainTitle = (ui?["mainTitle"] as? [String: Any])?["title"] as? String
+                let title = subTitle ?? mainTitle ?? ""
+                let creatives = (block["creatives"] as? [[String: Any]]) ?? []
+                var resourceTypes: [String] = []
+                var samples: [String] = []
+                for creative in creatives {
+                    if let cTitle = ((creative["uiElement"] as? [String: Any])?["mainTitle"] as? [String: Any])?["title"] as? String,
+                       !cTitle.isEmpty, samples.count < 5, !samples.contains(cTitle) {
+                        samples.append(cTitle)
+                    }
+                    let resources = (creative["resources"] as? [[String: Any]]) ?? []
+                    for res in resources {
+                        if let rt = res["resourceType"] as? String, !resourceTypes.contains(rt) {
+                            resourceTypes.append(rt)
+                        }
+                        if let rTitle = ((res["uiElement"] as? [String: Any])?["mainTitle"] as? [String: Any])?["title"] as? String,
+                           !rTitle.isEmpty, samples.count < 5, !samples.contains(rTitle) {
+                            samples.append(rTitle)
+                        }
+                    }
+                }
+                let hasDSL = block["dslData"] != nil
+                lines.append(String(format: "[%02d] P%d | %@ | showType=%@%@",
+                                    blockIndex, pageIndex, code, showType, hasDSL ? " | 含dslData" : ""))
+                lines.append("     标题：\(title.isEmpty ? "（无标题）" : title) | 资源类型：\(resourceTypes.isEmpty ? "-" : resourceTypes.joined(separator: ","))")
+                if !samples.isEmpty {
+                    lines.append("     样本：\(samples.joined(separator: " / "))")
+                }
+            }
+            let hasMore = (data["hasMore"] as? Bool) == true
+            let nextCursor = data["cursor"] as? String
+            guard hasMore, let nextCursor, !nextCursor.isEmpty, seenCursors.insert(nextCursor).inserted else { break }
+            cursor = nextCursor
+        }
+        return lines.joined(separator: "\n")
+    }
+    #endif
 }

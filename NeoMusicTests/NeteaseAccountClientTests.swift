@@ -67,10 +67,10 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded")
         let cookies = try XCTUnwrap(request.value(forHTTPHeaderField: "Cookie"))
         XCTAssertTrue(cookies.contains("MUSIC_U=fixture-token"))
-        XCTAssertTrue(cookies.contains("os=ios"))
-        XCTAssertTrue(cookies.contains("osver=18.0"))
+        XCTAssertTrue(cookies.contains("os=pc"))
+        XCTAssertTrue(cookies.contains("appver=3.1.17.204416"))
         XCTAssertFalse(cookies.contains("NMTID="))
-        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "NeteaseMusic 9.0.90/5038 (iPhone; iOS 18.0; zh_CN)")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)")
         let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         XCTAssertTrue(body.hasPrefix("params="))
         XCTAssertFalse(body.contains("fixture-token"))
@@ -84,14 +84,41 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(header["MUSIC_U"], "fixture-token")
         XCTAssertEqual(header["__csrf"], "fixture-csrf")
         XCTAssertEqual(header["deviceId"], "fixture-device")
-        XCTAssertEqual(header["os"], "ios")
-        XCTAssertEqual(header["osver"], "18.0")
-        XCTAssertEqual(header["appver"], "9.0.90")
+        XCTAssertEqual(header["os"], "pc")
+        XCTAssertEqual(header["osver"], "Microsoft-Windows-10-Professional-build-19045-64bit")
+        XCTAssertEqual(header["appver"], "3.1.17.204416")
+        XCTAssertEqual(header["channel"], "netease")
+        XCTAssertEqual(header["versioncode"], "140")
+        XCTAssertEqual(header["resolution"], "1920x1080")
         XCTAssertNil(header["NMTID"])
         XCTAssertEqual(payload["e_r"] as? Bool, false)
         let expectedDigest = Insecure.MD5.hash(data: Data("nobody\(parts[0])use\(parts[1])md5forencrypt".utf8))
             .map { String(format: "%02x", $0) }.joined()
         XCTAssertEqual(parts[2], expectedDigest)
+
+        let playbackRequest = try NeteaseAccountClient(deviceID: "fixture-device")
+            .makeRequest(credential: credential, path: "/api/song/enhance/player/url/v1", profile: .playback)
+        let playbackHeader = try eapiHeader(of: playbackRequest)
+        XCTAssertEqual(playbackHeader["os"], "ios")
+        XCTAssertEqual(playbackHeader["appver"], "9.0.90")
+
+        let clientLogRequest = try NeteaseAccountClient(deviceID: "fixture-device")
+            .makeRequest(credential: credential, path: "/api/feedback/weblog", profile: .clientLog)
+        XCTAssertEqual(clientLogRequest.url?.absoluteString, "https://clientlog.music.163.com/eapi/feedback/weblog")
+        let clientLogHeader = try eapiHeader(of: clientLogRequest)
+        XCTAssertEqual(clientLogHeader["os"], "osx")
+        XCTAssertEqual(clientLogHeader["appver"], "3.1.17.204416")
+    }
+
+    func testPersistedDeviceIDRemainsStableAcrossClientInstances() throws {
+        let suiteName = "netease-device-id-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let first = NeteaseAccountClient(defaults: defaults)
+        let second = NeteaseAccountClient(defaults: defaults)
+        XCTAssertEqual(first.deviceID.count, 52)
+        XCTAssertEqual(first.deviceID, second.deviceID)
+        XCTAssertEqual(defaults.string(forKey: AppDefaultsKey.neteaseDeviceID), first.deviceID)
     }
 
     @MainActor func testServerNMTIDIsReusedAcrossWebAndEAPIForSameCredential() async throws {
@@ -501,4 +528,484 @@ private final class NeteaseAccountURLProtocol: URLProtocol, @unchecked Sendable 
         }
         expectation?.fulfill()
     }
+}
+
+@MainActor
+final class NeteaseHomeDynamicFeedTests: XCTestCase {
+    private func makeSong(_ id: Int64, title: String, artist: String = "Artist") -> NeteaseMusicSong {
+        .init(
+            id: id,
+            title: title,
+            artist: artist,
+            album: "Album",
+            artworkURL: nil,
+            duration: 180,
+            albumID: id + 1_000
+        )
+    }
+
+    private func makeBlock(
+        code: String,
+        title: String,
+        creatives: [NeteaseHomeFeed.Creative]
+    ) -> NeteaseHomeFeed.Block {
+        .init(
+            blockCode: code,
+            uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
+            creatives: creatives
+        )
+    }
+
+    private func makeResource(
+        type: String,
+        id: Int64,
+        title: String,
+        subtitle: String = ""
+    ) -> NeteaseHomeFeed.Resource {
+        .init(
+            type: type,
+            id: id,
+            title: title,
+            artist: subtitle,
+            image: nil
+        )
+    }
+
+    func testDynamicFeedPreservesNativeOrderSplitsDualReleaseBlockAndFiltersNonMusicBlocks() throws {
+        let s1 = makeSong(101, title: "before light", artist: "keeno")
+        let s2 = makeSong(102, title: "束花线", artist: "花譜")
+        let s3 = makeSong(103, title: "雨女", artist: "TsukiP")
+        let s4 = makeSong(104, title: "スロウリー", artist: "明透")
+        let s5 = makeSong(105, title: "コンパスローズ", artist: "世界電情")
+        let s6 = makeSong(106, title: "いつか分かる", artist: "nananinari")
+        let s7 = makeSong(107, title: "夜行新曲", artist: "春猿火")
+        let s8 = makeSong(108, title: "晨雾新曲", artist: "ヰ世界情緒")
+
+        let feed = NeteaseHomeFeed(
+            blocks: [
+                makeBlock(code: "HOMEPAGE_BANNER", title: "横幅广告", creatives: [
+                    .init(creativeId: "b1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "album", id: 901, title: "广告专辑")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_OLD_DRAGON_BALL", title: "入口", creatives: []),
+                makeBlock(code: "HOMEPAGE_BLOCK_PLAYLIST_RCMD", title: "推荐歌单", creatives: [
+                    .init(creativeId: "p1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 201, title: "夜晚散步")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_STYLE_RCMD", title: "根据你喜欢的歌曲推荐", creatives: [
+                    .init(creativeId: "group-a", creativeType: nil, uiElement: nil, resources: [.init(song: s1), .init(song: s2)]),
+                    .init(creativeId: "group-b", creativeType: nil, uiElement: nil, resources: [.init(song: s3), .init(song: s4)])
+                ]),
+                makeBlock(code: "HOMEPAGE_MUSIC_CALENDAR", title: "音乐日历", creatives: [
+                    .init(creativeId: "cal-1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "album", id: 902, title: "日历预告专辑")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_MGC_PLAYLIST", title: "你的雷达歌单", creatives: [
+                    .init(creativeId: "r1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 202, title: "私人雷达", subtitle: "云音乐私人雷达")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_VIDEO_PLAYLIST", title: "视频合辑", creatives: [
+                    .init(creativeId: "v1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 903, title: "视频歌单伪装")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_STYLE_RCMD", title: "专属你的「放松」精选", creatives: [
+                    .init(creativeId: "relax-1", creativeType: nil, uiElement: nil, resources: [.init(song: s5)]),
+                    .init(creativeId: "relax-2", creativeType: nil, uiElement: nil, resources: [.init(song: s6)])
+                ]),
+                makeBlock(code: "HOMEPAGE_VOICELIST_RCMD", title: "热门播客", creatives: [
+                    .init(creativeId: "pod-1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 904, title: "播客节目")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG", title: "新歌新碟", creatives: [
+                    .init(creativeId: "new-s1", creativeType: nil, uiElement: nil, resources: [.init(song: s7)]),
+                    .init(creativeId: "new-s2", creativeType: nil, uiElement: nil, resources: [.init(song: s8)]),
+                    .init(creativeId: "new-a1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "album", id: 301, title: "NEW ROMANCER", subtitle: "RIM")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG", title: "每周新热趋势", creatives: [
+                    .init(creativeId: "trend-1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 203, title: "独立电子新潮")])
+                ])
+            ],
+            hasMore: false,
+            cursor: nil
+        )
+
+        let sections = HomeMusicIntegration.feedSections(feed, ownerID: "42", artwork: { _ in .playlist })
+        XCTAssertEqual(
+            sections.map(\.title),
+            [
+                "推荐歌单",
+                "根据你喜欢的歌曲推荐",
+                "你的雷达歌单",
+                "专属你的「放松」精选",
+                "新歌速递",
+                "新碟上架",
+                "每周新热趋势"
+            ]
+        )
+        XCTAssertEqual(
+            sections.map(\.kind),
+            [.covers, .songs, .covers, .songs, .songs, .covers, .covers]
+        )
+        XCTAssertEqual(Set(sections.map(\.id)).count, sections.count)
+
+        let multiSongSection = sections[1]
+        XCTAssertEqual(multiSongSection.items.map(\.groupID), ["group-a", "group-a", "group-b", "group-b"])
+        let multiPlayback = try XCTUnwrap(
+            HomeMusicIntegration.feedPlayback(feed, section: multiSongSection.id, item: "song/104")
+        )
+        XCTAssertEqual(multiPlayback.songs.map(\.id), [103, 104])
+        XCTAssertEqual(multiPlayback.index, 1)
+
+        let singleSongCreativeSection = sections[3]
+        XCTAssertEqual(
+            singleSongCreativeSection.items.map(\.groupID),
+            [singleSongCreativeSection.id, singleSongCreativeSection.id]
+        )
+        let shelfPlayback = try XCTUnwrap(
+            HomeMusicIntegration.feedPlayback(feed, section: singleSongCreativeSection.id, item: "song/106")
+        )
+        XCTAssertEqual(shelfPlayback.songs.map(\.id), [105, 106])
+        XCTAssertEqual(shelfPlayback.index, 1)
+
+        let splitNewSongsSection = sections[4]
+        let newSongPlayback = try XCTUnwrap(
+            HomeMusicIntegration.feedPlayback(feed, section: splitNewSongsSection.id, item: "song/108")
+        )
+        XCTAssertEqual(newSongPlayback.songs.map(\.id), [107, 108])
+        XCTAssertTrue(newSongPlayback.givesFeedback)
+    }
+
+    func testDisplayFeedBlocksInsertsSupplementalsOnlyWhenAbsentFromNativeFeed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let profile = NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil)
+        let saved = NeteaseSavedSession(profile: profile, credential: try NeteaseCredential(musicU: "fixture-session"))
+        let cache = NeteasePageCache(directory: directory)
+
+        let fallbackPlaylist = NeteaseMusicPlaylist(
+            id: 501, title: "每日精选歌单", creator: "Creator", creatorID: 1,
+            artworkURL: nil, trackCount: 10, isFavorites: false
+        )
+        let fallbackFollowed = NeteaseHomeSupplemental.block(
+            code: "NEOMUSIC_FOLLOWED_RELEASES",
+            title: "你关注的艺人新动向",
+            resources: [makeResource(type: "album", id: 601, title: "明透", subtitle: "明透")]
+        )
+        let fallbackNewSongs = NeteaseHomeSupplemental.block(
+            code: "NEOMUSIC_NEW_SONGS",
+            title: "新歌速递",
+            resources: [.init(song: makeSong(701, title: "新歌一号"))]
+        )
+        let fallbackCharts = NeteaseHomeSupplemental.block(
+            code: "NEOMUSIC_CHARTS",
+            title: "排行榜",
+            resources: [makeResource(type: "list", id: 801, title: "热歌榜")]
+        )
+
+        let sparseFeed = NeteaseHomeFeed(
+            blocks: [
+                makeBlock(code: "HOMEPAGE_BLOCK_STYLE_RCMD", title: "根据你喜欢的歌曲推荐", creatives: [
+                    .init(creativeId: "c1", creativeType: nil, uiElement: nil, resources: [.init(song: makeSong(11, title: "Song A"))])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_MGC_PLAYLIST", title: "你的雷达歌单", creatives: [
+                    .init(creativeId: "c2", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 12, title: "私人雷达")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_STYLE_RCMD", title: "专属你的「夜晚」精选", creatives: [
+                    .init(creativeId: "c3", creativeType: nil, uiElement: nil, resources: [.init(song: makeSong(13, title: "Song B"))])
+                ])
+            ],
+            hasMore: false,
+            cursor: nil
+        )
+
+        try await cache.save(sparseFeed, scope: "7", key: "feed")
+        try await cache.save([fallbackPlaylist], scope: "7", key: "recommendations")
+        try await cache.save(fallbackFollowed, scope: "7", key: "home-followed")
+        try await cache.save(fallbackNewSongs, scope: "7", key: "home-new-songs")
+        try await cache.save(fallbackCharts, scope: "7", key: "home-charts")
+
+        let sparseStore = NeteaseHomeStore(directory: directory)
+        await sparseStore.activate(saved, refresh: false)
+        XCTAssertEqual(
+            sparseStore.displayFeedBlocks.map(\.title),
+            [
+                "根据你喜欢的歌曲推荐",
+                "推荐歌单",
+                "你的雷达歌单",
+                "你关注的艺人新动向",
+                "专属你的「夜晚」精选",
+                "新歌速递",
+                "排行榜"
+            ]
+        )
+
+        let richNativeFeed = NeteaseHomeFeed(
+            blocks: [
+                makeBlock(code: "HOMEPAGE_BLOCK_PLAYLIST_RCMD", title: "甄选歌单", creatives: [
+                    .init(creativeId: "n1", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 21, title: "原生歌单")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_OLD_SUBSCRIBE_ARTIST_NEW", title: "关注歌手新碟", creatives: [
+                    .init(creativeId: "n2", creativeType: nil, uiElement: nil, resources: [makeResource(type: "album", id: 22, title: "原生新碟", subtitle: "RIM")])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG", title: "新歌速递", creatives: [
+                    .init(creativeId: "n3", creativeType: nil, uiElement: nil, resources: [.init(song: makeSong(23, title: "原生新歌"))])
+                ]),
+                makeBlock(code: "HOMEPAGE_BLOCK_TOPLIST", title: "官方榜单", creatives: [
+                    .init(creativeId: "n4", creativeType: nil, uiElement: nil, resources: [makeResource(type: "list", id: 24, title: "飙升榜")])
+                ])
+            ],
+            hasMore: false,
+            cursor: nil
+        )
+        try await cache.save(richNativeFeed, scope: "7", key: "feed")
+
+        let richStore = NeteaseHomeStore(directory: directory)
+        await richStore.activate(saved, refresh: false)
+        XCTAssertEqual(
+            richStore.displayFeedBlocks.map(\.title),
+            ["甄选歌单", "关注歌手新碟", "新歌速递", "官方榜单"]
+        )
+    }
+
+    func testHeroDeckInterleavesFluidCardsWithLatestReleaseSimilarSeedAndLiveNowPlayingUpdates() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixedNow = Date(timeIntervalSince1970: 1_765_440_000)
+        let today = NeteaseHomeStore.day(fixedNow)
+        let profile = NeteaseProfile(userID: 9, nickname: "Elster", avatarURL: nil)
+        let saved = NeteaseSavedSession(profile: profile, credential: try NeteaseCredential(musicU: "fixture-session"))
+        let cache = NeteasePageCache(directory: directory)
+
+        let dailySeed = makeSong(301, title: "スロウリー", artist: "明透")
+        let dailySnapshot = NeteaseDailySnapshot(date: today, songs: [dailySeed], id: today)
+        let followedBlock = NeteaseHomeSupplemental.block(
+            code: "NEOMUSIC_FOLLOWED_RELEASES",
+            title: "你关注的艺人新动向",
+            resources: [makeResource(type: "album", id: 401, title: "NEW ROMANCER", subtitle: "RIM")]
+        )
+        let nativeFeed = NeteaseHomeFeed(
+            blocks: [
+                makeBlock(code: "HOMEPAGE_BLOCK_MGC_PLAYLIST", title: "你的雷达歌单", creatives: [
+                    .init(creativeId: "r1", creativeType: nil, uiElement: nil, resources: [
+                        makeResource(type: "list", id: 501, title: "私人雷达", subtitle: "云音乐私人雷达")
+                    ])
+                ])
+            ],
+            hasMore: false,
+            cursor: nil
+        )
+
+        try await cache.save(dailySnapshot, scope: "9", key: "daily:" + today)
+        try await cache.save(followedBlock, scope: "9", key: "home-followed")
+        try await cache.save(nativeFeed, scope: "9", key: "feed")
+
+        let homeStore = NeteaseHomeStore(directory: directory, now: { fixedNow })
+        let account = NeteaseAccount(
+            readSession: { saved },
+            saveSession: { _ in },
+            deleteSession: {},
+            validateCredential: { _ in profile },
+            cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() },
+            clearAvatarCache: {},
+            home: homeStore
+        )
+        await account.restoreCachedContent()
+        await account.restoreHomeCachedContent()
+
+        let firstPlaying = LibrarySongItem(
+            id: "netease:9:901",
+            title: "束花线",
+            artist: "花譜",
+            album: "观测",
+            albumArtist: "花譜",
+            trackNumber: 1,
+            artwork: .missing
+        )
+        let secondPlaying = LibrarySongItem(
+            id: "netease:9:902",
+            title: "before light",
+            artist: "keeno",
+            album: "before light",
+            albumArtist: "keeno",
+            trackNumber: 2,
+            artwork: .missing
+        )
+        let emptyPlayer = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        let app = AppContainer()
+        let integrationWithFallbackSeed = HomeMusicIntegration(account: account, container: app, player: emptyPlayer)
+        integrationWithFallbackSeed.connect()
+
+        let fallbackDeck = integrationWithFallbackSeed.heroDeckModel.items
+        XCTAssertEqual(fallbackDeck.map(\.id), [
+            "quick:dailySongs",
+            "cover:album:401",
+            "quick:heartMode",
+            "cover:similar:301",
+            "quick:privateRoaming",
+            "cover:playlist:501",
+            "quick:hotSongs"
+        ])
+        if case .coverCard(let releaseCard) = fallbackDeck[1] {
+            XCTAssertEqual(releaseCard.eyebrow, "最新发行")
+            XCTAssertEqual(releaseCard.title, "NEW ROMANCER")
+            XCTAssertEqual(releaseCard.subtitle, "RIM")
+        } else {
+            XCTFail("Expected latest release hero card at index 1")
+        }
+        if case .coverCard(let similarCard) = fallbackDeck[3] {
+            XCTAssertEqual(similarCard.eyebrow, "从「スロウリー」听起")
+            XCTAssertEqual(similarCard.title, "相似歌曲推荐")
+        } else {
+            XCTFail("Expected fallback similar-song hero card at index 3")
+        }
+
+        let livePlayer = NowPlayingModel(queue: [firstPlaying, secondPlaying], currentIndex: 0, isPlaying: false)
+        let liveIntegration = HomeMusicIntegration(account: account, container: AppContainer(), player: livePlayer)
+        liveIntegration.connect()
+        XCTAssertEqual(liveIntegration.heroDeckModel.items[3].id, "cover:similar:901")
+
+        livePlayer.select(1)
+        await Task.yield()
+        XCTAssertEqual(liveIntegration.heroDeckModel.items[3].id, "cover:similar:902")
+        if case .coverCard(let updatedSimilar) = liveIntegration.heroDeckModel.items[3] {
+            XCTAssertEqual(updatedSimilar.eyebrow, "从「before light」听起")
+            XCTAssertEqual(updatedSimilar.subtitle, "keeno 与相似曲风")
+        } else {
+            XCTFail("Expected live similar-song hero card to track current online song")
+        }
+    }
+
+    func testPlaybackReportingSendsStartPlayAndDurationLogsToClientLog() async throws {
+        NeteaseCaptureURLProtocol.captured.withLock { $0 = [] }
+        let configuration = NeteaseAccountClient.sessionConfiguration()
+        configuration.protocolClasses = [NeteaseCaptureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        let client = NeteaseMusicClient(transport: transport)
+        let credential = try NeteaseCredential(musicU: "fixture-session", csrf: "fixture-csrf")
+
+        try await client.reportPlaybackStart(songID: 186016, sourceID: 24381616, credential: credential)
+        try await client.reportPlaybackDuration(songID: 186016, sourceID: 24381616, seconds: 215, wifi: true, credential: credential)
+
+        let requests = NeteaseCaptureURLProtocol.captured.withLock { $0 }
+        XCTAssertEqual(requests.count, 2)
+        guard requests.count == 2 else { return }
+        XCTAssertEqual(requests[0].url?.absoluteString, "https://clientlog.music.163.com/eapi/feedback/weblog")
+        XCTAssertEqual(requests[1].url?.absoluteString, "https://clientlog.music.163.com/eapi/feedback/weblog")
+
+        let firstPayload = try decodeEAPIPayload(requests[0])
+        XCTAssertEqual((firstPayload["header"] as? [String: String])?["os"], "osx")
+        let firstLogsString = try XCTUnwrap(firstPayload["logs"] as? String)
+        let firstLogs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(firstLogsString.utf8)) as? [[String: Any]])
+        XCTAssertEqual(firstLogs.first?["action"] as? String, "startplay")
+        let firstJSON = try XCTUnwrap(firstLogs.first?["json"] as? [String: Any])
+        XCTAssertEqual(firstJSON["id"] as? String, "186016")
+        XCTAssertEqual(firstJSON["content"] as? String, "id=24381616")
+
+        let secondPayload = try decodeEAPIPayload(requests[1])
+        let secondLogsString = try XCTUnwrap(secondPayload["logs"] as? String)
+        let secondLogs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(secondLogsString.utf8)) as? [[String: Any]])
+        XCTAssertEqual(secondLogs.first?["action"] as? String, "play")
+        let secondJSON = try XCTUnwrap(secondLogs.first?["json"] as? [String: Any])
+        XCTAssertEqual(secondJSON["end"] as? String, "playend")
+        XCTAssertEqual(secondJSON["id"] as? String, "186016")
+        XCTAssertEqual(secondJSON["sourceId"] as? String, "24381616")
+        XCTAssertEqual(secondJSON["time"] as? String, "215")
+        XCTAssertEqual(secondJSON["wifi"] as? Int, 1)
+    }
+
+    func testHomeFeedSendsRefreshFalseOnInitialLoadAndRefreshTrueOnlyWhenShufflingLoadedFeed() async throws {
+        NeteaseCaptureURLProtocol.captured.withLock { $0 = [] }
+        let configuration = NeteaseAccountClient.sessionConfiguration()
+        configuration.protocolClasses = [NeteaseCaptureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        let store = NeteaseHomeStore(client: NeteaseMusicClient(transport: transport), directory: directory)
+        let saved = NeteaseSavedSession(
+            profile: NeteaseProfile(userID: 5, nickname: "Tester", avatarURL: nil),
+            credential: try NeteaseCredential(musicU: "fixture-session")
+        )
+        await store.activate(saved, refresh: false)
+
+        await store.retry(.feed)
+        await store.refresh(force: true)
+
+        let feedRequests = NeteaseCaptureURLProtocol.captured.withLock { $0 }.filter {
+            $0.url?.path == "/eapi/homepage/block/page"
+        }
+        XCTAssertEqual(feedRequests.count, 2)
+        guard feedRequests.count == 2 else { return }
+        let firstPayload = try decodeEAPIPayload(feedRequests[0])
+        let secondPayload = try decodeEAPIPayload(feedRequests[1])
+        XCTAssertEqual(firstPayload["refresh"] as? Bool, false)
+        XCTAssertEqual(secondPayload["refresh"] as? Bool, true)
+    }
+
+    private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {
+        let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+        let hex = String(body.dropFirst("params=".count))
+        let bytes = Array(hex.utf8)
+        let encrypted = Data(stride(from: 0, to: bytes.count, by: 2).map {
+            UInt8(String(bytes: bytes[$0..<$0 + 2], encoding: .utf8)!, radix: 16)!
+        })
+        let key = "e82ckenh8dichen8"
+        var output = Data(count: encrypted.count + kCCBlockSizeAES128)
+        let capacity = output.count
+        var length = 0
+        let status = output.withUnsafeMutableBytes { destination in
+            encrypted.withUnsafeBytes { source in
+                key.withCString { keyPtr in
+                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding | kCCOptionECBMode), keyPtr, kCCKeySizeAES128, nil,
+                            source.baseAddress, encrypted.count, destination.baseAddress, capacity, &length)
+                }
+            }
+        }
+        XCTAssertEqual(status, CCCryptorStatus(kCCSuccess))
+        output.count = length
+        let framed = try XCTUnwrap(String(data: output, encoding: .utf8))
+        let json = try XCTUnwrap(framed.components(separatedBy: "-36cd479b6b5-").dropFirst().first)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    }
+}
+
+private final class NeteaseCaptureURLProtocol: URLProtocol, @unchecked Sendable {
+    static let captured = Mutex<[URLRequest]>([])
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var copy = request
+        if copy.httpBody == nil, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            var data = Data()
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read > 0 { data.append(buffer, count: read) } else { break }
+            }
+            stream.close()
+            copy.httpBody = data
+        }
+        Self.captured.withLock { $0.append(copy) }
+        let path = request.url?.path ?? ""
+        let body: String
+        if path == "/eapi/homepage/block/page" {
+            body = #"{"code":200,"data":{"blocks":[{"blockCode":"HOMEPAGE_BLOCK_PLAYLIST_RCMD","uiElement":{"subTitle":{"title":"推荐歌单"}},"creatives":[{"creativeId":"1","resources":[{"resourceType":"list","resourceId":"101","uiElement":{"mainTitle":{"title":"精选歌单"}}}]}]}],"hasMore":false}}"#
+        } else {
+            body = #"{"code":200,"data":{}}"#
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

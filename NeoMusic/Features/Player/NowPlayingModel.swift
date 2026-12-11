@@ -130,6 +130,14 @@ final class NowPlayingModel {
     var userQueuedIDs: Set<UUID> = []
     var pendingPlay: PendingPlay?
     var onCollectionPlaybackStarted: ((PlaybackCollectionReference) -> Void)?
+    struct PlaybackReportingEvent: Equatable {
+        let song: LibrarySongItem
+        let collection: PlaybackCollectionReference?
+        let playedSeconds: Int
+        let completed: Bool
+    }
+    @ObservationIgnored var onPlaybackConfirmed: ((LibrarySongItem, PlaybackCollectionReference?) -> Void)?
+    @ObservationIgnored var onPlaybackFinished: ((PlaybackReportingEvent) -> Void)?
     var queueContinues: Bool { continuation != nil }
     var replenishQueue: ((_ continuation: PlaybackQueueContinuation, _ shouldAdvance: Bool, _ playbackEnded: Bool) -> Void)?
     var recommendationOwner: ((LibrarySongItem) -> String?)?
@@ -147,6 +155,15 @@ final class NowPlayingModel {
     var endedWaitingForRecommendations = false
 
     private var pendingCollection: PlaybackCollectionReference?
+    @ObservationIgnored private var activeCollection: PlaybackCollectionReference?
+    private struct ActiveReportingSession {
+        let generation: UInt64
+        let entryID: UUID
+        let song: LibrarySongItem
+        let collection: PlaybackCollectionReference?
+        var maxElapsed: Double
+    }
+    @ObservationIgnored private var activeReportingSession: ActiveReportingSession?
 
     struct PendingPlay: Identifiable {
         var songs: [LibrarySongItem]
@@ -298,6 +315,9 @@ final class NowPlayingModel {
 
     func select(_ index: Int, at position: Double = 0) {
         guard occurrences.indices.contains(index) else { return }
+        if index != currentIndex {
+            finishReportingSession(completed: false)
+        }
         if position == 0, index != currentIndex, hasCurrent,
            loadedEntry == occurrences[currentIndex].id, preparedEntry == occurrences[index].id,
            audio?.advancePrepared() == true {
@@ -412,9 +432,11 @@ final class NowPlayingModel {
               collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil,
               sourceOwnerID: String? = nil) {
         guard !songs.isEmpty else { return }
+        finishReportingSession(completed: false)
         pendingPlay = nil
         stopAutomaticContinuation()
         pendingCollection = collection
+        activeCollection = collection
         queueRestorationFailed = false
         pendingRestoredSongs = [:]
         userQueuedIDs = []
@@ -438,9 +460,11 @@ final class NowPlayingModel {
               collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil,
               sourceOwnerID: String? = nil) {
         guard songs.indices.contains(index) else { return }
+        finishReportingSession(completed: false)
         pendingPlay = nil
         stopAutomaticContinuation()
         pendingCollection = collection
+        activeCollection = collection
         queueRestorationFailed = false
         pendingRestoredSongs = [:]
         userQueuedIDs = []
@@ -720,7 +744,11 @@ final class NowPlayingModel {
             discardSourceTitle(unlessOwnedBy: ownerID)
             sourceTitleAwaitingIdentity = false
         }
+        if let activeOwner = activeReportingSession?.song.onlineOwnerID, activeOwner != ownerID {
+            finishReportingSession(completed: false)
+        }
         if let owner = pendingCollection?.ownerID, owner != ownerID { pendingCollection = nil }
+        if let owner = activeCollection?.ownerID, owner != ownerID { activeCollection = nil }
         if pendingPlay?.belongs(to: ownerID, canPlayOffline: canPlayOffline) == false { pendingPlay = nil }
         if let owner = pendingRecommendation?.ownerID, owner != ownerID { stopAutomaticContinuation() }
         if let owner = continuation?.ownerID, owner != ownerID { stopAutomaticContinuation(); continuation = nil }
@@ -940,6 +968,7 @@ final class NowPlayingModel {
                 self.resourceTask = nil
                 self.resolvingResource = false
             }
+            self.finishReportingSession(completed: true)
             let outgoing = self.current
             let resource = self.preparedResourceMetadata
             self.preparedEntry = nil
@@ -961,6 +990,7 @@ final class NowPlayingModel {
         }
         engine.onFinished = { [weak self] in
             guard let self else { return }
+            self.finishReportingSession(completed: true)
             if self.repeatMode == .one {
                 self.playbackGeneration &+= 1
                 self.isPlaying = true
@@ -1058,11 +1088,16 @@ final class NowPlayingModel {
             playbackRetryCount = 0
             history.record(historySong(), generation: playbackGeneration,
                            entry: loadedEntry, owner: resolvedOnlineOwnerID)
+            beginOrUpdateReportingSession(entry: loadedEntry, currentElapsed: audio.elapsed)
             if recommendedEntries.contains(loadedEntry) {
                 recommendedEntries.remove(loadedEntry)
                 consumeMatchingOriginal(for: current.id)
                 saveQueue()
             }
+        } else if let session = activeReportingSession,
+                  session.generation == playbackGeneration,
+                  session.entryID == currentEntryID {
+            activeReportingSession?.maxElapsed = max(session.maxElapsed, audio.elapsed)
         }
         if audio.isPlaybackConfirmed, let collection = pendingCollection {
             pendingCollection = nil
@@ -1477,11 +1512,55 @@ final class NowPlayingModel {
         if resolveResource != nil { prepareNext() }
     }
 
+    private func beginOrUpdateReportingSession(entry: UUID, currentElapsed: Double) {
+        let observed = max(0, currentElapsed)
+        if let existing = activeReportingSession,
+           existing.generation == playbackGeneration,
+           existing.entryID == entry {
+            activeReportingSession?.maxElapsed = max(existing.maxElapsed, observed)
+            return
+        }
+        finishReportingSession(completed: false)
+        let reportedSong = historySong()
+        activeReportingSession = ActiveReportingSession(
+            generation: playbackGeneration,
+            entryID: entry,
+            song: reportedSong,
+            collection: activeCollection,
+            maxElapsed: observed
+        )
+        onPlaybackConfirmed?(reportedSong, activeCollection)
+    }
+
+    private func finishReportingSession(completed: Bool) {
+        guard let session = activeReportingSession else { return }
+        activeReportingSession = nil
+        let matchesCurrent = session.generation == playbackGeneration && session.entryID == currentEntryID
+        let observedElapsed = matchesCurrent ? max(session.maxElapsed, liveElapsed, elapsed) : session.maxElapsed
+        let trackDuration = max(session.song.duration, matchesCurrent ? Int(duration.rounded()) : 0)
+        let playedSeconds: Int
+        if completed {
+            playedSeconds = max(1, trackDuration > 0 ? trackDuration : Int(observedElapsed.rounded()))
+        } else {
+            let raw = Int(observedElapsed.rounded(.towardZero))
+            playedSeconds = trackDuration > 0 ? min(raw, trackDuration) : raw
+        }
+        guard completed || playedSeconds >= 3 else { return }
+        onPlaybackFinished?(PlaybackReportingEvent(
+            song: session.song,
+            collection: session.collection,
+            playedSeconds: playedSeconds,
+            completed: completed
+        ))
+    }
+
     func shutdownPlayback() {
+        finishReportingSession(completed: false)
         cancelPlaybackRetry()
         pendingRecommendation = nil
         recommendationTask?.cancel(); recommendationTask = nil
         pendingCollection = nil
+        activeCollection = nil
         pendingPlay = nil
         queuePersistenceDebounceTask?.cancel(); queuePersistenceDebounceTask = nil
         resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation(); resourceTask = nil; resolvingResource = false

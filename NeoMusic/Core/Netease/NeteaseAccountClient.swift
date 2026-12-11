@@ -5,9 +5,9 @@ import Foundation
 import Security
 
 final class NeteaseAccountClient: Sendable {
-    enum EAPIProfile: Sendable { case account, playback, search }
+    enum EAPIProfile: Sendable { case account, playback, search, clientLog }
     private let session: URLSession
-    private let deviceID: String
+    let deviceID: String
     private let sessionCookies = SessionCookies()
 
     private struct PreparedRequest {
@@ -17,9 +17,20 @@ final class NeteaseAccountClient: Sendable {
         let sessionCookie: HTTPCookie?
     }
 
-    init(session: URLSession? = nil, deviceID: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")) {
-        self.deviceID = deviceID
+    init(session: URLSession? = nil, deviceID: String? = nil, defaults: UserDefaults = .standard) {
+        self.deviceID = deviceID ?? Self.persistedDeviceID(defaults: defaults)
         self.session = session ?? URLSession(configuration: Self.sessionConfiguration())
+    }
+
+    static func persistedDeviceID(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: AppDefaultsKey.neteaseDeviceID),
+           existing.count >= 32,
+           existing.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) {
+            return existing
+        }
+        let generated = randomHex(byteCount: 26).uppercased()
+        defaults.set(generated, forKey: AppDefaultsKey.neteaseDeviceID)
+        return generated
     }
 
     @concurrent func uploadCover(_ data: Data, request: URLRequest) async throws {
@@ -76,28 +87,51 @@ final class NeteaseAccountClient: Sendable {
 
     private func prepareEAPIRequest(credential: NeteaseCredential?, path: String = "/api/w/nuser/account/get",
                                     fields: [String: any Sendable] = [:], profile: EAPIProfile = .account) throws -> PreparedRequest {
-        let url = URL(string: "https://interface.music.163.com/eapi/" + path.dropFirst(5))!
+        let domain = profile == .clientLog ? "https://clientlog.music.163.com" : "https://interface.music.163.com"
+        let url = URL(string: domain + "/eapi/" + path.dropFirst(5))!
         let (storage, cookie) = sessionCookies.snapshot(for: credential, url: url)
         let timestamp = Date().timeIntervalSince1970
-        let requestSuffix = profile == .account ? String(Int.random(in: 1000...9999)) : "0000"
-        let appVersion = "9.0.90", osVersion = "18.0"
-        var header = ["os": "ios", "appver": appVersion, "osver": osVersion,
-                      "buildver": String(Int(timestamp)), "channel": "distribution",
-                      "__csrf": credential?.csrf ?? "",
-                      "requestId": "\(Int64(timestamp * 1000))_\(requestSuffix)"]
-        if profile == .account { header["deviceId"] = deviceID }
-        if let credential { header["MUSIC_U"] = credential.musicU }
+        let usesDesktopProfile = profile == .account || profile == .clientLog
+        let iosAppVersion = "9.0.90", iosOSVersion = "18.0"
+        var header: [String: String]
         let cookies: [String: String]
-        if profile == .account {
+
+        if usesDesktopProfile {
+            let clientOS = profile == .clientLog ? "osx" : "pc"
+            header = [
+                "os": clientOS,
+                "appver": "3.1.17.204416",
+                "osver": "Microsoft-Windows-10-Professional-build-19045-64bit",
+                "channel": "netease",
+                "versioncode": "140",
+                "mobilename": "",
+                "resolution": "1920x1080",
+                "deviceId": deviceID,
+                "buildver": String(Int(timestamp)),
+                "__csrf": credential?.csrf ?? "",
+                "requestId": "\(Int64(timestamp * 1000))_\(String(Int.random(in: 1000...9999)))"
+            ]
+            if let credential { header["MUSIC_U"] = credential.musicU }
             cookies = header
         } else {
-            var values = ["os": "ios", "appver": appVersion, "__remember_me": "true"]
+            header = [
+                "os": "ios",
+                "appver": iosAppVersion,
+                "osver": iosOSVersion,
+                "buildver": String(Int(timestamp)),
+                "channel": "distribution",
+                "__csrf": credential?.csrf ?? "",
+                "requestId": "\(Int64(timestamp * 1000))_0000"
+            ]
+            if let credential { header["MUSIC_U"] = credential.musicU }
+            var values = ["os": "ios", "appver": iosAppVersion, "__remember_me": "true"]
             if let credential {
                 values["MUSIC_U"] = credential.musicU
                 if let csrf = credential.csrf { values["__csrf"] = csrf }
             }
             cookies = values
         }
+
         if let cookie { header[cookie.name] = cookie.value }
         var payload = fields
         payload["header"] = header
@@ -113,10 +147,11 @@ final class NeteaseAccountClient: Sendable {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue(profile != .account
-            ? "Mozilla/5.0 (iPhone; CPU iPhone OS \(osVersion.replacingOccurrences(of: ".", with: "_")) like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
-            : "NeteaseMusic \(appVersion)/5038 (iPhone; iOS \(osVersion); zh_CN)", forHTTPHeaderField: "User-Agent")
-        if profile == .account { request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer") }
+        request.setValue(usesDesktopProfile
+            ? "NeteaseMusic \(iosAppVersion)/5038 (iPhone; iOS 16.2; zh_CN)"
+            : "Mozilla/5.0 (iPhone; CPU iPhone OS \(iosOSVersion.replacingOccurrences(of: ".", with: "_")) like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+            forHTTPHeaderField: "User-Agent")
+        if usesDesktopProfile { request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer") }
         request.setValue(Self.cookieHeader(fields: cookies, sessionCookie: cookie), forHTTPHeaderField: "Cookie")
         request.httpBody = Data(("params=" + Self.hexEncoded(encrypted, uppercase: true)).utf8)
         return PreparedRequest(request: request, authenticated: credential != nil, cookieStorage: storage, sessionCookie: cookie)
@@ -389,7 +424,7 @@ final class NeteaseAccountClient: Sendable {
                        "osver": "Microsoft-Windows-10-Professional-build-19045-64bit", "channel": "netease",
                        "deviceId": deviceID, "__remember_me": "true", "ntes_kaola_ad": "1",
                        "_ntes_nuid": deviceID, "_ntes_nnid": "\(deviceID),\(timestamp)", "WEVNSM": "1.0.0",
-                       "WNMCID": "\(deviceID.prefix(6)).\(timestamp).01.0"]
+                       "WNMCID": "\(deviceID.prefix(6).lowercased()).\(timestamp).01.0"]
         if let credential { cookies["MUSIC_U"] = credential.musicU }
         if cookie == nil { cookies["NMTID"] = "00O" + Self.randomHex(byteCount: 19) }
         request.setValue(Self.cookieHeader(fields: cookies, sessionCookie: cookie), forHTTPHeaderField: "Cookie")

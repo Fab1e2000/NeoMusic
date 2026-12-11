@@ -30,6 +30,7 @@ struct AppShell<Library: View>: View {
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
+    @State private var emptyHeroDeck = HomeHeroDeckModel()
     @State private var playerActionsCache = PlayerActionsCache()
     @Environment(\.homeMusicIntegration) private var home
     @Environment(\.artistMusicIntegration) private var artists
@@ -66,7 +67,11 @@ struct AppShell<Library: View>: View {
                     })
                 },
                 initialPath: libraryPath, colorScheme: chromeColorScheme,
-                homeContent: AnyView(HomeFeedView(model: home?.model ?? emptyHome).libraryToasts(toasts)),
+                homeContent: AnyView(
+                    NeoMusicHomeFeedView(model: home?.model ?? emptyHome,
+                                         heroModel: home?.heroDeckModel ?? emptyHeroDeck)
+                        .libraryToasts(toasts)
+                ),
                 homeDestination: { AnyView((artists?.destination($0) ?? home?.destination(for: $0) ?? detailDestination($0)).libraryToasts(toasts)) },
                 searchContent: effectiveSearchContent, searchDestination: searchDestination ?? searchDetail,
                 sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems)

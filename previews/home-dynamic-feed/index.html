@@ -1,0 +1,2593 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoMusic · 主页动态排布与顶部大卡混排预览</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: rgba(255, 255, 255, 0.88);
+      --surface-solid: #ffffff;
+      --surface-subtle: rgba(120, 120, 128, 0.12);
+      --border: rgba(0, 0, 0, 0.08);
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --accent: #fa2d48;
+      --accent-soft: rgba(250, 45, 72, 0.11);
+      --phone-bg: #ffffff;
+      --phone-frame: #e2e2e7;
+      --divider: rgba(60, 60, 67, 0.13);
+      --glass-bar: rgba(248, 248, 250, 0.84);
+      --badge-native-bg: rgba(59, 130, 246, 0.12);
+      --badge-native-fg: #1d4ed8;
+      --badge-rescued-bg: rgba(250, 45, 72, 0.12);
+      --badge-rescued-fg: #e11d48;
+      --badge-fallback-bg: rgba(245, 158, 11, 0.14);
+      --badge-fallback-fg: #b45309;
+      --badge-filtered-bg: rgba(120, 120, 128, 0.14);
+      --badge-filtered-fg: #6e6e73;
+      --badge-anchor-bg: rgba(16, 185, 129, 0.13);
+      --badge-anchor-fg: #047857;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0c0c0e;
+      --surface: rgba(28, 28, 32, 0.88);
+      --surface-solid: #1c1c1e;
+      --surface-subtle: rgba(120, 120, 128, 0.24);
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --accent: #ff375f;
+      --accent-soft: rgba(255, 55, 95, 0.18);
+      --phone-bg: #000000;
+      --phone-frame: #2c2c2e;
+      --divider: rgba(84, 84, 88, 0.44);
+      --glass-bar: rgba(26, 26, 28, 0.82);
+      --badge-native-bg: rgba(96, 165, 250, 0.18);
+      --badge-native-fg: #93c5fd;
+      --badge-rescued-bg: rgba(255, 55, 95, 0.22);
+      --badge-rescued-fg: #fda4af;
+      --badge-fallback-bg: rgba(251, 191, 36, 0.18);
+      --badge-fallback-fg: #fcd34d;
+      --badge-filtered-bg: rgba(255, 255, 255, 0.12);
+      --badge-filtered-fg: #a1a1aa;
+      --badge-anchor-bg: rgba(52, 211, 153, 0.18);
+      --badge-anchor-fg: #6ee7b7;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.22s ease, color 0.22s ease;
+      padding: 22px 20px 64px;
+    }
+
+    .page {
+      max-width: 1320px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .header h1 {
+      margin: 0;
+      font-size: 23px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .header p {
+      margin: 5px 0 0;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.54;
+      max-width: 850px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn-primary, .btn-ghost {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, background-color 0.15s ease, opacity 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      box-shadow: 0 4px 14px rgba(250, 45, 72, 0.25);
+    }
+
+    .btn-ghost {
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .btn-primary:active, .btn-ghost:active {
+      transform: scale(0.97);
+    }
+
+    .control-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 13px 16px;
+      border-radius: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      position: sticky;
+      top: 10px;
+      z-index: 40;
+    }
+
+    .control-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 18px;
+    }
+
+    .control-row + .control-row {
+      padding-top: 10px;
+      border-top: 0.5px solid var(--border);
+    }
+
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .control-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--surface-subtle);
+      gap: 2px;
+      flex-wrap: wrap;
+    }
+
+    .seg button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .seg button.active {
+      background: var(--surface-solid);
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.10);
+    }
+
+    .seg.accent button.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .toggle-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-solid);
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle-chip input {
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Main Workspace Layout */
+    .workspace {
+      display: grid;
+      grid-template-columns: auto minmax(310px, 384px);
+      gap: 26px;
+      align-items: start;
+      justify-content: center;
+    }
+
+    .workspace.is-compare {
+      grid-template-columns: auto minmax(290px, 340px);
+    }
+
+    @media (max-width: 1180px) {
+      .workspace, .workspace.is-compare {
+        grid-template-columns: 1fr;
+        justify-items: center;
+      }
+    }
+
+    .phones-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 24px;
+      justify-content: center;
+      align-items: flex-start;
+    }
+
+    .phone-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .phone-col-caption {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .phone-count-pill {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+
+    .phone-count-pill.highlight {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    /* iPhone 16 Pro Realistic Frame */
+    .iphone-frame {
+      width: 393px;
+      height: 836px;
+      max-width: 95vw;
+      border-radius: 52px;
+      padding: 11px;
+      background: var(--phone-frame);
+      box-shadow: 0 26px 60px -18px rgba(0, 0, 0, 0.32), 0 4px 16px rgba(0, 0, 0, 0.08);
+    }
+
+    .iphone-screen {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 42px;
+      overflow: hidden;
+      background: var(--phone-bg);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .ios-statusbar {
+      position: relative;
+      z-index: 25;
+      height: 48px;
+      padding: 14px 26px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 600;
+      flex-shrink: 0;
+      background: var(--phone-bg);
+    }
+
+    .ios-island {
+      position: absolute;
+      top: 11px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 112px;
+      height: 30px;
+      border-radius: 999px;
+      background: #000000;
+    }
+
+    .ios-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding-bottom: 132px;
+      scrollbar-width: none;
+      scroll-behavior: smooth;
+    }
+    .ios-scroll::-webkit-scrollbar { display: none; }
+
+    .ios-feed-body {
+      transition: opacity 0.22s ease, transform 0.22s ease;
+    }
+    .ios-feed-body.is-refreshing {
+      opacity: 0.35;
+      transform: translateY(6px);
+    }
+
+    .ios-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 20px 10px;
+    }
+
+    .ios-nav h3 {
+      margin: 0;
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .ios-nav-right {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .ios-refresh-btn {
+      appearance: none;
+      border: none;
+      background: var(--surface-subtle);
+      color: var(--text);
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 999px;
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .ios-refresh-btn:active { transform: scale(0.95); }
+
+    .ios-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #fa2d48, #ff7a59);
+      color: #ffffff;
+      font-size: 12.5px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+
+    /* Shelf Common */
+    .ios-section {
+      margin-top: 20px;
+    }
+    .ios-section:first-child {
+      margin-top: 4px;
+    }
+
+    .ios-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 20px 10px;
+    }
+
+    .ios-section-title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .ios-section-title span.chevron {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 17px;
+    }
+
+    /* Origin Tags (Optional Overlay) */
+    .origin-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .origin-tag.anchor { background: var(--badge-anchor-bg); color: var(--badge-anchor-fg); }
+    .origin-tag.native { background: var(--badge-native-bg); color: var(--badge-native-fg); }
+    .origin-tag.rescued { background: var(--badge-rescued-bg); color: var(--badge-rescued-fg); }
+    .origin-tag.fallback { background: var(--badge-fallback-bg); color: var(--badge-fallback-fg); }
+    .origin-tag.filtered { background: var(--badge-filtered-bg); color: var(--badge-filtered-fg); }
+
+    /* Top Hero Cards */
+    .ios-hero-shelf {
+      display: flex;
+      gap: 12px;
+      overflow-x: auto;
+      padding: 2px 20px 8px;
+      scroll-snap-type: x mandatory;
+      scrollbar-width: none;
+    }
+    .ios-hero-shelf::-webkit-scrollbar { display: none; }
+
+    .ios-hero-card {
+      position: relative;
+      flex: 0 0 226px;
+      width: 226px;
+      height: 300px;
+      border-radius: 16px;
+      overflow: hidden;
+      scroll-snap-align: start;
+      box-shadow: 0 12px 26px -10px rgba(0, 0, 0, 0.24);
+      cursor: pointer;
+      user-select: none;
+      transition: transform 0.16s ease;
+    }
+    .ios-hero-card:active { transform: scale(0.975); }
+    .ios-hero-card canvas { display: block; width: 100%; height: 100%; }
+
+    .hero-inner-rim {
+      position: absolute;
+      inset: 0;
+      border-radius: 16px;
+      box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.18);
+      pointer-events: none;
+    }
+
+    .hero-neo-mark {
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      font-size: 12.5px;
+      font-weight: 800;
+      letter-spacing: -0.4px;
+      transform: scaleX(1.16);
+      transform-origin: right top;
+      color: rgba(255, 255, 255, 0.95);
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
+      pointer-events: none;
+    }
+
+    .hero-dynamic-pill {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.42);
+      color: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      pointer-events: none;
+    }
+
+    .hero-featured-title {
+      position: absolute;
+      inset: 0 14px 10px;
+      display: grid;
+      place-items: center;
+      text-align: center;
+      font-size: 34px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+      pointer-events: none;
+    }
+
+    .hero-featured-credits {
+      position: absolute;
+      left: 13px;
+      right: 13px;
+      bottom: 12px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: rgba(255, 255, 255, 0.88);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    .hero-std-caption {
+      position: absolute;
+      left: 14px;
+      right: 14px;
+      bottom: 13px;
+      color: #ffffff;
+      pointer-events: none;
+    }
+    .hero-std-caption small {
+      display: block;
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.78);
+      line-height: 1.3;
+    }
+    .hero-std-caption strong {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1.26;
+      margin-top: 2px;
+      letter-spacing: -0.01em;
+    }
+    .hero-std-caption span.hero-sub {
+      display: block;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.82);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Square Cover Shelf (Playlists / Radar / Albums / Charts / Recent) */
+    .ios-cover-shelf {
+      display: flex;
+      gap: 12px;
+      overflow-x: auto;
+      padding: 2px 20px 6px;
+      scroll-snap-type: x proximity;
+      scrollbar-width: none;
+    }
+    .ios-cover-shelf::-webkit-scrollbar { display: none; }
+
+    .ios-cover-card {
+      flex: 0 0 146px;
+      width: 146px;
+      scroll-snap-align: start;
+      cursor: pointer;
+      user-select: none;
+      transition: transform 0.14s ease;
+    }
+    .ios-cover-card.is-compact {
+      flex: 0 0 126px;
+      width: 126px;
+    }
+    .ios-cover-card:active { transform: scale(0.97); }
+
+    .ios-cover-art {
+      position: relative;
+      width: 146px;
+      height: 146px;
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--surface-subtle);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+    }
+    .ios-cover-card.is-compact .ios-cover-art {
+      width: 126px;
+      height: 126px;
+      border-radius: 9px;
+    }
+
+    .ios-cover-art img, .ios-cover-art svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .cover-art-rim {
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      box-shadow: inset 0 0 0 0.5px rgba(128, 128, 128, 0.18);
+      pointer-events: none;
+    }
+
+    .chart-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 10px 11px;
+      color: #ffffff;
+      pointer-events: none;
+    }
+    .chart-overlay-tag {
+      align-self: flex-end;
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: -0.2px;
+      opacity: 0.92;
+    }
+    .chart-overlay-name {
+      font-size: 21px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.12;
+      text-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+    }
+
+    .ios-cover-title {
+      margin-top: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.32;
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .ios-cover-sub {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* 3-Row Snapping Song Shelf */
+    .ios-songs-shelf {
+      display: flex;
+      gap: 14px;
+      overflow-x: auto;
+      padding: 0 20px 4px;
+      scroll-snap-type: x mandatory;
+      scrollbar-width: none;
+    }
+    .ios-songs-shelf::-webkit-scrollbar { display: none; }
+
+    .ios-songs-group {
+      flex: 0 0 322px;
+      width: 322px;
+      scroll-snap-align: start;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .ios-song-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      height: 60px;
+      cursor: pointer;
+      user-select: none;
+      border-radius: 8px;
+      transition: background-color 0.14s ease;
+    }
+    .ios-song-row:active {
+      background: var(--surface-subtle);
+    }
+
+    .ios-song-thumb {
+      width: 48px;
+      height: 48px;
+      border-radius: 7px;
+      overflow: hidden;
+      flex-shrink: 0;
+      background: var(--surface-subtle);
+      box-shadow: inset 0 0 0 0.5px rgba(128, 128, 128, 0.18);
+    }
+    .ios-song-thumb img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .ios-song-meta {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      border-bottom: 0.5px solid var(--divider);
+      padding-right: 6px;
+    }
+    .ios-song-row:last-child .ios-song-meta {
+      border-bottom: none;
+    }
+
+    .ios-song-name {
+      font-size: 14.5px;
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ios-song-artist {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ios-song-more {
+      color: var(--muted);
+      font-size: 14px;
+      padding-right: 4px;
+      opacity: 0.65;
+    }
+
+    /* Floating Mini Player & Tab Bar inside iPhone */
+    .ios-bottom-chrome {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 30;
+      padding: 8px 12px 10px;
+      background: linear-gradient(180deg, rgba(0,0,0,0) 0%, var(--phone-bg) 46%);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .ios-mini-player {
+      pointer-events: auto;
+      height: 52px;
+      padding: 0 12px 0 8px;
+      border-radius: 15px;
+      background: var(--glass-bar);
+      border: 0.5px solid var(--border);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .mini-cover {
+      width: 38px;
+      height: 38px;
+      border-radius: 7px;
+      overflow: hidden;
+      flex-shrink: 0;
+      background: var(--surface-subtle);
+    }
+    .mini-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+    .mini-title-wrap {
+      flex: 1;
+      min-width: 0;
+    }
+    .mini-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mini-sub {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mini-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 16px;
+      padding-right: 4px;
+    }
+    .mini-btn {
+      appearance: none;
+      border: none;
+      background: none;
+      color: var(--text);
+      font-size: 16px;
+      cursor: pointer;
+      padding: 4px;
+    }
+
+    .ios-tabbar {
+      pointer-events: auto;
+      height: 50px;
+      border-radius: 25px;
+      background: var(--glass-bar);
+      border: 0.5px solid var(--border);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      align-items: center;
+      padding: 0 8px;
+    }
+
+    .ios-tab {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .ios-tab.active {
+      color: var(--accent);
+    }
+    .ios-tab svg {
+      width: 20px;
+      height: 20px;
+    }
+
+    /* Right Inspector Panel */
+    .inspector {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+    }
+
+    .inspector h2 {
+      margin: 0;
+      font-size: 16.5px;
+      font-weight: 700;
+    }
+
+    .inspector-desc {
+      margin: 4px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .hero-mix-box {
+      padding: 11px 12px;
+      border-radius: 13px;
+      background: var(--surface-solid);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .hero-mix-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .hero-mix-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .hero-chip {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 7px;
+      background: var(--surface-subtle);
+      color: var(--text);
+      cursor: pointer;
+      transition: background-color 0.14s ease, color 0.14s ease;
+    }
+    .hero-chip.is-dynamic {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .hero-chip:hover {
+      opacity: 0.85;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .stat-box {
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--surface-solid);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .stat-box b {
+      font-size: 19px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-box span {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .pipeline-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 490px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .pipeline-item {
+      padding: 9px 11px;
+      border-radius: 11px;
+      background: var(--surface-solid);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.12s ease;
+    }
+    .pipeline-item:hover {
+      border-color: var(--accent);
+    }
+    .pipeline-item.is-filtered {
+      opacity: 0.68;
+      cursor: default;
+      background: transparent;
+      border-style: dashed;
+    }
+    .pipeline-item.is-filtered:hover {
+      border-color: var(--border);
+    }
+
+    .pipeline-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .pipeline-title {
+      font-size: 13px;
+      font-weight: 600;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pipeline-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.42;
+    }
+
+    .phone-toast {
+      position: absolute;
+      top: 56px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      background: rgba(28, 28, 30, 0.90);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 14px;
+      border-radius: 999px;
+      z-index: 40;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      white-space: nowrap;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+    }
+    .phone-toast.visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div>
+        <h1>NeoMusic · 主页动态音乐流 &amp; 顶部大卡混排预览</h1>
+        <p>支持一键切换顶部大卡模式（固定 4 张流体动效卡 vs Apple Music 式「流体卡 + 最新发行 / 相似歌曲封面融合大卡」穿插混排），配合下方跟随网易云原生顺序的动态音乐流与缺席补位。</p>
+      </div>
+      <div class="header-actions">
+        <button id="btn-simulate-refresh" type="button" class="btn-primary">↻ 模拟下拉刷新（换一批下发）</button>
+        <div class="seg" id="seg-theme">
+          <button type="button" data-theme="light" class="active">浅色外观</button>
+          <button type="button" data-theme="dark">深色外观</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="control-panel">
+      <div class="control-row">
+        <div class="control-group">
+          <span class="control-label">顶部大卡策略</span>
+          <div class="seg accent" id="seg-hero-mode">
+            <button type="button" data-hero-mode="mixed" class="active">动态混排大卡（4 流体 + 最新发行 / 相似推荐）</button>
+            <button type="button" data-hero-mode="fixed">固定 4 张流体大卡</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">对比模式</span>
+          <div class="seg" id="seg-mode">
+            <button type="button" data-mode="single" class="active">新方案单机预览</button>
+            <button type="button" data-mode="compare">现版 vs 新方案双机同屏对比</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <div class="control-group">
+          <span class="control-label">网易云下发场景</span>
+          <div class="seg accent" id="seg-batch">
+            <button type="button" data-batch="0" class="active">场景 1 · 还原你的录屏下发</button>
+            <button type="button" data-batch="1">场景 2 · 夜间刷新（文案变化 + 多主题）</button>
+            <button type="button" data-batch="2">场景 3 · 主接口漏项（验证缺席补位）</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">辅助开关</span>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-badges" checked />
+            显示排布来源角标
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-recent" />
+            大卡下方加「最近播放」锚点
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <main class="workspace" id="workspace">
+      <div class="phones-wrap">
+        <!-- Old Fixed Strategy Phone (Shown in Compare Mode) -->
+        <div class="phone-col" id="col-legacy" hidden>
+          <div class="phone-col-caption">
+            <span>现版 · 固定 4 卡 + 固定 8 槽位</span>
+            <span class="phone-count-pill" id="count-legacy">5 栏</span>
+          </div>
+          <div class="iphone-frame">
+            <div class="iphone-screen">
+              <div class="ios-statusbar">
+                <span>10:12</span>
+                <div class="ios-island"></div>
+                <span style="font-size:12px;">5G 82%</span>
+              </div>
+              <div class="ios-scroll" id="scroll-legacy">
+                <div class="ios-nav">
+                  <h3>主页</h3>
+                  <div class="ios-nav-right">
+                    <div class="ios-avatar">EL</div>
+                  </div>
+                </div>
+                <div class="ios-feed-body" id="feed-legacy"></div>
+              </div>
+              <div class="ios-bottom-chrome" id="chrome-legacy"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Proposed Dynamic Strategy Phone -->
+        <div class="phone-col">
+          <div class="phone-col-caption">
+            <span id="caption-proposed">新方案 · 首屏混排大卡 + 原生动态流</span>
+            <span class="phone-count-pill highlight" id="count-proposed">9 栏</span>
+          </div>
+          <div class="iphone-frame">
+            <div class="iphone-screen">
+              <div class="phone-toast" id="phone-toast">已刷新本轮动态推荐</div>
+              <div class="ios-statusbar">
+                <span>10:12</span>
+                <div class="ios-island"></div>
+                <span style="font-size:12px;">5G 82%</span>
+              </div>
+              <div class="ios-scroll" id="scroll-proposed">
+                <div class="ios-nav">
+                  <h3>主页</h3>
+                  <div class="ios-nav-right">
+                    <button type="button" class="ios-refresh-btn" id="btn-phone-refresh" title="模拟下拉刷新">↻ 换一批</button>
+                    <div class="ios-avatar">EL</div>
+                  </div>
+                </div>
+                <div class="ios-feed-body" id="feed-proposed"></div>
+              </div>
+              <div class="ios-bottom-chrome" id="chrome-proposed"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Live Pipeline Inspector -->
+      <aside class="inspector">
+        <div>
+          <h2 id="inspector-title">本轮下发排布透视</h2>
+          <p class="inspector-desc" id="inspector-desc"></p>
+        </div>
+
+        <div class="hero-mix-box">
+          <div class="hero-mix-title">
+            <span>顶部大卡当前顺序（点击可横滑定位）</span>
+            <span id="hero-mix-count" style="color:var(--accent);">7 张</span>
+          </div>
+          <div class="hero-mix-chips" id="hero-mix-chips"></div>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <b id="stat-total">0</b>
+            <span>下方音乐栏数</span>
+          </div>
+          <div class="stat-box">
+            <b id="stat-rescued" style="color:var(--accent);">0</b>
+            <span>新方案挽回动态栏</span>
+          </div>
+          <div class="stat-box">
+            <b id="stat-filtered">0</b>
+            <span>已剔除非音乐杂项</span>
+          </div>
+        </div>
+
+        <div class="pipeline-list" id="pipeline-list"></div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const sampleImg = (n) => {
+        const idx = String(((n - 1) % 23) + 1).padStart(2, '0');
+        return `../../NeoMusic/Resources/HomePreviewAssets.xcassets/AlbumSample${idx}.imageset/cover.jpg`;
+      };
+
+      const FALLBACK_GRADIENTS = [
+        'linear-gradient(135deg, #ff6b8b, #ffa87d)',
+        'linear-gradient(135deg, #4f7cff, #7ce0ff)',
+        'linear-gradient(135deg, #7c5cff, #e08bff)',
+        'linear-gradient(135deg, #18c49c, #7cf2c2)',
+        'linear-gradient(135deg, #ff8a3d, #ffd269)',
+        'linear-gradient(135deg, #3b4371, #f3904f)'
+      ];
+
+      // Preload & cache album images for 60fps Apple Music cover-fusion hero card rendering
+      const loadedImages = new Map();
+      const fusionSurfaceCache = new Map();
+
+      function getSampleImage(sampleNum, onReady) {
+        const key = ((sampleNum - 1) % 23) + 1;
+        if (loadedImages.has(key)) {
+          return loadedImages.get(key);
+        }
+        const img = new Image();
+        img.src = sampleImg(key);
+        const record = { img, ready: false, failed: false };
+        loadedImages.set(key, record);
+        img.onload = () => {
+          record.ready = true;
+          if (onReady) onReady();
+        };
+        img.onerror = () => {
+          record.failed = true;
+          if (onReady) onReady();
+        };
+        return record;
+      }
+
+      // Build offscreen seamless cover-fusion bitmap (1:1 top square + mirrored blurred darkened footer + smooth 50%..100% blend)
+      function getCoverFusionCanvas(sampleNum, fallbackHexPair, variant) {
+        const cacheKey = `${sampleNum}:${variant || 'cover'}`;
+        if (fusionSurfaceCache.has(cacheKey)) {
+          return fusionSurfaceCache.get(cacheKey);
+        }
+        const rec = getSampleImage(sampleNum, () => {
+          fusionSurfaceCache.delete(cacheKey);
+          paintCoverHeroCanvases();
+        });
+
+        const W = 226 * 2;
+        const H = 300 * 2;
+        const off = document.createElement('canvas');
+        off.width = W;
+        off.height = H;
+        const ctx = off.getContext('2d');
+
+        const [c1, c2] = fallbackHexPair || ['#3b4371', '#1f1c2c'];
+        const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+        bgGrad.addColorStop(0, c1);
+        bgGrad.addColorStop(1, c2);
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, W, H);
+
+        if (rec.ready) {
+          // 1. Blurred mirrored color extension across lower half (matching NeoMusic's verified cover-fusion spec)
+          const blurSmall = document.createElement('canvas');
+          blurSmall.width = 48;
+          blurSmall.height = 64;
+          const bctx = blurSmall.getContext('2d');
+          bctx.drawImage(rec.img, 0, 0, 48, 48);
+          bctx.save();
+          bctx.translate(0, 96);
+          bctx.scale(1, -1);
+          bctx.drawImage(rec.img, 0, 0, 48, 48);
+          bctx.restore();
+
+          // Box-blur pass on tiny buffer for lush ultra-smooth color atmosphere without CSS filter edge artifacts
+          const blurred = document.createElement('canvas');
+          blurred.width = 48;
+          blurred.height = 64;
+          const b2 = blurred.getContext('2d');
+          b2.globalAlpha = 0.25;
+          for (let dy = -2; dy <= 2; dy += 2) {
+            for (let dx = -2; dx <= 2; dx += 2) {
+              b2.drawImage(blurSmall, dx, dy);
+            }
+          }
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(blurred, 0, 0, W, H);
+
+          // 20% ambient darkening on the diffused base for crisp white typography
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+          ctx.fillRect(0, 0, W, H);
+
+          if (variant === 'similar-radio') {
+            // Apple Music "Similar Artists / Song Radio" circular medallion collage style
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+            ctx.fillRect(0, 0, W, H);
+
+            // Soft glowing ring + primary seed circular cover + secondary companion circles
+            const drawCircleImg = (imageEl, cx, cy, r) => {
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(cx, cy, r, 0, Math.PI * 2);
+              ctx.closePath();
+              ctx.shadowColor = 'rgba(0, 0, 0, 0.30)';
+              ctx.shadowBlur = 22;
+              ctx.shadowOffsetY = 8;
+              ctx.fillStyle = '#222';
+              ctx.fill();
+              ctx.clip();
+              ctx.drawImage(imageEl, cx - r, cy - r, r * 2, r * 2);
+              ctx.restore();
+
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(cx, cy, r, 0, Math.PI * 2);
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+              ctx.lineWidth = 2;
+              ctx.stroke();
+              ctx.restore();
+            };
+
+            const compA = getSampleImage(sampleNum + 3, () => { fusionSurfaceCache.delete(cacheKey); paintCoverHeroCanvases(); });
+            const compB = getSampleImage(sampleNum + 7, () => { fusionSurfaceCache.delete(cacheKey); paintCoverHeroCanvases(); });
+
+            if (compB.ready) drawCircleImg(compB.img, W * 0.72, W * 0.62, W * 0.19);
+            if (compA.ready) drawCircleImg(compA.img, W * 0.27, W * 0.65, W * 0.21);
+            drawCircleImg(rec.img, W * 0.48, W * 0.38, W * 0.29);
+          } else {
+            // Standard 1:1 full square cover at top (W x W), smoothly melting into the blurred footer from 54%..100%
+            const sq = document.createElement('canvas');
+            sq.width = W;
+            sq.height = W;
+            const sctx = sq.getContext('2d');
+            sctx.drawImage(rec.img, 0, 0, W, W);
+
+            sctx.globalCompositeOperation = 'destination-in';
+            const mask = sctx.createLinearGradient(0, W * 0.54, 0, W);
+            mask.addColorStop(0, 'rgba(0,0,0,1)');
+            mask.addColorStop(0.55, 'rgba(0,0,0,0.82)');
+            mask.addColorStop(0.85, 'rgba(0,0,0,0.28)');
+            mask.addColorStop(1, 'rgba(0,0,0,0)');
+            sctx.fillStyle = mask;
+            sctx.fillRect(0, W * 0.54, W, W * 0.46);
+
+            ctx.drawImage(sq, 0, 0);
+          }
+
+          // Gentle bottom readability gradient behind 2-3 lines of white caption text
+          const botScrim = ctx.createLinearGradient(0, H * 0.62, 0, H);
+          botScrim.addColorStop(0, 'rgba(0, 0, 0, 0)');
+          botScrim.addColorStop(1, 'rgba(0, 0, 0, 0.36)');
+          ctx.fillStyle = botScrim;
+          ctx.fillRect(0, H * 0.62, W, H * 0.38);
+
+          fusionSurfaceCache.set(cacheKey, off);
+        }
+
+        return off;
+      }
+
+      // Exact minimalist SVG motifs matching NeoMusic's RadarPlaylistArtwork.swift
+      function renderRadarSVG(theme) {
+        const themes = {
+          private: {
+            bg: '#FF3E6C', stroke: '#FFC2D1',
+            motif: `<circle cx="500" cy="508" r="144"/><circle cx="500" cy="508" r="272"/><circle cx="500" cy="508" r="400"/>`
+          },
+          newSong: {
+            bg: '#22C978', stroke: '#C2F7DC',
+            motif: `<path d="M 500 100 Q 598 410 908 508 Q 598 606 500 916 Q 402 606 92 508 Q 402 410 500 100 Z" stroke-linejoin="miter"/>`
+          },
+          treasure: {
+            bg: '#18C4CC', stroke: '#BDF6F9',
+            motif: `<polygon points="290,195 710,195 888,395 500,885 112,395"/><line x1="112" y1="395" x2="888" y2="395"/><polyline points="290,195 355,395 500,885"/><polyline points="710,195 645,395 500,885"/><polyline points="355,395 500,195 645,395"/>`
+          },
+          jpop: {
+            bg: '#FF78A0', stroke: '#FFD9E5',
+            motif: `<circle cx="500" cy="290" r="158"/><circle cx="713" cy="445" r="158"/><circle cx="631" cy="695" r="158"/><circle cx="369" cy="695" r="158"/><circle cx="287" cy="445" r="158"/><circle cx="500" cy="514" r="190" fill="#FF78A0" stroke="none"/><circle cx="500" cy="514" r="74"/>`
+          },
+          time: {
+            bg: '#FF9A44', stroke: '#FFE2C7',
+            motif: `<path d="M 500 508 C 792 312 775 114 500 114 C 225 114 208 312 500 508 C 792 704 775 902 500 902 C 225 902 208 704 500 508 Z"/>`
+          },
+          mandopop: {
+            bg: '#EB4658', stroke: '#FFE0C4',
+            motif: `<g transform="translate(500 508) rotate(45)"><rect x="-150" y="-150" width="300" height="300" rx="74"/><circle cx="-175" cy="-175" r="88"/><circle cx="175" cy="-175" r="88"/><circle cx="175" cy="175" r="88"/><circle cx="-175" cy="175" r="88"/></g>`
+          },
+          kpop: {
+            bg: '#A06BFF', stroke: '#E7D8FF',
+            motif: `<ellipse cx="500" cy="508" rx="418" ry="164" transform="rotate(-32 500 508)"/><ellipse cx="500" cy="508" rx="418" ry="164" transform="rotate(32 500 508)"/><circle cx="500" cy="508" r="74" fill="#A06BFF"/>`
+          },
+          fan: {
+            bg: '#3584FF', stroke: '#C4DDFF',
+            motif: `<circle cx="358" cy="508" r="256"/><circle cx="642" cy="508" r="256"/>`
+          }
+        };
+        const t = themes[theme] || themes.private;
+        return `
+          <svg viewBox="0 0 1000 1000" xmlns="http://www.w3.org/2000/svg">
+            <rect width="1000" height="1000" fill="${t.bg}"/>
+            <g fill="none" stroke="${t.stroke}" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+              ${t.motif}
+            </g>
+            <text x="944" y="84" text-anchor="end" fill="#FFFFFF" font-size="44" font-weight="800" font-family="-apple-system, BlinkMacSystemFont, sans-serif">NeoMusic</text>
+          </svg>
+        `;
+      }
+
+      const RECENTLY_PLAYED_SECTION = {
+        id: 'recent-anchor',
+        title: '最近播放',
+        kind: 'covers',
+        compact: true,
+        origin: 'anchor',
+        originLabel: '首屏锚点',
+        note: '可选首屏锚点：参考 Apple Music，放在精选大卡正下方，方便一键续播刚听过的专辑与雷达。',
+        items: [
+          { title: '叶有灯 - Single', sub: 'MyGO!!!!!', sample: 11 },
+          { title: '明透', sub: 'ASU', sample: 4 },
+          { title: 'NEW ROMANCER 2', sub: 'RIM', sample: 1 },
+          { title: '私人雷达', sub: '每日更新', radar: 'private' }
+        ]
+      };
+
+      // =========================================================================
+      // 3 REALISTIC NETEASE FEED BATCHES + INTERLEAVED HERO CARDS
+      // =========================================================================
+      const BATCHES = [
+        {
+          name: '场景 1 · 还原你的录屏下发',
+          summary: '首屏第 2 张黄金位自动提拔关注艺人 RIM 的最新专辑《NEW ROMANCER 2》（手机打开第一眼右半边即是新鲜专辑封面），第 4、6 张穿插基于红心曲目生成的「相似歌曲推荐」与 DECO*27 新单曲；下方完整保留录屏中的动态音乐流并剔除视频合辑与播客。',
+          dailyCredits: 'サンフェーデッド、平行四界、洛天依、花譜、初音ミク',
+          hotCredits: '周杰伦、林俊杰、陈奕迅、邓紫棋、陶喆、方大同',
+          nowPlaying: { title: 'ノエル (圣诞颂歌)', sub: 'wotaku / 初音ミク', sample: 14 },
+          dynamicHeroes: {
+            slot2Release: {
+              pill: '关注艺人新作',
+              eyebrow: '最新发行 · 新专辑',
+              title: 'NEW ROMANCER 2',
+              sub: 'RIM',
+              sample: 1,
+              fallback: ['#8f1d35', '#2a0b18'],
+              variant: 'cover'
+            },
+            slot4Similar: {
+              pill: '相似歌曲电台',
+              eyebrow: '从「サンフェーデッド」听起',
+              title: '初音ミク 与相似曲风',
+              sub: '晴いちばん、wotaku、DECO*27',
+              sample: 14,
+              fallback: ['#2563eb', '#1e1b4b'],
+              variant: 'similar-radio'
+            },
+            slot6Feature: {
+              pill: '最新单曲',
+              eyebrow: '关注艺人新单曲',
+              title: 'ジェスチャ (feat. 初音ミク)',
+              sub: 'DECO*27',
+              sample: 18,
+              fallback: ['#7c3aed', '#2e1065'],
+              variant: 'cover'
+            }
+          },
+          nativeBlocks: [
+            {
+              id: 'b0-liked-songs',
+              title: '根据你喜欢的歌曲推荐',
+              kind: 'songs',
+              legacySlot: 'likedSongs',
+              note: '识别为单曲资源列表 → 自动渲染为三行横滑单曲栏（第 1 栏）。',
+              songs: [
+                { title: 'サンフェーデッド', artist: '初音ミク · 晴いちばん', sample: 1 },
+                { title: '荼蘼', artist: '平行四界Quadimension', sample: 2 },
+                { title: '徒花', artist: '洛天依', sample: 3 },
+                { title: 'before light', artist: 'keeno', sample: 4 },
+                { title: '束花线', artist: '花譜', sample: 5 },
+                { title: '溶けきれない背景', artist: 'kiyuu', sample: 6 },
+                { title: 'スロウリー', artist: '明透 ASU', sample: 7 },
+                { title: '雨女', artist: 'TsukiP', sample: 8 },
+                { title: 'コンパスローズ', artist: '世界電力', sample: 9 }
+              ]
+            },
+            {
+              id: 'b0-seed-songs',
+              title: '根据「玉化」为你推荐',
+              kind: 'songs',
+              legacySlot: 'songRecommendations',
+              note: '同一页第 2 栏单曲推荐，按原生顺序紧随其后。',
+              songs: [
+                { title: '荼蘼', artist: '平行四界Quadimension', sample: 2 },
+                { title: '向融雪处', artist: '洛天依 / 闹闹 / 群钦', sample: 10 },
+                { title: '御守', artist: '心华 / Hoskey / 大♂古', sample: 11 },
+                { title: '今朝有酒今朝醉', artist: '洛天依', sample: 12 },
+                { title: '旧情难忘', artist: '洛天依', sample: 13 },
+                { title: 'いつか分かる', artist: 'nananinari', sample: 15 }
+              ]
+            },
+            {
+              id: 'b0-rcmd-playlists',
+              title: '推荐歌单',
+              kind: 'covers',
+              legacySlot: 'recommendedPlaylists',
+              note: '主接口已下发推荐歌单，直接使用原生位置，无需触发备用兜底。',
+              items: [
+                { title: '机动战士高达 00 OP/ED/插曲', sub: '', sample: 16 },
+                { title: '『MUSE DASH』曲目全收录', sub: '', sample: 17 },
+                { title: '超时空要塞 历代歌姬合集', sub: '', sample: 18 },
+                { title: '日系二次元燃曲精选', sub: '', sample: 19 }
+              ]
+            },
+            {
+              id: 'b0-radar',
+              title: 'n01515M3 的雷达歌单',
+              kind: 'covers',
+              legacySlot: 'radarPlaylists',
+              note: '保留接口原生个性化标题，每张雷达歌单自动换上 NeoMusic 极简线条封面。',
+              items: [
+                { title: '私人雷达', sub: '', radar: 'private' },
+                { title: '宝藏雷达', sub: '', radar: 'treasure' },
+                { title: '日系私人雷达', sub: '', radar: 'jpop' },
+                { title: '时光雷达', sub: '', radar: 'time' }
+              ]
+            },
+            {
+              id: 'b0-artist-hits',
+              title: 'ヰ世界情緒等艺人热门金曲',
+              kind: 'covers',
+              legacySlot: null,
+              rescued: true,
+              note: '【新方案挽回】旧版无对应分类槽位被直接丢弃；新方案识别为歌单集合，按原生第 5 顺位完整呈现。',
+              items: [
+                { title: 'ヰ世界情緒热门精选', sub: '听·ヰ世界情緒热门精选', sample: 20 },
+                { title: '洛天依热门精选', sub: '听洛天依Official热门精选', sample: 12 },
+                { title: '初音未来热门精选', sub: '听·初音ミク的百变曲风', sample: 14 },
+                { title: '花譜热门精选', sub: '神椿工作室代表作', sample: 5 }
+              ]
+            },
+            {
+              id: 'b0-charts',
+              title: '排行榜',
+              kind: 'covers',
+              legacySlot: 'charts',
+              satisfiesCore: 'charts',
+              note: '主接口当次已包含个性化榜单（ACG榜、摇滚榜、日语榜），按原生位置展示，底部不再重复塞入。',
+              items: [
+                { title: 'ACG榜', sub: '无中生有、Falling Down', chartColor: 'linear-gradient(145deg,#ff5e9c,#c94bff)' },
+                { title: '摇滚榜', sub: '复息、Jet Stream Heart', chartColor: 'linear-gradient(145deg,#ff5447,#d92b2b)' },
+                { title: '日语榜', sub: 'City Blue、DROP SHOT', chartColor: 'linear-gradient(145deg,#3b5bdb,#364fc7)' },
+                { title: '热歌榜', sub: '云音乐热歌实时趋势', chartColor: 'linear-gradient(145deg,#f76707,#e8590c)' }
+              ]
+            },
+            {
+              id: 'b0-weekly-trend',
+              title: '每周新热趋势',
+              kind: 'covers',
+              legacySlot: null,
+              rescued: true,
+              satisfiesCore: 'newSongs',
+              note: '【新方案挽回】录屏中该栏装的是趋势歌单而非单曲，旧版整栏丢弃；新方案用封面栏渲染，首张「新歌雷达」自动套用定制星芒封面。',
+              items: [
+                { title: '新歌雷达', sub: 'Mili 诚意新歌速听', radar: 'newSong' },
+                { title: '华语 TREND', sub: '华语流行趋势精选', sample: 21 },
+                { title: '欧美 TREND', sub: '欧美流行新热单曲', sample: 22 },
+                { title: '日韩 TREND', sub: 'J-Pop 与 K-Pop 前沿', sample: 23 }
+              ]
+            },
+            {
+              id: 'b0-era-playlists',
+              title: '你的专属推荐歌单',
+              kind: 'covers',
+              legacySlot: null,
+              rescued: true,
+              note: '【新方案挽回】旧版“推荐歌单槽位”只留第 1 栏，导致第 2 栏年代专属歌单被吞；新方案自然放行。',
+              items: [
+                { title: '2000年代', sub: '千禧年代华语经典', sample: 6 },
+                { title: '2010年代', sub: '你最爱的 2010 年代精选', sample: 8 },
+                { title: '合成器流行专区', sub: '复古电子律动', sample: 9 },
+                { title: '独立摇滚精选', sub: '耳机里的浪漫噪音', sample: 3 }
+              ]
+            },
+            {
+              id: 'b0-followed',
+              title: '你关注的艺人新动向',
+              kind: 'covers',
+              legacySlot: 'followedArtists',
+              satisfiesCore: 'followedArtists',
+              note: '主接口本次在末尾下发了关注艺人新作列表（已在顶部大卡提拔过的作品，也可在此完整浏览或按需去重）。',
+              items: [
+                { title: 'revelat10ns', sub: 'STARSET · 新专辑', sample: 19 },
+                { title: '雾林寺', sub: 'MOCKER44. · 新单曲', sample: 7 },
+                { title: '今朝有酒今朝醉', sub: '洛天依 · 新单曲', sample: 12 },
+                { title: '旧情难忘', sub: '洛天依 · 新单曲', sample: 13 }
+              ]
+            },
+            {
+              id: 'b0-video-playlist',
+              title: '视频合辑（HOMEPAGE_BLOCK_VIDEO_PLAYLIST）',
+              kind: 'non-music',
+              note: '线上探针揪出的伪装板块（资源类型虽标为 list，但代号为视频合辑），已按板块代号精准拉黑。'
+            },
+            {
+              id: 'b0-podcast-noise',
+              title: '根据你听过的热门节目推荐',
+              kind: 'non-music',
+              note: '识别为播客/有声书资源，非纯音乐内容，已静默剔除。'
+            }
+          ],
+          supplemental: {}
+        },
+        {
+          name: '场景 2 · 夜间刷新（文案变化 + 多主题）',
+          summary: '点击刷新后，首屏第 2 张大卡随之轮换为洛天依最新单曲《今朝有酒今朝醉》（高度还原 Apple Music 录屏首屏观感！），第 4 张变为《スロウリー》相似曲风电台；下方不含“根据”二字的「专属你的『放松』精选」单曲栏稳稳保留。',
+          dailyCredits: '明透 ASU、V.W.P、花譜、ヰ世界情緒、keeno',
+          hotCredits: '米津玄師、YOASOBI、周杰伦、方大同、林宥嘉',
+          nowPlaying: { title: 'スロウリー', sub: '明透 ASU · 明透', sample: 7 },
+          dynamicHeroes: {
+            slot2Release: {
+              pill: '关注艺人新作',
+              eyebrow: '最新发行 · Single',
+              title: '今朝有酒今朝醉, 虚度光阴无所谓',
+              sub: '洛天依',
+              sample: 12,
+              fallback: ['#4c1d95', '#1e1b4b'],
+              variant: 'cover'
+            },
+            slot4Similar: {
+              pill: '相似歌曲电台',
+              eyebrow: '从「スロウリー」听起',
+              title: '明透 ASU 与相似女声',
+              sub: 'V.W.P、花譜、ヰ世界情緒、kiyuu',
+              sample: 7,
+              fallback: ['#be185d', '#3b0764'],
+              variant: 'similar-radio'
+            },
+            slot6Feature: {
+              pill: '精选主题歌单',
+              eyebrow: '为你推荐 · 夜间特辑',
+              title: '神椿魔女系全曲目巡礼',
+              sub: 'V.W.P / 花譜 / RIM / 春猿火',
+              sample: 5,
+              fallback: ['#9d174d', '#1f2937'],
+              variant: 'cover'
+            }
+          },
+          nativeBlocks: [
+            {
+              id: 'b1-night-songs',
+              title: '专属你的「放松」精选',
+              kind: 'songs',
+              legacySlot: null,
+              rescued: true,
+              note: '【线上实测真实标题】不含“根据”前缀，旧版会整栏蒸发；新方案看内容全是单曲，稳稳渲染在首栏。',
+              songs: [
+                { title: 'スロウリー', artist: '明透 ASU', sample: 7 },
+                { title: '運命 (feat. KAF, RIM)', artist: 'V.W.P', sample: 5 },
+                { title: '叶有灯', artist: 'MyGO!!!!!', sample: 11 },
+                { title: '海月', artist: 'ヰ世界情緒', sample: 20 },
+                { title: '夜明けと蛍', artist: 'n-buna', sample: 4 },
+                { title: 'glow', artist: 'keeno', sample: 6 }
+              ]
+            },
+            {
+              id: 'b1-kamitsubaki',
+              title: 'V.W.P 与神椿系精选歌单',
+              kind: 'covers',
+              legacySlot: 'recommendedPlaylists',
+              satisfiesCore: 'recommendedPlaylists',
+              note: '本轮刷新推荐歌单排在第 2 栏，顺应动态顺序呈现。',
+              items: [
+                { title: '明透 ASU 透明感女声精选', sub: '', sample: 7 },
+                { title: 'RIM 爆发力摇滚现场集', sub: '', sample: 1 },
+                { title: 'ヰ世界情緒 幻想物语', sub: '', sample: 20 },
+                { title: '花譜 观测系列精选', sub: '', sample: 5 }
+              ]
+            },
+            {
+              id: 'b1-vocaloid-songs',
+              title: '重温 Vocaloid 黄金年代',
+              kind: 'songs',
+              legacySlot: null,
+              rescued: true,
+              note: '【新方案挽回】穿插在歌单栏下方的第 2 栏主题单曲，形成错落有致的浏览节奏。',
+              songs: [
+                { title: 'メルト', artist: 'ryo (supercell) / 初音ミク', sample: 14 },
+                { title: '千本桜', artist: '黒うさP / 初音ミク', sample: 15 },
+                { title: '砂の惑星', artist: 'ハチ / 初音ミク', sample: 16 },
+                { title: '普通DISCO', artist: 'ilem / 洛天依 / 言和', sample: 3 },
+                { title: '勾指起誓', artist: 'ilem / 洛天依', sample: 12 },
+                { title: 'ヒバナ', artist: 'DECO*27 / 初音ミク', sample: 18 }
+              ]
+            },
+            {
+              id: 'b1-night-scene',
+              title: '夜晚专注与助眠纯音',
+              kind: 'covers',
+              legacySlot: 'scenePlaylists',
+              note: '晚间时段动态浮现的官方场景歌单栏。',
+              items: [
+                { title: '深夜写代码 · 极简电子', sub: '', sample: 9 },
+                { title: '雨夜自习室 · 柔和钢琴', sub: '', sample: 10 },
+                { title: 'Isle of Lofi · 晚风漫步', sub: '', sample: 8 },
+                { title: '凝神专注 · 环境音景', sub: '', sample: 6 }
+              ]
+            },
+            {
+              id: 'b1-live-ad',
+              title: '云村出品 · 敲响好运木鱼',
+              kind: 'non-music',
+              note: '识别为云村娱乐活动外链（HOMEPAGE_BLOCK_YUNCUN_PRODUCED），已静默剔除。'
+            },
+            {
+              id: 'b1-radar',
+              title: '你的雷达歌单',
+              kind: 'covers',
+              legacySlot: 'radarPlaylists',
+              note: '本轮刷新中雷达歌单在原生流靠后位置出现，卡片顺序也随刷新轮换。',
+              items: [
+                { title: '日系私人雷达', sub: '', radar: 'jpop' },
+                { title: '私人雷达', sub: '', radar: 'private' },
+                { title: '华语私人雷达', sub: '', radar: 'mandopop' },
+                { title: '韩系私人雷达', sub: '', radar: 'kpop' }
+              ]
+            }
+          ],
+          supplemental: {
+            followedArtists: {
+              id: 'supp-followed-b1',
+              title: '你关注的艺人新动向',
+              kind: 'covers',
+              legacySlot: 'followedArtists',
+              insertAfterDynamicIndex: 3,
+              note: '【缺席定点补位】主接口本轮未返回关注艺人新作，补充接口自动插入第 3 个动态板块之后（中前段）。',
+              items: [
+                { title: '旧情难忘 - Single', sub: '洛天依 · 最新单曲', sample: 13 },
+                { title: 'NEW ROMANCER 2', sub: 'RIM · 新专辑', sample: 1 },
+                { title: 'revelat10ns', sub: 'STARSET · 新专辑', sample: 19 },
+                { title: 'ジェスチャ', sub: 'DECO*27 · 新单曲', sample: 14 }
+              ]
+            },
+            newSongs: {
+              id: 'supp-newsongs-b1',
+              title: '新歌速递',
+              kind: 'covers',
+              legacySlot: 'newSongs',
+              note: '【缺席收尾托底】主接口本轮未下发新歌新碟/趋势，由补充接口在末尾补齐。',
+              items: [
+                { title: 'LOSTSCAPES', sub: 'Empty old City', sample: 21 },
+                { title: '星屑軌道', sub: 'kiyuu', sample: 6 },
+                { title: 'Blue Hour', sub: '晴いちばん', sample: 2 },
+                { title: '夜行列車', sub: 'keeno', sample: 4 }
+              ]
+            },
+            charts: {
+              id: 'supp-charts-b1',
+              title: '排行榜',
+              kind: 'covers',
+              legacySlot: 'charts',
+              note: '【缺席收尾托底】主接口本轮未下发排行榜，由补充接口放在页面最底部托底。',
+              items: [
+                { title: '热歌榜', sub: '云音乐实时热度榜', chartColor: 'linear-gradient(145deg,#f76707,#e8590c)' },
+                { title: '新歌榜', sub: '近期热门新发行', chartColor: 'linear-gradient(145deg,#12b886,#0ca678)' },
+                { title: 'ACG榜', sub: '动画游戏音乐榜', chartColor: 'linear-gradient(145deg,#ff5e9c,#c94bff)' },
+                { title: '日语榜', sub: '日系流行风向标', chartColor: 'linear-gradient(145deg,#3b5bdb,#364fc7)' }
+              ]
+            }
+          }
+        },
+        {
+          name: '场景 3 · 主接口漏项（验证缺席补位）',
+          summary: '首屏第 2 张大卡轮换为 STARSET 新专辑《revelat10ns》，第 4 张变为《叶有灯》相似少女乐团电台；下方即使主接口只返回了 3 栏个性化内容，补充接口也会按“中段补艺人新作、尾部托底新歌与榜单”把页面稳稳撑满。',
+          dailyCredits: '周杰伦、林宥嘉、S.H.E、方大同、陶喆',
+          hotCredits: '周杰伦、林俊杰、陈奕迅、邓紫棋、陶喆',
+          nowPlaying: { title: '叶有灯', sub: 'MyGO!!!!!', sample: 11 },
+          dynamicHeroes: {
+            slot2Release: {
+              pill: '关注艺人新作',
+              eyebrow: '最新发行 · 摇滚专辑',
+              title: 'revelat10ns',
+              sub: 'STARSET',
+              sample: 19,
+              fallback: ['#991b1b', '#1c1917'],
+              variant: 'cover'
+            },
+            slot4Similar: {
+              pill: '相似歌曲电台',
+              eyebrow: '从「叶有灯」听起',
+              title: 'MyGO!!!!! 与相似摇滚',
+              sub: '结束乐队、Girls Band Cry、ヨルシカ',
+              sample: 11,
+              fallback: ['#0369a1', '#0f172a'],
+              variant: 'similar-radio'
+            },
+            slot6Feature: {
+              pill: '最新单曲',
+              eyebrow: '关注艺人新单曲',
+              title: '雾林寺 - Single',
+              sub: 'MOCKER44.',
+              sample: 7,
+              fallback: ['#047857', '#064e3b'],
+              variant: 'cover'
+            }
+          },
+          nativeBlocks: [
+            {
+              id: 'b2-cpop-songs',
+              title: '根据你常听的华语流行推荐',
+              kind: 'songs',
+              legacySlot: 'songRecommendations',
+              note: '原生第 1 栏单曲推荐正常展示。',
+              songs: [
+                { title: '晴天', artist: '周杰伦 · 叶惠美', sample: 22 },
+                { title: '说谎', artist: '林宥嘉 · 感官/世界', sample: 23 },
+                { title: '爱很简单', artist: '陶喆 · David Tao', sample: 21 },
+                { title: '特别的人', artist: '方大同 · 危险世界', sample: 17 },
+                { title: '你曾是少年', artist: 'S.H.E', sample: 18 },
+                { title: '富士山下', artist: '陈奕迅', sample: 19 }
+              ]
+            },
+            {
+              id: 'b2-similar-artist-lists',
+              title: '从你偏爱的创作歌手出发',
+              kind: 'covers',
+              legacySlot: null,
+              rescued: true,
+              note: '【新方案挽回】动态主题歌单栏，旧版因无分类归属会丢弃，新方案正常保留。',
+              items: [
+                { title: '千禧华语 R&B 黄金律动', sub: '', sample: 21 },
+                { title: '独立乐团的夏日海风', sub: '', sample: 15 },
+                { title: '华语私人雷达', sub: '', radar: 'mandopop' },
+                { title: '乐迷雷达', sub: '', radar: 'fan' }
+              ]
+            },
+            {
+              id: 'b2-radar',
+              title: '你的专属雷达',
+              kind: 'covers',
+              legacySlot: 'radarPlaylists',
+              note: '原生雷达歌单栏，自动匹配全套极简线条封面。',
+              items: [
+                { title: '私人雷达', sub: '', radar: 'private' },
+                { title: '时光雷达', sub: '', radar: 'time' },
+                { title: '宝藏雷达', sub: '', radar: 'treasure' },
+                { title: '新歌雷达', sub: '', radar: 'newSong' }
+              ]
+            },
+            {
+              id: 'b2-voicebook',
+              title: '有声书推荐（HOMEPAGE_VOICEBOOK_RCMD）',
+              kind: 'non-music',
+              note: '识别为有声书私有模板板块，已静默剔除。'
+            }
+          ],
+          supplemental: {
+            recommendedPlaylists: {
+              id: 'supp-rcmd-b2',
+              title: '推荐歌单',
+              kind: 'covers',
+              legacySlot: 'recommendedPlaylists',
+              insertAfterDynamicIndex: 1,
+              note: '【缺席定点补位】主接口极端缺席推荐歌单时，备用推荐歌单自动补在第 1 栏单曲推荐之后。',
+              items: [
+                { title: '夜晚散步时的耳机歌单', sub: '', sample: 4 },
+                { title: '在路上的那些晴朗午后', sub: '', sample: 8 },
+                { title: '今天的好心情配方', sub: '', sample: 11 },
+                { title: '周末宅家轻音乐精选', sub: '', sample: 16 }
+              ]
+            },
+            followedArtists: {
+              id: 'supp-followed-b2',
+              title: '你关注的艺人新动向',
+              kind: 'covers',
+              legacySlot: 'followedArtists',
+              insertAfterDynamicIndex: 3,
+              note: '【缺席定点补位】主接口未返回，自动补在中前段位置。',
+              items: [
+                { title: 'NEW ROMANCER 2', sub: 'RIM · 新专辑', sample: 1 },
+                { title: '今朝有酒今朝醉', sub: '洛天依 · 新单曲', sample: 12 },
+                { title: 'ジェスチャ', sub: 'DECO*27 · 新单曲', sample: 14 },
+                { title: '旧情难忘', sub: '洛天依 · 新单曲', sample: 13 }
+              ]
+            },
+            newSongs: {
+              id: 'supp-newsongs-b2',
+              title: '新歌速递',
+              kind: 'covers',
+              legacySlot: 'newSongs',
+              note: '【缺席收尾托底】主接口未返回新歌新碟，自动在尾部补齐新歌速递。',
+              items: [
+                { title: 'LOSTSCAPES', sub: 'Empty old City', sample: 21 },
+                { title: 'スロウリー', sub: '明透 ASU', sample: 7 },
+                { title: '叶有灯', sub: 'MyGO!!!!!', sample: 11 },
+                { title: '徒花', sub: '洛天依', sample: 3 }
+              ]
+            },
+            charts: {
+              id: 'supp-charts-b2',
+              title: '排行榜',
+              kind: 'covers',
+              legacySlot: 'charts',
+              note: '【缺席收尾托底】主接口未返回排行榜，自动在页面最底部收尾。',
+              items: [
+                { title: '热歌榜', sub: '云音乐实时热度榜', chartColor: 'linear-gradient(145deg,#f76707,#e8590c)' },
+                { title: 'ACG榜', sub: '动画游戏音乐榜', chartColor: 'linear-gradient(145deg,#ff5e9c,#c94bff)' },
+                { title: '日语榜', sub: '日系流行风向标', chartColor: 'linear-gradient(145deg,#3b5bdb,#364fc7)' },
+                { title: '飙升榜', sub: '今日热度飙升最快', chartColor: 'linear-gradient(145deg,#e64980,#be4bdb)' }
+              ]
+            }
+          }
+        }
+      ];
+
+      const LEGACY_FIXED_ORDER = [
+        'likedSongs', 'songRecommendations', 'recommendedPlaylists', 'radarPlaylists',
+        'charts', 'followedArtists', 'scenePlaylists', 'newSongs'
+      ];
+
+      const state = {
+        theme: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+        heroMode: 'mixed', // 'mixed' | 'fixed'
+        batchIndex: 0,
+        mode: 'single', // 'single' | 'compare'
+        showBadges: true,
+        showRecentAnchor: false,
+        playingMini: true
+      };
+
+      // Build ordered list of Hero Cards for Proposed vs Legacy
+      function getHeroDeck(batch, useMixed) {
+        const daily = { type: 'fluid', kind: 'daily', label: '每日推荐', credits: batch.dailyCredits };
+        const heart = { type: 'fluid', kind: 'heart', label: '心动模式', eyebrow: '从喜欢出发' };
+        const roam  = { type: 'fluid', kind: 'roam',  label: '私人漫游', eyebrow: '探索更多音乐' };
+        const hot   = { type: 'fluid', kind: 'hot',   label: '热歌',     credits: batch.hotCredits };
+
+        if (!useMixed) {
+          return [daily, heart, hot, roam];
+        }
+
+        const dh = batch.dynamicHeroes;
+        return [
+          daily,
+          { type: 'cover', ...dh.slot2Release, shortLabel: `新作 · ${dh.slot2Release.sub}` },
+          heart,
+          { type: 'cover', ...dh.slot4Similar, shortLabel: '相似歌曲电台' },
+          roam,
+          { type: 'cover', ...dh.slot6Feature, shortLabel: dh.slot6Feature.pill },
+          hot
+        ];
+      }
+
+      function composeProposedFeed(batch) {
+        const sections = [];
+        const inspectorRows = [];
+        const mixed = state.heroMode === 'mixed';
+
+        inspectorRows.push({
+          targetId: 'sec-hero',
+          title: mixed
+            ? '顶部 7 卡混排（4 流体卡 + 最新发行 / 相似歌曲大卡）'
+            : '顶部固定 4 张流体大卡（每日推荐 / 心动 / 热歌 / 漫游）',
+          origin: mixed ? 'rescued' : 'anchor',
+          originLabel: mixed ? '首屏混排活化' : '首屏固定',
+          note: mixed
+            ? '第 1 张锚定每日推荐；第 2 张黄金露出位动态展示关注艺人最新发行，第 4、6 张穿插相似歌曲电台与精选大卡。'
+            : '传统固定 4 张流体动效卡，位置与外观恒定不变。'
+        });
+
+        if (state.showRecentAnchor) {
+          sections.push({ ...RECENTLY_PLAYED_SECTION });
+          inspectorRows.push({
+            targetId: `sec-${RECENTLY_PLAYED_SECTION.id}`,
+            title: RECENTLY_PLAYED_SECTION.title,
+            origin: 'anchor',
+            originLabel: '首屏锚点',
+            note: RECENTLY_PLAYED_SECTION.note
+          });
+        }
+
+        const dynamicSections = [];
+        for (const block of batch.nativeBlocks) {
+          if (block.kind === 'non-music') {
+            inspectorRows.push({
+              targetId: null,
+              title: block.title,
+              origin: 'filtered',
+              originLabel: '已剔除杂项',
+              note: block.note,
+              filtered: true
+            });
+            continue;
+          }
+          const origin = block.rescued ? 'rescued' : 'native';
+          const originLabel = block.rescued ? '新方案挽回' : '原生动态顺序';
+          dynamicSections.push({ ...block, origin, originLabel });
+        }
+
+        const supp = batch.supplemental || {};
+        const working = [...dynamicSections];
+
+        if (supp.recommendedPlaylists) {
+          const pos = Math.min(working.length, supp.recommendedPlaylists.insertAfterDynamicIndex || 1);
+          working.splice(pos, 0, { ...supp.recommendedPlaylists, origin: 'fallback', originLabel: '缺席补位' });
+        }
+        if (supp.followedArtists) {
+          const pos = Math.min(working.length, supp.followedArtists.insertAfterDynamicIndex || 3);
+          working.splice(pos, 0, { ...supp.followedArtists, origin: 'fallback', originLabel: '中段补位' });
+        }
+        if (supp.newSongs) {
+          working.push({ ...supp.newSongs, origin: 'fallback', originLabel: '收尾托底' });
+        }
+        if (supp.charts) {
+          working.push({ ...supp.charts, origin: 'fallback', originLabel: '收尾托底' });
+        }
+
+        for (const sec of working) {
+          sections.push(sec);
+          inspectorRows.push({
+            targetId: `sec-${sec.id}`,
+            title: sec.title,
+            origin: sec.origin,
+            originLabel: sec.originLabel,
+            note: sec.note
+          });
+        }
+
+        return { sections, inspectorRows };
+      }
+
+      function composeLegacyFeed(batch) {
+        const slotMap = {};
+        const candidates = [
+          ...batch.nativeBlocks.filter((b) => b.kind !== 'non-music'),
+          batch.supplemental?.recommendedPlaylists,
+          batch.supplemental?.charts,
+          batch.supplemental?.followedArtists,
+          batch.supplemental?.newSongs
+        ].filter(Boolean);
+
+        for (const block of candidates) {
+          if (!block.legacySlot) continue;
+          if (!slotMap[block.legacySlot]) {
+            slotMap[block.legacySlot] = {
+              ...block,
+              origin: 'filtered',
+              originLabel: `固定槽位 #${LEGACY_FIXED_ORDER.indexOf(block.legacySlot) + 1}`
+            };
+          }
+        }
+
+        return LEGACY_FIXED_ORDER.map((slot) => slotMap[slot]).filter(Boolean);
+      }
+
+      let fluidHeroCanvases = [];
+      let coverHeroCanvases = [];
+
+      function buildHeroShelfHTML(prefix, batch) {
+        const useMixed = prefix === 'proposed' && state.heroMode === 'mixed';
+        const deck = getHeroDeck(batch, useMixed);
+
+        let headHTML = '';
+        if (prefix === 'proposed') {
+          const tag = state.showBadges
+            ? `<span class="origin-tag ${useMixed ? 'rescued' : 'anchor'}">${useMixed ? '流体卡 + 最新发行/相似推荐混排' : '固定 4 张流体卡'}</span>`
+            : '';
+          headHTML = `
+            <div class="ios-section-head">
+              <h4 class="ios-section-title"><span>专属精选推荐</span></h4>
+              ${tag}
+            </div>
+          `;
+        } else {
+          headHTML = `
+            <div class="ios-section-head">
+              <h4 class="ios-section-title"><span>专属精选推荐</span></h4>
+              ${state.showBadges ? '<span class="origin-tag filtered">固定 4 卡不变</span>' : ''}
+            </div>
+          `;
+        }
+
+        const cardsHTML = deck.map((card, idx) => {
+          if (card.type === 'fluid') {
+            const isFeatured = card.kind === 'daily' || card.kind === 'hot';
+            return `
+              <div class="ios-hero-card" data-hero-index="${idx}">
+                <canvas data-fluid-hero="${card.kind}"></canvas>
+                <span class="hero-neo-mark">NeoMusic</span>
+                ${isFeatured
+                  ? `<div class="hero-featured-title">${card.label}</div><div class="hero-featured-credits">${card.credits}</div>`
+                  : `<div class="hero-std-caption"><small>${card.eyebrow}</small><strong>${card.label}</strong></div>`
+                }
+                <div class="hero-inner-rim"></div>
+              </div>
+            `;
+          }
+
+          const pillHTML = state.showBadges
+            ? `<span class="hero-dynamic-pill">${card.pill}</span>`
+            : '';
+          return `
+            <div class="ios-hero-card" data-hero-index="${idx}" data-hero-play-title="${card.title}" data-hero-play-sub="${card.sub}" data-hero-play-sample="${card.sample}">
+              <canvas data-cover-hero="${card.sample}" data-cover-variant="${card.variant || 'cover'}" data-cover-c1="${card.fallback[0]}" data-cover-c2="${card.fallback[1]}"></canvas>
+              ${pillHTML}
+              <span class="hero-neo-mark">NeoMusic</span>
+              <div class="hero-std-caption">
+                <small>${card.eyebrow}</small>
+                <strong>${card.title}</strong>
+                <span class="hero-sub">${card.sub}</span>
+              </div>
+              <div class="hero-inner-rim"></div>
+            </div>
+          `;
+        }).join('');
+
+        return `
+          <section class="ios-section" id="${prefix === 'proposed' ? 'sec-hero' : 'leg-hero'}">
+            ${headHTML}
+            <div class="ios-hero-shelf" id="${prefix === 'proposed' ? 'hero-shelf-proposed' : 'hero-shelf-legacy'}">
+              ${cardsHTML}
+            </div>
+          </section>
+        `;
+      }
+
+      function buildArtworkHTML(item, idx) {
+        if (item.radar) return renderRadarSVG(item.radar);
+        if (item.chartColor) {
+          return `
+            <div style="width:100%;height:100%;background:${item.chartColor};"></div>
+            <div class="chart-overlay">
+              <span class="chart-overlay-tag">NeoMusic</span>
+              <div class="chart-overlay-name">${item.title}</div>
+            </div>
+          `;
+        }
+        const fallback = FALLBACK_GRADIENTS[idx % FALLBACK_GRADIENTS.length];
+        return `<img src="${sampleImg(item.sample || idx + 1)}" alt="${item.title}" loading="lazy" onerror="this.style.display='none';this.parentElement.style.background='${fallback}';" />`;
+      }
+
+      function buildSectionHTML(sec, prefix) {
+        const badge = state.showBadges
+          ? `<span class="origin-tag ${sec.origin}">${sec.originLabel}</span>`
+          : '';
+        const secDomId = prefix === 'proposed' ? `sec-${sec.id}` : `leg-${sec.id}`;
+
+        if (sec.kind === 'songs') {
+          const groups = [];
+          for (let i = 0; i < sec.songs.length; i += 3) {
+            groups.push(sec.songs.slice(i, i + 3));
+          }
+          const groupsHTML = groups.map((grp) => `
+            <div class="ios-songs-group">
+              ${grp.map((s, idx) => {
+                const fb = FALLBACK_GRADIENTS[(s.sample || idx) % FALLBACK_GRADIENTS.length];
+                return `
+                  <div class="ios-song-row" data-play-title="${s.title}" data-play-sub="${s.artist}" data-play-sample="${s.sample || 1}">
+                    <div class="ios-song-thumb">
+                      <img src="${sampleImg(s.sample || 1)}" alt="${s.title}" loading="lazy" onerror="this.style.display='none';this.parentElement.style.background='${fb}';" />
+                    </div>
+                    <div class="ios-song-meta">
+                      <div class="ios-song-name">${s.title}</div>
+                      <div class="ios-song-artist">${s.artist}</div>
+                    </div>
+                    <span class="ios-song-more">•••</span>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `).join('');
+
+          return `
+            <section class="ios-section" id="${secDomId}">
+              <div class="ios-section-head">
+                <h4 class="ios-section-title"><span>${sec.title}</span></h4>
+                ${badge}
+              </div>
+              <div class="ios-songs-shelf">${groupsHTML}</div>
+            </section>
+          `;
+        }
+
+        const cardsHTML = (sec.items || []).map((item, idx) => `
+          <div class="ios-cover-card${sec.compact ? ' is-compact' : ''}">
+            <div class="ios-cover-art">
+              ${buildArtworkHTML(item, idx)}
+              <div class="cover-art-rim"></div>
+            </div>
+            <div class="ios-cover-title">${item.title}</div>
+            ${item.sub ? `<div class="ios-cover-sub">${item.sub}</div>` : ''}
+          </div>
+        `).join('');
+
+        return `
+          <section class="ios-section" id="${secDomId}">
+            <div class="ios-section-head">
+              <h4 class="ios-section-title"><span>${sec.title}</span><span class="chevron">›</span></h4>
+              ${badge}
+            </div>
+            <div class="ios-cover-shelf">${cardsHTML}</div>
+          </section>
+        `;
+      }
+
+      function buildBottomChromeHTML(nowPlaying) {
+        return `
+          <div class="ios-mini-player">
+            <div class="mini-cover">
+              <img src="${sampleImg(nowPlaying.sample)}" alt="${nowPlaying.title}" onerror="this.style.display='none';this.parentElement.style.background='linear-gradient(135deg,#fa2d48,#ff7a59)';" />
+            </div>
+            <div class="mini-title-wrap">
+              <div class="mini-title">${nowPlaying.title}</div>
+              <div class="mini-sub">${nowPlaying.sub}</div>
+            </div>
+            <div class="mini-controls">
+              <button type="button" class="mini-btn" aria-label="播放暂停">${state.playingMini ? '⏸' : '▶'}</button>
+              <button type="button" class="mini-btn" aria-label="下一首">⏭</button>
+            </div>
+          </div>
+          <nav class="ios-tabbar" aria-label="底部标签栏">
+            <div class="ios-tab active">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.2 3 10.4V20a1 1 0 0 0 1 1h5.5v-6h5v6H20a1 1 0 0 0 1-1v-9.6L12 3.2Z"/></svg>
+              <span>主页</span>
+            </div>
+            <div class="ios-tab">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 9h8M8 13h5"/></svg>
+              <span>资料库</span>
+            </div>
+            <div class="ios-tab">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              <span>歌单</span>
+            </div>
+            <div class="ios-tab">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <span>搜索</span>
+            </div>
+          </nav>
+        `;
+      }
+
+      function paintCoverHeroCanvases() {
+        for (const item of coverHeroCanvases) {
+          const surface = getCoverFusionCanvas(item.sample, [item.c1, item.c2], item.variant);
+          item.ctx.drawImage(surface, 0, 0, item.canvas.width, item.canvas.height);
+        }
+      }
+
+      function registerHeroCanvases() {
+        fluidHeroCanvases = [];
+        coverHeroCanvases = [];
+
+        document.querySelectorAll('canvas[data-fluid-hero]').forEach((cv) => {
+          cv.width = 226 * 2;
+          cv.height = 300 * 2;
+          fluidHeroCanvases.push({
+            canvas: cv,
+            ctx: cv.getContext('2d'),
+            kind: cv.dataset.fluidHero
+          });
+        });
+
+        document.querySelectorAll('canvas[data-cover-hero]').forEach((cv) => {
+          cv.width = 226 * 2;
+          cv.height = 300 * 2;
+          coverHeroCanvases.push({
+            canvas: cv,
+            ctx: cv.getContext('2d'),
+            sample: Number(cv.dataset.coverHero) || 1,
+            variant: cv.dataset.coverVariant || 'cover',
+            c1: cv.dataset.coverC1 || '#3b4371',
+            c2: cv.dataset.coverC2 || '#1f1c2c'
+          });
+        });
+
+        paintCoverHeroCanvases();
+      }
+
+      function renderApp() {
+        const batch = BATCHES[state.batchIndex];
+        const { sections: proposedSections, inspectorRows } = composeProposedFeed(batch);
+        const legacySections = composeLegacyFeed(batch);
+        const isCompare = state.mode === 'compare';
+        const isMixedHero = state.heroMode === 'mixed';
+
+        document.getElementById('workspace').classList.toggle('is-compare', isCompare);
+        document.getElementById('col-legacy').hidden = !isCompare;
+        document.getElementById('caption-proposed').textContent = isMixedHero
+          ? '新方案 · 首屏混排大卡 + 原生动态流'
+          : '新方案 · 固定四卡 + 原生动态流';
+
+        // Render Proposed Feed
+        const feedProposed = document.getElementById('feed-proposed');
+        feedProposed.innerHTML =
+          buildHeroShelfHTML('proposed', batch) +
+          proposedSections.map((s) => buildSectionHTML(s, 'proposed')).join('');
+        document.getElementById('chrome-proposed').innerHTML = buildBottomChromeHTML(batch.nowPlaying);
+        document.getElementById('count-proposed').textContent = `${isMixedHero ? '7 大卡 + ' : '4 大卡 + '}${proposedSections.length} 栏`;
+
+        // Render Legacy Feed
+        if (isCompare) {
+          const feedLegacy = document.getElementById('feed-legacy');
+          feedLegacy.innerHTML =
+            buildHeroShelfHTML('legacy', batch) +
+            legacySections.map((s) => buildSectionHTML(s, 'legacy')).join('');
+          document.getElementById('chrome-legacy').innerHTML = buildBottomChromeHTML(batch.nowPlaying);
+          document.getElementById('count-legacy').textContent = `4 大卡 + ${legacySections.length} 栏`;
+        }
+
+        // Bind Hero Cover Card Tap & Song Row Tap
+        const updateNowPlaying = (title, sub, sample, prefixText = '正在播放') => {
+          batch.nowPlaying = { title, sub, sample: Number(sample) || 1 };
+          state.playingMini = true;
+          document.getElementById('chrome-proposed').innerHTML = buildBottomChromeHTML(batch.nowPlaying);
+          if (isCompare) {
+            document.getElementById('chrome-legacy').innerHTML = buildBottomChromeHTML(batch.nowPlaying);
+          }
+          showPhoneToast(`${prefixText}：${title}`);
+        };
+
+        document.querySelectorAll('.ios-hero-card[data-hero-play-title]').forEach((card) => {
+          card.addEventListener('click', () => {
+            updateNowPlaying(card.dataset.heroPlayTitle, card.dataset.heroPlaySub, card.dataset.heroPlaySample, '从首屏大卡起播');
+          });
+        });
+
+        document.querySelectorAll('.ios-song-row').forEach((row) => {
+          row.addEventListener('click', () => {
+            updateNowPlaying(row.dataset.playTitle, row.dataset.playSub, row.dataset.playSample);
+          });
+        });
+
+        // Update Right Inspector Hero Deck Chips
+        const heroDeck = getHeroDeck(batch, isMixedHero);
+        document.getElementById('hero-mix-count').textContent = `${heroDeck.length} 张大卡`;
+        const chipsBox = document.getElementById('hero-mix-chips');
+        chipsBox.innerHTML = '';
+        heroDeck.forEach((c, idx) => {
+          const chip = document.createElement('span');
+          chip.className = `hero-chip${c.type === 'cover' ? ' is-dynamic' : ''}`;
+          chip.textContent = `${idx + 1}. ${c.type === 'cover' ? c.shortLabel : c.label}`;
+          chip.addEventListener('click', () => {
+            const shelf = document.getElementById('hero-shelf-proposed');
+            const targetCard = shelf?.querySelector(`[data-hero-index="${idx}"]`);
+            document.getElementById('scroll-proposed')?.scrollTo({ top: 0, behavior: 'smooth' });
+            if (shelf && targetCard) {
+              shelf.scrollTo({ left: Math.max(0, targetCard.offsetLeft - 20), behavior: 'smooth' });
+            }
+          });
+          chipsBox.appendChild(chip);
+        });
+
+        // Update Inspector Stats & List
+        document.getElementById('inspector-title').textContent = batch.name;
+        document.getElementById('inspector-desc').textContent = batch.summary;
+
+        const rescuedCount = proposedSections.filter((s) => s.origin === 'rescued').length;
+        const filteredCount = inspectorRows.filter((r) => r.filtered).length;
+        document.getElementById('stat-total').textContent = String(proposedSections.length);
+        document.getElementById('stat-rescued').textContent = `+${rescuedCount}`;
+        document.getElementById('stat-filtered').textContent = String(filteredCount);
+
+        const listEl = document.getElementById('pipeline-list');
+        listEl.innerHTML = '';
+        inspectorRows.forEach((row, idx) => {
+          const item = document.createElement('div');
+          item.className = `pipeline-item${row.filtered ? ' is-filtered' : ''}`;
+          item.innerHTML = `
+            <div class="pipeline-top">
+              <span class="pipeline-title">${row.filtered ? '✕ ' : `${idx}. `}${row.title}</span>
+              <span class="origin-tag ${row.origin}">${row.originLabel}</span>
+            </div>
+            <div class="pipeline-note">${row.note}</div>
+          `;
+          if (row.targetId) {
+            item.addEventListener('click', () => {
+              const target = document.getElementById(row.targetId);
+              const scroller = document.getElementById('scroll-proposed');
+              if (target && scroller) {
+                scroller.scrollTo({ top: Math.max(0, target.offsetTop - 58), behavior: 'smooth' });
+              }
+            });
+          }
+          listEl.appendChild(item);
+        });
+
+        // Sync Controls
+        document.querySelectorAll('#seg-hero-mode button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.heroMode === state.heroMode);
+        });
+        document.querySelectorAll('#seg-batch button').forEach((b) => {
+          b.classList.toggle('active', Number(b.dataset.batch) === state.batchIndex);
+        });
+        document.querySelectorAll('#seg-mode button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.mode === state.mode);
+        });
+        document.querySelectorAll('#seg-theme button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.theme === state.theme);
+        });
+
+        registerHeroCanvases();
+      }
+
+      let toastTimer = null;
+      function showPhoneToast(text) {
+        const el = document.getElementById('phone-toast');
+        el.textContent = text;
+        el.classList.add('visible');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('visible'), 1900);
+      }
+
+      function triggerSimulatedRefresh(nextIdx) {
+        const next = typeof nextIdx === 'number' ? nextIdx : (state.batchIndex + 1) % BATCHES.length;
+        const bodyProp = document.getElementById('feed-proposed');
+        const bodyLeg = document.getElementById('feed-legacy');
+        bodyProp.classList.add('is-refreshing');
+        if (bodyLeg) bodyLeg.classList.add('is-refreshing');
+
+        setTimeout(() => {
+          state.batchIndex = next;
+          renderApp();
+          document.getElementById('scroll-proposed').scrollTo({ top: 0, behavior: 'smooth' });
+          const legScroll = document.getElementById('scroll-legacy');
+          if (legScroll) legScroll.scrollTo({ top: 0, behavior: 'smooth' });
+          bodyProp.classList.remove('is-refreshing');
+          if (bodyLeg) bodyLeg.classList.remove('is-refreshing');
+          showPhoneToast(`已刷新至：${BATCHES[next].name.split(' · ')[1]}`);
+        }, 190);
+      }
+
+      document.getElementById('btn-simulate-refresh').addEventListener('click', () => triggerSimulatedRefresh());
+      document.addEventListener('click', (e) => {
+        if (e.target && e.target.closest('#btn-phone-refresh')) {
+          triggerSimulatedRefresh();
+        }
+      });
+
+      document.querySelectorAll('#seg-hero-mode button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.heroMode = btn.dataset.heroMode;
+          renderApp();
+          showPhoneToast(state.heroMode === 'mixed' ? '已开启顶部大卡混排' : '已切回固定 4 张流体卡');
+        });
+      });
+
+      document.querySelectorAll('#seg-batch button').forEach((btn) => {
+        btn.addEventListener('click', () => triggerSimulatedRefresh(Number(btn.dataset.batch)));
+      });
+
+      document.querySelectorAll('#seg-mode button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.mode = btn.dataset.mode;
+          renderApp();
+        });
+      });
+
+      document.querySelectorAll('#seg-theme button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.theme = btn.dataset.theme;
+          document.documentElement.setAttribute('data-theme', state.theme);
+          renderApp();
+        });
+      });
+
+      document.getElementById('chk-badges').addEventListener('change', (e) => {
+        state.showBadges = e.target.checked;
+        renderApp();
+      });
+
+      document.getElementById('chk-recent').addEventListener('change', (e) => {
+        state.showRecentAnchor = e.target.checked;
+        renderApp();
+      });
+
+      // =========================================================================
+      // ANIMATED FLUID HERO CARD RENDERERS
+      // =========================================================================
+      function drawFluidHeroCard(ctx, w, h, kind, t) {
+        if (kind === 'daily') {
+          const g = ctx.createLinearGradient(0, 0, w * 0.6, h);
+          g.addColorStop(0, '#ff6b8b');
+          g.addColorStop(0.5, '#f73869');
+          g.addColorStop(1, '#c91449');
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, w, h);
+
+          for (let i = 0; i < 3; i++) {
+            const ph = t * 0.55 + i * 1.6;
+            const cx = w * (0.25 + 0.5 * Math.sin(ph * 0.7));
+            const cy = h * (0.28 + 0.24 * Math.cos(ph * 0.9) + i * 0.14);
+            const rg = ctx.createRadialGradient(cx, cy, w * 0.04, cx, cy, w * 0.78);
+            rg.addColorStop(0, i % 2 === 0 ? 'rgba(255, 196, 210, 0.58)' : 'rgba(252, 34, 0, 0.42)');
+            rg.addColorStop(1, 'rgba(255, 75, 119, 0)');
+            ctx.fillStyle = rg;
+            ctx.fillRect(0, 0, w, h);
+          }
+          return;
+        }
+
+        if (kind === 'heart') {
+          const g = ctx.createLinearGradient(0, h, w, 0);
+          g.addColorStop(0, '#f4475b');
+          g.addColorStop(1, '#ff9838');
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, w, h);
+
+          const oy = h * 0.78;
+          const colors = ['#eb2d53', '#f74f5c', '#fd7444', '#ffa424'];
+          colors.forEach((col, i) => {
+            const pulse = 0.04 * Math.sin(t * 0.9 - i * 0.7);
+            const r = (0.88 - i * 0.19 + pulse) * Math.hypot(w, oy);
+            ctx.beginPath();
+            ctx.arc(0, oy, Math.max(12, r), 0, Math.PI * 2);
+            ctx.fillStyle = col;
+            ctx.globalAlpha = 0.72;
+            ctx.fill();
+          });
+          ctx.globalAlpha = 1;
+          return;
+        }
+
+        if (kind === 'hot') {
+          const g = ctx.createLinearGradient(0, 0, w, h);
+          g.addColorStop(0, '#e82a58');
+          g.addColorStop(0.55, '#b8175c');
+          g.addColorStop(1, '#7a1052');
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, w, h);
+
+          const bands = ['rgba(255, 194, 46, 0.62)', 'rgba(252, 98, 29, 0.52)', 'rgba(242, 48, 100, 0.48)'];
+          bands.forEach((col, i) => {
+            const ph = t * 0.6 + i * 1.9;
+            const cx = w * (0.5 + 0.28 * Math.cos(ph));
+            const cy = h * (0.30 + 0.25 * Math.sin(ph * 0.8) + i * 0.12);
+            const rg = ctx.createRadialGradient(cx, cy, 10, cx, cy, w * 0.76);
+            rg.addColorStop(0, col);
+            rg.addColorStop(1, 'rgba(138, 16, 83, 0)');
+            ctx.fillStyle = rg;
+            ctx.fillRect(0, 0, w, h);
+          });
+          return;
+        }
+
+        const g = ctx.createLinearGradient(0, 0, w, h);
+        g.addColorStop(0, '#399d89');
+        g.addColorStop(0.52, '#2862ae');
+        g.addColorStop(1, '#421698');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+
+        const R = h * 1.18;
+        ['#219779', '#2b51aa', '#2e267e', '#502695'].forEach((col, i) => {
+          const tilt = (i % 2 === 0 ? 1 : -1) * w * 0.18 * Math.cos(t * 0.55 + i * 0.6);
+          const topY = h * (0.17 + i * 0.17 + 0.05 * Math.sin(t * 0.65 + i * 0.8));
+          ctx.beginPath();
+          ctx.arc(w * 0.5 + tilt, topY + R, R, 0, Math.PI * 2);
+          ctx.fillStyle = col;
+          ctx.globalAlpha = 0.74;
+          ctx.fill();
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      document.documentElement.setAttribute('data-theme', state.theme);
+      renderApp();
+
+      let startTs = performance.now();
+      function animate(now) {
+        const t = (now - startTs) / 1000;
+        for (const h of fluidHeroCanvases) {
+          if (h.canvas.offsetParent === null) continue;
+          drawFluidHeroCard(h.ctx, h.canvas.width, h.canvas.height, h.kind, t);
+        }
+        requestAnimationFrame(animate);
+      }
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>

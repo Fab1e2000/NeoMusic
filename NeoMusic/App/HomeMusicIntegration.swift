@@ -1,5 +1,678 @@
 import SwiftUI
 import Observation
+import UIKit
+
+struct HomeFeaturedCoverCardItem: Identifiable, Equatable {
+    enum Action: Equatable {
+        case navigate(LibraryRoute)
+        case playSimilar(seedSongID: Int64, seedTitle: String)
+    }
+
+    let id: String
+    let eyebrow: String
+    let title: String
+    let subtitle: String
+    @ArtworkResource var artwork: Artwork
+    var albumBackdrop: AlbumArtworkBackdrop? = nil
+    let action: Action
+
+    init(id: String,
+         eyebrow: String,
+         title: String,
+         subtitle: String,
+         artwork: Artwork,
+         albumBackdrop: AlbumArtworkBackdrop? = nil,
+         action: Action) {
+        self.id = id
+        self.eyebrow = eyebrow
+        self.title = title
+        self.subtitle = subtitle
+        self.artwork = artwork
+        self.albumBackdrop = albumBackdrop
+        self.action = action
+    }
+}
+
+enum HomeHeroDeckItem: Identifiable, Equatable {
+    case quickAction(HomeQuickActionItem)
+    case coverCard(HomeFeaturedCoverCardItem)
+
+    var id: String {
+        switch self {
+        case .quickAction(let item): "quick:\(item.id.rawValue)"
+        case .coverCard(let card): "cover:\(card.id)"
+        }
+    }
+}
+
+@MainActor @Observable final class HomeHeroDeckModel {
+    var items: [HomeHeroDeckItem] = []
+    var playSimilarSeed: (Int64, String) -> Void = { _, _ in }
+}
+
+struct NeoMusicHomeFeedView: View {
+    let model: HomeContentModel
+    let heroModel: HomeHeroDeckModel
+    @Environment(\.openLibraryRoute) private var openRoute
+    @State private var heroScrollID: String?
+    @State private var quickActionSource: (() -> UIView?)?
+    @State private var artworkSources = LibraryArtworkSources()
+
+    private var displayedHeroItems: [HomeHeroDeckItem] {
+        if !heroModel.items.isEmpty { return heroModel.items }
+        return model.quickActions.map(HomeHeroDeckItem.quickAction)
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: HomeMetrics.sectionSpacing) {
+                if model.isGuest {
+                    HStack(spacing: 16) {
+                        Text("登录，发现为你推荐的音乐").font(.subheadline).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button("登录", action: model.login).font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, HomeMetrics.margin)
+                }
+                if !displayedHeroItems.isEmpty {
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: HomeMetrics.cardSpacing) {
+                            ForEach(displayedHeroItems) { entry in
+                                switch entry {
+                                case .quickAction(let item):
+                                    HomeQuickActionCard(
+                                        item: item,
+                                        state: model.quickActionStates[item.action] ?? .idle,
+                                        sources: artworkSources,
+                                        sourceID: "\(model.navigationOwnerID ?? "public"):quick:\(item.id)",
+                                        allowsImmediateFeedback: false,
+                                        captureSource: { quickActionSource = $0 }
+                                    ) {
+                                        model.performQuickAction(item.action)
+                                    }
+                                    .id(entry.id)
+                                case .coverCard(let card):
+                                    HomeFeaturedCoverHeroCard(
+                                        card: card,
+                                        similarState: model.quickActionStates[.similarSongs] ?? .idle,
+                                        ownerID: model.navigationOwnerID,
+                                        sources: artworkSources,
+                                        sourceID: "\(model.navigationOwnerID ?? "public"):hero:\(card.id)",
+                                        prepareNavigation: model.prepareNavigation,
+                                        playSimilarSeed: heroModel.playSimilarSeed
+                                    )
+                                    .id(entry.id)
+                                }
+                            }
+                        }
+                        .scrollTargetLayout()
+                    }
+                    .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+                    .scrollTargetBehavior(.viewAligned)
+                    .scrollIndicators(.hidden)
+                    .scrollClipDisabled()
+                    .scrollPosition(id: $heroScrollID, anchor: .leading)
+                    .accessibilityIdentifier("home.quick-actions")
+                }
+                ForEach(model.feedIssues.filter { $0.sectionID == nil }) { issue in
+                    HomeFeedIssueRow(issue: issue) { await model.retryIssue(issue.id) }
+                        .padding(.horizontal, HomeMetrics.margin)
+                }
+                ForEach(model.sections) { section in
+                    let issue = model.feedIssues.first { $0.sectionID == section.id }
+                    NeoMusicHomeContentShelf(
+                        section: section,
+                        issue: issue,
+                        ownerID: model.navigationOwnerID,
+                        sources: artworkSources,
+                        prepareNavigation: model.prepareNavigation,
+                        retry: { if let issue { await model.retryIssue(issue.id) } }
+                    ) { item in
+                        model.play(section.id, item.id)
+                    }
+                }
+                if model.isLoading && model.sections.isEmpty {
+                    ProgressView().frame(maxWidth: .infinity).padding()
+                }
+            }
+            .padding(.top, 15)
+            .padding(.bottom, 24)
+        }
+        .refreshable { await model.refresh() }
+        .onChange(of: model.quickActionRoute, initial: true) { _, route in
+            guard let route else { return }
+            let sourceProvider = quickActionSource
+            let preview = model.quickActionPreview
+            model.quickActionRoute = nil
+            model.quickActionPreview = nil
+            quickActionSource = nil
+            if let preview { openRoute(route, preview: preview, sourceProvider: sourceProvider ?? { nil }) }
+            else if let sourceProvider { openRoute(route, sourceProvider: sourceProvider) }
+            else { openRoute(route) }
+        }
+        .accessibilityIdentifier("home.feed")
+        .background(Color(.systemBackground))
+        .libraryNavigationTitle("主页")
+        .libraryHomeNavigation(title: "主页")
+        .toolbar { AccountToolbar() }
+    }
+}
+
+struct HomeFeaturedCoverHeroCard: View {
+    let card: HomeFeaturedCoverCardItem
+    var similarState: HomeQuickActionState = .idle
+    let ownerID: String?
+    let sources: LibraryArtworkSources
+    let sourceID: String
+    let prepareNavigation: (LibraryNavigationPreview) -> Void
+    let playSimilarSeed: (Int64, String) -> Void
+    @Environment(\.openLibraryRoute) private var openRoute
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var hasVisibleArtwork = false
+    @ScaledMetric(relativeTo: .caption) private var eyebrowSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .footnote) private var subtitleSize: CGFloat = 13
+
+    private var effectiveState: HomeQuickActionState {
+        if case .playSimilar = card.action { return similarState }
+        return .idle
+    }
+
+    private var isLoading: Bool { effectiveState == .loading }
+
+    private var accessibilityHintText: String {
+        switch card.action {
+        case .navigate:
+            return "打开详情"
+        case .playSimilar:
+            if case .failed = effectiveState { return "重新尝试相似歌曲推荐" }
+            return "开始播放相似歌曲"
+        }
+    }
+
+    var body: some View {
+        Button(action: activate) {
+            captionContent
+                .background {
+                    LibraryCardArtwork(
+                        content: AnyView(
+                            HomeCoverFusionArtwork(artwork: card.artwork, onVisibleArtworkChange: { hasVisibleArtwork = $0 })
+                                .id(sourceID)
+                        ),
+                        sources: sources,
+                        sourceID: sourceID,
+                        cornerRadius: DesignTokens.Radius.heroCard
+                    )
+                    .overlay {
+                        if hasVisibleArtwork {
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.54)],
+                                startPoint: UnitPoint(x: 0.5, y: 0.52),
+                                endPoint: .bottom
+                            )
+                        } else {
+                            Color(.secondarySystemBackground)
+                        }
+                    }
+                }
+                .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+                .overlay {
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
+                        .strokeBorder(.white.opacity(hasVisibleArtwork ? 0.14 : 0.06), lineWidth: 0.75)
+                }
+                .background {
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
+                        .fill(Color(.systemBackground))
+                        .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 12)
+                }
+                .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading)
+        .accessibilityLabel("\(card.eyebrow)，\(card.title)")
+        .accessibilityValue(card.subtitle)
+        .accessibilityHint(accessibilityHintText)
+        .accessibilityIdentifier("home.hero-cover.\(card.id)")
+    }
+
+    private var captionContent: some View {
+        let textColor: Color = hasVisibleArtwork ? .white : .primary
+        let eyebrowColor: Color = hasVisibleArtwork ? .white.opacity(0.78) : .secondary
+        let secondaryColor: Color = hasVisibleArtwork ? .white.opacity(0.86) : .secondary
+
+        return VStack(alignment: .leading, spacing: 4) {
+            Spacer(minLength: textSize.isAccessibilitySize ? 90 : 0)
+            if !card.eyebrow.isEmpty {
+                Text(card.eyebrow)
+                    .font(.system(size: eyebrowSize, weight: .medium))
+                    .foregroundStyle(eyebrowColor)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+            }
+            Text(card.title)
+                .font(.title2.bold())
+                .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+            switch effectiveState {
+            case .idle:
+                if !card.subtitle.isEmpty {
+                    Text(card.subtitle)
+                        .font(.system(size: subtitleSize))
+                        .foregroundStyle(secondaryColor)
+                        .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                }
+            case .loading:
+                Text("正在准备播放")
+                    .font(.system(size: subtitleSize))
+                    .foregroundStyle(secondaryColor)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+            case .failed(let error):
+                Text(error)
+                    .font(.system(size: subtitleSize))
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+                Text("轻点重试")
+                    .font(.system(size: subtitleSize, weight: .semibold))
+            }
+        }
+        .foregroundStyle(textColor)
+        .multilineTextAlignment(.leading)
+        .padding(DesignTokens.Spacing.heroCardInset)
+        .frame(width: HomeMetrics.heroWidth, alignment: .leading)
+        .frame(minHeight: HomeMetrics.heroHeight, alignment: .bottomLeading)
+    }
+
+    private func activate() {
+        switch card.action {
+        case .navigate(let route):
+            let preview = LibraryNavigationPreview(
+                route: route,
+                ownerID: ownerID,
+                title: card.title,
+                subtitle: card.subtitle.isEmpty ? nil : card.subtitle,
+                artwork: card.artwork,
+                albumBackdrop: card.albumBackdrop
+            )
+            prepareNavigation(preview)
+            openRoute(route, preview: preview, sourceProvider: { [sources, sourceID] in sources.view(for: sourceID) })
+        case .playSimilar(let seedSongID, let seedTitle):
+            playSimilarSeed(seedSongID, seedTitle)
+        }
+    }
+}
+
+struct HomeCoverFusionArtwork: View {
+    let artwork: Artwork
+    var onVisibleArtworkChange: (Bool) -> Void = { _ in }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.artworkLoadAction) private var loadArtwork
+    @State private var resolvedURL: URL?
+    @State private var rendered: HomeHeroMirrorRenderer.Images?
+
+    private var fileURL: URL? {
+        if case .file(let url) = artwork { return url }
+        if let resolvedURL { return resolvedURL }
+        if let id = artwork.loadID { return loadArtwork.provider.resolvedURL(for: id) }
+        return nil
+    }
+
+    private var hasVisibleArtwork: Bool {
+        if rendered != nil { return true }
+        if case .image = artwork { return true }
+        if let url = fileURL, loadArtwork.provider.cached(url, pixels: 0) != nil { return true }
+        return false
+    }
+
+    private static let fadeGradient = Gradient(stops: (0...48).map { index in
+        let t = Double(index) / 48
+        let v = pow(t, 2.8)
+        let alpha = 1 - v * v * (3 - 2 * v)
+        return .init(color: .white.opacity(alpha), location: 0.50 + 0.50 * t)
+    })
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if let rendered {
+                ZStack(alignment: .top) {
+                    Image(uiImage: rendered.extended)
+                        .resizable()
+                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+                        .blur(radius: 10, opaque: true)
+                    Color.black.opacity(0.22)
+                    Image(uiImage: rendered.cover)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroWidth)
+                        .clipped()
+                        .mask(LinearGradient(gradient: Self.fadeGradient, startPoint: .top, endPoint: .bottom))
+                }
+                .transition(.opacity)
+            } else if case .image(let image) = artwork {
+                ZStack(alignment: .top) {
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+                        .scaleEffect(1.12)
+                        .blur(radius: 14, opaque: true)
+                    Color.black.opacity(0.22)
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroWidth)
+                        .clipped()
+                        .mask(LinearGradient(gradient: Self.fadeGradient, startPoint: .top, endPoint: .bottom))
+                }
+            } else if let url = fileURL, let instant = loadArtwork.provider.cached(url, pixels: 0) {
+                ZStack(alignment: .top) {
+                    Image(uiImage: instant)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+                        .scaleEffect(1.12)
+                        .blur(radius: 14, opaque: true)
+                    Color.black.opacity(0.22)
+                    Image(uiImage: instant)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroWidth)
+                        .clipped()
+                        .mask(LinearGradient(gradient: Self.fadeGradient, startPoint: .top, endPoint: .bottom))
+                }
+            } else {
+                Color(.secondarySystemFill)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: rendered != nil)
+        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+        .clipped()
+        .accessibilityHidden(true)
+        .onChange(of: hasVisibleArtwork, initial: true) { _, visible in
+            onVisibleArtworkChange(visible)
+        }
+        .task(id: artwork.loadID) {
+            await loadArtwork.resolveDeferred(artwork.loadID) { url in
+                if resolvedURL != url { resolvedURL = url }
+            }
+        }
+        .task(id: fileURL) {
+            guard let url = fileURL else { return }
+            let pixels = FrontAMArtworkSize.pixelSize(HomeMetrics.heroWidth * displayScale)
+            guard let image = await loadArtwork.provider.load(url, pixels: pixels), !Task.isCancelled else { return }
+            guard let prepared = await HomeHeroMirrorRenderer.shared.prepare(image, key: url.absoluteString, scale: displayScale),
+                  !Task.isCancelled else { return }
+            rendered = prepared
+        }
+    }
+}
+
+private actor HomeHeroMirrorRenderer {
+    struct Images: Sendable {
+        let cover: UIImage
+        let extended: UIImage
+    }
+
+    static let shared = HomeHeroMirrorRenderer()
+    private let cache = NSCache<NSString, UIImage>()
+
+    init() {
+        cache.totalCostLimit = 18 * 1_024 * 1_024
+    }
+
+    func prepare(_ image: UIImage, key: String, scale: CGFloat) -> Images? {
+        let cacheKey = "\(key):\(scale)" as NSString
+        if let cached = cache.object(forKey: cacheKey) {
+            return Images(cover: image, extended: cached)
+        }
+        guard !Task.isCancelled, let source = image.cgImage else { return nil }
+        let bandHeight = max(1, CGFloat(source.height) * 0.09)
+        let bandRect = CGRect(
+            x: 0,
+            y: max(0, CGFloat(source.height) - bandHeight),
+            width: CGFloat(source.width),
+            height: bandHeight
+        )
+        guard let band = source.cropping(to: bandRect) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = max(1, min(scale, 2))
+        format.opaque = true
+        let extended = UIGraphicsImageRenderer(size: CGSize(width: 248, height: 330), format: format).image { renderer in
+            image.draw(in: CGRect(x: 0, y: 0, width: 248, height: 248))
+            let cg = renderer.cgContext
+            cg.saveGState()
+            cg.translateBy(x: 0, y: 330)
+            cg.scaleBy(x: 1, y: -1)
+            UIImage(cgImage: band).draw(in: CGRect(x: 0, y: 0, width: 248, height: 82))
+            cg.restoreGState()
+        }
+        let cost = (extended.cgImage?.bytesPerRow ?? 992) * (extended.cgImage?.height ?? 330)
+        cache.setObject(extended, forKey: cacheKey, cost: cost)
+        return Images(cover: image, extended: extended)
+    }
+}
+
+private struct NeoMusicHomeContentShelf: View {
+    let section: HomeContentSection
+    let issue: HomeFeedIssue?
+    let ownerID: String?
+    let sources: LibraryArtworkSources
+    let prepareNavigation: (LibraryNavigationPreview) -> Void
+    let retry: () async -> Void
+    let play: (HomeContentItem) -> Void
+    @ScaledMetric(relativeTo: .title3) private var headingSize: CGFloat = 20
+
+    private var songGroups: [[HomeContentItem]] {
+        var groups: [[HomeContentItem]] = []
+        for item in section.items {
+            if let last = groups.last, last.count < 3, last.first?.groupID == item.groupID {
+                groups[groups.count - 1].append(item)
+            } else {
+                groups.append([item])
+            }
+        }
+        return groups
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: HomeMetrics.headingSpacing) {
+            if !section.title.isEmpty {
+                Text(section.title)
+                    .font(.system(size: headingSize, weight: .bold))
+                    .padding(.horizontal, HomeMetrics.margin)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("home.heading.\(section.id)")
+            }
+            if !section.items.isEmpty {
+                if section.kind == .songs || section.kind == .hero {
+                    scrollContent.scrollTargetBehavior(.viewAligned)
+                } else {
+                    scrollContent
+                }
+            }
+            if let issue {
+                HomeFeedIssueRow(issue: issue, retry: retry)
+                    .padding(.horizontal, HomeMetrics.margin)
+            }
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: HomeMetrics.cardSpacing) {
+                if section.kind == .songs {
+                    ForEach(songGroups, id: \.first!.id) { group in
+                        VStack(spacing: 0) {
+                            ForEach(group) { item in
+                                NeoMusicHomeSongRow(item: item, ownerID: ownerID, prepareNavigation: prepareNavigation) {
+                                    play(item)
+                                }
+                                if item.id != group.last?.id {
+                                    Divider().padding(.leading, DesignTokens.Spacing.rowDividerInset)
+                                }
+                            }
+                        }
+                        .containerRelativeFrame(.horizontal, count: 1, spacing: 32)
+                        .padding(.trailing, 12)
+                    }
+                } else {
+                    ForEach(section.items) { item in
+                        NeoMusicHomeCoverCard(
+                            item: item,
+                            large: section.kind == .hero,
+                            ownerID: ownerID,
+                            sources: sources,
+                            sourceID: "\(ownerID ?? "public"):\(section.id):\(item.id)",
+                            prepareNavigation: prepareNavigation
+                        ) {
+                            play(item)
+                        }
+                    }
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+        .scrollIndicators(.hidden)
+        .scrollClipDisabled()
+        .accessibilityIdentifier("home.shelf.\(section.id)")
+    }
+}
+
+private struct NeoMusicHomeSongRow: View {
+    let item: HomeContentItem
+    let ownerID: String?
+    let prepareNavigation: (LibraryNavigationPreview) -> Void
+    let play: () -> Void
+    @Environment(\.openLibraryRoute) private var openRoute
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        Button {
+            switch item.action {
+            case .navigate(let route):
+                let preview = LibraryNavigationPreview(route: route, ownerID: ownerID, title: item.title, subtitle: item.subtitle, artwork: item.artwork)
+                prepareNavigation(preview)
+                openRoute(route, preview: preview, sourceProvider: { nil })
+            case .playSong:
+                play()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ArtworkView(
+                    artwork: item.artwork,
+                    contentID: "\(ownerID ?? "public"):\(item.id)",
+                    cornerRadius: DesignTokens.Radius.songRowCover
+                )
+                .environment(\.nativeArtworkSurfaceEnabled, false)
+                .songPlaybackOverlay(songID: item.playbackSongID ?? item.id, cornerRadius: DesignTokens.Radius.songRowCover)
+                .frame(width: DesignTokens.Artwork.rowCoverSize, height: DesignTokens.Artwork.rowCoverSize)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                    if !item.subtitle.isEmpty {
+                        Text(item.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 64)
+            .fixedSize(horizontal: false, vertical: true)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("home.item.\(item.id)")
+    }
+}
+
+private struct NeoMusicHomeCoverCard: View {
+    let item: HomeContentItem
+    let large: Bool
+    let ownerID: String?
+    let sources: LibraryArtworkSources
+    let sourceID: String
+    let prepareNavigation: (LibraryNavigationPreview) -> Void
+    let play: () -> Void
+    @Environment(\.openLibraryRoute) private var openRoute
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        if large {
+            HomeFeaturedCoverHeroCard(
+                card: .init(
+                    id: item.id,
+                    eyebrow: item.eyebrow ?? "",
+                    title: item.title,
+                    subtitle: item.subtitle,
+                    artwork: item.artwork,
+                    action: {
+                        if case .navigate(let route) = item.action { return .navigate(route) }
+                        return .playSimilar(seedSongID: 0, seedTitle: item.title)
+                    }()
+                ),
+                ownerID: ownerID,
+                sources: sources,
+                sourceID: sourceID,
+                prepareNavigation: prepareNavigation,
+                playSimilarSeed: { _, _ in play() }
+            )
+        } else {
+            Button {
+                switch item.action {
+                case .navigate(let route):
+                    let preview = LibraryNavigationPreview(
+                        route: route,
+                        ownerID: ownerID,
+                        title: item.title,
+                        subtitle: item.subtitle.isEmpty ? nil : item.subtitle,
+                        artwork: item.artwork
+                    )
+                    prepareNavigation(preview)
+                    openRoute(route, preview: preview, sourceProvider: { [sources, sourceID] in sources.view(for: sourceID) })
+                case .playSong:
+                    play()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    LibraryCardArtwork(
+                        content: AnyView(
+                            ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false)
+                                .environment(\.nativeArtworkSurfaceEnabled, false)
+                        ),
+                        sources: sources,
+                        sourceID: sourceID,
+                        cornerRadius: DesignTokens.Radius.card
+                    )
+                    .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
+                    .clipShape(.rect(cornerRadius: DesignTokens.Radius.card))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
+                            .strokeBorder(.black.opacity(0.10), lineWidth: 1 / displayScale)
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.title)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+                        if !item.subtitle.isEmpty {
+                            Text(item.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                        }
+                    }
+                }
+                .frame(width: HomeMetrics.artworkSize, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.subtitle.isEmpty ? item.title : "\(item.title)，\(item.subtitle)")
+            .accessibilityIdentifier("home.item.\(item.id)")
+        }
+    }
+}
 
 @MainActor struct HomeFeedPlaylistCovers {
     let session: UUID?
@@ -52,6 +725,7 @@ import Observation
     ]
 
     let model = HomeContentModel()
+    let heroDeckModel = HomeHeroDeckModel()
     let detailLibrary = PlaylistLibrary(playlists: [], folders: [])
     var showsLogin = false
     private(set) var cachedSongs: [LibrarySongItem] = []
@@ -79,6 +753,7 @@ import Observation
     }
     private var pendingFeedPlayback: FeedPlaybackSelection?
     private(set) var pendingQuickAction: HomeQuickAction?
+    private var pendingSimilarSeed: (songID: Int64, title: String)?
     @ObservationIgnored private var queueArtworkBindings: (revision: UInt64, songs: [String: [LibrarySongItem]])?
     private struct PlaybackArtworkDemand: Hashable {
         let entry: UUID
@@ -90,6 +765,8 @@ import Observation
     @ObservationIgnored private var artworkSongs: [URL: [NeteaseMusicSong]] = [:]
     @ObservationIgnored private var feedPlaylistCovers = HomeFeedPlaylistCovers(session: nil)
     @ObservationIgnored private var feedArtwork: [URL: [ArtworkResourceState<Artwork>]] = [:]
+    @ObservationIgnored private var heroPlaylistCovers = HomeFeedPlaylistCovers(session: nil)
+    @ObservationIgnored private var heroArtwork: [URL: [ArtworkResourceState<Artwork>]] = [:]
     @ObservationIgnored private var retainedArtworkIDs: Set<String> = []
     @ObservationIgnored private var retainedArtworkSession: UUID?
     @ObservationIgnored private var cachedSongsPublishTask: Task<Void, Never>?
@@ -152,6 +829,9 @@ import Observation
         model.play = { [weak self] section, item in self?.playFeed(section: section, item: item) }
         model.performQuickAction = { [weak self] action in self?.requestQuickAction(action) }
         model.prepareNavigation = { [weak self] in self?.prepareNavigation($0) }
+        heroDeckModel.playSimilarSeed = { [weak self] seedID, seedTitle in
+            self?.requestSimilarHeroPlayback(seedSongID: seedID, seedTitle: seedTitle)
+        }
         player.recommendationOwner = { [weak self] song in
             guard let self, let home = account.home, let user = effectiveOwnerID,
                   self.owner == String(user), !account.isLoggingOut, home.userID == user, home.canRequestHeartRecommendations,
@@ -273,7 +953,11 @@ import Observation
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeCurrentSong() }
         }
-        if retainReferencedSongs() { publish() }
+        if retainReferencedSongs() {
+            publish()
+        } else {
+            publishQuickActions()
+        }
     }
 
     @discardableResult
@@ -411,6 +1095,12 @@ import Observation
     private func resumePendingActions() {
         resumePendingPlayback()
         resumePendingQuickAction()
+        if let pendingSimilar = pendingSimilarSeed, authenticatedOwnerID != nil {
+            pendingSimilarSeed = nil
+            if LibraryNetworkAccess.allowOnlineAction() {
+                runSimilarHeroPlayback(seedSongID: pendingSimilar.songID, seedTitle: pendingSimilar.title)
+            }
+        }
         if let pendingFeedPlayback, let userID = authenticatedOwnerID {
             self.pendingFeedPlayback = nil
             player.requestPlay(pendingFeedPlayback.songs.map(mapSong), startingAt: pendingFeedPlayback.index,
@@ -448,8 +1138,12 @@ import Observation
         if let radar = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) {
             feedPlaylistCovers.update(playlist: number, remote: nil,
                                       session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
+            heroPlaylistCovers.update(playlist: number, remote: nil,
+                                      session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
         } else {
             feedPlaylistCovers.update(playlist: number, remote: detail.playlist.artworkURL,
+                                      session: home.sessionRevision, cover: artwork(detail.playlist.artworkURL))
+            heroPlaylistCovers.update(playlist: number, remote: detail.playlist.artworkURL,
                                       session: home.sessionRevision, cover: artwork(detail.playlist.artworkURL))
         }
         let route = "home:playlist:\(number)"
@@ -617,13 +1311,23 @@ import Observation
         }
         player.updateArtwork(songs)
         feedPlaylistCovers.publish(filesFor: urls, session: home.sessionRevision) { self.artwork($0) }
+        heroPlaylistCovers.publish(filesFor: urls, session: home.sessionRevision) { self.artwork($0) }
         for url in urls {
             for resource in feedArtwork[url] ?? [] { resource.update(artwork(url)) }
+            for resource in heroArtwork[url] ?? [] { resource.update(artwork(url)) }
         }
         for item in model.quickActions {
             let action = NeteaseHomeQuickAction(rawValue: item.action.rawValue)!
             if let url = home.quickActionArtwork(action), urls.contains(url) {
                 item.$artwork.update(artwork(url))
+            }
+        }
+        for entry in heroDeckModel.items {
+            if case .quickAction(let item) = entry {
+                let action = NeteaseHomeQuickAction(rawValue: item.action.rawValue)!
+                if let url = home.quickActionArtwork(action), urls.contains(url) {
+                    item.$artwork.update(artwork(url))
+                }
             }
         }
         detailLibrary.updateArtwork(songs: songs, playlists: covers)
@@ -692,9 +1396,15 @@ import Observation
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
         feedArtwork = [:]
         if matches, let home {
-            let sectionsByID = Dictionary(model.sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var usedSectionIDs = Set<String>()
+            var blockIDMap: [(NeteaseHomeFeed.Block, String)] = []
             for block in displayBlocks {
-                guard let section = sectionsByID[block.id] else { continue }
+                let uniqueID = Self.uniqueSectionID(base: block.id, used: &usedSectionIDs)
+                blockIDMap.append((block, uniqueID))
+            }
+            let sectionsByID = Dictionary(model.sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for (block, sectionID) in blockIDMap {
+                guard let section = sectionsByID[sectionID] else { continue }
                 let itemsByID = Dictionary(section.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 for resource in block.resources {
                     guard let item = itemsByID[resource.id] else { continue }
@@ -716,53 +1426,96 @@ import Observation
 
     static func feedIssues(_ home: NeteaseHomeStore?) -> [HomeFeedIssue] {
         guard let home else { return [] }
+        let blocks = home.displayFeedBlocks
+        func sectionID(for category: NeteaseHomeCategory, fallbackCode: String) -> String {
+            blocks.first { $0.category == category }?.id ?? fallbackCode
+        }
         let sources: [(NeteaseHomeStore.RetrySource, String, String?, String?)] = [
             (.feed, "推荐内容", nil, home.feedError),
-            (.recommendations, "推荐歌单", NeteaseHomeCategory.recommendedPlaylists.rawValue, home.recommendationsError),
-            (.charts, "排行榜", NeteaseHomeCategory.charts.rawValue, home.chartsError),
-            (.followedReleases, "艺人新动向", NeteaseHomeCategory.followedArtists.rawValue, home.followedReleasesError),
-            (.newSongs, "新歌速递", NeteaseHomeCategory.newSongs.rawValue, home.newSongsError)
+            (.recommendations, "推荐歌单", sectionID(for: .recommendedPlaylists, fallbackCode: "NEOMUSIC_RECOMMENDED_PLAYLISTS"), home.recommendationsError),
+            (.followedReleases, "你关注的艺人新动向", sectionID(for: .followedArtists, fallbackCode: "NEOMUSIC_FOLLOWED_RELEASES"), home.followedReleasesError),
+            (.newSongs, "新歌速递", sectionID(for: .newSongs, fallbackCode: "NEOMUSIC_NEW_SONGS"), home.newSongsError),
+            (.charts, "排行榜", sectionID(for: .charts, fallbackCode: "NEOMUSIC_CHARTS"), home.chartsError)
         ]
-        return sources.compactMap { source, title, sectionID, message in
+        return sources.compactMap { source, title, targetSectionID, message in
             guard let message else { return nil }
-            return HomeFeedIssue(id: source.rawValue, title: title, message: message, sectionID: sectionID,
+            return HomeFeedIssue(id: source.rawValue, title: title, message: message, sectionID: targetSectionID,
                                  isRetrying: home.refreshingSources.contains(source))
         }
+    }
+
+    private static func uniqueSectionID(base: String, used: inout Set<String>) -> String {
+        if used.insert(base).inserted { return base }
+        var suffix = 2
+        while !used.insert("\(base)#\(suffix)").inserted { suffix += 1 }
+        return "\(base)#\(suffix)"
     }
 
     static func feedSections(_ feed: NeteaseHomeFeed?, issues: [HomeFeedIssue] = [], ownerID: String? = nil,
                              playlistCreator: (Int64) -> String? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
-        let sections: [HomeContentSection] = (feed?.blocks ?? []).compactMap { block in
-            guard let category = block.category, !block.title.isEmpty else { return nil }
+        var usedSectionIDs = Set<String>()
+        var sections: [HomeContentSection] = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks).compactMap { block in
+            guard let shelfKind = block.shelfKind, !block.title.isEmpty else { return nil }
+            let sectionID = uniqueSectionID(base: block.id, used: &usedSectionIDs)
+            let category = block.category
             var seen = Set<String>()
+
+            if shelfKind == .songs {
+                let creatives = block.creatives ?? []
+                let hasMultiSongCreatives = creatives.contains { creative in
+                    (creative.resources ?? []).filter { $0.isSupportedMusicResource && $0.resourceType?.lowercased() == "song" && $0.song != nil }.count > 1
+                }
+                let items: [HomeContentItem] = creatives.flatMap { creative in
+                    let resources = creative.resources ?? []
+                    let group = hasMultiSongCreatives
+                        ? (creative.creativeId ?? resources.first?.id)
+                        : sectionID
+                    return resources.compactMap { resource -> HomeContentItem? in
+                        guard resource.isSupportedMusicResource, !seen.contains(resource.id),
+                              resource.resourceType?.lowercased() == "song",
+                              let song = resource.song, !song.title.isEmpty else { return nil }
+                        seen.insert(resource.id)
+                        return .init(
+                            id: resource.id,
+                            title: song.title,
+                            subtitle: song.artist,
+                            artwork: artwork(resource.artworkURL),
+                            groupID: group,
+                            playbackSongID: Self.playbackSongID(song.id, ownerID: ownerID),
+                            action: .playSong
+                        )
+                    }
+                }
+                guard !items.isEmpty else { return nil }
+                return .init(id: sectionID, title: block.title, kind: .songs, items: items)
+            }
+
             let items: [HomeContentItem] = (block.creatives ?? []).flatMap { creative in
                 let resources = creative.resources ?? []
                 let group = creative.creativeId ?? resources.first?.id
                 return resources.compactMap { resource -> HomeContentItem? in
                     guard resource.isSupportedMusicResource, !seen.contains(resource.id),
                           let id = resource.numericID, !resource.title.isEmpty else { return nil }
-                    if [.likedSongs, .songRecommendations].contains(category) {
-                        guard let song = resource.song, resource.resourceType == "song" else { return nil }
-                        seen.insert(resource.id)
-                        return .init(id: resource.id, title: song.title, subtitle: song.artist,
-                                     artwork: artwork(resource.artworkURL), groupID: group,
-                                     playbackSongID: Self.playbackSongID(song.id, ownerID: ownerID), action: .playSong)
-                    }
-                    switch resource.resourceType {
-                    case "song":
-                        guard let song = resource.song, category == .newSongs else { return nil }
-                        seen.insert(resource.id)
-                        return .init(id: resource.id, title: song.title, subtitle: song.artist,
-                                     artwork: artwork(resource.artworkURL), groupID: group, action: .playSong)
+                    switch resource.resourceType?.lowercased() {
                     case "album":
                         seen.insert(resource.id)
-                        return .init(id: resource.id, title: resource.title, subtitle: resource.uiElement?.subTitle?.title ?? "",
-                                     artwork: artwork(resource.artworkURL), action: .navigate(.album("catalog:album:\(id)")))
+                        return .init(
+                            id: resource.id,
+                            title: resource.title,
+                            subtitle: resource.uiElement?.subTitle?.title ?? "",
+                            artwork: artwork(resource.artworkURL),
+                            action: .navigate(.album("catalog:album:\(id)"))
+                        )
                     case "artist":
                         seen.insert(resource.id)
-                        return .init(id: resource.id, title: resource.title, subtitle: resource.uiElement?.subTitle?.title ?? "",
-                                     artwork: artwork(resource.artworkURL), action: .navigate(.artist("catalog:artist:\(id)")))
+                        return .init(
+                            id: resource.id,
+                            title: resource.title,
+                            subtitle: resource.uiElement?.subTitle?.title ?? "",
+                            artwork: artwork(resource.artworkURL),
+                            action: .navigate(.artist("catalog:artist:\(id)"))
+                        )
                     case "list", "playlist":
                         seen.insert(resource.id)
                         let creator = playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
@@ -771,32 +1524,85 @@ import Observation
                             .map(RadarPlaylistArtworkStore.cardArtwork(for:))
                             ?? playlistArtwork?(id, resource.artworkURL)
                             ?? artwork(resource.artworkURL)
-                        return .init(id: resource.id, title: title, subtitle: "",
-                                     artwork: cover, action: .navigate(.playlist("home:playlist:\(id)")))
-                    default: return nil
+                        return .init(
+                            id: resource.id,
+                            title: title,
+                            subtitle: "",
+                            artwork: cover,
+                            action: .navigate(.playlist("home:playlist:\(id)"))
+                        )
+                    case "song":
+                        guard let song = resource.song else { return nil }
+                        seen.insert(resource.id)
+                        return .init(
+                            id: resource.id,
+                            title: song.title,
+                            subtitle: song.artist,
+                            artwork: artwork(resource.artworkURL),
+                            groupID: group,
+                            playbackSongID: Self.playbackSongID(song.id, ownerID: ownerID),
+                            action: .playSong
+                        )
+                    default:
+                        return nil
                     }
                 }
             }
             guard !items.isEmpty else { return nil }
-            return .init(id: block.id, title: block.title,
-                         kind: [.likedSongs, .songRecommendations].contains(category) ? .songs : .covers, items: items)
+            return .init(id: sectionID, title: block.title, kind: .covers, items: items)
         }
-        return NeteaseHomeCategory.allCases.compactMap { category in
-            if let section = sections.first(where: { $0.id == category.rawValue }) { return section }
-            guard let issue = issues.first(where: { $0.sectionID == category.rawValue }) else { return nil }
-            return .init(id: category.rawValue, title: issue.title, kind: .covers, items: [])
+
+        let existingIDs = Set(sections.map(\.id))
+        for issue in issues {
+            guard let sectionID = issue.sectionID, !existingIDs.contains(sectionID) else { continue }
+            let placeholder = HomeContentSection(id: sectionID, title: issue.title, kind: .covers, items: [])
+            switch sectionID {
+            case "NEOMUSIC_RECOMMENDED_PLAYLISTS":
+                sections.insert(placeholder, at: min(sections.count, 1))
+            case "NEOMUSIC_FOLLOWED_RELEASES":
+                sections.insert(placeholder, at: min(sections.count, 3))
+            default:
+                sections.append(placeholder)
+            }
         }
+        return sections
     }
 
     static func feedPlayback(_ feed: NeteaseHomeFeed?, section: String, item: String) -> FeedPlaybackSelection? {
-        guard let block = feed?.blocks.first(where: { $0.id == section }),
-              let category = block.category, [.likedSongs, .songRecommendations, .newSongs].contains(category),
+        var usedSectionIDs = Set<String>()
+        let expandedBlocks = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks)
+        var matchedBlock: NeteaseHomeFeed.Block?
+        for block in expandedBlocks where block.shelfKind != nil && !block.title.isEmpty {
+            let uniqueID = uniqueSectionID(base: block.id, used: &usedSectionIDs)
+            if uniqueID == section || block.id == section {
+                matchedBlock = block
+                break
+            }
+        }
+        guard let block = matchedBlock,
               let group = block.creatives?.first(where: { ($0.resources ?? []).contains { $0.id == item } }),
               let target = group.resources?.first(where: { $0.id == item })?.song else { return nil }
+
+        let creatives = block.creatives ?? []
+        let hasMultiSongCreatives = creatives.contains { creative in
+            (creative.resources ?? []).filter { $0.isSupportedMusicResource && $0.resourceType?.lowercased() == "song" && $0.song != nil }.count > 1
+        }
+        let candidateResources = hasMultiSongCreatives
+            ? (group.resources ?? [])
+            : creatives.flatMap { $0.resources ?? [] }
+
         var seen = Set<Int64>()
-        let songs = (group.resources ?? []).filter(\.isSupportedMusicResource).compactMap(\.song).filter { seen.insert($0.id).inserted }
+        let songs = candidateResources
+            .filter(\.isSupportedMusicResource)
+            .compactMap(\.song)
+            .filter { seen.insert($0.id).inserted }
         guard let index = songs.firstIndex(where: { $0.id == target.id }) else { return nil }
-        return FeedPlaybackSelection(songs: songs, index: index, title: block.title, givesFeedback: category == .newSongs)
+        return FeedPlaybackSelection(
+            songs: songs,
+            index: index,
+            title: block.title,
+            givesFeedback: block.category == .newSongs
+        )
     }
 
     private func playFeed(section: String, item: String) {
@@ -805,6 +1611,7 @@ import Observation
         guard let selection = Self.feedPlayback(feed, section: section, item: item) else { return }
         cancelPendingPlayback()
         pendingQuickAction = nil
+        pendingSimilarSeed = nil
         if LibraryNetworkAccess.isOffline, owner == nil {
             let localSongs = selection.songs.compactMap { value in
                 container.downloadedSong(for: mapSong(value)).map { (value.id, $0) }
@@ -845,22 +1652,187 @@ import Observation
         return id
     }
 
+    private struct ResolvedSimilarSeed {
+        let id: Int64
+        let title: String
+        let artist: String
+        let artwork: Artwork
+        let remoteURL: URL?
+    }
+
+    private func resolveSimilarHeroSeed(home: NeteaseHomeStore?) -> ResolvedSimilarSeed? {
+        guard let home, let owner, home.userID == effectiveOwnerID, effectiveOwnerID != nil else { return nil }
+        if player.hasCurrent,
+           let currentID = Self.currentOnlineSongID(player.current, owner: owner),
+           !player.current.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let remote = player.current.artwork.loadID.flatMap {
+                DeferredArtworkRoute.remote($0, session: home.sessionRevision, domain: .home)
+            } ?? home.cachedSongs.first(where: { $0.id == currentID })?.artworkURL
+            let resolvedCover = remote.map { artwork($0) } ?? player.current.artwork
+            return ResolvedSimilarSeed(
+                id: currentID,
+                title: player.current.title,
+                artist: player.current.artist,
+                artwork: resolvedCover,
+                remoteURL: remote
+            )
+        }
+        if let fallback = home.fallbackSimilarSeedSong,
+           !fallback.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ResolvedSimilarSeed(
+                id: fallback.id,
+                title: fallback.title,
+                artist: fallback.artist,
+                artwork: artwork(fallback.artworkURL),
+                remoteURL: fallback.artworkURL
+            )
+        }
+        return nil
+    }
+
+    private func makeReleaseHeroCard(_ candidate: NeteaseHomeStore.HeroReleaseCandidate) -> (card: HomeFeaturedCoverCardItem, remote: URL?)? {
+        guard let albumID = candidate.resource.numericID, albumID > 0,
+              !candidate.resource.title.isEmpty else { return nil }
+        let artist = candidate.resource.uiElement?.subTitle?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let remote = candidate.resource.artworkURL
+        let card = HomeFeaturedCoverCardItem(
+            id: "album:\(albumID)",
+            eyebrow: candidate.isFollowedArtist ? "最新发行" : "新碟上架",
+            title: candidate.resource.title,
+            subtitle: artist,
+            artwork: artwork(remote),
+            action: .navigate(.album("catalog:album:\(albumID)"))
+        )
+        return (card, remote)
+    }
+
+    private func makePlaylistHeroCard(_ resource: NeteaseHomeFeed.Resource, home: NeteaseHomeStore) -> (card: HomeFeaturedCoverCardItem, playlistID: Int64, remote: URL?, isRadar: Bool)? {
+        guard let playlistID = resource.numericID, playlistID > 0, !resource.title.isEmpty else { return nil }
+        let category = home.officialPlaylistCategory(id: playlistID)
+        let creator = home.cachedDetail(id: playlistID)?.playlist.creator
+            ?? resource.uiElement?.subTitle?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? ""
+        let cleanTitle = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
+        let radar = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
+        let remote = home.cachedDetail(id: playlistID)?.playlist.artworkURL ?? resource.artworkURL
+        let cover = radar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
+            ?? feedPlaylistArtwork(id: playlistID, fallback: resource.artworkURL, home: home)
+        let subtitle: String
+        if radar != nil {
+            subtitle = "每日更新 · 发现与你合拍的旋律"
+        } else if !creator.isEmpty && creator != "云音乐官方歌单" {
+            subtitle = creator
+        } else {
+            subtitle = "为你精选的歌单"
+        }
+        let card = HomeFeaturedCoverCardItem(
+            id: "playlist:\(playlistID)",
+            eyebrow: radar != nil ? "你的音乐雷达" : "精选歌单",
+            title: cleanTitle,
+            subtitle: subtitle,
+            artwork: cover,
+            albumBackdrop: radar?.detailBackdrop,
+            action: .navigate(.playlist("home:playlist:\(playlistID)"))
+        )
+        return (card, playlistID, remote, radar != nil)
+    }
+
     private func publishQuickActions() {
         let home = account.home
         let matches = home?.userID == effectiveOwnerID
-        let items = Self.featuredCards.map { card -> HomeQuickActionItem in
-            let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
-            let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
-            let expiration = cover != nil && action == .dailySongs ? home?.dailyArtworkExpiresAt : nil
-            let subtitle: String
-            switch card.action {
-            case .dailySongs: subtitle = matches ? home?.dailyArtistSubtitle ?? "" : ""
-            case .hotSongs: subtitle = matches ? home?.hotChartArtistSubtitle ?? "" : ""
-            default: subtitle = card.subtitle
+        let quickItemsByAction: [HomeQuickAction: HomeQuickActionItem] = Dictionary(uniqueKeysWithValues:
+            Self.featuredCards.map { card -> (HomeQuickAction, HomeQuickActionItem) in
+                let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
+                let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
+                let expiration = cover != nil && action == .dailySongs ? home?.dailyArtworkExpiresAt : nil
+                let subtitle: String
+                switch card.action {
+                case .dailySongs: subtitle = matches ? home?.dailyArtistSubtitle ?? "" : ""
+                case .hotSongs: subtitle = matches ? home?.hotChartArtistSubtitle ?? "" : ""
+                default: subtitle = card.subtitle
+                }
+                return (card.action, .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration))
             }
-            return .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration)
-        }
+        )
+        let items = Self.featuredCards.compactMap { quickItemsByAction[$0.action] }
         if model.quickActions != items { model.quickActions = items }
+
+        let session = matches ? home?.sessionRevision : nil
+        var nextHeroPlaylistCovers = HomeFeedPlaylistCovers(session: session)
+        var nextHeroArtwork: [URL: [ArtworkResourceState<Artwork>]] = [:]
+        var mixedDeck: [HomeHeroDeckItem] = []
+        var usedPlaylistIDs = Set<Int64>()
+
+        if let dailyCard = quickItemsByAction[.dailySongs] {
+            mixedDeck.append(.quickAction(dailyCard))
+        }
+
+        if matches, let home {
+            let releases = home.heroReleaseCandidates
+            let playlists = home.heroFeaturedPlaylists
+
+            if let firstRelease = releases.first, let built = makeReleaseHeroCard(firstRelease) {
+                if let remote = built.remote { nextHeroArtwork[remote, default: []].append(built.card.$artwork) }
+                mixedDeck.append(.coverCard(built.card))
+            } else if let firstPlaylist = playlists.first, let built = makePlaylistHeroCard(firstPlaylist, home: home) {
+                usedPlaylistIDs.insert(built.playlistID)
+                if !built.isRadar {
+                    nextHeroPlaylistCovers.register(built.card.$artwork, playlist: built.playlistID, remote: built.remote)
+                }
+                mixedDeck.append(.coverCard(built.card))
+            }
+
+            if let heartCard = quickItemsByAction[.heartMode] {
+                mixedDeck.append(.quickAction(heartCard))
+            }
+
+            if let seed = resolveSimilarHeroSeed(home: home) {
+                let trimmedArtist = seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                let similarCard = HomeFeaturedCoverCardItem(
+                    id: "similar:\(seed.id)",
+                    eyebrow: "从「\(seed.title)」听起",
+                    title: "相似歌曲推荐",
+                    subtitle: trimmedArtist.isEmpty ? "为你连续播放相似曲风" : "\(trimmedArtist) 与相似曲风",
+                    artwork: seed.artwork,
+                    action: .playSimilar(seedSongID: seed.id, seedTitle: seed.title)
+                )
+                if let remote = seed.remoteURL {
+                    nextHeroArtwork[remote, default: []].append(similarCard.$artwork)
+                }
+                mixedDeck.append(.coverCard(similarCard))
+            }
+
+            if let roamingCard = quickItemsByAction[.privateRoaming] {
+                mixedDeck.append(.quickAction(roamingCard))
+            }
+
+            if releases.count >= 2, let built = makeReleaseHeroCard(releases[1]) {
+                if let remote = built.remote { nextHeroArtwork[remote, default: []].append(built.card.$artwork) }
+                mixedDeck.append(.coverCard(built.card))
+            } else if let candidatePlaylist = playlists.first(where: { ($0.numericID ?? 0) > 0 && !usedPlaylistIDs.contains($0.numericID!) }),
+                      let built = makePlaylistHeroCard(candidatePlaylist, home: home) {
+                usedPlaylistIDs.insert(built.playlistID)
+                if !built.isRadar {
+                    nextHeroPlaylistCovers.register(built.card.$artwork, playlist: built.playlistID, remote: built.remote)
+                }
+                mixedDeck.append(.coverCard(built.card))
+            }
+
+            if let hotCard = quickItemsByAction[.hotSongs] {
+                mixedDeck.append(.quickAction(hotCard))
+            }
+        } else {
+            if let heartCard = quickItemsByAction[.heartMode] { mixedDeck.append(.quickAction(heartCard)) }
+            if let roamingCard = quickItemsByAction[.privateRoaming] { mixedDeck.append(.quickAction(roamingCard)) }
+            if let hotCard = quickItemsByAction[.hotSongs] { mixedDeck.append(.quickAction(hotCard)) }
+        }
+
+        heroPlaylistCovers = nextHeroPlaylistCovers
+        heroArtwork = nextHeroArtwork
+        if heroDeckModel.items != mixedDeck {
+            heroDeckModel.items = mixedDeck
+        }
+
         let states: [HomeQuickAction: HomeQuickActionState] = Dictionary(uniqueKeysWithValues:
             (matches ? home?.quickActionStates ?? [:] : [:]).compactMap { key, value in
                 guard let action = HomeQuickAction(rawValue: key.rawValue) else { return nil }
@@ -872,6 +1844,66 @@ import Observation
                 return (action, state)
             })
         if model.quickActionStates != states { model.quickActionStates = states }
+    }
+
+    func requestSimilarHeroPlayback(seedSongID: Int64, seedTitle: String) {
+        guard seedSongID > 0 else {
+            requestQuickAction(.similarSongs)
+            return
+        }
+        guard LibraryNetworkAccess.allowOnlineAction() else { return }
+        cancelPendingPlayback()
+        pendingFeedPlayback = nil
+        pendingQuickAction = nil
+        pendingSimilarSeed = nil
+        model.quickActionRoute = nil
+        model.quickActionPreview = nil
+        if authenticatedOwnerID == nil {
+            pendingSimilarSeed = (seedSongID, seedTitle)
+            if effectiveOwnerID == nil { showsLogin = true }
+            return
+        }
+        LibraryHaptics.impact()
+        runSimilarHeroPlayback(seedSongID: seedSongID, seedTitle: seedTitle)
+    }
+
+    private func runSimilarHeroPlayback(seedSongID: Int64, seedTitle: String) {
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
+        let revision = home.sessionRevision, userID = effectiveOwnerID
+        let playbackID = playbackRevision
+        let currentlyPlayingID = Self.currentOnlineSongID(player.current, owner: userID.map(String.init))
+        let prependSeed = currentlyPlayingID != seedSongID
+        playbackTask = Task { [weak self] in
+            defer {
+                if let self, self.playbackRevision == playbackID { self.playbackTask = nil }
+            }
+            do {
+                try Task.checkCancellation()
+                let result = try await home.performQuickAction(
+                    .similarSongs,
+                    currentSongID: seedSongID,
+                    prependSeedIfNotPlaying: prependSeed
+                )
+                guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID,
+                      home.userID == userID else { return }
+                if case .songs(let songs) = result, !songs.isEmpty, userID != nil {
+                    let sourceTitle = seedTitle.isEmpty ? "相似歌曲推荐" : "从「\(seedTitle)」听起"
+                    self.player.requestPlay(
+                        songs.map(self.mapSong),
+                        from: sourceTitle,
+                        shuffled: false,
+                        continuation: nil,
+                        givesFeedback: false
+                    )
+                }
+            } catch is CancellationError {
+            } catch {
+                guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID else { return }
+                self.container.toasts.show(.error(error.localizedDescription))
+            }
+        }
     }
 
     private func allowsQuickAction(_ action: HomeQuickAction) -> Bool {
@@ -887,6 +1919,7 @@ import Observation
         cancelPendingPlayback()
         pendingFeedPlayback = nil
         pendingQuickAction = nil
+        pendingSimilarSeed = nil
         model.quickActionRoute = nil
         model.quickActionPreview = nil
         if action != .hotSongs && authenticatedOwnerID == nil {
@@ -1437,6 +2470,7 @@ import Observation
         cancelPendingPlayback()
         pendingFeedPlayback = nil
         pendingQuickAction = nil
+        pendingSimilarSeed = nil
         model.quickActionRoute = nil
         model.quickActionPreview = nil
     }
@@ -1478,6 +2512,7 @@ import Observation
     private func requestPlayback(_ id: String, selection: Pending.Selection, givesFeedback: Bool = true) {
         cancelPendingPlayback()
         pendingQuickAction = nil
+        pendingSimilarSeed = nil
         pendingFeedPlayback = nil
         let request = Pending(route: id, pageID: activePageID, selection: selection)
         if LibraryNetworkAccess.isOffline {

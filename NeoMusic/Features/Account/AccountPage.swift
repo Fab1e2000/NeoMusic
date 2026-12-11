@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum AccountRoute: Hashable {
     case settings, login, quality, cache, tabs
@@ -65,7 +66,10 @@ struct AccountPage: View {
                     Text("开启后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面（默认关闭）。")
                 }
                 #if DEBUG
-                Section { AccountDiagnosticsExportRow() }
+                Section {
+                    AccountDiagnosticsExportRow()
+                    AccountHomeBlocksProbeRow(account: account)
+                }
                 #endif
             }
             .listStyle(.insetGrouped)
@@ -162,6 +166,90 @@ private struct AccountDiagnosticsExportRow: View {
         }
         .alert("无法导出诊断日志", isPresented: $exportFailed) {
             Button("好", role: .cancel) {}
+        }
+    }
+}
+
+private struct AccountHomeBlocksProbeRow: View {
+    let account: NeteaseAccount
+    @State private var isPresented = false
+
+    var body: some View {
+        Button("查看主页接口原始板块", systemImage: "list.bullet.rectangle.portrait") {
+            isPresented = true
+        }
+        .sheet(isPresented: $isPresented) {
+            AccountHomeBlocksProbeSheet(account: account)
+        }
+    }
+}
+
+private struct AccountHomeBlocksProbeSheet: View {
+    let account: NeteaseAccount
+    @Environment(\.dismiss) private var dismiss
+    @State private var reportText = ""
+    @State private var errorMessage: String?
+    @State private var isLoading = false
+    @State private var reloadToken = 0
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isLoading && reportText.isEmpty {
+                    ProgressView("正在拉取主页接口原始板块…")
+                } else if let errorMessage, reportText.isEmpty {
+                    ContentUnavailableView {
+                        Label("拉取失败", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("重试") { reloadToken += 1 }
+                    }
+                } else {
+                    ScrollView {
+                        Text(reportText)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                    }
+                }
+            }
+            .navigationTitle("主页原始板块列表")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button(copied ? "已复制" : "复制") {
+                        UIPasteboard.general.string = reportText
+                        copied = true
+                    }
+                    .disabled(reportText.isEmpty)
+                    Button("刷新", systemImage: "arrow.clockwise") {
+                        copied = false
+                        reloadToken += 1
+                    }
+                    .disabled(isLoading)
+                }
+            }
+            .task(id: reloadToken) {
+                isLoading = true
+                errorMessage = nil
+                defer { isLoading = false }
+                guard let home = account.home else {
+                    errorMessage = "主页服务尚未初始化。"
+                    return
+                }
+                do {
+                    reportText = try await home.rawFeedDiagnosticReport()
+                } catch is CancellationError {
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
         }
     }
 }

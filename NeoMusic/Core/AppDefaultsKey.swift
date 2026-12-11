@@ -17,6 +17,7 @@ enum AppDefaultsKey {
     static let neteaseCellularQuality = "netease.quality.cellular"
     static let neteaseDownloadQuality = "netease.download.quality"
     static let neteaseDownloadCellular = "netease.download.cellular"
+    static let neteaseDeviceID = "netease.device.id.v1"
     static let onlineAudioCacheLimitMB = "playback.onlineCache.limitMB"
     static let onlineAudioCacheCellular = "playback.onlineCache.cellular"
     static let immersiveModeEnabled = "appearance.immersiveModeEnabled"

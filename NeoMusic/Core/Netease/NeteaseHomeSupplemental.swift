@@ -15,6 +15,15 @@ enum NeteaseHomeSupplemental {
         let data: [Song]
         var songs: [NeteaseMusicSong] { NeteaseHomeSupplemental.songs(data) }
     }
+    struct PersonalizedNewSongs: Decodable, Sendable {
+        struct Entry: Decodable, Sendable {
+            let song: Song?
+        }
+        let result: [Entry]?
+        var songs: [NeteaseMusicSong] {
+            NeteaseHomeSupplemental.songs((result ?? []).compactMap(\.song))
+        }
+    }
     struct Similar: Decodable, Sendable {
         let songs: [Song]
         var models: [NeteaseMusicSong] { NeteaseHomeSupplemental.songs(songs) }
@@ -100,14 +109,34 @@ extension NeteaseMusicClient {
         return response.songs
     }
     @concurrent func similarSongs(id: Int64, credential: NeteaseCredential?, limit: Int = 50) async throws -> [NeteaseMusicSong] {
-        let response: NeteaseHomeSupplemental.Similar = try await read("/api/v1/discovery/simiSong",
-            ["songid": id, "limit": min(max(limit, 1), 50), "offset": 0], credential)
-        return response.models
+        let bounded = min(max(limit, 1), 50)
+        do {
+            let response: NeteaseHomeSupplemental.Similar = try await read("/api/v1/discovery/simiSong",
+                ["songid": id, "limit": bounded, "offset": 0], credential)
+            return response.models
+        } catch NeteaseAccountError.invalidResponse {
+            let webData = try await transport.requestWeb(path: "/api/v1/discovery/simiSong",
+                fields: ["songid": id, "limit": bounded, "offset": 0], credential: credential, retryTLS: true)
+            return try JSONDecoder().decode(NeteaseHomeSupplemental.Similar.self, from: webData).models
+        }
     }
     @concurrent func newSongs(credential: NeteaseCredential?, limit: Int = 12) async throws -> [NeteaseMusicSong] {
+        let bounded = min(max(limit, 1), 100)
+        if let credential {
+            let fields: [String: any Sendable] = ["type": "recommend", "limit": bounded, "areaId": 0]
+            if let data = try? await transport.requestWeb(path: "/api/personalized/newsong", fields: fields, credential: credential, retryTLS: true),
+               let personalized = try? JSONDecoder().decode(NeteaseHomeSupplemental.PersonalizedNewSongs.self, from: data),
+               !personalized.songs.isEmpty {
+                return Array(personalized.songs.prefix(bounded))
+            }
+            if let personalized: NeteaseHomeSupplemental.PersonalizedNewSongs = try? await read("/api/personalized/newsong", fields, credential),
+               !personalized.songs.isEmpty {
+                return Array(personalized.songs.prefix(bounded))
+            }
+        }
         let response: NeteaseHomeSupplemental.SongBatch = try await read("/api/v1/discovery/new/songs",
             ["areaId": 0, "total": true], credential)
-        return Array(response.songs.prefix(min(max(limit, 1), 100)))
+        return Array(response.songs.prefix(bounded))
     }
     @concurrent func homeCharts(credential: NeteaseCredential?) async throws -> NeteaseHomeFeed.Block {
         let response: NeteaseHomeSupplemental.Charts = try await read("/api/toplist", [:], credential)

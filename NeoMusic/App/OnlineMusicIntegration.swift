@@ -99,6 +99,16 @@ final class OnlineLibraryIntegration {
                                     autoMixSource: music.autoMixSource(owner: parts.owner, songID: parts.song, stream: stream),
                                     streamCache: cacheConfig)
         }
+        container.player.onPlaybackConfirmed = { [weak account, weak container, weak music] song, collection in
+            guard let account, let container, let music,
+                  let target = Self.resolveReportingTarget(song, collection: collection, account: account, container: container) else { return }
+            music.recordPlaybackStart(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID)
+        }
+        container.player.onPlaybackFinished = { [weak account, weak container, weak music] event in
+            guard let account, let container, let music,
+                  let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else { return }
+            music.recordPlaybackDuration(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID, seconds: event.playedSeconds)
+        }
         container.songLibrary.onlineFavoriteAction = { [weak account, weak music, toasts = container.toasts] id, liked in
             guard let account, let music, let parts = OnlineSongIdentity.parse(id),
                   account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) else {
@@ -327,6 +337,34 @@ final class OnlineLibraryIntegration {
            LibraryNetworkAccess.allowOnlineAction() {
             container.toasts.show(.error("请登录原网易云账号后重试"))
         }
+    }
+
+    private static func resolveReportingTarget(_ song: LibrarySongItem,
+                                               collection: PlaybackCollectionReference?,
+                                               account: NeteaseAccount,
+                                               container: AppContainer) -> (ownerID: String, songID: Int64, sourceID: Int64?)? {
+        let activeOwner = account.profile.map { String($0.userID) }
+        let ownerID: String
+        let songID: Int64
+        if let parsed = OnlineSongIdentity.parseOwnerAndSong(song.id) {
+            ownerID = parsed.ownerID
+            songID = parsed.songID
+        } else if let activeOwner, let downloadedID = container.catalog.downloadedOnlineSongID?(song.id), downloadedID > 0 {
+            ownerID = activeOwner
+            songID = downloadedID
+        } else {
+            return nil
+        }
+        guard songID > 0, account.restoredPlaybackIdentity == .signedIn(ownerID) else { return nil }
+        let playlistSourceID: Int64? = {
+            guard let collection, collection.kind == .onlinePlaylist,
+                  collection.ownerID == nil || collection.ownerID == ownerID else { return nil }
+            if let direct = Int64(collection.id), direct > 0 { return direct }
+            if let tail = collection.id.split(separator: ":").last, let parsed = Int64(tail), parsed > 0 { return parsed }
+            return nil
+        }()
+        let sourceID = playlistSourceID ?? song.onlineAlbumID
+        return (ownerID, songID, sourceID)
     }
 
     private static func playlistID(_ id: String, music: NeteaseMusicStore) -> Int64? {

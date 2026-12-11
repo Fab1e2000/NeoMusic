@@ -89,7 +89,15 @@ final class NeteaseMusicClient: Sendable {
             let creator: Creator?
         }
         struct Response: Decodable { let result: [Item]?; let recommend: [Item]? }
-        let response: Response = try await read(credential == nil ? "/api/personalized/playlist" : "/api/v1/discovery/recommend/resource", ["limit": 30, "total": true, "n": 1000], credential)
+        let path = credential == nil ? "/api/personalized/playlist" : "/api/v1/discovery/recommend/resource"
+        let fields: [String: any Sendable] = ["limit": 30, "total": true, "n": 1000]
+        let response: Response
+        do {
+            response = try await read(path, fields, credential)
+        } catch NeteaseAccountError.invalidResponse where credential != nil {
+            let webData = try await transport.requestWeb(path: path, fields: fields, credential: credential, retryTLS: true)
+            response = try JSONDecoder().decode(Response.self, from: webData)
+        }
         guard let items = response.result ?? response.recommend else { throw NeteaseAccountError.invalidResponse }
         var seen = Set<Int64>()
         return items.filter { seen.insert($0.id).inserted }.map {
@@ -100,7 +108,13 @@ final class NeteaseMusicClient: Sendable {
     @concurrent func dailyRecommendations(credential: NeteaseCredential) async throws -> [NeteaseMusicSong] {
         struct Payload: Decodable { let dailySongs: [Song] }
         struct Response: Decodable { let data: Payload }
-        let response: Response = try await read("/api/v3/discovery/recommend/songs", [:], credential)
+        let response: Response
+        do {
+            response = try await read("/api/v3/discovery/recommend/songs", [:], credential)
+        } catch NeteaseAccountError.invalidResponse {
+            let webData = try await transport.requestWeb(path: "/api/v3/discovery/recommend/songs", fields: [:], credential: credential, retryTLS: true)
+            response = try JSONDecoder().decode(Response.self, from: webData)
+        }
         var seen = Set<Int64>()
         return response.data.dailySongs.filter { seen.insert($0.id).inserted }.map(\.model)
     }
@@ -114,6 +128,61 @@ final class NeteaseMusicClient: Sendable {
     }
     @concurrent func setLiked(id: Int64, liked: Bool, credential: NeteaseCredential) async throws {
         _ = try await transport.request(path: "/api/radio/like", fields: ["alg": "itembased", "trackId": id, "like": liked, "time": "3"], credential: credential)
+    }
+    @concurrent func reportPlaybackStart(songID: Int64, sourceID: Int64?, credential: NeteaseCredential) async throws {
+        guard songID > 0 else { return }
+        let resolvedSource = max(0, sourceID ?? 0)
+        let logEntries: [[String: Any]] = [[
+            "action": "startplay",
+            "json": [
+                "id": String(songID),
+                "type": "song",
+                "mainsite": "1",
+                "mainsiteWeb": "1",
+                "content": "id=\(resolvedSource)"
+            ]
+        ]]
+        let logsData = try JSONSerialization.data(withJSONObject: logEntries)
+        let logsJSON = String(decoding: logsData, as: UTF8.self)
+        _ = try await transport.request(
+            path: "/api/feedback/weblog",
+            fields: ["logs": logsJSON],
+            credential: credential,
+            profile: .clientLog,
+            retryTLS: true
+        )
+    }
+    @concurrent func reportPlaybackDuration(songID: Int64, sourceID: Int64?, seconds: Int, wifi: Bool, credential: NeteaseCredential) async throws {
+        guard songID > 0, seconds > 0 else { return }
+        let resolvedSource = max(0, sourceID ?? 0)
+        var payload: [String: Any] = [
+            "download": 0,
+            "end": "playend",
+            "id": String(songID),
+            "time": String(seconds),
+            "type": "song",
+            "wifi": wifi ? 1 : 0,
+            "source": "list",
+            "mainsite": "1",
+            "mainsiteWeb": "1",
+            "content": "id=\(resolvedSource)"
+        ]
+        if resolvedSource > 0 {
+            payload["sourceId"] = String(resolvedSource)
+        }
+        let logEntries: [[String: Any]] = [[
+            "action": "play",
+            "json": payload
+        ]]
+        let logsData = try JSONSerialization.data(withJSONObject: logEntries)
+        let logsJSON = String(decoding: logsData, as: UTF8.self)
+        _ = try await transport.request(
+            path: "/api/feedback/weblog",
+            fields: ["logs": logsJSON],
+            credential: credential,
+            profile: .clientLog,
+            retryTLS: true
+        )
     }
     @concurrent func stream(id: Int64, quality: NeteaseMusicQuality, credential: NeteaseCredential) async throws -> NeteaseMusicStream {
         struct Trial: Decodable {}

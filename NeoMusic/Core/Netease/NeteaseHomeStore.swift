@@ -6,6 +6,11 @@ import Observation
         case feed, recommendations, charts, followedReleases, newSongs
     }
 
+    struct HeroReleaseCandidate: Equatable, Sendable {
+        let resource: NeteaseHomeFeed.Resource
+        let isFollowedArtist: Bool
+    }
+
     private(set) var userID: Int64?
     private(set) var recommendations: [NeteaseMusicPlaylist] = []
     private(set) var feed: NeteaseHomeFeed?
@@ -18,18 +23,111 @@ import Observation
     private(set) var newSongsError: String?
     private(set) var refreshingSources: Set<RetrySource> = []
     private(set) var quickActionStates: [NeteaseHomeQuickAction: NeteaseHomeQuickActionState] = [:]
+
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {
-        let playlistFallback = NeteaseHomeSupplemental.block(code: "NEOMUSIC_RECOMMENDED_PLAYLISTS", title: "推荐歌单", resources: recommendations.map {
-            .init(type: "list", id: $0.id, title: $0.title, artist: $0.creator, image: $0.artworkURL?.absoluteString)
-        })
-        let candidates = (feed?.blocks ?? []) + [playlistFallback, charts, followedReleases, newSongs].compactMap { $0 }
-        var categories: [NeteaseHomeCategory: NeteaseHomeFeed.Block] = [:]
-        for block in candidates where block.hasDisplayableResources {
-            guard let category = block.category, categories[category] == nil else { continue }
-            categories[category] = block
+        var working: [NeteaseHomeFeed.Block] = []
+        var seenIdentities = Set<String>()
+        for raw in feed?.blocks ?? [] {
+            for block in raw.expandedMusicBlocks where block.hasDisplayableResources {
+                if seenIdentities.insert(block.contentIdentity).inserted {
+                    working.append(block)
+                }
+            }
         }
-        return NeteaseHomeCategory.allCases.compactMap { categories[$0] }
+
+        let hasNativeRecommendedPlaylists = working.contains { $0.category == .recommendedPlaylists }
+        if !hasNativeRecommendedPlaylists {
+            let playlistFallback = NeteaseHomeSupplemental.block(
+                code: "NEOMUSIC_RECOMMENDED_PLAYLISTS",
+                title: "推荐歌单",
+                resources: recommendations.map {
+                    .init(type: "list", id: $0.id, title: $0.title, artist: $0.creator, image: $0.artworkURL?.absoluteString)
+                }
+            )
+            if playlistFallback.hasDisplayableResources {
+                working.insert(playlistFallback, at: min(working.count, 1))
+            }
+        }
+
+        let hasNativeFollowed = working.contains { $0.category == .followedArtists }
+        if !hasNativeFollowed, let followedReleases, followedReleases.hasDisplayableResources {
+            working.insert(followedReleases, at: min(working.count, 3))
+        }
+
+        let hasNativeNewReleases = working.contains {
+            $0.category == .newSongs || $0.blockCode.hasPrefix("HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG")
+        }
+        if !hasNativeNewReleases, let newSongs, newSongs.hasDisplayableResources {
+            working.append(newSongs)
+        }
+
+        let hasNativeCharts = working.contains { $0.category == .charts }
+        if !hasNativeCharts, let charts, charts.hasDisplayableResources {
+            working.append(charts)
+        }
+
+        return working
     }
+
+    var heroReleaseCandidates: [HeroReleaseCandidate] {
+        var candidates: [HeroReleaseCandidate] = []
+        var seenAlbumIDs = Set<Int64>()
+
+        let followedSources: [NeteaseHomeFeed.Block] = [
+            followedReleases,
+            (feed?.blocks ?? []).first { $0.blockCode == "HOMEPAGE_BLOCK_OLD_SUBSCRIBE_ARTIST_NEW" }
+        ].compactMap { $0 }
+
+        for block in followedSources {
+            for resource in block.resources where resource.isDisplayable && resource.resourceType?.lowercased() == "album" {
+                guard let id = resource.numericID, id > 0, seenAlbumIDs.insert(id).inserted else { continue }
+                candidates.append(.init(resource: resource, isFollowedArtist: true))
+                if candidates.count >= 2 { return candidates }
+            }
+        }
+
+        for block in displayFeedBlocks where block.blockCode.hasPrefix("HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG") {
+            for resource in block.resources where resource.isDisplayable && resource.resourceType?.lowercased() == "album" {
+                guard let id = resource.numericID, id > 0, seenAlbumIDs.insert(id).inserted else { continue }
+                candidates.append(.init(resource: resource, isFollowedArtist: false))
+                if candidates.count >= 2 { return candidates }
+            }
+        }
+        return candidates
+    }
+
+    var heroFeaturedPlaylists: [NeteaseHomeFeed.Resource] {
+        var result: [NeteaseHomeFeed.Resource] = []
+        var seenIDs = Set<Int64>()
+        let preferredBlocks = displayFeedBlocks.filter {
+            $0.category == .recommendedPlaylists || $0.category == .radarPlaylists || $0.category == .scenePlaylists
+        }
+        for block in preferredBlocks {
+            for resource in block.resources where resource.isDisplayable && ["list", "playlist"].contains(resource.resourceType?.lowercased() ?? "") {
+                guard let id = resource.numericID, id > 0, id != hotChartID, seenIDs.insert(id).inserted else { continue }
+                result.append(resource)
+                if result.count >= 2 { return result }
+            }
+        }
+        return result
+    }
+
+    var fallbackSimilarSeedSong: NeteaseMusicSong? {
+        guard userID != nil else { return nil }
+        if let seedID = likedSeedID, let liked = likedSongs[seedID], liked.id > 0, !liked.unavailable {
+            return liked
+        }
+        if let dailyTrack = currentDailySnapshot?.songs.first(where: { $0.id > 0 && !$0.unavailable }) {
+            return dailyTrack
+        }
+        for block in displayFeedBlocks where block.shelfKind == .songs {
+            if let feedTrack = block.resources.compactMap(\.song).first(where: { $0.id > 0 && !$0.unavailable }) {
+                return feedTrack
+            }
+        }
+        return nil
+    }
+
     private(set) var daily: NeteaseDailySnapshot?
     private(set) var recommendationsError: String?
     private(set) var dailyError: String?
@@ -262,6 +360,8 @@ import Observation
 
     func updateLikedSongs(playlistID: Int64?, songs: [NeteaseMusicSong], likedAt: [Int64: Date], likedIDs: Set<Int64>, orderedLikedIDs: [Int64] = []) {
         guard userID != nil else { return }
+        let previousSeedID = likedSeedID
+        let previousSeedArtwork = previousSeedID.flatMap { likedSongs[$0]?.artworkURL }
         likedPlaylistID = playlistID
         likedSongs = Dictionary(songs.filter { $0.id > 0 && !$0.unavailable }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let unavailable = Set(songs.filter(\.unavailable).map(\.id))
@@ -270,6 +370,10 @@ import Observation
         likedSongIDs = availableIDs
         likedSeedID = datedSeed ?? orderedLikedIDs.first(where: { availableIDs.contains($0) })
             ?? likedSeedID.flatMap { availableIDs.contains($0) ? $0 : nil }
+        let currentSeedArtwork = likedSeedID.flatMap { likedSongs[$0]?.artworkURL }
+        if previousSeedID != likedSeedID || previousSeedArtwork != currentSeedArtwork {
+            if let currentSeedArtwork { requestArtwork([currentSeedArtwork]) }
+        }
     }
 
     private func loadLikedSeed(credential: NeteaseCredential) async throws -> NeteaseMusicSong {
@@ -291,7 +395,9 @@ import Observation
     }
 
     private var feedHasNewSongs: Bool {
-        feed?.blocks.contains { $0.category == .newSongs && $0.hasDisplayableResources } == true
+        feed?.blocks.contains {
+            ($0.category == .newSongs || $0.blockCode.hasPrefix("HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG")) && $0.hasDisplayableResources
+        } == true
     }
 
     private func refreshNewSongs(credential: NeteaseCredential?, revision: UUID) async {
@@ -321,7 +427,11 @@ import Observation
     var hotChartID: Int64? { hotChart?.numericID }
 
     private var hotChart: NeteaseHomeFeed.Resource? {
-        (charts?.resources ?? []).first { ["热歌榜", "云音乐热歌榜"].contains($0.title) && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "") }
+        let chartResources = (charts?.resources ?? [])
+            + (feed?.blocks.first { $0.category == .charts }?.resources ?? [])
+        return chartResources.first {
+            ["热歌榜", "云音乐热歌榜"].contains($0.title) && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "")
+        }
     }
     private var radarPlaylist: NeteaseHomeFeed.Resource? {
         displayFeedBlocks.first { $0.category == .radarPlaylists }?.resources.first { $0.isDisplayable && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "") }
@@ -342,7 +452,7 @@ import Observation
         case .heartMode: likedSeedID.flatMap { likedSongs[$0]?.artworkURL }
         case .privateRadar: radarPlaylist?.artworkURL
         case .privateRoaming: roamingCache?.songs.first?.artworkURL
-        case .similarSongs: nil
+        case .similarSongs: fallbackSimilarSeedSong?.artworkURL
         }
     }
 
@@ -514,7 +624,8 @@ import Observation
         roamingCache = value
         save(value, key: "home-roaming")
     }
-    func performQuickAction(_ action: NeteaseHomeQuickAction, currentSongID: Int64? = nil) async throws -> NeteaseHomeQuickActionResult {
+    func performQuickAction(_ action: NeteaseHomeQuickAction, currentSongID: Int64? = nil,
+                            prependSeedIfNotPlaying: Bool = false) async throws -> NeteaseHomeQuickActionResult {
         try Task.checkCancellation()
         let revision = generation, credential = credential
         while let pending = quickActionTasks[action] {
@@ -568,8 +679,24 @@ import Observation
                     let batch = try await prepareRoaming()
                     result = .roaming(id: batch.id, songs: batch.songs)
                 case .similarSongs:
-                    guard let currentSongID, currentSongID > 0 else { throw NeteaseHomeActionError.noCurrentOnlineSong }
-                    result = .songs(try await client.similarSongs(id: currentSongID, credential: credential))
+                    var resolvedSeedID = (currentSongID ?? 0) > 0 ? currentSongID : fallbackSimilarSeedSong?.id
+                    if resolvedSeedID == nil, let credential, !likedSongIDs.isEmpty, (likedPlaylistID ?? 0) > 0 {
+                        if let loadedSeed = try? await loadLikedSeed(credential: credential) {
+                            likedSeedID = loadedSeed.id
+                            likedSongs[loadedSeed.id] = loadedSeed
+                            resolvedSeedID = loadedSeed.id
+                        }
+                    }
+                    guard let seedID = resolvedSeedID, seedID > 0 else { throw NeteaseHomeActionError.noCurrentOnlineSong }
+                    let similar = try await client.similarSongs(id: seedID, credential: credential)
+                    guard !similar.isEmpty else { throw NeteaseHomeActionError.emptySongs }
+                    if prependSeedIfNotPlaying,
+                       let seedModel = likedSongs[seedID] ?? songCatalog.first(where: { $0.id == seedID && !$0.unavailable }),
+                       !seedModel.unavailable {
+                        result = .songs([seedModel] + similar)
+                    } else {
+                        result = .songs(similar)
+                    }
                 }
                 try Task.checkCancellation()
                 guard generation == revision else { throw CancellationError() }
@@ -630,7 +757,8 @@ import Observation
 
     private func refreshFeed(credential: NeteaseCredential?, revision: UUID, force: Bool) async {
         do {
-            var value = try await client.homeFeed(credential: credential, refresh: force)
+            let shouldShuffle = force && feed != nil
+            var value = try await client.homeFeed(credential: credential, refresh: shouldShuffle)
             try Task.checkCancellation()
             guard generation == revision else { return }
             if feed == nil, value.hasMore == true, !value.blocks.isEmpty {
@@ -796,7 +924,7 @@ import Observation
     }
 
     @concurrent private static func writeDailyArchive(_ snapshot: NeteaseDailySnapshot, root: URL, scope: String) async throws {
-        guard let file = dailyArchiveURL(key: snapshot.id, root: root, scope: scope) else { throw CocoaError(.fileWriteInvalidFileName) }
+        guard let file = dailyArchiveURL(key: snapshot.id, root: root, scope: String(scope)) else { throw CocoaError(.fileWriteInvalidFileName) }
         try AtomicJSONStore.write(snapshot, to: file)
     }
 
@@ -980,7 +1108,11 @@ import Observation
     func cachedArtworkURL(remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
     private func requestDisplayedArtwork() {
-        let urls = displayFeedBlocks.flatMap { $0.resources.compactMap(\.artworkURL) }
+        let heroURLs = heroReleaseCandidates.compactMap(\.resource.artworkURL)
+            + heroFeaturedPlaylists.compactMap(\.artworkURL)
+            + [fallbackSimilarSeedSong?.artworkURL].compactMap { $0 }
+        let urls = heroURLs
+            + displayFeedBlocks.flatMap { $0.resources.compactMap(\.artworkURL) }
             + NeteaseHomeQuickAction.allCases.compactMap { quickActionArtwork($0) }
         requestArtwork(urls)
     }
@@ -1013,6 +1145,12 @@ import Observation
     }
 
     func flush() async { await cacheWriter.flush() }
+
+    #if DEBUG
+    func rawFeedDiagnosticReport() async throws -> String {
+        try await client.rawHomeFeedReport(credential: credential)
+    }
+    #endif
 
     private func save<Value: Encodable & Sendable>(_ value: Value, key: String) {
         cacheWriter.save(value, scope: scope, key: key)

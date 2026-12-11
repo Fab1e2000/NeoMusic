@@ -75,6 +75,7 @@ final class NeteaseMusicStore {
     @ObservationIgnored private var writingPlaylistIDs: Set<Int64> = []
     @ObservationIgnored private var detailTasks: [Int64: Task<Bool, Never>] = [:]
     @ObservationIgnored private var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
+    @ObservationIgnored private var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
 
@@ -190,6 +191,10 @@ final class NeteaseMusicStore {
         pendingLikes.removeAll()
         favoriteRevisions.removeAll()
         favoriteWriteRevision = 0
+        if let reportTask = playbackReportChain {
+            pending.insert(reportTask)
+            playbackReportChain = nil
+        }
         artworkLoader.takePending(into: &pending)
         cacheWriter.takePending(into: &pending)
         if hadSession { onSessionInvalidated?() }
@@ -901,5 +906,38 @@ extension NeteaseMusicStore {
             }
             throw error
         }
+    }
+
+    func recordPlaybackStart(ownerID: String, songID: Int64, sourceID: Int64?) {
+        guard !isOffline, songID > 0, let userID, String(userID) == ownerID, let credential else { return }
+        enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
+            try await client.reportPlaybackStart(songID: songID, sourceID: sourceID, credential: activeCredential)
+        }
+    }
+
+    func recordPlaybackDuration(ownerID: String, songID: Int64, sourceID: Int64?, seconds: Int) {
+        guard !isOffline, songID > 0, seconds > 0, let userID, String(userID) == ownerID, let credential else { return }
+        let overWiFi = !isCellular
+        enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
+            try await client.reportPlaybackDuration(songID: songID, sourceID: sourceID, seconds: seconds, wifi: overWiFi, credential: activeCredential)
+        }
+    }
+
+    private func enqueuePlaybackReport(ownerID: String,
+                                       credential: NeteaseCredential,
+                                       operation: @escaping @Sendable (NeteaseCredential) async throws -> Void) {
+        let revision = generation
+        let previous = playbackReportChain
+        let task = sessionScope.task { [self] in
+            await previous?.value
+            guard !Task.isCancelled, generation == revision, !isOffline,
+                  userID.map(String.init) == ownerID, self.credential == credential else { return }
+            do {
+                try await operation(credential)
+            } catch {
+                AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
+            }
+        }
+        playbackReportChain = task
     }
 }

@@ -66,3 +66,10 @@ playlist_name_update, playlist_desc_update, playlist_tracks, song_order_update,
 playlist_privacy, playlist_cover_update and plugins/upload.js).
 https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced
 NeoMusic implements the requests in Swift and verifies changes against the account library.
+
+Playback history and listening-duration feedback parameters (/api/feedback/weblog
+over clientlog.music.163.com with osx EAPI profile) reference youshen2/MeloX:
+MeloX/Core/Networking/NeteaseAPI.swift
+MeloX/Core/Playback/Session/PlaybackHistoryRecorder.swift
+NeoMusic wires confirmed-start and completion/skip duration hooks through its own
+NowPlayingModel and account-scoped NeteaseMusicStore queue.
