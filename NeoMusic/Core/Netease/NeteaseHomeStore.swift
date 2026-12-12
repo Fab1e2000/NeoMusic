@@ -28,13 +28,103 @@ import Observation
         feed?.heroCards ?? []
     }
 
+    private var officialChartIDSet: Set<Int64> {
+        var ids = Set<Int64>()
+        for resource in charts?.resources ?? [] {
+            if let id = resource.numericID, id > 0 { ids.insert(id) }
+        }
+        for id in rankPlaylistIDs {
+            ids.insert(id)
+        }
+        return ids
+    }
+
+    var rankPlaylistIDs: [Int64] {
+        var ids: [Int64] = []
+        var seen = Set<Int64>()
+        for block in feed?.blocks ?? [] where block.category == .charts {
+            for resource in block.resources where ["list", "playlist"].contains(resource.resourceType?.lowercased() ?? "") {
+                if let id = resource.numericID, id > 0, seen.insert(id).inserted {
+                    ids.append(id)
+                }
+            }
+        }
+        return ids
+    }
+
+    func isChartPlaylist(id: Int64, playlist: NeteaseMusicPlaylist? = nil) -> Bool {
+        if officialChartIDSet.contains(id) { return true }
+        return (playlist ?? cache.details[id]?.playlist)?.isOfficialChart == true
+    }
+
+    private func recommendRankCoverURL(id: Int64) -> URL? {
+        for block in feed?.blocks ?? [] where block.blockCode == "PAGE_RECOMMEND_RANK" {
+            for resource in block.resources where resource.numericID == id {
+                if let url = resource.artworkURL { return url }
+            }
+        }
+        return nil
+    }
+
+    func chartFirstSongArtworkURL(id: Int64, detail: NeteasePlaylistDetail? = nil, recommendRankFallback: URL? = nil) -> URL? {
+        if let firstSongCover = (detail ?? cache.details[id])?.songs.first(where: { $0.artworkURL != nil })?.artworkURL {
+            return firstSongCover
+        }
+        return recommendRankFallback ?? recommendRankCoverURL(id: id)
+    }
+
+    func resolvedPlaylistArtworkURL(
+        id: Int64,
+        detail: NeteasePlaylistDetail? = nil,
+        fallback: URL? = nil,
+        isRecommendRankFallback: Bool = false
+    ) -> URL? {
+        let resolvedDetail = detail ?? cache.details[id]
+        if isChartPlaylist(id: id, playlist: resolvedDetail?.playlist) {
+            return chartFirstSongArtworkURL(
+                id: id,
+                detail: resolvedDetail,
+                recommendRankFallback: isRecommendRankFallback ? fallback : nil
+            )
+        }
+        return resolvedDetail?.playlist.artworkURL ?? fallback
+    }
+
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {
         var working: [NeteaseHomeFeed.Block] = []
         var seenIdentities = Set<String>()
         for raw in feed?.blocks ?? [] {
             for block in raw.expandedMusicBlocks where block.hasDisplayableResources {
                 if seenIdentities.insert(block.contentIdentity).inserted {
-                    working.append(block)
+                    if block.category == .charts, let creatives = block.creatives {
+                        let isRecommendRank = block.blockCode == "PAGE_RECOMMEND_RANK"
+                        let normalizedCreatives = creatives.map { creative -> NeteaseHomeFeed.Creative in
+                            let updatedResources = (creative.resources ?? []).map { resource -> NeteaseHomeFeed.Resource in
+                                guard ["list", "playlist"].contains(resource.resourceType?.lowercased() ?? ""),
+                                      let id = resource.numericID, id > 0 else {
+                                    return resource
+                                }
+                                let firstSongCover = chartFirstSongArtworkURL(
+                                    id: id,
+                                    recommendRankFallback: isRecommendRank ? resource.artworkURL : nil
+                                )?.absoluteString
+                                return resource.replacingImage(firstSongCover)
+                            }
+                            return NeteaseHomeFeed.Creative(
+                                creativeId: creative.creativeId,
+                                creativeType: creative.creativeType,
+                                uiElement: creative.uiElement,
+                                resources: updatedResources
+                            )
+                        }
+                        working.append(NeteaseHomeFeed.Block(
+                            blockCode: block.blockCode,
+                            uiElement: block.uiElement,
+                            creatives: normalizedCreatives
+                        ))
+                    } else {
+                        working.append(block)
+                    }
                 }
             }
         }
@@ -236,7 +326,7 @@ import Observation
             rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
-            let cachedRestoreIDs = Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 } + memoryPlaylistIDs)
+            let cachedRestoreIDs = Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 } + memoryPlaylistIDs + rankPlaylistIDs)
             for id in cachedRestoreIDs {
                 _ = try? await restoreCachedDetail(id: id)
                 guard revision == generation, !Task.isCancelled else { return }
@@ -390,10 +480,16 @@ import Observation
     }
 
     func officialPlaylistCategory(id: Int64) -> NeteaseHomeCategory? {
-        feed?.blocks.first { block in
+        if let blockCategory = feed?.blocks.first(where: { block in
             (block.category == .radarPlaylists || block.kind == .officialPlaylists) &&
                 block.resources.contains { $0.numericID == id && ["list", "playlist"].contains($0.resourceType ?? "") }
-        }?.category
+        })?.category {
+            return blockCategory
+        }
+        if let hero = feed?.heroCards?.first(where: { $0.kind == .playlist && Int64($0.resourceID) == id }) {
+            return hero.eyebrow.contains("雷达") ? .radarPlaylists : .scenePlaylists
+        }
+        return nil
     }
 
     var hotChartID: Int64? { hotChart?.numericID }
@@ -402,7 +498,7 @@ import Observation
         let chartResources = (charts?.resources ?? [])
             + (feed?.blocks.first { $0.category == .charts }?.resources ?? [])
         return chartResources.first {
-            ["热歌榜", "云音乐热歌榜"].contains($0.title) && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "")
+            ["热歌榜", "云音乐热歌榜", "NeoMusic 热歌榜"].contains($0.title) && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "")
         }
     }
     private var radarPlaylist: NeteaseHomeFeed.Resource? {
@@ -420,7 +516,7 @@ import Observation
     func quickActionArtwork(_ action: NeteaseHomeQuickAction) -> URL? {
         switch action {
         case .dailySongs: currentDailySnapshot?.songs.first?.artworkURL
-        case .hotSongs: hotChart?.artworkURL
+        case .hotSongs: hotChart?.numericID.flatMap { chartFirstSongArtworkURL(id: $0) }
         case .heartMode: likedSeedID.flatMap { likedSongs[$0]?.artworkURL }
         case .privateRadar: radarPlaylist?.artworkURL
         case .privateRoaming: roamingCache?.songs.first?.artworkURL
@@ -565,7 +661,28 @@ import Observation
         async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
         async let radar: Void = refreshQuickActionPreview(id: heroRadarPlaylistID, trackLimit: 18, force: force)
         async let memories: Void = refreshMemoryPlaylistPreviews(force: force)
-        _ = await (hot, radar, memories)
+        async let chartCovers: Void = refreshChartFirstSongCovers(force: force)
+        _ = await (hot, radar, memories, chartCovers)
+    }
+
+    private func refreshChartFirstSongCovers(force: Bool) async {
+        let hotID = hotChart?.numericID
+        let ids = Array(rankPlaylistIDs.filter { $0 != hotID }.prefix(10))
+        guard !ids.isEmpty else { return }
+        let tasks = ids.map { id in
+            Task { @MainActor in
+                await self.refreshQuickActionPreview(id: id, trackLimit: 1, force: force)
+            }
+        }
+        await withTaskCancellationHandler {
+            for task in tasks {
+                await task.value
+            }
+        } onCancel: {
+            for task in tasks {
+                task.cancel()
+            }
+        }
     }
 
     private func refreshMemoryPlaylistPreviews(force: Bool) async {
@@ -1223,8 +1340,9 @@ import Observation
 
     func cachedPlaylistCoverFile(id: Int64, owner: Int64) async -> URL? {
         guard !Task.isCancelled else { return nil }
+        let isChart = isChartPlaylist(id: id)
         let detail = try? await pageCache.load(NeteasePlaylistDetail.self, scope: String(owner), key: "playlist:\(id)")
-        guard let remote = detail?.displayArtworkURL(ownerID: owner), !Task.isCancelled else { return nil }
+        guard let remote = detail?.displayArtworkURL(ownerID: owner, isChart: isChart), !Task.isCancelled else { return nil }
         return await artworkCache.cachedFileURL(for: remote, scope: String(owner))
     }
 
@@ -1242,7 +1360,8 @@ import Observation
             }
         }
         try Task.checkCancellation()
-        guard generation == revision, let remote = detail.displayArtworkURL(ownerID: userID) else { return nil }
+        let isChart = isChartPlaylist(id: id, playlist: detail.playlist)
+        guard generation == revision, let remote = detail.displayArtworkURL(ownerID: userID, isChart: isChart) else { return nil }
         let owner = scope
         let task = sessionScope.throwingTask { [artworkCache] in
             try await artworkCache.imageURL(for: remote, scope: owner)

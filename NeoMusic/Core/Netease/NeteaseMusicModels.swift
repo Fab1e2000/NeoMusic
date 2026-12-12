@@ -30,6 +30,17 @@ struct NeteaseMusicPlaylist: Codable, Sendable, Equatable, Identifiable {
     var specialType: Int? = nil
     var coverID: Int64? = nil
 
+    var isOfficialChart: Bool {
+        if specialType == 10 { return true }
+        let cleanCreator = creator.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isEditorial = cleanCreator == "网易云音乐"
+            || cleanCreator == "NeoMusic"
+            || cleanCreator.hasPrefix("云音乐")
+            || cleanCreator.hasPrefix("NeoMusic ")
+        return isEditorial && (cleanTitle.hasSuffix("榜") || cleanTitle.contains("排行榜"))
+    }
+
     func isManageable(by owner: Int64) -> Bool {
         creatorID == owner && !isFavorites && specialType == 0 && isSubscribed != true
     }
@@ -42,8 +53,11 @@ struct NeteasePlaylistDetail: Codable, Sendable {
     var loadedTrackCount: Int? = nil
 
     var orderedTrackIDs: [Int64] { trackIDs ?? songs.map(\.id) }
-    func displayArtworkURL(ownerID: Int64? = nil) -> URL? {
-        playlist.artworkURL
+    func displayArtworkURL(ownerID: Int64? = nil, isChart: Bool = false) -> URL? {
+        if isChart || playlist.isOfficialChart {
+            return songs.first(where: { $0.artworkURL != nil })?.artworkURL
+        }
+        return playlist.artworkURL
     }
     static let initialPageSize = 100
     var initialPageCount: Int { min(Self.initialPageSize, orderedTrackIDs.count) }

@@ -374,29 +374,125 @@ enum NeteaseMemoryPlaylist {
     }
 }
 
+enum NeteaseBrandText {
+    private static let legacyBrands = ["网易云音乐", "云音乐"]
+    private static let replacementBrand = "NeoMusic"
+
+    static func display(_ text: String) -> String {
+        guard text.contains("云音乐") else { return text }
+        var result = ""
+        result.reserveCapacity(text.count + 8)
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            var earliestRange: Range<String.Index>?
+            for token in legacyBrands {
+                if let range = text.range(of: token, range: cursor..<text.endIndex) {
+                    if let current = earliestRange {
+                        if range.lowerBound < current.lowerBound
+                            || (range.lowerBound == current.lowerBound && range.upperBound > current.upperBound) {
+                            earliestRange = range
+                        }
+                    } else {
+                        earliestRange = range
+                    }
+                }
+            }
+            guard let match = earliestRange else { break }
+
+            result.append(contentsOf: text[cursor..<match.lowerBound])
+
+            if let prev = result.last, (prev.isLetter || prev.isNumber) {
+                result.append(" ")
+            }
+            result.append(replacementBrand)
+            if match.upperBound < text.endIndex {
+                let next = text[match.upperBound]
+                if next.isLetter || next.isNumber {
+                    result.append(" ")
+                }
+            }
+            cursor = match.upperBound
+        }
+
+        if cursor < text.endIndex {
+            result.append(contentsOf: text[cursor..<text.endIndex])
+        }
+        return result
+    }
+}
+
 enum NeteasePlaylistTitle {
     private static let editorialCreators: Set<String> = [
+        "网易云音乐",
         "云音乐官方歌单", "云音乐私人雷达", "云音乐VIP", "云音乐游戏酱",
         "云音乐电音星球", "云音乐运动星球", "云音乐古典星球", "云音乐KPOP星球",
+        "NeoMusic", "NeoMusic 官方歌单", "NeoMusic 私人雷达", "NeoMusic VIP",
         NeteaseMemoryPlaylist.creatorName
     ]
 
+    private static let listeningVerbs: Set<Character> = ["听", "聽"]
+    private static let middleDots: Set<Character> = ["·", "・", "•", "∙", "･", "⋅"]
+
+    static func isEditorialCreator(_ creator: String) -> Bool {
+        let trimmed = creator.trimmingCharacters(in: .whitespacesAndNewlines)
+        if editorialCreators.contains(trimmed) { return true }
+        return trimmed.hasPrefix("云音乐") || trimmed.hasPrefix("NeoMusic ") || trimmed == "NeoMusic"
+    }
+
+    static func stripListeningDotPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, listeningVerbs.contains(first) else { return raw }
+        var cursor = trimmed.index(after: trimmed.startIndex)
+        while cursor < trimmed.endIndex, trimmed[cursor].isWhitespace {
+            cursor = trimmed.index(after: cursor)
+        }
+        guard cursor < trimmed.endIndex, middleDots.contains(trimmed[cursor]) else { return raw }
+        while cursor < trimmed.endIndex, middleDots.contains(trimmed[cursor]) || trimmed[cursor].isWhitespace {
+            cursor = trimmed.index(after: cursor)
+        }
+        let remainder = trimmed[cursor...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? raw : remainder
+    }
+
+    static func hasListeningDotPrefix(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return stripListeningDotPrefix(trimmed) != trimmed
+    }
+
     static func display(_ title: String, creator: String, category: @autoclosure () -> NeteaseHomeCategory?) -> String {
         if let memoryTitle = NeteaseMemoryPlaylist.conciseTitle(rawTitle: title, creator: creator) {
-            return memoryTitle
+            return NeteaseBrandText.display(memoryTitle)
         }
         let isBar: (Character) -> Bool = { $0 == "|" || $0 == "｜" }
-        guard let first = title.firstIndex(where: isBar) else { return title }
-        let source = category()
-        guard source == .radarPlaylists || source == .scenePlaylists || editorialCreators.contains(creator) else { return title }
+        guard let first = title.firstIndex(where: isBar) else {
+            return NeteaseBrandText.display(stripListeningDotPrefix(title))
+        }
         let left = title[..<first].trimmingCharacters(in: .whitespacesAndNewlines)
         let last = title.lastIndex(where: isBar) ?? first
         let right = title[title.index(after: last)...].trimmingCharacters(in: .whitespacesAndNewlines)
-        if left.isEmpty { return right.isEmpty ? title : right }
-        if right.isEmpty { return left }
-        if right.hasSuffix("雷达") || right == "每日推荐" { return right }
-        if source == .radarPlaylists && !left.hasSuffix("雷达") { return right }
-        return left
+        let leftHasPrefix = hasListeningDotPrefix(left)
+        let rightHasPrefix = hasListeningDotPrefix(right)
+        let source = category()
+        guard source == .radarPlaylists || source == .scenePlaylists || isEditorialCreator(creator) || leftHasPrefix || rightHasPrefix else {
+            return NeteaseBrandText.display(stripListeningDotPrefix(title))
+        }
+        let resolved: String
+        if left.isEmpty {
+            resolved = right.isEmpty ? stripListeningDotPrefix(title) : stripListeningDotPrefix(right)
+        } else if right.isEmpty {
+            resolved = stripListeningDotPrefix(left)
+        } else if right.hasSuffix("雷达") || right == "每日推荐" {
+            resolved = stripListeningDotPrefix(right)
+        } else if source == .radarPlaylists && !left.hasSuffix("雷达") {
+            resolved = stripListeningDotPrefix(right)
+        } else if !leftHasPrefix && rightHasPrefix {
+            resolved = stripListeningDotPrefix(right)
+        } else {
+            resolved = stripListeningDotPrefix(left)
+        }
+        return NeteaseBrandText.display(resolved)
     }
 }
 
@@ -731,6 +827,13 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         init(song: NeteaseMusicSong) {
             resourceType = "song"; resourceID = String(song.id); uiElement = nil; self.song = song; self.memoryMeta = nil
         }
+        init(resourceType: String?, resourceID: String?, uiElement: Element?, song: NeteaseMusicSong?, memoryMeta: NeteaseMemoryPlaylistMeta? = nil) {
+            self.resourceType = resourceType
+            self.resourceID = resourceID
+            self.uiElement = uiElement
+            self.song = song
+            self.memoryMeta = memoryMeta
+        }
         init(resourceType: String, resourceID: String, title: String, subtitle: String?, image: String?, song: NeteaseMusicSong? = nil, memoryMeta: NeteaseMemoryPlaylistMeta? = nil) {
             self.resourceType = resourceType
             self.resourceID = resourceID
@@ -741,6 +844,20 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             )
             self.song = song
             self.memoryMeta = memoryMeta
+        }
+        func replacingImage(_ imageURL: String?) -> Resource {
+            let updatedElement = Element(
+                mainTitle: uiElement?.mainTitle,
+                subTitle: uiElement?.subTitle,
+                image: imageURL.map { .init(imageUrl: $0) }
+            )
+            return Resource(
+                resourceType: resourceType,
+                resourceID: resourceID,
+                uiElement: updatedElement,
+                song: song,
+                memoryMeta: memoryMeta
+            )
         }
         init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1224,7 +1341,7 @@ nonisolated enum NeteaseRecommendPageParser {
                     displayTitle = rawTitle
                 }
                 guard !displayTitle.isEmpty else { continue }
-                let subtitle = isRadar ? "云音乐私人雷达" : (rawSub.isEmpty ? nil : rawSub)
+                let subtitle = isRadar ? "NeoMusic 私人雷达" : (rawSub.isEmpty ? nil : NeteaseBrandText.display(rawSub))
                 parsedResources.append(NeteaseHomeFeed.Resource(
                     resourceType: "list",
                     resourceID: String(numericID),

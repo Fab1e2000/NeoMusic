@@ -29,7 +29,8 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     case genericRadar = "generic_radar"
 
     private static let radarCreators: Set<String> = [
-        "云音乐私人雷达", "云音乐官方歌单", "云音乐VIP"
+        "云音乐私人雷达", "云音乐官方歌单", "云音乐VIP",
+        "NeoMusic 私人雷达", "NeoMusic 官方歌单", "NeoMusic VIP"
     ]
 
     static func match(title: String, creator: String = "", category: NeteaseHomeCategory? = nil) -> Self? {
@@ -58,7 +59,7 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         if display.contains("会员雷达") || display.contains("VIP雷达") || display.contains("黑胶雷达") {
             return .vipRadar
         }
-        if display == "私人雷达" || display == "云音乐私人雷达" || display == "你的私人雷达" {
+        if display == "私人雷达" || display == "云音乐私人雷达" || display == "NeoMusic 私人雷达" || display == "你的私人雷达" {
             return .privateRadar
         }
 

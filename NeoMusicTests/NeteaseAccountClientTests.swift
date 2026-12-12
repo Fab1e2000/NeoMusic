@@ -1207,6 +1207,40 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             NeteasePlaylistTitle.display("私人雷达 | 根据你的红心歌曲每日更新", creator: "云音乐私人雷达", category: .radarPlaylists),
             "私人雷达"
         )
+    }
+
+    func testArtistPlaylistTitleStripsListeningDotPrefix() {
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("听·ヰ世界情緒热门精选", creator: "", category: .scenePlaylists),
+            "ヰ世界情緒热门精选"
+        )
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("听・初音ミク的百变曲风", creator: "云音乐官方歌单", category: nil),
+            "初音ミク的百变曲风"
+        )
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("听 · 周杰伦 | 华语流行代表作", creator: "网易云音乐", category: nil),
+            "周杰伦"
+        )
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("华语流行代表作 | 听·陈奕迅", creator: "网易云音乐", category: nil),
+            "陈奕迅"
+        )
+        // Normal titles starting with "听" (without a middle dot) stay untouched.
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("听海的声音", creator: "云音乐官方歌单", category: .scenePlaylists),
+            "听海的声音"
+        )
+        // Editorial "云音乐" branding is replaced cleanly with NeoMusic + proper spacing.
+        XCTAssertEqual(NeteaseBrandText.display("云音乐艺人精选"), "NeoMusic 艺人精选")
+        XCTAssertEqual(NeteaseBrandText.display("云音乐官方歌单"), "NeoMusic 官方歌单")
+        XCTAssertEqual(NeteaseBrandText.display("云音乐VIP"), "NeoMusic VIP")
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("云音乐热歌榜", creator: "云音乐官方歌单", category: .charts),
+            "NeoMusic 热歌榜"
+        )
+        XCTAssertEqual(NeteaseBrandText.display("网易云音乐"), "NeoMusic")
+        XCTAssertEqual(NeteaseBrandText.display("网易云音乐热歌榜"), "NeoMusic 热歌榜")
 
         let monthly = NeteaseMemoryPlaylist.parseDescriptor(
             rawTitle: "2026年 | 八月歌单",

@@ -62,16 +62,16 @@ struct SearchCategoryReadabilityPreview: View {
         let model = SearchPageModel(searchPrompt: SearchMusicIntegration.searchPrompt)
         model.categoryItems = [
             .init(id: "search-readability:1", kind: .playlist,
-                  title: "华语流行：把温柔留给每一个普通的日子", subtitle: "云音乐华语编辑组",
+                  title: "华语流行：把温柔留给每一个普通的日子", subtitle: "NeoMusic 华语编辑组",
                   artwork: .image(Image("AlbumSample17")), route: .playlist("search-readability:1")),
             .init(id: "search-readability:2", kind: .playlist,
-                  title: "午后独处时，听一首熟悉的歌", subtitle: "云音乐独立音乐编辑组",
+                  title: "午后独处时，听一首熟悉的歌", subtitle: "NeoMusic 独立音乐编辑组",
                   artwork: .image(Image("AlbumSample01")), route: .playlist("search-readability:2")),
             .init(id: "search-readability:3", kind: .playlist,
-                  title: "夜色渐深，旋律仍在轻轻陪伴", subtitle: "云音乐流行音乐编辑组",
+                  title: "夜色渐深，旋律仍在轻轻陪伴", subtitle: "NeoMusic 流行音乐编辑组",
                   artwork: .image(Image("AlbumSample08")), route: .playlist("search-readability:3")),
             .init(id: "search-readability:4", kind: .playlist,
-                  title: "那些值得反复聆听的现场", subtitle: "云音乐现场音乐编辑组",
+                  title: "那些值得反复聆听的现场", subtitle: "NeoMusic 现场音乐编辑组",
                   artwork: .image(Image("AlbumSample12")), route: .playlist("search-readability:4"))
         ]
         return model

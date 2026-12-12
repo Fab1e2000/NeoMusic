@@ -316,7 +316,10 @@ final class SearchMusicIntegration {
         let title = resource.kind == .playlist
             ? NeteasePlaylistTitle.display(resource.title, creator: resource.subtitle, category: playlistCategory)
             : resource.title
-        return .init(id: resource.id, kind: kind, title: title, subtitle: resource.subtitle,
+        let subtitle = resource.kind == .playlist
+            ? NeteaseBrandText.display(resource.subtitle)
+            : resource.subtitle
+        return .init(id: resource.id, kind: kind, title: title, subtitle: subtitle,
                      artwork: radarCover ?? song?.artwork ?? cover, song: song, route: route)
     }
 

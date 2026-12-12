@@ -588,16 +588,22 @@ final class OnlineLibraryIntegration {
                     ? nil
                     : RadarPlaylistTheme.match(title: value.title, creator: value.creator, category: category)
                         .map(RadarPlaylistArtworkStore.cardArtwork(for:))
-                let cover = radarCover ?? artwork(value.artworkURL, music: music, placeholder: .playlist, cachedCovers: cachedCovers)
-                let title = value.creatorID == owner ? value.title : NeteasePlaylistTitle.display(value.title, creator: value.creator, category: category)
+                let isOwnPlaylist = value.creatorID == owner
+                let isChart = !isOwnPlaylist && (account.home?.isChartPlaylist(id: value.id, playlist: value) == true || value.isOfficialChart)
+                let resolvedCoverURL = isChart
+                    ? (music.loadedPlaylistCover(id: value.id) ?? account.home?.chartFirstSongArtworkURL(id: value.id))
+                    : value.artworkURL
+                let cover = radarCover ?? artwork(resolvedCoverURL, music: music, placeholder: .playlist, cachedCovers: cachedCovers)
+                let title = isOwnPlaylist ? value.title : NeteasePlaylistTitle.display(value.title, creator: value.creator, category: category)
+                let creatorSubtitle = isOwnPlaylist ? value.creator : NeteaseBrandText.display(value.creator)
                 var item = LibraryPlaylistItem(id: PlaylistRouteIdentity.accountID(owner: owner, playlistID: value.id), title: title,
                     artwork: cover, addedOrder: music.playlists.count - index,
-                    sourceOwnerID: ownerID, subtitle: value.creator)
+                    sourceOwnerID: ownerID, subtitle: creatorSubtitle)
                 item.addedAt = value.createTime
                 item.updatedAt = value.updateTime
                 item.isSubscribed = value.isSubscribed == true
                 item.isAccountEditable = value.isManageable(by: owner)
-                item.description = value.description ?? ""
+                item.description = isOwnPlaylist ? (value.description ?? "") : NeteaseBrandText.display(value.description ?? "")
                 item.accountPrivacyIsKnown = value.privacy == 10 || value.privacy == 0
                 item.showsOnProfile = value.privacy == 0
                 return item

@@ -1872,8 +1872,9 @@ private struct NeoMusicHomeCoverCard: View {
                 case .homePlaylist:
                     guard let number = key.playlistID else { return nil }
                     if cachedOnly {
+                        let isChart = home.isChartPlaylist(id: number)
                         guard let detail = try? await home.restoreCachedDetail(id: number, publish: false),
-                              let remote = detail.displayArtworkURL(ownerID: owner) else { return nil }
+                              let remote = detail.displayArtworkURL(ownerID: owner, isChart: isChart) else { return nil }
                         return await home.cachedArtworkFile(remote)
                     }
                     return try? await home.playlistArtworkFile(id: number)
@@ -2000,10 +2001,11 @@ private struct NeoMusicHomeCoverCard: View {
             heroPlaylistCovers.update(playlist: number, remote: nil,
                                       session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
         } else {
-            feedPlaylistCovers.update(playlist: number, remote: detail.playlist.artworkURL,
-                                      session: home.sessionRevision, cover: artwork(detail.playlist.artworkURL))
-            heroPlaylistCovers.update(playlist: number, remote: detail.playlist.artworkURL,
-                                      session: home.sessionRevision, cover: artwork(detail.playlist.artworkURL))
+            let resolvedRemote = home.resolvedPlaylistArtworkURL(id: number, detail: detail)
+            feedPlaylistCovers.update(playlist: number, remote: resolvedRemote,
+                                      session: home.sessionRevision, cover: artwork(resolvedRemote))
+            heroPlaylistCovers.update(playlist: number, remote: resolvedRemote,
+                                      session: home.sessionRevision, cover: artwork(resolvedRemote))
         }
         let route = "home:playlist:\(number)"
         if detailLibrary.playlist(route) != nil { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
@@ -2138,7 +2140,7 @@ private struct NeoMusicHomeCoverCard: View {
             if id.hasPrefix("home:playlist:"), let number = Int64(id.split(separator: ":").last ?? ""),
                let detail = home.cachedDetail(id: number),
                RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil,
-               let remote = detail.displayArtworkURL(ownerID: home.userID), urls.contains(remote) {
+               let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: home.isChartPlaylist(id: number, playlist: detail.playlist)), urls.contains(remote) {
                 let cover = artwork(remote)
                 if value.0.artwork != cover { loaded[id]?.0.artwork = cover; covers[id] = cover }
             }
@@ -2214,12 +2216,13 @@ private struct NeoMusicHomeCoverCard: View {
         var songImages = songs
         for item in library.playlists where item.sourceOwnerID == owner && item.id.hasPrefix(prefix) {
             guard let number = Int64(item.id.dropFirst(prefix.count)), let detail = home.cachedDetail(id: number) else { continue }
-            let playlistMatches = detail.displayArtworkURL(ownerID: home.userID).map { urls?.contains($0) != false } == true
+            let isChart = home.isChartPlaylist(id: number, playlist: detail.playlist)
+            let playlistMatches = detail.displayArtworkURL(ownerID: home.userID, isChart: isChart).map { urls?.contains($0) != false } == true
             let songMatches = detail.songs.contains { $0.artworkURL.map { urls?.contains($0) != false } == true }
             guard playlistMatches || songMatches else { continue }
             if let radar = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) {
                 covers[item.id] = RadarPlaylistArtworkStore.cardArtwork(for: radar)
-            } else if let remote = detail.displayArtworkURL(ownerID: home.userID), urls?.contains(remote) != false {
+            } else if let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: isChart), urls?.contains(remote) != false {
                 if let file = home.cachedArtworkURL(remote: remote) { covers[item.id] = .file(file) }
                 else if urls?.contains(remote) == true {
                     covers[item.id] = .deferred(id: "home:\(home.sessionRevision.uuidString):\(remote.absoluteString)", placeholder: .playlist)
@@ -2243,8 +2246,15 @@ private struct NeoMusicHomeCoverCard: View {
     }
 
     private func feedPlaylistArtwork(id: Int64, fallback: URL?, home: NeteaseHomeStore?) -> Artwork {
-        if let remote = home?.cachedDetail(id: id)?.playlist.artworkURL ?? fallback {
-            return artwork(remote)
+        if let home {
+            if let remote = home.resolvedPlaylistArtworkURL(id: id, fallback: fallback) {
+                return artwork(remote)
+            }
+            if home.isChartPlaylist(id: id) {
+                return .playlist
+            }
+        } else if let fallback {
+            return artwork(fallback)
         }
         return Self.playlistArtwork(id: id, home: home)
     }
@@ -2316,14 +2326,14 @@ private struct NeoMusicHomeCoverCard: View {
                     let placeholderItems = block.resources.filter(\.isDisplayable).map { res in
                         HomePlaceholderItem(
                             id: res.id,
-                            title: res.title,
-                            subtitle: res.uiElement?.subTitle?.title ?? ""
+                            title: NeteaseBrandText.display(res.title),
+                            subtitle: NeteaseBrandText.display(res.uiElement?.subTitle?.title ?? "")
                         )
                     }
                     if !placeholderItems.isEmpty {
                         nextPlaceholders[uniqueID] = HomePlaceholderSection(
                             id: uniqueID,
-                            title: block.title,
+                            title: NeteaseBrandText.display(block.title),
                             items: placeholderItems
                         )
                     }
@@ -2339,7 +2349,11 @@ private struct NeoMusicHomeCoverCard: View {
                     if case .navigate(.playlist) = item.action, let id = resource.numericID {
                         let creator = home.cachedDetail(id: id)?.playlist.creator ?? resource.uiElement?.subTitle?.title ?? ""
                         if RadarPlaylistTheme.match(title: resource.title, creator: creator, category: block.category) == nil {
-                            let remote = home.cachedDetail(id: id)?.playlist.artworkURL ?? resource.artworkURL
+                            let remote = home.resolvedPlaylistArtworkURL(
+                                id: id,
+                                fallback: resource.artworkURL,
+                                isRecommendRankFallback: block.blockCode == "PAGE_RECOMMEND_RANK"
+                            )
                             feedPlaylistCovers.register(item.$artwork, playlist: id, remote: remote)
                         }
                     } else if let remote = resource.artworkURL {
@@ -2398,7 +2412,7 @@ private struct NeoMusicHomeCoverCard: View {
 
             if shelfKind == .placeholder {
                 guard block.resources.contains(where: \.isDisplayable) else { return nil }
-                return .init(id: sectionID, title: block.title, kind: .covers, items: [])
+                return .init(id: sectionID, title: NeteaseBrandText.display(block.title), kind: .covers, items: [])
             }
 
             if shelfKind == .songs {
@@ -2428,7 +2442,7 @@ private struct NeoMusicHomeCoverCard: View {
                     }
                 }
                 guard !items.isEmpty else { return nil }
-                return .init(id: sectionID, title: block.title, kind: .songs, items: items)
+                return .init(id: sectionID, title: NeteaseBrandText.display(block.title), kind: .songs, items: items)
             }
 
             let items: [HomeContentItem] = (block.creatives ?? []).flatMap { creative in
@@ -2443,7 +2457,7 @@ private struct NeoMusicHomeCoverCard: View {
                         return .init(
                             id: resource.id,
                             title: resource.title,
-                            subtitle: resource.uiElement?.subTitle?.title ?? "",
+                            subtitle: NeteaseBrandText.display(resource.uiElement?.subTitle?.title ?? ""),
                             artwork: artwork(resource.artworkURL),
                             action: .navigate(.album("catalog:album:\(id)"))
                         )
@@ -2452,7 +2466,7 @@ private struct NeoMusicHomeCoverCard: View {
                         return .init(
                             id: resource.id,
                             title: resource.title,
-                            subtitle: resource.uiElement?.subTitle?.title ?? "",
+                            subtitle: NeteaseBrandText.display(resource.uiElement?.subTitle?.title ?? ""),
                             artwork: artwork(resource.artworkURL),
                             action: .navigate(.artist("catalog:artist:\(id)"))
                         )
@@ -2515,7 +2529,7 @@ private struct NeoMusicHomeCoverCard: View {
                 }
             }
             guard !items.isEmpty else { return nil }
-            return .init(id: sectionID, title: block.title, kind: .covers, items: items)
+            return .init(id: sectionID, title: NeteaseBrandText.display(block.title), kind: .covers, items: items)
         }
         return sections
     }
@@ -2669,11 +2683,12 @@ private struct NeoMusicHomeCoverCard: View {
         let remote = home.cachedDetail(id: playlistID)?.playlist.artworkURL ?? resource.artworkURL
         let cover = radar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
             ?? feedPlaylistArtwork(id: playlistID, fallback: resource.artworkURL, home: home)
+        let cleanCreator = NeteaseBrandText.display(creator)
         let subtitle: String
         if radar != nil {
             subtitle = "每日更新 · 发现与你合拍的旋律"
-        } else if !creator.isEmpty && creator != "云音乐官方歌单" {
-            subtitle = creator
+        } else if !cleanCreator.isEmpty && cleanCreator != "NeoMusic 官方歌单" {
+            subtitle = cleanCreator
         } else {
             subtitle = "为你精选的歌单"
         }
@@ -2771,11 +2786,16 @@ private struct NeoMusicHomeCoverCard: View {
                         } else {
                             let remote = cachedDetail?.playlist.artworkURL ?? card.artworkURL
                             let cover = feedPlaylistArtwork(id: playlistID, fallback: card.artworkURL, home: home)
+                            let cleanCardTitle = NeteasePlaylistTitle.display(
+                                card.title,
+                                creator: cachedDetail?.playlist.creator ?? "",
+                                category: category ?? .scenePlaylists
+                            ).trimmingCharacters(in: .whitespacesAndNewlines)
                             let coverCard = HomeFeaturedCoverCardItem(
                                 id: "playlist:\(playlistID)",
-                                eyebrow: card.eyebrow,
-                                title: card.title,
-                                subtitle: card.subtitle,
+                                eyebrow: NeteaseBrandText.display(card.eyebrow),
+                                title: cleanCardTitle.isEmpty ? NeteaseBrandText.display(card.title) : cleanCardTitle,
+                                subtitle: NeteaseBrandText.display(card.subtitle),
                                 artwork: cover,
                                 albumBackdrop: nil,
                                 action: .navigate(.playlist("home:playlist:\(playlistID)"))
@@ -2786,9 +2806,9 @@ private struct NeoMusicHomeCoverCard: View {
                     } else {
                         mixedDeck.append(.placeholder(.init(
                             id: card.id,
-                            eyebrow: card.eyebrow,
-                            title: card.title,
-                            subtitle: card.subtitle
+                            eyebrow: NeteaseBrandText.display(card.eyebrow),
+                            title: NeteaseBrandText.display(NeteasePlaylistTitle.stripListeningDotPrefix(card.title)),
+                            subtitle: NeteaseBrandText.display(card.subtitle)
                         )))
                     }
                 case .similarArtist:
@@ -2850,9 +2870,9 @@ private struct NeoMusicHomeCoverCard: View {
                 case .placeholder:
                     mixedDeck.append(.placeholder(.init(
                         id: card.id,
-                        eyebrow: card.eyebrow,
-                        title: card.title,
-                        subtitle: card.subtitle
+                        eyebrow: NeteaseBrandText.display(card.eyebrow),
+                        title: NeteaseBrandText.display(NeteasePlaylistTitle.stripListeningDotPrefix(card.title)),
+                        subtitle: NeteaseBrandText.display(card.subtitle)
                     )))
                 }
             }
@@ -3336,12 +3356,10 @@ private struct NeoMusicHomeCoverCard: View {
                         : RadarPlaylistTheme.match(title: playlist.title, creator: playlist.creator, category: home.officialPlaylistCategory(id: playlist.id))
                     let previewArtwork = radarTheme.map(RadarPlaylistArtworkStore.cardArtwork(for:))
                         ?? (self.model.quickActions.first(where: { $0.action == action })?.artwork ?? self.artwork(playlist.artworkURL))
-                    let previewBackdrop: AlbumArtworkBackdrop? = action == .hotSongs
-                        ? HomeMetrics.hotChartBackdrop
-                        : radarTheme?.detailBackdrop
+                    let previewBackdrop: AlbumArtworkBackdrop? = radarTheme?.detailBackdrop
                     let preview = LibraryNavigationPreview(route: .playlist("home:playlist:\(playlist.id)"), ownerID: userID.map(String.init),
                         title: NeteasePlaylistTitle.display(playlist.title, creator: playlist.creator, category: action == .privateRadar ? .radarPlaylists : home.officialPlaylistCategory(id: playlist.id)),
-                        subtitle: playlist.creator,
+                        subtitle: NeteaseBrandText.display(playlist.creator),
                         artwork: previewArtwork,
                         albumBackdrop: previewBackdrop)
                     self.publishNavigation(preview)
@@ -3389,7 +3407,7 @@ private struct NeoMusicHomeCoverCard: View {
               case .playlist(let id) = preview.route, id.hasPrefix("home:") else { return }
         var item = detailLibrary.playlist(id) ?? LibraryPlaylistItem(id: id, title: preview.title, artwork: preview.artwork)
         item.title = preview.title
-        if let subtitle = preview.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { item.subtitle = subtitle }
+        if let subtitle = preview.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { item.subtitle = NeteaseBrandText.display(subtitle) }
         item.artwork = preview.artwork
         item.sourceOwnerID = owner
         item.isReadOnlyContent = true
@@ -3539,12 +3557,16 @@ private struct NeoMusicHomeCoverCard: View {
     }
     private func applyDetail(_ detail: NeteasePlaylistDetail, id: String, clearError: Bool) {
         let category = account.home?.officialPlaylistCategory(id: detail.playlist.id)
+        let isChart = account.home?.isChartPlaylist(id: detail.playlist.id, playlist: detail.playlist) == true
+            || detail.playlist.isOfficialChart
+        let resolvedCoverURL = detail.displayArtworkURL(ownerID: account.home?.userID, isChart: isChart)
+            ?? (isChart ? account.home?.chartFirstSongArtworkURL(id: detail.playlist.id, detail: detail) : nil)
         let cover = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: category)
             .map(RadarPlaylistArtworkStore.cardArtwork(for:))
-            ?? artwork(detail.playlist.artworkURL)
+            ?? artwork(resolvedCoverURL)
         let title = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: category)
-        var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, sourceOwnerID: owner, subtitle: detail.playlist.creator)
-        item.description = detail.playlist.description ?? ""
+        var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, sourceOwnerID: owner, subtitle: NeteaseBrandText.display(detail.playlist.creator))
+        item.description = NeteaseBrandText.display(detail.playlist.description ?? "")
         item.updatedAt = detail.playlist.updateTime
         item.isReadOnlyContent = true
         loaded[id] = (item, detail.songs)
@@ -3650,12 +3672,7 @@ private struct NeoMusicHomeCoverCard: View {
         collection.play = { [weak self] _, shuffled in self?.requestPlayback(id, selection: .collection(shuffled: shuffled)) }
         collection.playNext = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.insertNext($0); container.toasts.show(.playingNext) } }
         collection.playLater = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.appendLater($0); container.toasts.show(.addedToQueue) } }
-        let isHotChart: Bool
-        if case .homePlaylist(let number) = routeIdentity {
-            isHotChart = number == account.home?.hotChartID
-        } else {
-            isHotChart = false
-        }
+        let isHotChart = false
         let featuredByline: String?
         if case .daily = routeIdentity {
             featuredByline = profileByline
