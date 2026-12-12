@@ -42,7 +42,8 @@ let package = Package(
         ),
         .testTarget(
             name: "FFmpegAudioTests",
-            dependencies: ["FFmpegAudio"]
+            dependencies: ["FFmpegAudio"],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )

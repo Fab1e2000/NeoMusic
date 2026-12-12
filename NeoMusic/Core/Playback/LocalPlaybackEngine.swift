@@ -1,5 +1,4 @@
 import AVFoundation
-import FFmpegAudio
 import Observation
 
 struct PlaybackResource: Sendable {
@@ -8,7 +7,7 @@ struct PlaybackResource: Sendable {
     var quality: String? = nil
     var songID: String? = nil
     var autoMixSource: AutoMixRemoteSource? = nil
-    var streamCache: StreamCacheConfiguration? = nil
+    var streamCache: OnlineStreamCachePlan? = nil
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }

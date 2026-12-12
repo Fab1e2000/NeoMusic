@@ -50,8 +50,8 @@ python3 scripts/check-vendor-notices.py
 - NeoMusic 为个人开发的非官方第三方客户端，与网易云音乐及 Apple 无隶属或授权关系。
 - 本项目不托管或分发音乐内容，不运行服务端，不收集用户数据。
 - 代码采用 [GNU GPL v3.0](LICENSE) 授权；第三方依赖与来源声明见：
-  - [播放器来源声明](NeoMusic/Features/Player/Resources/PlayerSourceNotices.txt)与[导入清单](NeoMusic/Features/Player/Resources/PlayerSourceManifest.json)
+  - [播放器来源声明](NeoMusic/Features/Player/Resources/PlayerSourceNotices.txt)、[导入清单](NeoMusic/Features/Player/Resources/PlayerSourceManifest.json)与[流媒体解码来源声明](NeoMusic/Features/Player/Resources/FFmpegAudioNotices.txt)
   - [网易云协议来源声明](NeoMusic/Resources/NeteaseSourceNotices.txt)
   - [第三方许可](NeoMusic/Features/Player/ThirdPartyLicenses.txt)、[GPL-3.0](NeoMusic/Features/Player/Resources/GPL-3.0.txt)、[Nuke 许可](NeoMusic/Features/Player/Resources/Nuke-LICENSE.txt)
-  - [AudioStreaming 声明](Packages/AudioStreaming/NOTICE.md)、[AudioTags 来源](Packages/AudioTags/PROVENANCE.md)
+  - [FFmpegAudio 声明](Packages/FFmpegAudio/NOTICE.md)、[AudioTags 来源](Packages/AudioTags/PROVENANCE.md)
   - [FrontAM 独立仓库与许可声明](https://github.com/Fab1e2000/FrontAM)（含 `THIRD_PARTY_NOTICES.md` 及 vendored `LNPopupUI` / `LNPopupController` 修改说明）

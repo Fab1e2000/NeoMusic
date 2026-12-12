@@ -31,3 +31,11 @@ Nuke: https://github.com/kean/Nuke, version 13.2.0, MIT.
 Used by the host adapter for player image loading, decoding and caching.
 The FrontAMPlayer package module receives images through PlayerArtworkProvider.
 Full license text accompanies this file in Nuke-LICENSE.txt.
+
+FFmpegAudio / ffmpeg-kit-spm: https://github.com/codewithtamim/ffmpeg-kit-spm,
+version 1.0.1 (revision f931c15092b8dc740a1944083e5622a0f1a3ca77), packaging
+FFmpegKit (https://github.com/arthenica/ffmpeg-kit) and FFmpeg (https://ffmpeg.org)
+XCFrameworks built with --full --enable-gpl (libavformat, libavcodec, libswresample,
+libavutil). Used for online audio stream demuxing, decoding and single-channel
+HTTP Range caching. FFmpeg GPL-enabled libraries are distributed under GNU GPL v3.0
+(see GPL-3.0.txt); FFmpegKit wrapper components use GNU LGPL v3.0 (see FFmpegAudioNotices.txt).

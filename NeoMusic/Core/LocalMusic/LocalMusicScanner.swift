@@ -137,8 +137,10 @@ actor LocalMusicScanner {
         var coverFilesByDirectory: [String: [URL]] = [:]
         func appendFiles(in directory: URL) throws {
             let children: [URL]
-            do { children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: listingProperties) }
-            catch {
+            do {
+                let fetched = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: listingProperties)
+                children = fetched
+            } catch {
                 if directory == scanRoot {
                     AppLogger.failure(AppLogger.library, "library.scan.list_root", error: error)
                     throw error
@@ -151,8 +153,10 @@ actor LocalMusicScanner {
                 if LocalAudioMetadataReader.isCoverCandidate(url) { coverFiles.append(url) }
                 guard !url.lastPathComponent.hasPrefix(".") else { continue }
                 let values: URLResourceValues
-                do { values = try url.resourceValues(forKeys: listingKeys) }
-                catch {
+                do {
+                    let fetched = try url.resourceValues(forKeys: listingKeys)
+                    values = fetched
+                } catch {
                     let path = relativePath(of: url) ?? url.lastPathComponent
                     listingFailures.append(path)
                     unreadableDirectories.append(url)

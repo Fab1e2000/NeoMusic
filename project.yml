@@ -14,8 +14,6 @@ packages:
   FrontAM:
     url: https://github.com/Fab1e2000/FrontAM.git
     from: "0.3.1"
-  AudioStreaming:
-    path: Packages/AudioStreaming
   FFmpegAudio:
     path: Packages/FFmpegAudio
   AudioTags:
@@ -44,7 +42,6 @@ targets:
         product: FrontAMPopup
       - package: FrontAM
         product: FrontAMNavigation
-      - package: AudioStreaming
       - package: FFmpegAudio
       - package: AudioTags
         product: AudioTagBridge

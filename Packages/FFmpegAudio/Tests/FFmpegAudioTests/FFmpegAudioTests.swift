@@ -6,11 +6,8 @@ import XCTest
 
 final class FFmpegAudioTests: XCTestCase {
     private static let fixturesDir = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent() // FFmpegAudioTests
-        .deletingLastPathComponent() // Tests
-        .deletingLastPathComponent() // FFmpegAudio
-        .deletingLastPathComponent() // Packages
-        .appendingPathComponent("AudioStreaming/Tests/AudioStreamingTests/Fixtures")
+        .deletingLastPathComponent()
+        .appendingPathComponent("Fixtures")
 
     func testFLACMP3M4AStreamingSeekAndSingleChannelDiskCache() throws {
         for name in ["audio.flac", "cbr.mp3", "vbr.mp3", "audio.m4a"] {
@@ -230,11 +227,13 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
             } else {
                 header = "HTTP/1.1 200 OK\r\nContent-Length: \(slice.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             }
-            var response = Data(header.utf8)
+            let headerData = Data(header.utf8)
             if self.bytesPerChunk <= 0 {
-                response.append(slice)
-                let send = {
-                    conn.send(content: response, completion: .contentProcessed { _ in
+                var fullResponse = headerData
+                fullResponse.append(slice)
+                let payload = fullResponse
+                let send: @Sendable () -> Void = {
+                    conn.send(content: payload, completion: .contentProcessed { _ in
                         conn.cancel()
                     })
                 }
@@ -244,8 +243,8 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
                     send()
                 }
             } else {
-                let startSend = {
-                    conn.send(content: response, completion: .contentProcessed { error in
+                let startSend: @Sendable () -> Void = {
+                    conn.send(content: headerData, completion: .contentProcessed { error in
                         guard error == nil else { conn.cancel(); return }
                         self.sendChunked(conn: conn, data: slice, offset: 0)
                     })

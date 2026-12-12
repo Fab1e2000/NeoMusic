@@ -62,7 +62,7 @@ def check_source(relative: Path, text: str) -> list[str]:
             Path("NeoMusic/Core/Netease/NeteasePageCache.swift"),
             Path("NeoMusic/Core/Library/LocalTrackSQLiteStore.swift"),
         } and module == "SQLite3"
-        allowed |= relative == Path("NeoMusic/Core/Playback/StreamingPlaybackDeck.swift") and module == "AudioStreaming"
+        allowed |= relative == Path("NeoMusic/Core/Playback/StreamingPlaybackDeck.swift") and module == "FFmpegAudio"
         allowed |= relative == Path("NeoMusic/Core/PerformanceDiagnostics.swift") and module in {"os", "OSLog"}
         allowed |= relative == Path("NeoMusic/Core/LocalMusic/DownloadedAudioTags.swift") and module == "AudioTagBridge"
         allowed |= (app or player) and module in {"FrontAM", "FrontAMPlayer", "FrontAMCore"}

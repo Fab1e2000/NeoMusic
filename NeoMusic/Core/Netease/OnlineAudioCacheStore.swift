@@ -1,7 +1,25 @@
 import CryptoKit
-import FFmpegAudio
 import Foundation
 import Observation
+
+struct OnlineStreamCachePlan: Sendable {
+    let partialFileURL: URL?
+    let prefetchFullTrack: Bool
+    let expectedByteCount: Int64?
+    let onComplete: (@Sendable (URL, Int64) -> Void)?
+
+    init(
+        partialFileURL: URL? = nil,
+        prefetchFullTrack: Bool = false,
+        expectedByteCount: Int64? = nil,
+        onComplete: (@Sendable (URL, Int64) -> Void)? = nil
+    ) {
+        self.partialFileURL = partialFileURL
+        self.prefetchFullTrack = prefetchFullTrack
+        self.expectedByteCount = expectedByteCount
+        self.onComplete = onComplete
+    }
+}
 
 enum OnlineAudioCacheLimit: Int, CaseIterable, Codable, Sendable, Hashable {
     case disabled = 0
@@ -125,9 +143,9 @@ final class OnlineAudioCacheStore {
         songID: Int64,
         stream: NeteaseMusicStream,
         isCellular: Bool
-    ) -> StreamCacheConfiguration {
+    ) -> OnlineStreamCachePlan {
         guard limit.isEnabled, let ext = Self.fileExtension(for: stream) else {
-            return StreamCacheConfiguration(
+            return OnlineStreamCachePlan(
                 partialFileURL: nil,
                 prefetchFullTrack: false,
                 expectedByteCount: stream.byteCount,
@@ -137,7 +155,7 @@ final class OnlineAudioCacheStore {
 
         let maxBytes = min(limit.byteLimit, Self.maxSingleFileBytes)
         if let expected = stream.byteCount, expected > maxBytes {
-            return StreamCacheConfiguration(
+            return OnlineStreamCachePlan(
                 partialFileURL: nil,
                 prefetchFullTrack: false,
                 expectedByteCount: stream.byteCount,
@@ -155,7 +173,7 @@ final class OnlineAudioCacheStore {
         let expectedChecksum = stream.checksum
         let byteLimit = limit.byteLimit
 
-        return StreamCacheConfiguration(
+        return OnlineStreamCachePlan(
             partialFileURL: partialURL,
             prefetchFullTrack: prefetch,
             expectedByteCount: expectedBytes,

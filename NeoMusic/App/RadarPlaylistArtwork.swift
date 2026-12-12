@@ -243,6 +243,7 @@ enum RadarPlaylistArtworkStore {
         return fileURL
     }
 
+    @MainActor
     static func detailStyle(for theme: RadarPlaylistTheme, nickname: String?) -> FeaturedPlaylistDetailStyle {
         let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let byline = trimmed.isEmpty ? "你的私人雷达" : "\(trimmed) 的私人雷达"

@@ -1,4 +1,3 @@
-import FFmpegAudio
 import Foundation
 import Observation
 import Network
@@ -703,7 +702,7 @@ final class NeteaseMusicStore {
     func cachedStreamURL(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> URL? {
         streamCache.cachedFileURL(owner: owner, songID: songID, stream: stream)
     }
-    func streamCacheConfiguration(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> StreamCacheConfiguration {
+    func streamCacheConfiguration(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> OnlineStreamCachePlan {
         streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isCellular)
     }
     func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {

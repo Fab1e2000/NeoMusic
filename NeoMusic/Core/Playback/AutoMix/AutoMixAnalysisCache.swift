@@ -65,7 +65,7 @@ actor AutoMixAnalysisCache {
             guard count > 0 else { return [] }
             return Array<T>(unsafeUninitializedCapacity: count) { buffer, initializedCount in
                 data.withUnsafeBytes { raw in
-                    _ = UnsafeMutableRawBufferPointer(buffer).copyBytes(from: raw.prefix(count * stride))
+                    UnsafeMutableRawBufferPointer(buffer).copyBytes(from: raw.prefix(count * stride))
                 }
                 initializedCount = count
             }

@@ -1,8 +1,6 @@
 import SwiftUI
 import Observation
 import UIKit
-import CoreImage
-import CoreText
 import ImageIO
 import FrontAMCore
 
@@ -131,14 +129,26 @@ enum HeroArtistCreditsFormatter {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing
         style.lineBreakMode = .byWordWrapping
-        let attributed = NSAttributedString(
+        let contentStorage = NSTextContentStorage()
+        contentStorage.attributedString = NSAttributedString(
             string: text,
             attributes: [.font: font, .paragraphStyle: style]
         )
-        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
-        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: 10_000), transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
-        return (CTFrameGetLines(frame) as [AnyObject]).count
+        let layoutManager = NSTextLayoutManager()
+        contentStorage.addTextLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: width, height: 10_000))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layoutManager.textContainer = container
+        var lines = 0
+        layoutManager.enumerateTextLayoutFragments(
+            from: layoutManager.documentRange.location,
+            options: [.ensuresLayout]
+        ) { fragment in
+            lines += fragment.textLineFragments.count
+            return true
+        }
+        return max(lines, 1)
     }
 }
 
@@ -2281,7 +2291,7 @@ private struct NeoMusicHomeCoverCard: View {
         }
         for (id, replacement) in songs {
             if let index = cachedSongIndices[id] { cachedSongs[index].publishArtwork(from: replacement) }
-            if var feedSong = heroDeckModel.feedSongsByID[id] {
+            if let feedSong = heroDeckModel.feedSongsByID[id] {
                 feedSong.publishArtwork(from: replacement)
                 heroDeckModel.feedSongsByID[id] = container.resolvingFavorite(feedSong)
             }
@@ -3855,16 +3865,15 @@ private struct NeoMusicHomeCoverCard: View {
         collection.play = { [weak self] _, shuffled in self?.requestPlayback(id, selection: .collection(shuffled: shuffled)) }
         collection.playNext = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.insertNext($0); container.toasts.show(.playingNext) } }
         collection.playLater = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.appendLater($0); container.toasts.show(.addedToQueue) } }
-        let isHotChart = false
         let featuredByline: String?
         if case .daily = routeIdentity {
             featuredByline = profileByline
         } else {
-            featuredByline = isHotChart ? profileByline : nil
+            featuredByline = nil
         }
         let fallbackRadarTheme: RadarPlaylistTheme?
         let fallbackMemoryDescriptor: NeteaseMemoryPlaylist.Descriptor?
-        if case .homePlaylist(let number) = routeIdentity, !isHotChart {
+        if case .homePlaylist(let number) = routeIdentity {
             fallbackRadarTheme = radarTheme(for: number)
             if fallbackRadarTheme == nil, let home = account.home {
                 let cached = home.cachedDetail(id: number)
@@ -3909,10 +3918,10 @@ private struct NeoMusicHomeCoverCard: View {
             fallbackTheme: fallbackRadarTheme,
             fallbackMemory: fallbackMemoryDescriptor,
             nickname: account.profile?.nickname,
-            disabled: isHotChart || isDaily
+            disabled: isDaily
         ) {
             HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
-                .environment(\.isHotChartDetail, isHotChart)
+                .environment(\.isHotChartDetail, false)
                 .environment(\.dailyRecommendationByline, featuredByline)
                 .modifier(HomeCollectionLifecycle(id: id, integration: self))
                 .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)

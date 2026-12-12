@@ -87,10 +87,17 @@ import Foundation
         return anchor + AVAudioTime.hostTime(forSeconds: dur - pos)
     }
 
-    func load(url: URL, position: Double = 0, streamCache: StreamCacheConfiguration? = nil) {
+    func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
         clear()
         source = url
-        streamCacheConfig = streamCache
+        streamCacheConfig = streamCache.map {
+            StreamCacheConfiguration(
+                partialFileURL: $0.partialFileURL,
+                prefetchFullTrack: $0.prefetchFullTrack,
+                expectedByteCount: $0.expectedByteCount,
+                onComplete: $0.onComplete
+            )
+        }
         itemID = UUID()
         initialPosition = max(0, position)
         isLoading = true

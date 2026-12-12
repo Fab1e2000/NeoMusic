@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTICES = (
-    "AudioStreaming/NOTICE.md",
+    "FFmpegAudio/NOTICE.md",
     "AudioTags/PROVENANCE.md",
 )
 PATH_REFERENCE = re.compile(
@@ -47,8 +47,8 @@ def baseline_report(packages: Path) -> None:
         package = notice.parent.name
         references = re.findall(r"`([^`]+)`", "\n".join(lines))
         baseline = [line for line in lines if line.startswith(("Source:", "Version:", "NeoMusic trial baseline:"))]
-        if package == "AudioStreaming":
-            paths = [item for item in references if item.startswith("Sources/") or item == "Tests/AudioStreamingTests"]
+        if package == "FFmpegAudio":
+            paths = [item for item in references if item.startswith(("Sources/", "Tests/")) or item in {"Package.swift", "Package.resolved"}]
         else:
             paths = [item for item in references if item.startswith("Sources/") or item == "Package.swift"]
         print(f"\n{package} ({notice.name})")

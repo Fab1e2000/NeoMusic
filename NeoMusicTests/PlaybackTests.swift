@@ -739,6 +739,9 @@ final class PlaybackTests: XCTestCase {
         model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: stateURL)
         defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: stateURL) }
         model.elapsed = 1
+        for _ in 0..<50 where MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let first = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)
         XCTAssertEqual(first.bounds.size, CGSize(width: 12, height: 12))
         let shared = ArtworkRequestBox(first)
@@ -750,8 +753,12 @@ final class PlaybackTests: XCTestCase {
         model.select(1)
         XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
         model.select(2)
+        try await Task.sleep(for: .milliseconds(20))
         XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
         model.select(0)
+        for _ in 0..<50 where MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
         await model.flushQueuePersistence()
     }
@@ -785,23 +792,26 @@ final class PlaybackTests: XCTestCase {
                                     playbackRetryDelays: [.milliseconds(10), .milliseconds(10)])
         model.repeatMode = .off
         defer { model.shutdownPlayback() }
-        var attempts = 0
-        var shouldFail = true
+        @MainActor final class FailureState {
+            var attempts = 0
+            var shouldFail = true
+        }
+        let state = FailureState()
         model.configurePlayback(resolveResource: { _ in
-            attempts += 1
-            if shouldFail { throw URLError(.timedOut) }
+            state.attempts += 1
+            if state.shouldFail { throw URLError(.timedOut) }
             return PlaybackResource(url: url)
         }, persistenceURL: root.appendingPathComponent("queue.json"))
         model.startCurrent()
         await model.waitForResourceResolution()
-        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(state.attempts, 3)
         XCTAssertFalse(model.isPlaying)
         XCTAssertEqual(model.errorMessage, NowPlayingModel.unifiedPlaybackErrorMessage)
 
-        shouldFail = false
+        state.shouldFail = false
         model.retryCurrentPlayback()
         await model.waitForResourceResolution()
-        XCTAssertEqual(attempts, 4)
+        XCTAssertEqual(state.attempts, 4)
         XCTAssertNil(model.errorMessage)
         XCTAssertTrue(model.isPlaying)
         await model.flushQueuePersistence()

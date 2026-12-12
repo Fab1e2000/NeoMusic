@@ -1049,12 +1049,12 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(parsed.heroCards[1].artists?.map(\.name), ["wotaku", "syudou"])
         XCTAssertEqual(parsed.heroCards[1].artists?.first?.artworkURL?.absoluteString, "https://p1.music.126.net/a1.jpg")
         XCTAssertEqual(parsed.blocks.map(\.title), ["猜你喜欢的日文好歌", "你的雷达歌单", "排行榜", "你关注的艺人新动向"])
-        XCTAssertEqual(parsed.blocks.map(\.shelfKind), [.songs, .covers, .covers, .placeholder])
+        XCTAssertEqual(parsed.blocks.map(\.shelfKind), [.songs, .covers, .covers, .covers])
         XCTAssertEqual(parsed.blocks[0].resources.first?.song?.artworkURL?.absoluteString, "https://p1.music.126.net/a.jpg")
         XCTAssertEqual(parsed.blocks[1].resources.first?.title, "私人雷达")
         XCTAssertEqual(parsed.blocks[2].resources.first?.resourceType, "list")
         XCTAssertEqual(parsed.blocks[3].resources.map(\.title), ["r e v e l a t 1 0 n s", "ジェスチャ"])
-        XCTAssertEqual(parsed.blocks[3].resources.first?.uiElement?.subTitle?.title, "新专辑 · STARSET")
+        XCTAssertEqual(parsed.blocks[3].resources.first?.uiElement?.subTitle?.title, "STARSET")
 
         let sections = HomeMusicIntegration.feedSections(
             NeteaseHomeFeed(blocks: parsed.blocks, hasMore: false, cursor: nil, heroCards: parsed.heroCards),
@@ -1063,7 +1063,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         )
         XCTAssertEqual(sections.map(\.title), ["猜你喜欢的日文好歌", "你的雷达歌单", "排行榜", "你关注的艺人新动向"])
         XCTAssertEqual(sections[0].kind, .songs)
-        XCTAssertEqual(sections[3].items.count, 0)
+        XCTAssertEqual(sections[3].items.count, 2)
     }
 
     func testSimilarArtistCardPalettePreservesHueCapsBrightYellowAndHandlesNeutral() throws {
