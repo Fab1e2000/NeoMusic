@@ -1,6 +1,7 @@
 import FrontAMCore
 import FrontAMPages
 import SwiftUI
+import Synchronization
 import UIKit
 
 enum RadarPlaylistTheme: String, CaseIterable, Sendable {
@@ -96,75 +97,56 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             b = Double(hex & 0xFF) / 255.0
         }
 
+        init(r: Double, g: Double, b: Double) {
+            self.r = r
+            self.g = g
+            self.b = b
+        }
+
         var uiColor: UIColor { UIColor(red: r, green: g, blue: b, alpha: 1) }
         var color: Color { Color(.sRGB, red: r, green: g, blue: b) }
         var backdrop: AlbumArtworkBackdrop { AlbumArtworkBackdrop(red: r, green: g, blue: b) }
     }
 
+    /// 参照 Apple Music 电台封面的明亮纯色，按色环排布以拉开相邻主题；黑胶雷达保留深灰会员色。
     var paperRGB: RGB {
         switch self {
-        case .privateRadar:   RGB(hex: 0xFF3E6C)
-        case .newSongRadar:   RGB(hex: 0x22C978)
-        case .timeRadar:      RGB(hex: 0xFF9A44)
-        case .treasureRadar:  RGB(hex: 0x18C4CC)
-        case .fanRadar:       RGB(hex: 0x3584FF)
-        case .mysteryRadar:   RGB(hex: 0x7C62FF)
-        case .hotRadar:       RGB(hex: 0xFF5C42)
-        case .nostalgiaRadar: RGB(hex: 0xF2BC38)
+        case .privateRadar:   RGB(hex: 0xF7532D)
+        case .mandopopRadar:  RGB(hex: 0xFF7A45)
+        case .timeRadar:      RGB(hex: 0xFF9D00)
+        case .nostalgiaRadar: RGB(hex: 0xFFBD00)
+        case .hotComments:    RGB(hex: 0x8CCB2E)
+        case .newSongRadar:   RGB(hex: 0x2DC75C)
+        case .weeklyPicks:    RGB(hex: 0x2FD19B)
+        case .treasureRadar:  RGB(hex: 0x1BC6B4)
+        case .youthEcho:      RGB(hex: 0x40C5FC)
+        case .genericRadar:   RGB(hex: 0x2E9BF2)
+        case .fanRadar:       RGB(hex: 0x3456C4)
+        case .westernRadar:   RGB(hex: 0x5A5FE6)
+        case .pastFavorites:  RGB(hex: 0x6C8EF5)
+        case .mysteryRadar:   RGB(hex: 0x8A5CF5)
+        case .kpopRadar:      RGB(hex: 0xB160F0)
+        case .hotFavorites:   RGB(hex: 0xE055D2)
+        case .jpopRadar:      RGB(hex: 0xFF6EB6)
+        case .hotRadar:       RGB(hex: 0xFF4F7B)
         case .vipRadar:       RGB(hex: 0x2E3240)
-        case .mandopopRadar:  RGB(hex: 0xEB4658)
-        case .westernRadar:   RGB(hex: 0x4C72F5)
-        case .jpopRadar:      RGB(hex: 0xFF78A0)
-        case .kpopRadar:      RGB(hex: 0xA06BFF)
-        case .youthEcho:      RGB(hex: 0x38BCFF)
-        case .hotComments:    RGB(hex: 0xFF7E52)
-        case .hotFavorites:   RGB(hex: 0xF75CA8)
-        case .pastFavorites:  RGB(hex: 0x6378F2)
-        case .weeklyPicks:    RGB(hex: 0x18C99D)
-        case .genericRadar:   RGB(hex: 0x2A9EF5)
         }
     }
 
+    /// 线条与图形：底色向白色混合一半，色相不变（橙底配奶油色线）；黑胶雷达保留金色。
     var strokeRGB: RGB {
-        switch self {
-        case .privateRadar:   RGB(hex: 0xFFC2D1)
-        case .newSongRadar:   RGB(hex: 0xC2F7DC)
-        case .timeRadar:      RGB(hex: 0xFFE2C7)
-        case .treasureRadar:  RGB(hex: 0xBDF6F9)
-        case .fanRadar:       RGB(hex: 0xC4DDFF)
-        case .mysteryRadar:   RGB(hex: 0xD9D0FF)
-        case .hotRadar:       RGB(hex: 0xFFCEC6)
-        case .nostalgiaRadar: RGB(hex: 0xFFF2C7)
-        case .vipRadar:       RGB(hex: 0xEDE0BC)
-        case .mandopopRadar:  RGB(hex: 0xFFE0C4)
-        case .westernRadar:   RGB(hex: 0xCCD8FF)
-        case .jpopRadar:      RGB(hex: 0xFFD9E5)
-        case .kpopRadar:      RGB(hex: 0xE7D8FF)
-        case .youthEcho:      RGB(hex: 0xCCF0FF)
-        case .hotComments:    RGB(hex: 0xFFDACC)
-        case .hotFavorites:   RGB(hex: 0xFFD1E8)
-        case .pastFavorites:  RGB(hex: 0xD1D9FF)
-        case .weeklyPicks:    RGB(hex: 0xBCF7E8)
-        case .genericRadar:   RGB(hex: 0xC4E7FF)
-        }
+        if self == .vipRadar { return RGB(hex: 0xEDE0BC) }
+        let paper = paperRGB
+        return RGB(r: (paper.r + 1) / 2, g: (paper.g + 1) / 2, b: (paper.b + 1) / 2)
     }
 
     var brandRGB: RGB {
         self == .vipRadar ? RGB(hex: 0xF5E9C8) : RGB(hex: 0xFFFFFF)
     }
 
-    /// 详情页正文直接使用封面原色背景，与头图浑然一体
+    /// 详情页正文与其他歌单、专辑同一规则：从封面取色（深浅文字也随之自动决定）。
     var detailBackdrop: AlbumArtworkBackdrop {
-        paperRGB.backdrop
-    }
-
-    /// 详情页底部「精选艺人」区块承接底色（在封面原色上做极克制的 8% 层次区分）
-    var artistsBackground: Color {
-        if self == .vipRadar {
-            return RGB(hex: 0x242733).color
-        }
-        let factor = 0.91
-        return Color(.sRGB, red: paperRGB.r * factor, green: paperRGB.g * factor, blue: paperRGB.b * factor)
+        RadarPlaylistBackdrops.backdrop(for: self)
     }
 
     static let primaryPrivateRadarID: Int64 = 3_136_952_023
@@ -218,8 +200,21 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     }
 }
 
+/// 封面是本地绘制的，取色结果按主题缓存一次即可。
+enum RadarPlaylistBackdrops {
+    private static let cache = Mutex<[RadarPlaylistTheme: AlbumArtworkBackdrop]>([:])
+
+    static func backdrop(for theme: RadarPlaylistTheme) -> AlbumArtworkBackdrop {
+        if let cached = cache.withLock({ $0[theme] }) { return cached }
+        let cover = RadarPlaylistArtworkRenderer.render(theme: theme, size: 256, includeBadge: true)
+        let resolved = cover.cgImage.flatMap(AlbumArtworkBackdrop.extract(from:)) ?? theme.paperRGB.backdrop
+        cache.withLock { $0[theme] = resolved }
+        return resolved
+    }
+}
+
 enum RadarPlaylistArtworkStore {
-    private static let cacheVersion = "v2"
+    private static let cacheVersion = "v3"
     private static let cacheDirectory: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -251,7 +246,7 @@ enum RadarPlaylistArtworkStore {
             byline: byline,
             updateCaption: theme == .weeklyPicks ? "每周更新" : "每日更新",
             backdrop: theme.detailBackdrop,
-            artistsBackground: theme.artistsBackground,
+            artistsBackground: MemoryPlaylistDetailStyleBuilder.artistsBackground(from: theme.detailBackdrop),
             headerArtwork: AnyView(RadarDetailHeroArtwork(theme: theme)),
             heroSquareSize: 312,
             usesRelativeUpdateDate: false,
