@@ -449,6 +449,36 @@ import Observation
         return Self.artistSubtitle(from: songs)
     }
 
+    func heroCard(kind: NeteaseHomeFeed.HeroCard.Kind) -> NeteaseHomeFeed.HeroCard? {
+        heroCards.first(where: { $0.kind == kind })
+    }
+
+    var heroHeartPlaylistID: Int64? {
+        if let raw = heroCard(kind: .heartMode)?.resourceID, let id = Int64(raw), id > 0 {
+            return id
+        }
+        return likedPlaylistID
+    }
+
+    var heroHeartSeedSong: NeteaseMusicSong? {
+        guard let song = heroCard(kind: .heartMode)?.seedSong, song.id > 0, !song.unavailable else { return nil }
+        return song
+    }
+
+    var heroHeartSeedSongID: Int64? {
+        if let song = heroHeartSeedSong { return song.id }
+        if let id = heroCard(kind: .heartMode)?.seedSongID, id > 0 { return id }
+        return nil
+    }
+
+    var heroRoamingSeedSongID: Int64? {
+        if let card = heroCard(kind: .privateRoaming) {
+            if let id = card.seedSongID, id > 0 { return id }
+            if let id = Int64(card.resourceID), id > 0 { return id }
+        }
+        return nil
+    }
+
     var heroRadarPlaylistID: Int64? {
         for card in heroCards where card.kind == .playlist {
             if let id = Int64(card.resourceID), id > 0,
@@ -683,12 +713,27 @@ import Observation
                     }
                     result = .playlist(Self.playlist(resource))
                 case .heartMode:
-                    guard let playlistID = likedPlaylistID, playlistID > 0 else { throw NeteaseHomeActionError.noFavoritePlaylist }
-                    let seed = try await loadLikedSeed(credential: credential!)
+                    guard let playlistID = heroHeartPlaylistID, playlistID > 0 else { throw NeteaseHomeActionError.noFavoritePlaylist }
+                    let seed: NeteaseMusicSong
+                    if let embedded = heroHeartSeedSong {
+                        seed = embedded
+                    } else if let cardSeedID = heroHeartSeedSongID,
+                              let cached = likedSongs[cardSeedID]
+                                ?? referencedSongs[cardSeedID]
+                                ?? songCatalog.first(where: { $0.id == cardSeedID && !$0.unavailable }),
+                              !cached.unavailable {
+                        seed = cached
+                    } else if let cardSeedID = heroHeartSeedSongID,
+                              let fetched = try? await client.songs(ids: [cardSeedID], credential: credential!).first(where: { $0.id == cardSeedID && !$0.unavailable }) {
+                        seed = fetched
+                    } else {
+                        seed = try await loadLikedSeed(credential: credential!)
+                    }
                     try Task.checkCancellation()
                     guard generation == revision else { throw CancellationError() }
-                    likedSeedID = seed.id; likedSongs[seed.id] = seed
-                    result = .songs(try await client.intelligenceModeSongs(playlistID: playlistID, seedSongID: seed.id, credential: credential!))
+                    likedSeedID = seed.id; likedSongs[seed.id] = seed; referencedSongs[seed.id] = seed
+                    let intelligence = try await client.intelligenceModeSongs(playlistID: playlistID, seedSongID: seed.id, credential: credential!)
+                    result = .songs([seed] + intelligence)
                 case .privateRoaming:
                     let batch = try await prepareRoaming()
                     result = .roaming(id: batch.id, songs: batch.songs)
@@ -805,7 +850,20 @@ import Observation
         let task = Task<[NeteaseMusicSong], Error> {
             defer { if generation == revision { similarArtistTasks[cardID] = nil } }
             do {
-                let songs: [NeteaseMusicSong]
+                let firstSeedID = songIDs.first
+                let cachedSeed: NeteaseMusicSong? = firstSeedID.flatMap { id in
+                    if let song = referencedSongs[id] ?? likedSongs[id] ?? songCatalog.first(where: { $0.id == id }), !song.unavailable {
+                        return song
+                    }
+                    return nil
+                }
+                async let fetchedSeedTask: NeteaseMusicSong? = {
+                    if let cachedSeed { return cachedSeed }
+                    guard let firstSeedID, firstSeedID > 0 else { return nil }
+                    return try? await client.songs(ids: [firstSeedID], credential: credential).first(where: { $0.id == firstSeedID && !$0.unavailable })
+                }()
+
+                let roamingSongs: [NeteaseMusicSong]
                 if let credential {
                     let roaming = try await client.similarRoamingFM(
                         sourceType: .song,
@@ -814,16 +872,23 @@ import Observation
                         limit: 9
                     )
                     if !roaming.isEmpty {
-                        songs = roaming
-                    } else if let firstID = songIDs.first {
-                        songs = try await client.similarSongs(id: firstID, credential: credential)
+                        roamingSongs = roaming
+                    } else if let firstID = firstSeedID {
+                        roamingSongs = try await client.similarSongs(id: firstID, credential: credential)
                     } else {
-                        songs = []
+                        roamingSongs = []
                     }
-                } else if let firstID = songIDs.first {
-                    songs = try await client.similarSongs(id: firstID, credential: nil)
+                } else if let firstID = firstSeedID {
+                    roamingSongs = try await client.similarSongs(id: firstID, credential: nil)
                 } else {
-                    songs = []
+                    roamingSongs = []
+                }
+
+                let seedSong = await fetchedSeedTask
+                let songs: [NeteaseMusicSong] = if let seedSong, seedSong.id > 0, !seedSong.unavailable {
+                    [seedSong] + roamingSongs
+                } else {
+                    roamingSongs
                 }
                 try Task.checkCancellation()
                 guard generation == revision else { throw CancellationError() }
@@ -1031,7 +1096,9 @@ import Observation
     }
     private func rebuildSongCatalog() {
         let songs = cache.details.values.flatMap(\.songs) + cache.snapshots.values.flatMap(\.songs)
-            + displayFeedBlocks.flatMap { $0.resources.compactMap(\.song) } + actionSongs + (roamingCache?.songs ?? [])
+            + displayFeedBlocks.flatMap { $0.resources.compactMap(\.song) }
+            + heroCards.compactMap(\.seedSong)
+            + actionSongs + (roamingCache?.songs ?? [])
             + Array(referencedSongs.values)
         songCatalog = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }).values.sorted { $0.id < $1.id }
     }

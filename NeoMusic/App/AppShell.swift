@@ -107,6 +107,9 @@ struct AppShell<Library: View>: View {
             .onChange(of: selection) { _, _ in
                 home?.cancelPendingNavigationActions()
             }
+            .onChange(of: home != nil, initial: true) { _, _ in
+                home?.openNowPlaying = { isPlayerPresented = true }
+            }
             .libraryToastFeedback(toasts)
             .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: chromeColorScheme)
             .moveToFolderSheet(playlistLibrary, colorScheme: presentationColorScheme)

@@ -62,6 +62,7 @@ final class NowPlayingModel {
     var entryIDs: [UUID] { occurrences.map(\.id) }
     private(set) var queueRevision: UInt64 = 0
     private(set) var playbackGeneration: UInt64 = 0
+    private(set) var queueGeneration: UInt64 = 0
     var currentIndex: Int { didSet { updateRemoteCommandAvailability() } }
     var originalOrder: [UUID] = []
     private var applyingState = false
@@ -448,6 +449,7 @@ final class NowPlayingModel {
         elapsed = 0
         isShuffled = shuffled
         applyingState = false
+        queueGeneration &+= 1
         playbackGeneration &+= 1
         isPlaying = true
         self.sourceOwnerID = playbackOwner(for: songs, collection: collection, continuation: continuation, explicitOwner: sourceOwnerID)
@@ -475,6 +477,7 @@ final class NowPlayingModel {
         currentIndex = index
         elapsed = 0
         applyingState = false
+        queueGeneration &+= 1
         playbackGeneration &+= 1
         isPlaying = true
         self.sourceOwnerID = playbackOwner(for: songs, collection: collection, continuation: continuation, explicitOwner: sourceOwnerID)

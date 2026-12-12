@@ -110,6 +110,8 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         let resourceID: String
         let artworkURL: URL?
         var artists: [ArtistBadge]? = nil
+        var seedSongID: Int64? = nil
+        var seedSong: NeteaseMusicSong? = nil
 
         var parsedResourceIDs: [Int64] {
             let trimmed = resourceID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -577,6 +579,24 @@ nonisolated enum NeteaseRecommendPageParser {
             let cardID = "\(kind.rawValue):\(resourceID.isEmpty ? String(index) : resourceID)"
             guard seenIDs.insert(cardID).inserted else { continue }
             let artists = parseHeroArtists(from: item, fallbackResourceID: resourceID, fallbackTitle: resolvedTitle, fallbackCover: cover)
+            let seedSong = kind == .heartMode ? parseEmbeddedHeroSeedSong(from: item) : nil
+            let seedSongID: Int64? = {
+                if let seedSong { return seedSong.id }
+                switch kind {
+                case .heartMode:
+                    if let ext = item["extInfo"] as? [String: Any], let id = int64Value(ext["songId"]), id > 0 {
+                        return id
+                    }
+                    return nil
+                case .privateRoaming:
+                    if let id = int64Value(item["coverId"]) ?? int64Value(item["resourceId"]), id > 0 {
+                        return id
+                    }
+                    return nil
+                default:
+                    return nil
+                }
+            }()
             cards.append(NeteaseHomeFeed.HeroCard(
                 id: cardID,
                 kind: kind,
@@ -585,10 +605,54 @@ nonisolated enum NeteaseRecommendPageParser {
                 subtitle: singleLine,
                 resourceID: resourceID,
                 artworkURL: cover ?? artists?.first?.artworkURL,
-                artists: artists
+                artists: artists,
+                seedSongID: seedSongID,
+                seedSong: seedSong
             ))
         }
         return cards
+    }
+
+    private static func parseEmbeddedHeroSeedSong(from item: [String: Any]) -> NeteaseMusicSong? {
+        guard let ext = item["extInfo"] as? [String: Any],
+              let playInfo = ext["firstSongPlayInfo"] as? [String: Any],
+              let songData = playInfo["songData"] as? [String: Any],
+              let id = int64Value(songData["id"]), id > 0 else {
+            return nil
+        }
+        let title = (songData["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return nil }
+        let rawArtists = (songData["artists"] as? [[String: Any]]) ?? []
+        let parsedArtists: [NeteaseArtistReference] = rawArtists.compactMap { artist in
+            let name = (artist["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !name.isEmpty else { return nil }
+            let artistID = int64Value(artist["id"]) ?? 0
+            return NeteaseArtistReference(id: artistID, name: name)
+        }
+        let artistLine = parsedArtists.map(\.name).joined(separator: " / ")
+        let albumDict = songData["album"] as? [String: Any]
+        let albumName = (albumDict?["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let albumID = int64Value(albumDict?["id"]).flatMap { $0 > 0 ? $0 : nil }
+        let artworkURL = cleanCoverURL((albumDict?["picUrl"] as? String) ?? (item["coverImg"] as? String))
+        let durationMs = (songData["duration"] as? Double)
+            ?? (songData["duration"] as? Int).map(Double.init)
+            ?? (songData["duration"] as? Int64).map(Double.init)
+            ?? 0
+        let privilege = playInfo["songPrivilege"] as? [String: Any]
+        let status = (privilege?["st"] as? Int) ?? (privilege?["st"] as? Int64).map(Int.init) ?? 0
+        let fee = (privilege?["fee"] as? Int) ?? (songData["fee"] as? Int) ?? 0
+        let unavailable = status < 0 || (fee == 4 && status < 0)
+        return NeteaseMusicSong(
+            id: id,
+            title: title,
+            artist: artistLine,
+            album: albumName,
+            artworkURL: artworkURL,
+            duration: max(0, durationMs / 1000.0),
+            unavailable: unavailable,
+            artists: parsedArtists.isEmpty ? nil : parsedArtists,
+            albumID: albumID
+        )
     }
 
     private static func parseHeroArtists(

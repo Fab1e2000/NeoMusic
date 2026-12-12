@@ -1554,6 +1554,7 @@ private struct NeoMusicHomeCoverCard: View {
     let heroDeckModel = HomeHeroDeckModel()
     let detailLibrary = PlaylistLibrary(playlists: [], folders: [])
     var showsLogin = false
+    var openNowPlaying: () -> Void = {}
     private(set) var cachedSongs: [LibrarySongItem] = []
     private let account: NeteaseAccount
     private let container: AppContainer
@@ -1612,6 +1613,15 @@ private struct NeoMusicHomeCoverCard: View {
     @ObservationIgnored private var roamingGeneration = UUID()
     @ObservationIgnored private var roamingAdvance = false
     @ObservationIgnored private var roamingPlaybackEnded = false
+    private struct HeroStationSession {
+        let key: String
+        let sourceTitle: String
+        let continuation: PlaybackQueueContinuation?
+        var songs: [LibrarySongItem]
+        var currentIndex: Int
+    }
+    @ObservationIgnored private var activeHeroStation: (key: String, queueGeneration: UInt64)?
+    @ObservationIgnored private var heroStationSessions: [String: HeroStationSession] = [:]
     struct Pending {
         enum Selection {
             case collection(shuffled: Bool)
@@ -1782,9 +1792,13 @@ private struct NeoMusicHomeCoverCard: View {
     private func observeCurrentSong() {
         withObservationTracking {
             _ = player.current
+            _ = player.currentIndex
+            _ = player.queueRevision
+            _ = player.queueGeneration
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeCurrentSong() }
         }
+        syncActiveHeroStationProgress()
         if retainReferencedSongs() {
             publish()
         } else {
@@ -1869,6 +1883,8 @@ private struct NeoMusicHomeCoverCard: View {
             roamingFill = nil
             roamingAdvance = false
             roamingPlaybackEnded = false
+            activeHeroStation = nil
+            heroStationSessions = [:]
             if owner != nil {
                 cancelPendingNavigationActions()
             }
@@ -2822,6 +2838,7 @@ private struct NeoMusicHomeCoverCard: View {
         if heroDeckModel.items != mixedDeck {
             heroDeckModel.items = mixedDeck
         }
+        pruneHeroStationSessions(for: mixedDeck, home: matches ? home : nil)
 
         let states: [HomeQuickAction: HomeQuickActionState] = Dictionary(uniqueKeysWithValues:
             (matches ? home?.quickActionStates ?? [:] : [:]).compactMap { key, value in
@@ -2849,9 +2866,144 @@ private struct NeoMusicHomeCoverCard: View {
         }
     }
 
+    private func heroStationKey(for action: HomeQuickAction, home: NeteaseHomeStore?) -> String? {
+        switch action {
+        case .heartMode:
+            let playlistID = home?.heroHeartPlaylistID ?? 0
+            let seedID = home?.heroHeartSeedSongID ?? 0
+            return "heartMode:\(playlistID):\(seedID)"
+        case .privateRoaming:
+            let seedID = home?.heroRoamingSeedSongID ?? 0
+            return "roaming:\(seedID)"
+        default:
+            return nil
+        }
+    }
+
+    private func similarArtistStationKey(cardID: String) -> String {
+        "similarArtist:\(cardID)"
+    }
+
+    private func similarSongStationKey(cardID: String) -> String {
+        "similarSong:\(cardID)"
+    }
+
+    private func isRoamingContinuation(_ continuation: PlaybackQueueContinuation?) -> Bool {
+        guard let continuation else { return false }
+        switch continuation.kind {
+        case nil, .similarArtistRoaming, .similarSongRoaming:
+            return true
+        case .recommendations:
+            return false
+        }
+    }
+
+    private func syncActiveHeroStationProgress() {
+        guard let active = activeHeroStation else { return }
+        guard active.queueGeneration == player.queueGeneration else { return }
+        let songs = player.occurrences.map(\.song)
+        guard !songs.isEmpty else { return }
+        let index = min(max(player.currentIndex, 0), songs.count - 1)
+        if var existing = heroStationSessions[active.key] {
+            existing.songs = songs
+            existing.currentIndex = index
+            heroStationSessions[active.key] = existing
+        }
+    }
+
+    private func recordHeroStationStarted(
+        key: String,
+        sourceTitle: String,
+        continuation: PlaybackQueueContinuation?
+    ) {
+        let songs = player.occurrences.map(\.song)
+        guard !songs.isEmpty else { return }
+        let index = min(max(player.currentIndex, 0), songs.count - 1)
+        activeHeroStation = (key: key, queueGeneration: player.queueGeneration)
+        heroStationSessions[key] = HeroStationSession(
+            key: key,
+            sourceTitle: sourceTitle,
+            continuation: continuation,
+            songs: songs,
+            currentIndex: index
+        )
+    }
+
+    private func pruneHeroStationSessions(for deck: [HomeHeroDeckItem], home: NeteaseHomeStore?) {
+        var validKeys = Set<String>()
+        for entry in deck {
+            switch entry {
+            case .similarArtists(let card):
+                validKeys.insert(similarArtistStationKey(cardID: card.id))
+            case .similarSongs(let card):
+                validKeys.insert(similarSongStationKey(cardID: card.id))
+            case .quickAction(let item):
+                if let key = heroStationKey(for: item.action, home: home) {
+                    validKeys.insert(key)
+                }
+            case .coverCard, .radarPlaylist, .placeholder:
+                break
+            }
+        }
+        if let active = activeHeroStation, active.queueGeneration == player.queueGeneration {
+            validKeys.insert(active.key)
+        }
+        heroStationSessions = heroStationSessions.filter { validKeys.contains($0.key) }
+    }
+
+    /// Handles tapping a playback hero card when that card is already playing or has a saved
+    /// session in the current home feed lifecycle.
+    /// - Returns: `true` if handled without fetching a brand new station queue.
+    private func tryHandleExistingHeroStation(key: String) -> Bool {
+        if let active = activeHeroStation,
+           active.key == key,
+           active.queueGeneration == player.queueGeneration,
+           player.current != nil {
+            syncActiveHeroStationProgress()
+            if !player.isPlaying {
+                player.togglePlayback()
+            }
+            openNowPlaying()
+            return true
+        }
+        guard let saved = heroStationSessions[key], !saved.songs.isEmpty else {
+            return false
+        }
+        let resumeIndex = min(max(saved.currentIndex, 0), saved.songs.count - 1)
+        let continuation = saved.continuation
+        let shouldStartRoaming = isRoamingContinuation(continuation)
+        cancelPendingPlayback()
+        pendingFeedPlayback = nil
+        pendingQuickAction = nil
+        pendingSimilarSeed = nil
+        model.quickActionRoute = nil
+        model.quickActionPreview = nil
+        player.requestPlay(
+            saved.songs,
+            startingAt: resumeIndex,
+            from: saved.sourceTitle,
+            continuation: continuation,
+            givesFeedback: false,
+            onStarted: { [weak self] in
+                guard let self else { return }
+                self.recordHeroStationStarted(
+                    key: key,
+                    sourceTitle: saved.sourceTitle,
+                    continuation: continuation
+                )
+                if shouldStartRoaming, let continuation {
+                    self.beginRoamingContinuation(continuation)
+                }
+            }
+        )
+        return true
+    }
+
     func requestSimilarArtistsPlayback(cardID: String, artistIDs: [Int64], stationTitle: String) {
         guard !artistIDs.isEmpty else { return }
         LibraryHaptics.lightImpact()
+        let stationKey = similarArtistStationKey(cardID: cardID)
+        if tryHandleExistingHeroStation(key: stationKey) { return }
         guard LibraryNetworkAccess.allowOnlineAction() else { return }
         cancelPendingPlayback()
         pendingFeedPlayback = nil
@@ -2873,19 +3025,26 @@ private struct NeoMusicHomeCoverCard: View {
                       home.sessionRevision == revision, self.effectiveOwnerID == userID,
                       home.userID == userID else { return }
                 if !songs.isEmpty {
+                    let sourceTitle = stationTitle.isEmpty ? "相似艺人" : stationTitle
                     let continuation = userID.map {
                         PlaybackQueueContinuation(ownerID: String($0), kind: .similarArtistRoaming, sourceIDs: artistIDs)
                     }
                     self.player.requestPlay(
                         songs.map(self.mapSong),
-                        from: stationTitle.isEmpty ? "相似艺人" : stationTitle,
+                        from: sourceTitle,
                         shuffled: false,
                         continuation: continuation,
                         givesFeedback: false,
                         onStarted: { [weak self, weak selectedHome = home] in
-                            guard let self, let selectedHome, selectedHome.sessionRevision == revision,
-                                  let continuation else { return }
-                            self.beginRoamingContinuation(continuation)
+                            guard let self, let selectedHome, selectedHome.sessionRevision == revision else { return }
+                            self.recordHeroStationStarted(
+                                key: stationKey,
+                                sourceTitle: sourceTitle,
+                                continuation: continuation
+                            )
+                            if let continuation {
+                                self.beginRoamingContinuation(continuation)
+                            }
                         }
                     )
                 }
@@ -2904,6 +3063,8 @@ private struct NeoMusicHomeCoverCard: View {
             return
         }
         LibraryHaptics.lightImpact()
+        let stationKey = similarSongStationKey(cardID: cardID)
+        if tryHandleExistingHeroStation(key: stationKey) { return }
         guard LibraryNetworkAccess.allowOnlineAction() else { return }
         cancelPendingPlayback()
         pendingFeedPlayback = nil
@@ -2925,19 +3086,26 @@ private struct NeoMusicHomeCoverCard: View {
                       home.sessionRevision == revision, self.effectiveOwnerID == userID,
                       home.userID == userID else { return }
                 if !songs.isEmpty {
+                    let sourceTitle = stationTitle.isEmpty ? "相似歌曲" : stationTitle
                     let continuation = userID.map {
                         PlaybackQueueContinuation(ownerID: String($0), kind: .similarSongRoaming, sourceIDs: songIDs)
                     }
                     self.player.requestPlay(
                         songs.map(self.mapSong),
-                        from: stationTitle.isEmpty ? "相似歌曲" : stationTitle,
+                        from: sourceTitle,
                         shuffled: false,
                         continuation: continuation,
                         givesFeedback: false,
                         onStarted: { [weak self, weak selectedHome = home] in
-                            guard let self, let selectedHome, selectedHome.sessionRevision == revision,
-                                  let continuation else { return }
-                            self.beginRoamingContinuation(continuation)
+                            guard let self, let selectedHome, selectedHome.sessionRevision == revision else { return }
+                            self.recordHeroStationStarted(
+                                key: stationKey,
+                                sourceTitle: sourceTitle,
+                                continuation: continuation
+                            )
+                            if let continuation {
+                                self.beginRoamingContinuation(continuation)
+                            }
                         }
                     )
                 }
@@ -3019,6 +3187,11 @@ private struct NeoMusicHomeCoverCard: View {
     func requestQuickAction(_ action: HomeQuickAction) {
         let givesLightFeedback = action == .heartMode || action == .privateRoaming
         if givesLightFeedback { LibraryHaptics.lightImpact() }
+        if let home = account.home, home.userID == effectiveOwnerID,
+           let stationKey = heroStationKey(for: action, home: home),
+           tryHandleExistingHeroStation(key: stationKey) {
+            return
+        }
         guard allowsQuickAction(action) else { return }
         cancelPendingPlayback()
         pendingFeedPlayback = nil
@@ -3086,14 +3259,24 @@ private struct NeoMusicHomeCoverCard: View {
                 case .songs(let songs):
                     guard !songs.isEmpty, let userID else { return }
                     let continuation = action == .heartMode ? PlaybackQueueContinuation(ownerID: String(userID), kind: .recommendations) : nil
+                    let stationKey = self.heroStationKey(for: action, home: home)
                     self.player.requestPlay(songs.map(self.mapSong), from: action.title, shuffled: false,
-                                            continuation: continuation, givesFeedback: false)
+                                            continuation: continuation, givesFeedback: false, onStarted: { [weak self, weak selectedHome = home] in
+                        guard let self, let selectedHome, selectedHome.sessionRevision == revision else { return }
+                        if let stationKey {
+                            self.recordHeroStationStarted(key: stationKey, sourceTitle: action.title, continuation: continuation)
+                        }
+                    })
                 case .roaming(let id, let songs):
                     guard !songs.isEmpty, let userID else { return }
                     let continuation = PlaybackQueueContinuation(ownerID: String(userID))
+                    let stationKey = self.heroStationKey(for: action, home: home)
                     self.player.requestPlay(songs.map(self.mapSong), from: action.title, shuffled: false, continuation: continuation, givesFeedback: false, onStarted: { [weak self, weak selectedHome = home] in
                         guard let self, let selectedHome, selectedHome.sessionRevision == revision else { return }
                         selectedHome.consumeRoamingBatch(id: id)
+                        if let stationKey {
+                            self.recordHeroStationStarted(key: stationKey, sourceTitle: action.title, continuation: continuation)
+                        }
                         self.beginRoamingContinuation(continuation)
                     })
                 }
@@ -3198,6 +3381,7 @@ private struct NeoMusicHomeCoverCard: View {
             }
             let index = player.currentIndex
             player.appendContinuing(mapped)
+            syncActiveHeroStationProgress()
             retainReferencedSongs(adding: songs)
             publish()
             if advance, player.currentIndex == index, player.occurrences.indices.contains(index + 1) {
