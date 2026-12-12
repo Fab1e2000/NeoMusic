@@ -63,7 +63,6 @@ targets:
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: NeoMusicIcon
-        DEVELOPMENT_ASSET_PATHS: NeoMusic/Resources/HomePreviewAssets.xcassets
         PRODUCT_BUNDLE_IDENTIFIER: com.elsterlee.NeoMusic
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: NeoMusic
@@ -74,9 +73,6 @@ targets:
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_OBJC_BRIDGING_HEADER: NeoMusic/NeoMusic-Bridging-Header.h
-      configs:
-        Release:
-          EXCLUDED_SOURCE_FILE_NAMES: HomePreviewAssets.xcassets
   NeoMusicTests:
     type: bundle.unit-test
     platform: iOS
