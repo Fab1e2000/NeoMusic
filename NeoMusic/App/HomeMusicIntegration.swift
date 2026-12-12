@@ -2,6 +2,7 @@ import SwiftUI
 import Observation
 import UIKit
 import CoreImage
+import ImageIO
 import FrontAMCore
 
 struct HomeFeaturedCoverCardItem: Identifiable, Equatable {
@@ -230,7 +231,7 @@ struct NeoMusicHomeFeedView: View {
     }
 }
 
-struct SimilarArtistCardPalette: Equatable, Sendable {
+struct SimilarArtistCardPalette: Codable, Equatable, Sendable {
     let topRed: Double
     let topGreen: Double
     let topBlue: Double
@@ -238,15 +239,12 @@ struct SimilarArtistCardPalette: Equatable, Sendable {
     let bottomGreen: Double
     let bottomBlue: Double
 
-    static let fallback = SimilarArtistCardPalette(
-        topRed: 0.44, topGreen: 0.04, topBlue: 0.06,
-        bottomRed: 0.89, bottomGreen: 0.08, bottomBlue: 0.12
-    )
-
     static let neutralGraphite = SimilarArtistCardPalette(
         topRed: 0.15, topGreen: 0.16, topBlue: 0.19,
         bottomRed: 0.30, bottomGreen: 0.33, bottomBlue: 0.38
     )
+
+    static let fallback = neutralGraphite
 
     var topColor: Color { Color(.sRGB, red: topRed, green: topGreen, blue: topBlue) }
     var bottomColor: Color { Color(.sRGB, red: bottomRed, green: bottomGreen, blue: bottomBlue) }
@@ -266,6 +264,26 @@ struct SimilarArtistCardPalette: Equatable, Sendable {
         autoreleasepool {
             let candidates = AlbumArtworkBackdrop.candidates(from: CIImage(cgImage: cgImage))
             return from(candidates: candidates)
+        }
+    }
+
+    static func extract(fromFileURL url: URL) -> SimilarArtistCardPalette? {
+        autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 64
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+                    ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return nil
+            }
+            return extract(from: cgImage)
         }
     }
 
@@ -335,7 +353,88 @@ struct SimilarArtistCardPalette: Equatable, Sendable {
 }
 
 @MainActor private enum SimilarArtistCardPaletteCache {
-    static var byURL: [URL: SimilarArtistCardPalette] = [:]
+    private static var entries: [String: SimilarArtistCardPalette] = [:]
+    private static var loadedFromDisk = false
+    private static var inFlight: [String: Task<SimilarArtistCardPalette?, Never>] = [:]
+    private static var persistTask: Task<Void, Never>?
+
+    private static var storeURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("NeteaseHome", isDirectory: true)
+            .appendingPathComponent("similar-artist-palettes.json", isDirectory: false)
+    }
+
+    private static func key(for url: URL) -> String {
+        url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+    }
+
+    private static func ensureLoaded() {
+        guard !loadedFromDisk else { return }
+        loadedFromDisk = true
+        guard let url = storeURL,
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: SimilarArtistCardPalette].self, from: data) else {
+            return
+        }
+        entries = decoded
+    }
+
+    static func cached(for url: URL) -> SimilarArtistCardPalette? {
+        ensureLoaded()
+        return entries[key(for: url)]
+    }
+
+    static func preheat(fileURL: URL) {
+        ensureLoaded()
+        let cacheKey = key(for: fileURL)
+        guard entries[cacheKey] == nil, inFlight[cacheKey] == nil else { return }
+        _ = startTask(for: fileURL, cacheKey: cacheKey)
+    }
+
+    static func resolve(fileURL: URL) async -> SimilarArtistCardPalette? {
+        ensureLoaded()
+        let cacheKey = key(for: fileURL)
+        if let hit = entries[cacheKey] { return hit }
+        let task = inFlight[cacheKey] ?? startTask(for: fileURL, cacheKey: cacheKey)
+        return await task.value
+    }
+
+    private static func startTask(for fileURL: URL, cacheKey: String) -> Task<SimilarArtistCardPalette?, Never> {
+        let task = Task<SimilarArtistCardPalette?, Never> {
+            let extracted = await Task.detached(priority: .userInitiated) {
+                SimilarArtistCardPalette.extract(fromFileURL: fileURL)
+            }.value
+            inFlight[cacheKey] = nil
+            if let extracted {
+                entries[cacheKey] = extracted
+                schedulePersist()
+            }
+            return extracted
+        }
+        inFlight[cacheKey] = task
+        return task
+    }
+
+    private static func schedulePersist() {
+        guard let url = storeURL else { return }
+        if entries.count > 64 {
+            let excess = entries.count - 64
+            for key in entries.keys.prefix(excess) {
+                entries.removeValue(forKey: key)
+            }
+        }
+        let snapshot = entries
+        persistTask?.cancel()
+        persistTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(snapshot)
+                try data.write(to: url, options: .atomic)
+            } catch {}
+        }
+    }
 }
 
 struct HomeSimilarArtistsHeroCard: View {
@@ -344,7 +443,8 @@ struct HomeSimilarArtistsHeroCard: View {
     let action: () -> Void
     @Environment(\.artworkLoadAction) private var loadArtwork
     @Environment(\.dynamicTypeSize) private var textSize
-    @State private var palette: SimilarArtistCardPalette = .fallback
+    @State private var resolvedPaletteURL: URL?
+    @State private var resolvedPalette: SimilarArtistCardPalette?
 
     private var isLoading: Bool { state == .loading }
 
@@ -355,10 +455,21 @@ struct HomeSimilarArtistsHeroCard: View {
         return nil
     }
 
+    private var displayedPalette: SimilarArtistCardPalette {
+        if let url = primaryFileURL {
+            if let cached = SimilarArtistCardPaletteCache.cached(for: url) {
+                return cached
+            }
+            if resolvedPaletteURL == url, let resolvedPalette {
+                return resolvedPalette
+            }
+        }
+        return .neutralGraphite
+    }
+
     private var eyebrowText: String {
         switch state {
-        case .idle: card.eyebrow
-        case .loading: "正在准备播放"
+        case .idle, .loading: card.eyebrow
         case .failed: "轻点重试"
         }
     }
@@ -390,7 +501,7 @@ struct HomeSimilarArtistsHeroCard: View {
             .background {
                 ZStack(alignment: .topLeading) {
                     LinearGradient(
-                        colors: [palette.topColor, palette.bottomColor],
+                        colors: [displayedPalette.topColor, displayedPalette.bottomColor],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -413,9 +524,9 @@ struct HomeSimilarArtistsHeroCard: View {
             }
             .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HomePlaybackHeroButtonStyle())
         .disabled(isLoading)
-        .animation(.easeInOut(duration: 0.35), value: palette)
+        .animation(.easeOut(duration: 0.2), value: resolvedPalette)
         .task(id: primaryFileURL) {
             await resolvePalette()
         }
@@ -465,18 +576,19 @@ struct HomeSimilarArtistsHeroCard: View {
 
     private func resolvePalette() async {
         guard let url = primaryFileURL else { return }
-        if let cached = SimilarArtistCardPaletteCache.byURL[url] {
-            palette = cached
+        if SimilarArtistCardPaletteCache.cached(for: url) != nil {
             return
         }
-        let image = await loadArtwork.provider.loadThumbnail(url, pixels: 128)
-        guard !Task.isCancelled, let cgImage = image?.cgImage else { return }
-        let extracted = await Task.detached(priority: .utility) {
-            SimilarArtistCardPalette.extract(from: cgImage)
-        }.value
-        guard !Task.isCancelled else { return }
-        SimilarArtistCardPaletteCache.byURL[url] = extracted
-        palette = extracted
+        guard let extracted = await SimilarArtistCardPaletteCache.resolve(fileURL: url),
+              !Task.isCancelled else { return }
+        resolvedPaletteURL = url
+        resolvedPalette = extracted
+    }
+}
+
+private struct HomePlaybackHeroButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
     }
 }
 
@@ -1757,11 +1869,18 @@ private struct NeoMusicHomeCoverCard: View {
             }
         }
         for entry in heroDeckModel.items {
-            if case .quickAction(let item) = entry {
+            switch entry {
+            case .quickAction(let item):
                 let action = NeteaseHomeQuickAction(rawValue: item.action.rawValue)!
                 if let url = home.quickActionArtwork(action), urls.contains(url) {
                     item.$artwork.update(artwork(url))
                 }
+            case .similarArtists(let card):
+                if case .file(let fileURL) = card.portraits.first?.artwork {
+                    SimilarArtistCardPaletteCache.preheat(fileURL: fileURL)
+                }
+            case .coverCard, .placeholder:
+                break
             }
         }
         detailLibrary.updateArtwork(songs: songs, playlists: covers)
@@ -2271,6 +2390,9 @@ private struct NeoMusicHomeCoverCard: View {
                         portraits.append(portrait)
                     }
                     if !artistIDs.isEmpty {
+                        if case .file(let primaryFile) = portraits.first?.artwork {
+                            SimilarArtistCardPaletteCache.preheat(fileURL: primaryFile)
+                        }
                         mixedDeck.append(.similarArtists(.init(
                             id: card.id,
                             eyebrow: "相似艺人",
