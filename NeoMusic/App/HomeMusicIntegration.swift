@@ -185,6 +185,8 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
     var items: [HomeHeroDeckItem] = []
     var memorySections: [String: HomeMemorySection] = [:]
     var placeholderSections: [String: HomePlaceholderSection] = [:]
+    var feedSongsByID: [String: LibrarySongItem] = [:]
+    var songMenuActions = SongMenuActions()
     var similarArtistStates: [String: HomeQuickActionState] = [:]
     var playSimilarSeed: (Int64, String) -> Void = { _, _ in }
     var playSimilarArtists: (String, [Int64], String) -> Void = { _, _, _ in }
@@ -313,6 +315,7 @@ struct NeoMusicHomeFeedView: View {
                             issue: issue,
                             ownerID: model.navigationOwnerID,
                             sources: artworkSources,
+                            feedSongsByID: heroModel.feedSongsByID,
                             prepareNavigation: model.prepareNavigation,
                             retry: { if let issue { await model.retryIssue(issue.id) } }
                         ) { item in
@@ -328,6 +331,7 @@ struct NeoMusicHomeFeedView: View {
             .padding(.bottom, 24)
         }
         .refreshable { await model.refresh() }
+        .environment(\.songMenuActions, heroModel.songMenuActions)
         .onChange(of: model.quickActionRoute, initial: true) { _, route in
             guard let route else { return }
             let sourceProvider = quickActionSource
@@ -1287,6 +1291,7 @@ private struct NeoMusicHomeContentShelf: View {
     let issue: HomeFeedIssue?
     let ownerID: String?
     let sources: LibraryArtworkSources
+    var feedSongsByID: [String: LibrarySongItem] = [:]
     let prepareNavigation: (LibraryNavigationPreview) -> Void
     let retry: () async -> Void
     let play: (HomeContentItem) -> Void
@@ -1334,7 +1339,13 @@ private struct NeoMusicHomeContentShelf: View {
                     ForEach(songGroups, id: \.first!.id) { group in
                         VStack(spacing: 0) {
                             ForEach(group) { item in
-                                NeoMusicHomeSongRow(item: item, ownerID: ownerID, prepareNavigation: prepareNavigation) {
+                                let songKey = item.playbackSongID ?? item.id
+                                NeoMusicHomeSongRow(
+                                    item: item,
+                                    resolvedSong: feedSongsByID[songKey],
+                                    ownerID: ownerID,
+                                    prepareNavigation: prepareNavigation
+                                ) {
                                     play(item)
                                 }
                                 if item.id != group.last?.id {
@@ -1342,8 +1353,9 @@ private struct NeoMusicHomeContentShelf: View {
                                 }
                             }
                         }
-                        .containerRelativeFrame(.horizontal, count: 1, spacing: 32)
-                        .padding(.trailing, 12)
+                        .containerRelativeFrame(.horizontal) { width, _ in
+                            max(240, width - 28)
+                        }
                     }
                 } else {
                     ForEach(section.items) { item in
@@ -1371,52 +1383,82 @@ private struct NeoMusicHomeContentShelf: View {
 
 private struct NeoMusicHomeSongRow: View {
     let item: HomeContentItem
+    let resolvedSong: LibrarySongItem?
     let ownerID: String?
     let prepareNavigation: (LibraryNavigationPreview) -> Void
     let play: () -> Void
     @Environment(\.openLibraryRoute) private var openRoute
     @Environment(\.dynamicTypeSize) private var textSize
 
+    private var menuSong: LibrarySongItem {
+        if let resolvedSong { return resolvedSong }
+        return LibrarySongItem(
+            id: item.playbackSongID ?? item.id,
+            title: item.title,
+            artist: item.subtitle,
+            album: "",
+            albumArtist: item.subtitle,
+            trackNumber: 0,
+            artwork: item.artwork
+        )
+    }
+
     var body: some View {
-        Button {
-            switch item.action {
-            case .navigate(let route):
-                let preview = LibraryNavigationPreview(route: route, ownerID: ownerID, title: item.title, subtitle: item.subtitle, artwork: item.artwork)
-                prepareNavigation(preview)
-                openRoute(route, preview: preview, sourceProvider: { nil })
-            case .playSong:
-                play()
-            }
-        } label: {
-            HStack(spacing: 12) {
-                ArtworkView(
-                    artwork: item.artwork,
-                    contentID: "\(ownerID ?? "public"):\(item.id)",
-                    cornerRadius: DesignTokens.Radius.songRowCover
-                )
-                .environment(\.nativeArtworkSurfaceEnabled, false)
-                .songPlaybackOverlay(songID: item.playbackSongID ?? item.id, cornerRadius: DesignTokens.Radius.songRowCover)
-                .frame(width: DesignTokens.Artwork.rowCoverSize, height: DesignTokens.Artwork.rowCoverSize)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(textSize.isAccessibilitySize ? nil : 1)
-                    if !item.subtitle.isEmpty {
-                        Text(item.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(textSize.isAccessibilitySize ? nil : 1)
-                    }
+        let song = menuSong
+        HStack(spacing: 8) {
+            Button {
+                switch item.action {
+                case .navigate(let route):
+                    let preview = LibraryNavigationPreview(route: route, ownerID: ownerID, title: item.title, subtitle: item.subtitle, artwork: item.artwork)
+                    prepareNavigation(preview)
+                    openRoute(route, preview: preview, sourceProvider: { nil })
+                case .playSong:
+                    play()
                 }
-                Spacer(minLength: 0)
+            } label: {
+                HStack(spacing: 12) {
+                    ArtworkView(
+                        artwork: item.artwork,
+                        contentID: "\(ownerID ?? "public"):\(item.id)",
+                        cornerRadius: DesignTokens.Radius.songRowCover
+                    )
+                    .environment(\.nativeArtworkSurfaceEnabled, false)
+                    .songPlaybackOverlay(songID: item.playbackSongID ?? item.id, cornerRadius: DesignTokens.Radius.songRowCover)
+                    .frame(width: DesignTokens.Artwork.rowCoverSize, height: DesignTokens.Artwork.rowCoverSize)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.callout)
+                            .foregroundStyle(song.unavailabilityReason == nil ? .primary : .secondary)
+                            .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                        if !item.subtitle.isEmpty {
+                            Text(song.unavailabilityReason ?? item.subtitle)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(.rect)
             }
-            .frame(minHeight: 64)
-            .fixedSize(horizontal: false, vertical: true)
-            .contentShape(.rect)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("home.item.\(item.id)")
+
+            SongDownloadStatus(
+                song: song,
+                showsImported: false,
+                secondaryStyle: AnyShapeStyle(Color.primary.opacity(0.26))
+            )
+            TrackMoreButton(
+                song: song,
+                color: .secondary,
+                font: .subheadline.weight(.semibold),
+                trailingPadding: -8
+            )
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("home.item.\(item.id)")
+        .frame(minHeight: 60)
+        .fixedSize(horizontal: false, vertical: true)
+        .songContextMenu(song)
     }
 }
 
@@ -1731,6 +1773,7 @@ private struct NeoMusicHomeCoverCard: View {
             do { try await self.load(id, complete: true); return true } catch { return false }
         }
         detailLibrary.unsubscribeOnlinePlaylist = { [weak self] id in self?.changeCollection(id, subscribed: false) }
+        heroDeckModel.songMenuActions = homeFeedSongActions()
         observe()
         observeCurrentSong()
         observePlaybackArtwork()
@@ -2238,6 +2281,10 @@ private struct NeoMusicHomeCoverCard: View {
         }
         for (id, replacement) in songs {
             if let index = cachedSongIndices[id] { cachedSongs[index].publishArtwork(from: replacement) }
+            if var feedSong = heroDeckModel.feedSongsByID[id] {
+                feedSong.publishArtwork(from: replacement)
+                heroDeckModel.feedSongsByID[id] = container.resolvingFavorite(feedSong)
+            }
         }
         container.songLibrary.updateOnlineArtwork(songs, source: "home")
     }
@@ -2308,6 +2355,14 @@ private struct NeoMusicHomeCoverCard: View {
         feedArtwork = [:]
         var nextPlaceholders: [String: HomePlaceholderSection] = [:]
         var nextMemories: [String: HomeMemorySection] = [:]
+        var nextFeedSongs: [String: LibrarySongItem] = [:]
+        for block in displayBlocks {
+            for resource in block.resources where resource.resourceType?.lowercased() == "song" {
+                guard let song = resource.song, !song.title.isEmpty else { continue }
+                let mapped = container.resolvingFavorite(makeSong(song))
+                nextFeedSongs[mapped.id] = mapped
+            }
+        }
         if matches, let home {
             var usedSectionIDs = Set<String>()
             var blockIDMap: [(NeteaseHomeFeed.Block, String)] = []
@@ -2400,6 +2455,9 @@ private struct NeoMusicHomeCoverCard: View {
         }
         if heroDeckModel.placeholderSections != nextPlaceholders {
             heroDeckModel.placeholderSections = nextPlaceholders
+        }
+        if heroDeckModel.feedSongsByID != nextFeedSongs {
+            heroDeckModel.feedSongsByID = nextFeedSongs
         }
         if model.feedIssues != issues { model.feedIssues = issues }
         publishQuickActions()
@@ -3859,6 +3917,26 @@ private struct NeoMusicHomeCoverCard: View {
                 .modifier(HomeCollectionLifecycle(id: id, integration: self))
                 .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)
         })
+    }
+
+    func homeFeedSongActions() -> SongMenuActions {
+        let container = container
+        var songs = container.onlineSongActions(for: .category(.songs), account: account, player: player) { [weak self] in
+            self?.showsLogin = true
+        }
+        songs.addToPlaylist = { [weak self] song in
+            guard self?.owner != nil else { self?.showsLogin = true; return }
+            container.playlistLibrary.pendingAddition = .init(songs: [song])
+        }
+        songs.isAsynchronousFavorite = { _ in true }
+        songs.toggleFavorite = { [weak self] song in
+            guard let self else { return }
+            setOnlineLiked(song, liked: !container.resolvingFavorite(song).isFavorite)
+        }
+        songs.removeFromFavorites = { [weak self] song in
+            self?.setOnlineLiked(song, liked: false)
+        }
+        return songs
     }
 
     func songActions(forPlaylist id: String) -> SongMenuActions {
