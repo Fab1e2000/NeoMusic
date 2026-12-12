@@ -498,14 +498,23 @@ nonisolated enum NeteaseRecommendPageParser {
         return false
     }
 
+    private static func isAdIdentifier(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower == "ad" || lower == "ads" || lower.contains("advert") || lower.contains("banner") || lower.contains("sponsor") {
+            return true
+        }
+        let tokens = lower.split { !$0.isLetter && !$0.isNumber }
+        return tokens.contains("ad") || tokens.contains("ads") || tokens.contains("banner")
+    }
+
     private static func isExcludedHeroResource(_ item: [String: Any]) -> Bool {
         let type = (item["resourceType"] as? String ?? "").lowercased()
         let moduleType = (item["moduleType"] as? String ?? "").lowercased()
         let subTitle = (item["subTitle"] as? String ?? "")
-        if type.contains("podcast") || type.contains("voice") || type.contains("dj") || type.contains("ad") {
+        if type.contains("podcast") || type.contains("voice") || type.contains("dj") || isAdIdentifier(type) {
             return true
         }
-        if moduleType.contains("podcast") || moduleType.contains("voice") || moduleType.contains("ad") {
+        if moduleType.contains("podcast") || moduleType.contains("voice") || isAdIdentifier(moduleType) {
             return true
         }
         if subTitle.contains("播客") || subTitle.contains("有声书") || subTitle.contains("广告") {

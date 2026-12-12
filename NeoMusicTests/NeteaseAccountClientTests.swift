@@ -967,8 +967,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                       {"resourceType": "similarArtist", "resourceId": "[\"1\",\"2\"]", "title": "wotaku、syudou", "singleLineTitle": "从你喜欢的艺人听起", "subTitle": "相似艺人", "resourceExtInfo": {"artists": [{"id": 1, "name": "wotaku", "imgUrl": "http://p1.music.126.net/a1.jpg"}, {"id": 2, "name": "syudou", "imgUrl": "http://p1.music.126.net/a2.jpg"}]}},
                       {"resourceType": "fm", "resourceId": "2749390432", "title": "魔女(真)", "singleLineTitle": "多样频道无限畅听", "subTitle": "漫游"},
                       {"resourceType": "star", "resourceId": "7800125682", "title": "心动模式", "singleLineTitle": "红心歌曲和相似推荐", "subTitle": "心动模式"},
-                      {"resourceType": "playList", "resourceId": "3136952023", "title": "今天从《暗闇》听起", "singleLineTitle": "反复聆听你爱的歌", "subTitle": "雷达歌单"},
-                      {"resourceType": "similarSong", "resourceId": "[\"10\",\"11\"]", "title": "とめどなき白情、ARCADIA", "singleLineTitle": "从你喜欢的歌听起", "subTitle": "相似歌曲"},
+                      {"resourceType": "playList", "moduleType": "radar", "resourceId": "3136952023", "title": "今天从《暗闇》听起", "singleLineTitle": "反复聆听你爱的歌", "subTitle": "雷达歌单"},
+                      {"resourceType": "similarSong", "moduleType": "song_fm", "resourceId": "[\"10\",\"11\"]", "title": "とめどなき白情、ARCADIA", "singleLineTitle": "从你喜欢的歌听起", "subTitle": "相似歌曲"},
+                      {"resourceType": "ad_card", "moduleType": "home_ad", "resourceId": "888", "title": "活动推广", "subTitle": "推广"},
                       {"resourceType": "podcast", "resourceId": "999", "title": "每日播客", "subTitle": "每日播客", "moduleType": "daily_podcast"}
                     ]
                   }
@@ -1116,6 +1117,72 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(payload["sourceType"] as? String, "artist")
         XCTAssertEqual(payload["sourceIds"] as? String, "[34758827,47734911,31265126]")
         XCTAssertEqual(payload["limit"] as? Int, 9)
+    }
+
+    func testRadarWaveRingsExpandOutwardAndFadeBeforeCardEdge() {
+        let width: Double = 248
+        let t0 = RadarHeroWaveGeometry.rings(elapsed: 0.4, width: width, reduceMotion: false)
+        let t1 = RadarHeroWaveGeometry.rings(elapsed: 1.0, width: width, reduceMotion: false)
+        XCTAssertEqual(t0.count, 4)
+        XCTAssertEqual(t1.count, 4)
+        XCTAssertGreaterThan(t1[0].radius, t0[0].radius)
+        XCTAssertGreaterThan(t1[1].radius, t0[1].radius)
+        XCTAssertEqual(RadarHeroWaveGeometry.opacity(radiusFraction: 0.46), 0, accuracy: 0.001)
+        XCTAssertEqual(RadarHeroWaveGeometry.opacity(radiusFraction: 0.24), 1.0, accuracy: 0.001)
+        let staticRings = RadarHeroWaveGeometry.rings(elapsed: 5.0, width: width, reduceMotion: true)
+        XCTAssertEqual(staticRings.count, 3)
+        XCTAssertTrue(staticRings.allSatisfy { $0.opacity > 0.95 })
+    }
+
+    func testRadarHeroThemeDefaultsToPrivateRadarBeforeDetailLoads() {
+        let initial = RadarPlaylistTheme.heroTheme(
+            playlistID: 3136952023,
+            cardTitle: "今天从《大石碎胸口》听起",
+            cardEyebrow: "雷达歌单",
+            detailTitle: nil,
+            detailCreator: nil,
+            category: nil
+        )
+        XCTAssertEqual(initial, .privateRadar)
+
+        let rotated = RadarPlaylistTheme.heroTheme(
+            playlistID: 999999,
+            cardTitle: "时光雷达",
+            cardEyebrow: "雷达歌单",
+            detailTitle: "时光雷达 | 找回当年的感动",
+            detailCreator: "云音乐私人雷达",
+            category: .radarPlaylists
+        )
+        XCTAssertEqual(rotated, .timeRadar)
+    }
+
+    func testRadarArtistSubtitleExtractsUpToSevenUniqueArtistsForThreeLineCaption() {
+        func makeSong(_ id: Int64, artists: [String]) -> NeteaseMusicSong {
+            NeteaseMusicSong(
+                id: id,
+                title: "Song \(id)",
+                artist: artists.joined(separator: " / "),
+                album: "Album",
+                artworkURL: nil,
+                duration: 200,
+                artists: artists.enumerated().map { NeteaseArtistReference(id: Int64($0.offset + 1), name: $0.element) }
+            )
+        }
+        let songs = [
+            makeSong(1, artists: ["ELECTROCUTICA", "Haruno"]),
+            makeSong(2, artists: ["Haruno", "ASU"]),
+            makeSong(3, artists: ["Maigo Hanyuu"]),
+            makeSong(4, artists: ["Michael Azusa"]),
+            makeSong(5, artists: ["Milkoi"]),
+            makeSong(6, artists: ["wotaku"]),
+            makeSong(7, artists: ["syudou"]),
+            makeSong(8, artists: ["DECO*27"])
+        ]
+        XCTAssertEqual(
+            NeteaseHomeStore.radarArtistSubtitle(from: songs),
+            "ELECTROCUTICA、Haruno、ASU、Maigo Hanyuu、Michael Azusa、Milkoi、wotaku"
+        )
+        XCTAssertEqual(NeteaseHomeStore.radarArtistSubtitle(from: []), "")
     }
 
     private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {

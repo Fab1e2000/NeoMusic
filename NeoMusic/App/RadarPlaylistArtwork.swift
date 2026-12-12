@@ -161,6 +161,56 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         let factor = 0.91
         return Color(.sRGB, red: paperRGB.r * factor, green: paperRGB.g * factor, blue: paperRGB.b * factor)
     }
+
+    static let primaryPrivateRadarID: Int64 = 3_136_952_023
+
+    var defaultHeroTitle: String {
+        switch self {
+        case .privateRadar, .genericRadar: "私人雷达"
+        case .newSongRadar: "新歌雷达"
+        case .timeRadar: "时光雷达"
+        case .treasureRadar: "宝藏雷达"
+        case .fanRadar: "乐迷雷达"
+        case .mysteryRadar: "神秘雷达"
+        case .hotRadar: "热点雷达"
+        case .nostalgiaRadar: "怀旧雷达"
+        case .vipRadar: "黑胶雷达"
+        case .mandopopRadar: "华语私人雷达"
+        case .westernRadar: "欧美私人雷达"
+        case .jpopRadar: "日系私人雷达"
+        case .kpopRadar: "韩系私人雷达"
+        case .youthEcho: "青春回声"
+        case .hotComments: "热评好歌"
+        case .hotFavorites: "热门红心"
+        case .pastFavorites: "曾经听过"
+        case .weeklyPicks: "本周精选"
+        }
+    }
+
+    static func heroTheme(
+        playlistID: Int64,
+        cardTitle: String,
+        cardEyebrow: String,
+        detailTitle: String?,
+        detailCreator: String?,
+        category: NeteaseHomeCategory?
+    ) -> Self? {
+        let creator = detailCreator ?? (cardEyebrow.contains("雷达") ? "云音乐私人雷达" : "")
+        if let detailTitle,
+           let matched = match(title: detailTitle, creator: creator, category: category) {
+            if matched == .genericRadar && (playlistID == primaryPrivateRadarID || cardEyebrow.contains("雷达")) {
+                return .privateRadar
+            }
+            return matched
+        }
+        if let matched = match(title: cardTitle, creator: creator, category: category), matched != .genericRadar {
+            return matched
+        }
+        if playlistID == primaryPrivateRadarID || cardEyebrow.contains("雷达") {
+            return .privateRadar
+        }
+        return match(title: cardEyebrow, creator: creator, category: category)
+    }
 }
 
 enum RadarPlaylistArtworkStore {
@@ -206,12 +256,24 @@ enum RadarPlaylistArtworkStore {
 
 private struct RadarDetailHeroArtwork: View {
     let theme: RadarPlaylistTheme
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isAppeared = true
 
     var body: some View {
-        Image(uiImage: RadarPlaylistArtworkRenderer.heroImage(for: theme))
-            .resizable()
-            .scaledToFill()
-            .background(theme.paperRGB.color)
+        if theme == .privateRadar {
+            RadarHeroWaveBackdrop(
+                theme: theme,
+                isActive: isAppeared && scenePhase == .active,
+                centerYFraction: 0.50
+            )
+            .onAppear { isAppeared = true }
+            .onDisappear { isAppeared = false }
+        } else {
+            Image(uiImage: RadarPlaylistArtworkRenderer.heroImage(for: theme))
+                .resizable()
+                .scaledToFill()
+                .background(theme.paperRGB.color)
+        }
     }
 }
 
@@ -737,5 +799,96 @@ enum RadarPlaylistArtworkRenderer {
         cg.addLine(to: CGPoint(x: 500 + ux * tipArm, y: 884 + uy * tipArm))
         cg.strokePath()
         cg.restoreGState()
+    }
+}
+
+struct RadarHeroWaveRing: Equatable, Sendable {
+    let radius: Double
+    let opacity: Double
+}
+
+enum RadarHeroWaveGeometry {
+    static let ringSpacingFraction: Double = 0.1255
+    static let strokeWidthFraction: Double = 0.0188
+    static let centerYFraction: Double = 0.393
+    static let cycleSeconds: Double = 2.78
+    static let ringSlots: Int = 4
+
+    static let fadeInEndFraction: Double = 0.045
+    static let fadeOutStartFraction: Double = 0.375
+    static let fadeOutEndFraction: Double = 0.455
+
+    static func opacity(radiusFraction r: Double) -> Double {
+        guard r > 0, r < fadeOutEndFraction else { return 0 }
+        if r < fadeInEndFraction {
+            let t = r / fadeInEndFraction
+            return t * t * (3 - 2 * t)
+        }
+        if r <= fadeOutStartFraction {
+            return 1.0
+        }
+        let t = (r - fadeOutStartFraction) / (fadeOutEndFraction - fadeOutStartFraction)
+        let smooth = t * t * (3 - 2 * t)
+        return max(0, 1.0 - smooth)
+    }
+
+    static func rings(elapsed: Double, width: Double, reduceMotion: Bool) -> [RadarHeroWaveRing] {
+        guard width > 0 else { return [] }
+        if reduceMotion {
+            return [0.112, 0.239, 0.363].map { frac in
+                RadarHeroWaveRing(radius: frac * width, opacity: 1.0)
+            }
+        }
+        let normalized = (elapsed / cycleSeconds).truncatingRemainder(dividingBy: 1.0)
+        let phase = normalized < 0 ? normalized + 1.0 : normalized
+        return (0..<ringSlots).map { index in
+            let frac = (phase + Double(index)) * ringSpacingFraction
+            return RadarHeroWaveRing(radius: frac * width, opacity: opacity(radiusFraction: frac))
+        }
+    }
+}
+
+private enum RadarHeroWaveClock {
+    static let epoch = Date.now
+}
+
+struct RadarHeroWaveBackdrop: View {
+    let theme: RadarPlaylistTheme
+    let isActive: Bool
+    var centerYFraction: Double = RadarHeroWaveGeometry.centerYFraction
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || !isActive)) { tick in
+            let elapsed = reduceMotion ? 0 : max(0, tick.date.timeIntervalSince(RadarHeroWaveClock.epoch))
+            Canvas { context, size in
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.paperRGB.color))
+                let center = CGPoint(
+                    x: size.width * 0.5,
+                    y: size.height * centerYFraction
+                )
+                let lineWidth = max(1, size.width * RadarHeroWaveGeometry.strokeWidthFraction)
+                let strokeColor = theme.strokeRGB.color
+                let rings = RadarHeroWaveGeometry.rings(
+                    elapsed: elapsed,
+                    width: size.width,
+                    reduceMotion: reduceMotion
+                )
+                for ring in rings where ring.opacity > 0.002 && ring.radius > 0.5 {
+                    let rect = CGRect(
+                        x: center.x - ring.radius,
+                        y: center.y - ring.radius,
+                        width: ring.radius * 2,
+                        height: ring.radius * 2
+                    )
+                    context.stroke(
+                        Path(ellipseIn: rect),
+                        with: .color(strokeColor.opacity(ring.opacity)),
+                        style: StrokeStyle(lineWidth: lineWidth)
+                    )
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }

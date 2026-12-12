@@ -2,6 +2,7 @@ import SwiftUI
 import Observation
 import UIKit
 import CoreImage
+import CoreText
 import ImageIO
 import FrontAMCore
 
@@ -56,6 +57,75 @@ struct HomeSimilarArtistsCardItem: Identifiable, Equatable {
     let portraits: [HomeSimilarArtistPortrait]
 }
 
+struct HomeRadarPlaylistCardItem: Identifiable, Equatable {
+    let id: String
+    let playlistID: Int64
+    let theme: RadarPlaylistTheme
+    let title: String
+    let artistNames: [String]
+    let route: LibraryRoute
+}
+
+enum HeroArtistCreditsFormatter {
+    static let overflowSuffix = "以及其它"
+    static let defaultWidth: CGFloat = HomeMetrics.heroWidth - DesignTokens.Spacing.heroCardInset - 14 - 6
+
+    static func fit(
+        _ names: [String],
+        maxWidth: CGFloat = defaultWidth,
+        maxLines: Int = 3,
+        font: UIFont = .preferredFont(forTextStyle: .footnote),
+        lineSpacing: CGFloat = 4
+    ) -> String {
+        let cleaned = names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty, maxWidth > 0, maxLines > 0 else { return "" }
+        let full = cleaned.joined(separator: "、")
+        if lineCount(of: full, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+            return full
+        }
+        var best: String?
+        for count in 1..<cleaned.count {
+            let candidate = cleaned.prefix(count).joined(separator: "、") + overflowSuffix
+            if lineCount(of: candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+                best = candidate
+            } else {
+                break
+            }
+        }
+        return best ?? (cleaned[0] + overflowSuffix)
+    }
+
+    static func fitForCurrentTrait(_ names: [String], maxLines: Int? = nil, maxWidth: CGFloat = defaultWidth) -> String {
+        let traits = UITraitCollection.current
+        let isAccessibility = traits.preferredContentSizeCategory.isAccessibilityCategory
+        let font = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits)
+        let metrics = UIFontMetrics(forTextStyle: .footnote)
+        let lineSpacing = metrics.scaledValue(for: 4, compatibleWith: traits)
+        let resolvedLines = maxLines ?? (isAccessibility ? 2 : 3)
+        return fit(
+            names,
+            maxWidth: maxWidth,
+            maxLines: resolvedLines,
+            font: font,
+            lineSpacing: lineSpacing
+        )
+    }
+
+    private static func lineCount(of text: String, width: CGFloat, font: UIFont, lineSpacing: CGFloat) -> Int {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        style.lineBreakMode = .byWordWrapping
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .paragraphStyle: style]
+        )
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: 10_000), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        return (CTFrameGetLines(frame) as [AnyObject]).count
+    }
+}
+
 struct HomeHeroPlaceholderCardItem: Identifiable, Equatable {
     let id: String
     let eyebrow: String
@@ -79,6 +149,7 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
     case quickAction(HomeQuickActionItem)
     case coverCard(HomeFeaturedCoverCardItem)
     case similarArtists(HomeSimilarArtistsCardItem)
+    case radarPlaylist(HomeRadarPlaylistCardItem)
     case placeholder(HomeHeroPlaceholderCardItem)
 
     var id: String {
@@ -86,6 +157,7 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
         case .quickAction(let item): "quick:\(item.id.rawValue)"
         case .coverCard(let card): "cover:\(card.id)"
         case .similarArtists(let card): "similarArtists:\(card.id)"
+        case .radarPlaylist(let card): "radar:\(card.id)"
         case .placeholder(let card): "placeholder:\(card.id)"
         }
     }
@@ -158,6 +230,15 @@ struct NeoMusicHomeFeedView: View {
                                     ) {
                                         heroModel.playSimilarArtists(card.id, card.artistIDs, card.title)
                                     }
+                                    .id(entry.id)
+                                case .radarPlaylist(let card):
+                                    HomeRadarPlaylistHeroCard(
+                                        card: card,
+                                        ownerID: model.navigationOwnerID,
+                                        sources: artworkSources,
+                                        sourceID: "\(model.navigationOwnerID ?? "public"):hero:\(card.id)",
+                                        prepareNavigation: model.prepareNavigation
+                                    )
                                     .id(entry.id)
                                 case .placeholder(let card):
                                     HomeHeroPlaceholderHeroCard(card: card)
@@ -589,6 +670,111 @@ struct HomeSimilarArtistsHeroCard: View {
 private struct HomePlaybackHeroButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+    }
+}
+
+struct HomeRadarPlaylistHeroCard: View {
+    let card: HomeRadarPlaylistCardItem
+    let ownerID: String?
+    let sources: LibraryArtworkSources
+    let sourceID: String
+    let prepareNavigation: (LibraryNavigationPreview) -> Void
+    @Environment(\.openLibraryRoute) private var openRoute
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var coverVisible = false
+    @ScaledMetric(relativeTo: .footnote) private var featuredCreditLineSpacing: CGFloat = 4
+
+    private var fittedArtistCredits: String {
+        let category = UIContentSizeCategory(textSize)
+        let traits = UITraitCollection(preferredContentSizeCategory: category)
+        let font = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits)
+        return HeroArtistCreditsFormatter.fit(
+            card.artistNames,
+            maxWidth: HeroArtistCreditsFormatter.defaultWidth,
+            maxLines: textSize.isAccessibilitySize ? 2 : 3,
+            font: font,
+            lineSpacing: featuredCreditLineSpacing
+        )
+    }
+
+    var body: some View {
+        Button(action: openDetail) {
+            Color.clear
+                .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+                .overlay {
+                    LibraryCardArtwork(
+                        content: AnyView(cardSurface),
+                        sources: sources,
+                        sourceID: sourceID,
+                        cornerRadius: DesignTokens.Radius.heroCard
+                    )
+                    .allowsHitTesting(false)
+                }
+                .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+                .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 12)
+                .onScrollVisibilityChange(threshold: 0.01) { coverVisible = $0 }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(card.title)
+        .accessibilityValue(fittedArtistCredits)
+        .accessibilityHint("打开歌单详情")
+        .accessibilityIdentifier("home.hero-radar.\(card.id)")
+    }
+
+    private var cardSurface: some View {
+        let brand = card.theme.brandRGB.color
+        let credits = fittedArtistCredits
+        return VStack(alignment: .leading, spacing: 2) {
+            Spacer(minLength: 0)
+            Text(card.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(brand)
+                .lineLimit(1)
+            if !credits.isEmpty {
+                Text(credits)
+                    .font(.footnote)
+                    .foregroundStyle(Color(.sRGB, white: 0.55, opacity: 1))
+                    .blendMode(.plusLighter)
+                    .lineSpacing(featuredCreditLineSpacing)
+                    .lineLimit(textSize.isAccessibilitySize ? 2 : 3)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding([.leading, .bottom], DesignTokens.Spacing.heroCardInset)
+        .padding(.trailing, 14)
+        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight, alignment: .bottomLeading)
+        .background {
+            RadarHeroWaveBackdrop(
+                theme: card.theme,
+                isActive: coverVisible && scenePhase == .active
+            )
+        }
+        .overlay(alignment: .topTrailing) {
+            Text(verbatim: "NeoMusic")
+                .font(.system(size: 15, weight: .heavy)).tracking(-0.5)
+                .scaleEffect(x: 1.2, y: 1, anchor: .trailing)
+                .foregroundStyle(brand)
+                .padding(.top, 8).padding(.trailing, 11)
+                .accessibilityHidden(true)
+        }
+        .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+        .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+    }
+
+    private func openDetail() {
+        let credits = fittedArtistCredits
+        let preview = LibraryNavigationPreview(
+            route: card.route,
+            ownerID: ownerID,
+            title: card.title,
+            subtitle: credits.isEmpty ? nil : credits,
+            artwork: RadarPlaylistArtworkStore.cardArtwork(for: card.theme),
+            albumBackdrop: card.theme.detailBackdrop
+        )
+        prepareNavigation(preview)
+        openRoute(card.route, preview: preview, sourceProvider: { [sources, sourceID] in sources.view(for: sourceID) })
     }
 }
 
@@ -1674,6 +1860,9 @@ private struct NeoMusicHomeCoverCard: View {
                 }
             }
         }
+        if id == RadarPlaylistTheme.primaryPrivateRadarID {
+            return .privateRadar
+        }
         return nil
     }
 
@@ -1879,7 +2068,7 @@ private struct NeoMusicHomeCoverCard: View {
                 if case .file(let fileURL) = card.portraits.first?.artwork {
                     SimilarArtistCardPaletteCache.preheat(fileURL: fileURL)
                 }
-            case .coverCard, .placeholder:
+            case .coverCard, .radarPlaylist, .placeholder:
                 break
             }
         }
@@ -2305,9 +2494,16 @@ private struct NeoMusicHomeCoverCard: View {
                 let expiration = cover != nil && action == .dailySongs ? home?.dailyArtworkExpiresAt : nil
                 let subtitle: String
                 switch card.action {
-                case .dailySongs: subtitle = matches ? home?.dailyArtistSubtitle ?? "" : ""
-                case .hotSongs: subtitle = matches ? home?.hotChartArtistSubtitle ?? "" : ""
-                default: subtitle = card.subtitle
+                case .dailySongs:
+                    subtitle = matches ? HeroArtistCreditsFormatter.fitForCurrentTrait(home?.dailyArtistNames ?? []) : ""
+                case .hotSongs:
+                    subtitle = matches ? HeroArtistCreditsFormatter.fitForCurrentTrait(
+                        home?.hotChartArtistNames ?? [],
+                        maxLines: 2,
+                        maxWidth: HomeMetrics.heroWidth - DesignTokens.Spacing.heroCardInset * 2 - 6
+                    ) : ""
+                default:
+                    subtitle = card.subtitle
                 }
                 return (card.action, .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration))
             }
@@ -2340,25 +2536,48 @@ private struct NeoMusicHomeCoverCard: View {
                     if let playlistID = Int64(card.resourceID), playlistID > 0 {
                         let category = home.officialPlaylistCategory(id: playlistID)
                         let cachedDetail = home.cachedDetail(id: playlistID)
-                        let creator = cachedDetail?.playlist.creator ?? (card.eyebrow.contains("雷达") ? "云音乐私人雷达" : "")
-                        let radar = RadarPlaylistTheme.match(title: cachedDetail?.playlist.title ?? card.eyebrow, creator: creator, category: category)
-                            ?? RadarPlaylistTheme.match(title: card.title, creator: creator, category: category)
-                        let remote = cachedDetail?.playlist.artworkURL ?? card.artworkURL
-                        let cover = radar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
-                            ?? feedPlaylistArtwork(id: playlistID, fallback: card.artworkURL, home: home)
-                        let coverCard = HomeFeaturedCoverCardItem(
-                            id: "playlist:\(playlistID)",
-                            eyebrow: card.eyebrow,
-                            title: card.title,
-                            subtitle: card.subtitle,
-                            artwork: cover,
-                            albumBackdrop: radar?.detailBackdrop,
-                            action: .navigate(.playlist("home:playlist:\(playlistID)"))
-                        )
-                        if radar == nil {
+                        if let radar = RadarPlaylistTheme.heroTheme(
+                            playlistID: playlistID,
+                            cardTitle: card.title,
+                            cardEyebrow: card.eyebrow,
+                            detailTitle: cachedDetail?.playlist.title,
+                            detailCreator: cachedDetail?.playlist.creator,
+                            category: category
+                        ) {
+                            let resolvedTitle: String
+                            if let detailTitle = cachedDetail?.playlist.title {
+                                let clean = NeteasePlaylistTitle.display(
+                                    detailTitle,
+                                    creator: cachedDetail?.playlist.creator ?? "云音乐私人雷达",
+                                    category: category ?? .radarPlaylists
+                                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                                resolvedTitle = clean.isEmpty ? radar.defaultHeroTitle : clean
+                            } else {
+                                resolvedTitle = radar.defaultHeroTitle
+                            }
+                            mixedDeck.append(.radarPlaylist(HomeRadarPlaylistCardItem(
+                                id: "playlist:\(playlistID)",
+                                playlistID: playlistID,
+                                theme: radar,
+                                title: resolvedTitle,
+                                artistNames: home.radarArtistNames(playlistID: playlistID),
+                                route: .playlist("home:playlist:\(playlistID)")
+                            )))
+                        } else {
+                            let remote = cachedDetail?.playlist.artworkURL ?? card.artworkURL
+                            let cover = feedPlaylistArtwork(id: playlistID, fallback: card.artworkURL, home: home)
+                            let coverCard = HomeFeaturedCoverCardItem(
+                                id: "playlist:\(playlistID)",
+                                eyebrow: card.eyebrow,
+                                title: card.title,
+                                subtitle: card.subtitle,
+                                artwork: cover,
+                                albumBackdrop: nil,
+                                action: .navigate(.playlist("home:playlist:\(playlistID)"))
+                            )
                             nextHeroPlaylistCovers.register(coverCard.$artwork, playlist: playlistID, remote: remote)
+                            mixedDeck.append(.coverCard(coverCard))
                         }
-                        mixedDeck.append(.coverCard(coverCard))
                     } else {
                         mixedDeck.append(.placeholder(.init(
                             id: card.id,

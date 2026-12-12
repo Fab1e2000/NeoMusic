@@ -145,6 +145,15 @@ struct HomeFeedPreview: View {
                             selected = "播放「\(card.title)」"
                         }
                         .id(entry.id)
+                    case .radarPlaylist(let card):
+                        HomeRadarPlaylistHeroCard(
+                            card: card,
+                            ownerID: "preview",
+                            sources: artworkSources,
+                            sourceID: "preview:hero:\(card.id)",
+                            prepareNavigation: { _ in }
+                        )
+                        .id(entry.id)
                     case .placeholder(let card):
                         HomeHeroPlaceholderHeroCard(card: card)
                             .id(entry.id)
@@ -182,13 +191,13 @@ struct HomeFeedPreview: View {
             action: .playSimilar(seedSongID: 2, seedTitle: "スロウリー")
         )))
         if let roaming = map[.privateRoaming] { result.append(.quickAction(roaming)) }
-        result.append(.coverCard(.init(
-            id: "playlist:3",
-            eyebrow: "你的音乐雷达",
+        result.append(.radarPlaylist(.init(
+            id: "playlist:3136952023",
+            playlistID: 3136952023,
+            theme: .privateRadar,
             title: "私人雷达",
-            subtitle: "每日更新 · 发现与你合拍的旋律",
-            artwork: sampleArtwork(8),
-            action: .navigate(.playlist("home:playlist:3"))
+            artistNames: ["ELECTROCUTICA", "Haruno", "ASU", "Maigo Hanyuu", "Michael Azusa", "Milkoi", "wotaku", "syudou"],
+            route: .playlist("home:playlist:3136952023")
         )))
         if let hot = map[.hotSongs] { result.append(.quickAction(hot)) }
         return result

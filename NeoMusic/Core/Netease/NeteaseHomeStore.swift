@@ -235,7 +235,7 @@ import Observation
             rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
-            for id in Set([hotChart?.numericID, radarPlaylist?.numericID].compactMap { $0 }) {
+            for id in Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 }) {
                 _ = try? await restoreCachedDetail(id: id)
                 guard revision == generation, !Task.isCancelled else { return }
             }
@@ -431,8 +431,17 @@ import Observation
         return daily
     }
 
+    var dailyArtistNames: [String] {
+        Self.uniqueArtistNames(from: currentDailySnapshot?.songs ?? [])
+    }
+
     var dailyArtistSubtitle: String {
         Self.artistSubtitle(from: currentDailySnapshot?.songs ?? [])
+    }
+
+    var hotChartArtistNames: [String] {
+        guard let id = hotChart?.numericID, let songs = cache.details[id]?.songs else { return [] }
+        return Self.uniqueArtistNames(from: songs)
     }
 
     var hotChartArtistSubtitle: String {
@@ -440,16 +449,49 @@ import Observation
         return Self.artistSubtitle(from: songs)
     }
 
-    private static func artistSubtitle(from songs: [NeteaseMusicSong]) -> String {
-        var names: [String] = []
-        for song in songs.prefix(5) {
-            let credits = (song.artists ?? []).map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            for name in credits.isEmpty ? [song.artist.trimmingCharacters(in: .whitespacesAndNewlines)] : credits {
-                if !name.isEmpty && !names.contains(name) { names.append(name) }
+    var heroRadarPlaylistID: Int64? {
+        for card in heroCards where card.kind == .playlist {
+            if let id = Int64(card.resourceID), id > 0,
+               id == RadarPlaylistTheme.primaryPrivateRadarID || card.eyebrow.contains("雷达") {
+                return id
             }
         }
-        return names.prefix(6).joined(separator: "、")
+        return radarPlaylist?.numericID
+    }
+
+    func radarArtistNames(playlistID: Int64) -> [String] {
+        guard let songs = cache.details[playlistID]?.songs else { return [] }
+        return Self.uniqueArtistNames(from: songs)
+    }
+
+    func radarArtistSubtitle(playlistID: Int64) -> String {
+        guard let songs = cache.details[playlistID]?.songs else { return "" }
+        return Self.radarArtistSubtitle(from: songs)
+    }
+
+    static func uniqueArtistNames(from songs: [NeteaseMusicSong], maxSongs: Int = 35, maxNames: Int = 40) -> [String] {
+        var names: [String] = []
+        for song in songs.prefix(maxSongs) {
+            let credits = (song.artists ?? [])
+                .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let fallback = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            for name in credits.isEmpty ? [fallback] : credits {
+                if !name.isEmpty && !names.contains(name) {
+                    names.append(name)
+                    if names.count == maxNames { return names }
+                }
+            }
+        }
+        return names
+    }
+
+    static func radarArtistSubtitle(from songs: [NeteaseMusicSong]) -> String {
+        uniqueArtistNames(from: songs, maxSongs: 15, maxNames: 7).joined(separator: "、")
+    }
+
+    private static func artistSubtitle(from songs: [NeteaseMusicSong]) -> String {
+        uniqueArtistNames(from: songs, maxSongs: 15, maxNames: 12).joined(separator: "、")
     }
 
     var currentDailySnapshotID: String? { currentDailySnapshot?.id }
@@ -461,7 +503,9 @@ import Observation
     }
 
     private func refreshQuickActionCovers(force: Bool) async {
-        await refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 5, force: force)
+        async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
+        async let radar: Void = refreshQuickActionPreview(id: heroRadarPlaylistID, trackLimit: 18, force: force)
+        _ = await (hot, radar)
     }
 
     private func refreshQuickActionPreview(id: Int64?, trackLimit: Int, force: Bool) async {
