@@ -1016,9 +1016,7 @@ struct HomeFeaturedCoverHeroCard: View {
     let playSimilarSeed: (Int64, String) -> Void
     @Environment(\.openLibraryRoute) private var openRoute
     @Environment(\.dynamicTypeSize) private var textSize
-    @State private var hasVisibleArtwork = false
-    @ScaledMetric(relativeTo: .caption) private var eyebrowSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .footnote) private var subtitleSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .footnote) private var featuredCreditLineSpacing: CGFloat = 4
 
     private var effectiveState: HomeQuickActionState {
         if case .playSimilar = card.action { return similarState }
@@ -1026,6 +1024,14 @@ struct HomeFeaturedCoverHeroCard: View {
     }
 
     private var isLoading: Bool { effectiveState == .loading }
+
+    private var eyebrowText: String {
+        switch effectiveState {
+        case .idle: card.eyebrow
+        case .loading: "正在准备播放"
+        case .failed: "轻点重试"
+        }
+    }
 
     private var accessibilityHintText: String {
         switch card.action {
@@ -1039,40 +1045,19 @@ struct HomeFeaturedCoverHeroCard: View {
 
     var body: some View {
         Button(action: activate) {
-            captionContent
-                .background {
+            Color.clear
+                .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+                .overlay {
                     LibraryCardArtwork(
-                        content: AnyView(
-                            HomeCoverFusionArtwork(artwork: card.artwork, onVisibleArtworkChange: { hasVisibleArtwork = $0 })
-                                .id(sourceID)
-                        ),
+                        content: AnyView(cardSurface),
                         sources: sources,
                         sourceID: sourceID,
                         cornerRadius: DesignTokens.Radius.heroCard
                     )
-                    .overlay {
-                        if hasVisibleArtwork {
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.54)],
-                                startPoint: UnitPoint(x: 0.5, y: 0.52),
-                                endPoint: .bottom
-                            )
-                        } else {
-                            Color(.secondarySystemBackground)
-                        }
-                    }
-                }
-                .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
-                .overlay {
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
-                        .strokeBorder(.white.opacity(hasVisibleArtwork ? 0.14 : 0.06), lineWidth: 0.75)
-                }
-                .background {
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
-                        .fill(Color(.systemBackground))
-                        .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 12)
+                    .allowsHitTesting(false)
                 }
                 .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+                .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 12)
         }
         .buttonStyle(.plain)
         .disabled(isLoading)
@@ -1082,48 +1067,51 @@ struct HomeFeaturedCoverHeroCard: View {
         .accessibilityIdentifier("home.hero-cover.\(card.id)")
     }
 
-    private var captionContent: some View {
-        let textColor: Color = hasVisibleArtwork ? .white : .primary
-        let eyebrowColor: Color = hasVisibleArtwork ? .white.opacity(0.78) : .secondary
-        let secondaryColor: Color = hasVisibleArtwork ? .white.opacity(0.86) : .secondary
-
-        return VStack(alignment: .leading, spacing: 4) {
-            Spacer(minLength: textSize.isAccessibilitySize ? 90 : 0)
-            if !card.eyebrow.isEmpty {
-                Text(card.eyebrow)
-                    .font(.system(size: eyebrowSize, weight: .medium))
-                    .foregroundStyle(eyebrowColor)
+    /// Same cover fusion, type scale, spacing and ink as the similar-songs and radar hero cards.
+    private var cardSurface: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Spacer(minLength: 0)
+            if !eyebrowText.isEmpty {
+                Text(eyebrowText)
+                    .font(.footnote)
+                    .foregroundStyle(Color(.sRGB, white: 0.55, opacity: 1))
+                    .blendMode(.plusLighter)
                     .lineLimit(textSize.isAccessibilitySize ? nil : 1)
             }
             Text(card.title)
-                .font(.title2.bold())
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
                 .lineLimit(textSize.isAccessibilitySize ? nil : 2)
-            switch effectiveState {
-            case .idle:
-                if !card.subtitle.isEmpty {
-                    Text(card.subtitle)
-                        .font(.system(size: subtitleSize))
-                        .foregroundStyle(secondaryColor)
-                        .lineLimit(textSize.isAccessibilitySize ? nil : 1)
-                }
-            case .loading:
-                Text("正在准备播放")
-                    .font(.system(size: subtitleSize))
-                    .foregroundStyle(secondaryColor)
-                    .lineLimit(textSize.isAccessibilitySize ? nil : 2)
-            case .failed(let error):
-                Text(error)
-                    .font(.system(size: subtitleSize))
-                    .lineLimit(textSize.isAccessibilitySize ? nil : 2)
-                Text("轻点重试")
-                    .font(.system(size: subtitleSize, weight: .semibold))
+            if effectiveState == .idle, !card.subtitle.isEmpty {
+                Text(card.subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(Color(.sRGB, white: 0.55, opacity: 1))
+                    .blendMode(.plusLighter)
+                    .lineSpacing(featuredCreditLineSpacing)
+                    .lineLimit(textSize.isAccessibilitySize ? 2 : 3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .foregroundStyle(textColor)
         .multilineTextAlignment(.leading)
-        .padding(DesignTokens.Spacing.heroCardInset)
-        .frame(width: HomeMetrics.heroWidth, alignment: .leading)
-        .frame(minHeight: HomeMetrics.heroHeight, alignment: .bottomLeading)
+        .padding([.leading, .bottom], DesignTokens.Spacing.heroCardInset)
+        .padding(.trailing, 14)
+        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight, alignment: .bottomLeading)
+        .background {
+            HomeQuickActionArtwork(
+                item: HomeQuickActionItem(action: .similarSongs, artwork: card.artwork, subtitle: "")
+            )
+        }
+        .overlay(alignment: .topTrailing) {
+            Text(verbatim: "NeoMusic")
+                .font(.system(size: 15, weight: .heavy)).tracking(-0.5)
+                .scaleEffect(x: 1.2, y: 1, anchor: .trailing)
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.24), radius: 4, x: 0, y: 1)
+                .padding(.top, 8).padding(.trailing, 11)
+                .accessibilityHidden(true)
+        }
+        .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+        .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
     }
 
     private func activate() {
@@ -1142,157 +1130,6 @@ struct HomeFeaturedCoverHeroCard: View {
         case .playSimilar(let seedSongID, let seedTitle):
             playSimilarSeed(seedSongID, seedTitle)
         }
-    }
-}
-
-struct HomeCoverFusionArtwork: View {
-    let artwork: Artwork
-    var onVisibleArtworkChange: (Bool) -> Void = { _ in }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.artworkLoadAction) private var loadArtwork
-    @State private var resolvedURL: URL?
-    @State private var rendered: HomeHeroMirrorRenderer.Images?
-
-    private var fileURL: URL? {
-        if case .file(let url) = artwork { return url }
-        if let resolvedURL { return resolvedURL }
-        if let id = artwork.loadID { return loadArtwork.provider.resolvedURL(for: id) }
-        return nil
-    }
-
-    private var hasVisibleArtwork: Bool {
-        if rendered != nil { return true }
-        if case .image = artwork { return true }
-        if let url = fileURL, loadArtwork.provider.cached(url, pixels: 0) != nil { return true }
-        return false
-    }
-
-    private static let fadeGradient = Gradient(stops: (0...48).map { index in
-        let t = Double(index) / 48
-        let v = pow(t, 2.8)
-        let alpha = 1 - v * v * (3 - 2 * v)
-        return .init(color: .white.opacity(alpha), location: 0.50 + 0.50 * t)
-    })
-
-    var body: some View {
-        ZStack(alignment: .top) {
-            if let rendered {
-                ZStack(alignment: .top) {
-                    Image(uiImage: rendered.extended)
-                        .resizable()
-                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
-                        .blur(radius: 10, opaque: true)
-                    Color.black.opacity(0.22)
-                    Image(uiImage: rendered.cover)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroWidth)
-                        .clipped()
-                        .mask(LinearGradient(gradient: Self.fadeGradient, startPoint: .top, endPoint: .bottom))
-                }
-                .transition(.opacity)
-            } else if case .image(let image) = artwork {
-                ZStack(alignment: .top) {
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
-                        .scaleEffect(1.12)
-                        .blur(radius: 14, opaque: true)
-                    Color.black.opacity(0.22)
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroWidth)
-                        .clipped()
-                        .mask(LinearGradient(gradient: Self.fadeGradient, startPoint: .top, endPoint: .bottom))
-                }
-            } else if let url = fileURL, let instant = loadArtwork.provider.cached(url, pixels: 0) {
-                ZStack(alignment: .top) {
-                    Image(uiImage: instant)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
-                        .scaleEffect(1.12)
-                        .blur(radius: 14, opaque: true)
-                    Color.black.opacity(0.22)
-                    Image(uiImage: instant)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroWidth)
-                        .clipped()
-                        .mask(LinearGradient(gradient: Self.fadeGradient, startPoint: .top, endPoint: .bottom))
-                }
-            } else {
-                Color(.secondarySystemFill)
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: rendered != nil)
-        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
-        .clipped()
-        .accessibilityHidden(true)
-        .onChange(of: hasVisibleArtwork, initial: true) { _, visible in
-            onVisibleArtworkChange(visible)
-        }
-        .task(id: artwork.loadID) {
-            await loadArtwork.resolveDeferred(artwork.loadID) { url in
-                if resolvedURL != url { resolvedURL = url }
-            }
-        }
-        .task(id: fileURL) {
-            guard let url = fileURL else { return }
-            let pixels = FrontAMArtworkSize.pixelSize(HomeMetrics.heroWidth * displayScale)
-            guard let image = await loadArtwork.provider.load(url, pixels: pixels), !Task.isCancelled else { return }
-            guard let prepared = await HomeHeroMirrorRenderer.shared.prepare(image, key: url.absoluteString, scale: displayScale),
-                  !Task.isCancelled else { return }
-            rendered = prepared
-        }
-    }
-}
-
-private actor HomeHeroMirrorRenderer {
-    struct Images: Sendable {
-        let cover: UIImage
-        let extended: UIImage
-    }
-
-    static let shared = HomeHeroMirrorRenderer()
-    private let cache = NSCache<NSString, UIImage>()
-
-    init() {
-        cache.totalCostLimit = 18 * 1_024 * 1_024
-    }
-
-    func prepare(_ image: UIImage, key: String, scale: CGFloat) -> Images? {
-        let cacheKey = "\(key):\(scale)" as NSString
-        if let cached = cache.object(forKey: cacheKey) {
-            return Images(cover: image, extended: cached)
-        }
-        guard !Task.isCancelled, let source = image.cgImage else { return nil }
-        let bandHeight = max(1, CGFloat(source.height) * 0.09)
-        let bandRect = CGRect(
-            x: 0,
-            y: max(0, CGFloat(source.height) - bandHeight),
-            width: CGFloat(source.width),
-            height: bandHeight
-        )
-        guard let band = source.cropping(to: bandRect) else { return nil }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = max(1, min(scale, 2))
-        format.opaque = true
-        let extended = UIGraphicsImageRenderer(size: CGSize(width: 248, height: 330), format: format).image { renderer in
-            image.draw(in: CGRect(x: 0, y: 0, width: 248, height: 248))
-            let cg = renderer.cgContext
-            cg.saveGState()
-            cg.translateBy(x: 0, y: 330)
-            cg.scaleBy(x: 1, y: -1)
-            UIImage(cgImage: band).draw(in: CGRect(x: 0, y: 0, width: 248, height: 82))
-            cg.restoreGState()
-        }
-        let cost = (extended.cgImage?.bytesPerRow ?? 992) * (extended.cgImage?.height ?? 330)
-        cache.setObject(extended, forKey: cacheKey, cost: cost)
-        return Images(cover: image, extended: extended)
     }
 }
 
