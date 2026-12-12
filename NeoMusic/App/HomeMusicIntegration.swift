@@ -57,6 +57,22 @@ struct HomeSimilarArtistsCardItem: Identifiable, Equatable {
     let portraits: [HomeSimilarArtistPortrait]
 }
 
+struct HomeSimilarSongsCardItem: Identifiable, Equatable {
+    let id: String
+    let eyebrow: String
+    let title: String
+    let songIDs: [Int64]
+    @ArtworkResource var artwork: Artwork
+
+    init(id: String, eyebrow: String, title: String, songIDs: [Int64], artwork: Artwork) {
+        self.id = id
+        self.eyebrow = eyebrow
+        self.title = title
+        self.songIDs = songIDs
+        self.artwork = artwork
+    }
+}
+
 struct HomeRadarPlaylistCardItem: Identifiable, Equatable {
     let id: String
     let playlistID: Int64
@@ -149,6 +165,7 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
     case quickAction(HomeQuickActionItem)
     case coverCard(HomeFeaturedCoverCardItem)
     case similarArtists(HomeSimilarArtistsCardItem)
+    case similarSongs(HomeSimilarSongsCardItem)
     case radarPlaylist(HomeRadarPlaylistCardItem)
     case placeholder(HomeHeroPlaceholderCardItem)
 
@@ -157,6 +174,7 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
         case .quickAction(let item): "quick:\(item.id.rawValue)"
         case .coverCard(let card): "cover:\(card.id)"
         case .similarArtists(let card): "similarArtists:\(card.id)"
+        case .similarSongs(let card): "similarSongs:\(card.id)"
         case .radarPlaylist(let card): "radar:\(card.id)"
         case .placeholder(let card): "placeholder:\(card.id)"
         }
@@ -169,6 +187,7 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
     var similarArtistStates: [String: HomeQuickActionState] = [:]
     var playSimilarSeed: (Int64, String) -> Void = { _, _ in }
     var playSimilarArtists: (String, [Int64], String) -> Void = { _, _, _ in }
+    var playSimilarSongs: (String, [Int64], String) -> Void = { _, _, _ in }
 }
 
 struct NeoMusicHomeFeedView: View {
@@ -229,6 +248,14 @@ struct NeoMusicHomeFeedView: View {
                                         state: heroModel.similarArtistStates[card.id] ?? .idle
                                     ) {
                                         heroModel.playSimilarArtists(card.id, card.artistIDs, card.title)
+                                    }
+                                    .id(entry.id)
+                                case .similarSongs(let card):
+                                    HomeSimilarSongsHeroCard(
+                                        card: card,
+                                        state: heroModel.similarArtistStates[card.id] ?? .idle
+                                    ) {
+                                        heroModel.playSimilarSongs(card.id, card.songIDs, card.title)
                                     }
                                     .id(entry.id)
                                 case .radarPlaylist(let card):
@@ -670,6 +697,76 @@ struct HomeSimilarArtistsHeroCard: View {
 private struct HomePlaybackHeroButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+    }
+}
+
+struct HomeSimilarSongsHeroCard: View {
+    let card: HomeSimilarSongsCardItem
+    let state: HomeQuickActionState
+    let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    private var isLoading: Bool { state == .loading }
+
+    private var eyebrowText: String {
+        switch state {
+        case .idle, .loading: card.eyebrow
+        case .failed: "轻点重试"
+        }
+    }
+
+    private var accessibilityHintText: String {
+        if case .failed = state { return "重新尝试播放相似歌曲" }
+        return "开始播放相似歌曲"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Spacer(minLength: textSize.isAccessibilitySize ? HomeMetrics.heroHeight - DesignTokens.Spacing.heroCardInset : 0)
+                Text(eyebrowText)
+                    .font(.footnote)
+                    .foregroundStyle(Color(.sRGB, white: 0.55, opacity: 1))
+                    .blendMode(.plusLighter)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                Text(card.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(DesignTokens.Spacing.heroCardInset)
+            .frame(width: HomeMetrics.heroWidth, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: textSize.isAccessibilitySize)
+            .frame(minHeight: HomeMetrics.heroHeight, alignment: .bottomLeading)
+            .background {
+                HomeQuickActionArtwork(
+                    item: HomeQuickActionItem(action: .similarSongs, artwork: card.artwork, subtitle: "")
+                )
+            }
+            .overlay(alignment: .topTrailing) {
+                Text(verbatim: "NeoMusic")
+                    .font(.system(size: 15, weight: .heavy)).tracking(-0.5)
+                    .scaleEffect(x: 1.2, y: 1, anchor: .trailing)
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.24), radius: 4, x: 0, y: 1)
+                    .padding(.top, 8).padding(.trailing, 11)
+                    .accessibilityHidden(true)
+            }
+            .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+            .background {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
+                    .fill(Color(.systemBackground))
+                    .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 12)
+            }
+            .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+        }
+        .buttonStyle(HomePlaybackHeroButtonStyle())
+        .disabled(isLoading)
+        .accessibilityLabel("\(card.eyebrow)，\(card.title)")
+        .accessibilityValue(isLoading ? "正在准备播放" : "")
+        .accessibilityHint(accessibilityHintText)
+        .accessibilityIdentifier("home.hero-similar-songs.\(card.id)")
     }
 }
 
@@ -1564,6 +1661,9 @@ private struct NeoMusicHomeCoverCard: View {
         heroDeckModel.playSimilarArtists = { [weak self] cardID, artistIDs, stationTitle in
             self?.requestSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
         }
+        heroDeckModel.playSimilarSongs = { [weak self] cardID, songIDs, stationTitle in
+            self?.requestSimilarSongsPlayback(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
+        }
         player.recommendationOwner = { [weak self] song in
             guard let self, let home = account.home, let user = effectiveOwnerID,
                   self.owner == String(user), !account.isLoggingOut, home.userID == user, home.canRequestHeartRecommendations,
@@ -2068,7 +2168,7 @@ private struct NeoMusicHomeCoverCard: View {
                 if case .file(let fileURL) = card.portraits.first?.artwork {
                     SimilarArtistCardPaletteCache.preheat(fileURL: fileURL)
                 }
-            case .coverCard, .radarPlaylist, .placeholder:
+            case .coverCard, .similarSongs, .radarPlaylist, .placeholder:
                 break
             }
         }
@@ -2627,7 +2727,22 @@ private struct NeoMusicHomeCoverCard: View {
                             subtitle: card.subtitle
                         )))
                     }
-                case .similarSong, .placeholder:
+                case .similarSong:
+                    let songIDs = card.parsedResourceIDs
+                    let rawEyebrow = card.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawTitle = card.eyebrow.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let similarCard = HomeSimilarSongsCardItem(
+                        id: card.id,
+                        eyebrow: rawEyebrow.isEmpty ? "从你喜欢的歌听起" : rawEyebrow,
+                        title: rawTitle.isEmpty ? "相似歌曲" : rawTitle,
+                        songIDs: songIDs,
+                        artwork: artwork(card.artworkURL)
+                    )
+                    if let remote = card.artworkURL {
+                        nextHeroArtwork[remote, default: []].append(similarCard.$artwork)
+                    }
+                    mixedDeck.append(.similarSongs(similarCard))
+                case .placeholder:
                     mixedDeck.append(.placeholder(.init(
                         id: card.id,
                         eyebrow: card.eyebrow,
@@ -2764,6 +2879,58 @@ private struct NeoMusicHomeCoverCard: View {
                     self.player.requestPlay(
                         songs.map(self.mapSong),
                         from: stationTitle.isEmpty ? "相似艺人" : stationTitle,
+                        shuffled: false,
+                        continuation: continuation,
+                        givesFeedback: false,
+                        onStarted: { [weak self, weak selectedHome = home] in
+                            guard let self, let selectedHome, selectedHome.sessionRevision == revision,
+                                  let continuation else { return }
+                            self.beginRoamingContinuation(continuation)
+                        }
+                    )
+                }
+            } catch is CancellationError {
+            } catch {
+                guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID else { return }
+                self.container.toasts.show(.error(error.localizedDescription))
+            }
+        }
+    }
+
+    func requestSimilarSongsPlayback(cardID: String, songIDs: [Int64], stationTitle: String) {
+        guard !songIDs.isEmpty else {
+            requestQuickAction(.similarSongs)
+            return
+        }
+        LibraryHaptics.lightImpact()
+        guard LibraryNetworkAccess.allowOnlineAction() else { return }
+        cancelPendingPlayback()
+        pendingFeedPlayback = nil
+        pendingQuickAction = nil
+        pendingSimilarSeed = nil
+        model.quickActionRoute = nil
+        model.quickActionPreview = nil
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
+        let revision = home.sessionRevision, userID = effectiveOwnerID
+        let playbackID = playbackRevision
+        playbackTask = Task { [weak self] in
+            defer {
+                if let self, self.playbackRevision == playbackID { self.playbackTask = nil }
+            }
+            do {
+                try Task.checkCancellation()
+                let songs = try await home.performSimilarSongStation(cardID: cardID, songIDs: songIDs)
+                guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID,
+                      home.userID == userID else { return }
+                if !songs.isEmpty {
+                    let continuation = userID.map {
+                        PlaybackQueueContinuation(ownerID: String($0), kind: .similarSongRoaming, sourceIDs: songIDs)
+                    }
+                    self.player.requestPlay(
+                        songs.map(self.mapSong),
+                        from: stationTitle.isEmpty ? "相似歌曲" : stationTitle,
                         shuffled: false,
                         continuation: continuation,
                         givesFeedback: false,

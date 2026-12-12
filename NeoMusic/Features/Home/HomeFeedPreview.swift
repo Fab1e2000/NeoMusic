@@ -145,6 +145,11 @@ struct HomeFeedPreview: View {
                             selected = "播放「\(card.title)」"
                         }
                         .id(entry.id)
+                    case .similarSongs(let card):
+                        HomeSimilarSongsHeroCard(card: card, state: .idle) {
+                            selected = "播放「\(card.title)」"
+                        }
+                        .id(entry.id)
                     case .radarPlaylist(let card):
                         HomeRadarPlaylistHeroCard(
                             card: card,

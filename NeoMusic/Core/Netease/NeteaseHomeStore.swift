@@ -792,6 +792,64 @@ import Observation
         return try result.get()
     }
 
+    func performSimilarSongStation(cardID: String, songIDs: [Int64]) async throws -> [NeteaseMusicSong] {
+        if let existing = similarArtistTasks[cardID] {
+            let revision = generation
+            let result = await withTaskCancellationHandler { await existing.result } onCancel: { existing.cancel() }
+            guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+            return try result.get()
+        }
+        let revision = generation, credential = credential
+        similarArtistStates[cardID] = .loading
+        onChange?()
+        let task = Task<[NeteaseMusicSong], Error> {
+            defer { if generation == revision { similarArtistTasks[cardID] = nil } }
+            do {
+                let songs: [NeteaseMusicSong]
+                if let credential {
+                    let roaming = try await client.similarRoamingFM(
+                        sourceType: .song,
+                        sourceIDs: songIDs,
+                        credential: credential,
+                        limit: 9
+                    )
+                    if !roaming.isEmpty {
+                        songs = roaming
+                    } else if let firstID = songIDs.first {
+                        songs = try await client.similarSongs(id: firstID, credential: credential)
+                    } else {
+                        songs = []
+                    }
+                } else if let firstID = songIDs.first {
+                    songs = try await client.similarSongs(id: firstID, credential: nil)
+                } else {
+                    songs = []
+                }
+                try Task.checkCancellation()
+                guard generation == revision else { throw CancellationError() }
+                var seen = Set<Int64>()
+                let valid = songs.filter { $0.id > 0 && !$0.unavailable && seen.insert($0.id).inserted }
+                guard !valid.isEmpty else { throw NeteaseHomeActionError.emptySongs }
+                actionSongs = valid
+                rebuildSongCatalog()
+                similarArtistStates[cardID] = nil
+                onChange?()
+                return valid
+            } catch {
+                sessionScope.report(error, revision: revision, signedIn: credential != nil)
+                if generation == revision {
+                    similarArtistStates[cardID] = Task.isCancelled || error is CancellationError ? nil : .failed(error.localizedDescription)
+                    onChange?()
+                }
+                throw error
+            }
+        }
+        similarArtistTasks[cardID] = task
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+        guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+        return try result.get()
+    }
+
     func nextSimilarRoamingSongs(
         sourceType: NeteaseSimilarRoamingSourceType,
         sourceIDs: [Int64]

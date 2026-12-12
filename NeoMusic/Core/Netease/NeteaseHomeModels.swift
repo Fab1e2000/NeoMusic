@@ -110,6 +110,27 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         let resourceID: String
         let artworkURL: URL?
         var artists: [ArtistBadge]? = nil
+
+        var parsedResourceIDs: [Int64] {
+            let trimmed = resourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return [] }
+            if let data = trimmed.data(using: .utf8),
+               let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                var seen = Set<Int64>()
+                return array.compactMap { value -> Int64? in
+                    if let n = value as? Int64 { return n }
+                    if let n = value as? Int { return Int64(n) }
+                    if let s = value as? String { return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    return nil
+                }.filter { $0 > 0 && seen.insert($0).inserted }
+            }
+            var seen = Set<Int64>()
+            return trimmed
+                .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                .split(separator: ",")
+                .compactMap { Int64($0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\"'")))) }
+                .filter { $0 > 0 && seen.insert($0).inserted }
+        }
     }
 
     var blocks: [Block]
