@@ -25,6 +25,7 @@ enum NeteaseHomeCategory: String, CaseIterable, Codable, Sendable {
 enum NeteaseHomeShelfKind: String, Codable, Sendable, Equatable {
     case songs
     case covers
+    case placeholder
 }
 
 enum NeteasePlaylistTitle {
@@ -84,9 +85,37 @@ enum NeteaseHomeActionError: LocalizedError {
 
 /// Homepage resources follow the existing NeoDizzy/MeloX GPL-3.0 resource mapping.
 struct NeteaseHomeFeed: Codable, Sendable, Equatable {
+    struct HeroCard: Codable, Sendable, Equatable, Identifiable {
+        struct ArtistBadge: Codable, Sendable, Equatable, Identifiable {
+            let id: Int64
+            let name: String
+            let artworkURL: URL?
+        }
+
+        enum Kind: String, Codable, Sendable, Equatable {
+            case dailySongs
+            case heartMode
+            case privateRoaming
+            case playlist
+            case similarArtist
+            case similarSong
+            case placeholder
+        }
+
+        let id: String
+        let kind: Kind
+        let eyebrow: String
+        let title: String
+        let subtitle: String
+        let resourceID: String
+        let artworkURL: URL?
+        var artists: [ArtistBadge]? = nil
+    }
+
     var blocks: [Block]
     let hasMore: Bool?
     let cursor: String?
+    var heroCards: [HeroCard]? = nil
 
     enum BlockKind: String, Codable, Sendable {
         case charts = "NEOMUSIC_CHARTS"
@@ -110,20 +139,39 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             "HOMEPAGE_BLOCK_YUNCUN_PRODUCED",
             "HOMEPAGE_BLOCK_VIDEO_PLAYLIST",
             "HOMEPAGE_BLOCK_NEW_HOT_COMMENT",
-            "HOMEPAGE_VOICEBOOK_RCMD"
+            "HOMEPAGE_VOICEBOOK_RCMD",
+            "PAGE_RECOMMEND_SHORTCUT",
+            "PAGE_RECOMMEND_SURVEY",
+            "PAGE_RECOMMEND_FANS_GROUP_LEADER",
+            "PAGE_RECOMMEND_VIP_SMALL_CARD",
+            "PAGE_RECOMMEND_VIP_MODULE"
         ]
 
         private static let excludedCodeTokens: [String] = [
             "BANNER", "DRAGON_BALL", "CALENDAR", "TOPIC",
-            "PODCAST", "VOICE", "VIDEO", "YUNCUN",
-            "COMMENT", "LIVE", "KSONG", "AD_", "GAME"
+            "PODCAST", "AUDIOBOOK", "AUDIO_BOOK", "VOICE", "VIDEO", "YUNCUN",
+            "COMMENT", "LIVE", "KSONG", "AD_", "GAME", "SURVEY", "FANS_GROUP"
+        ]
+
+        private static let placeholderBlockCodes: Set<String> = [
+            "PAGE_RECOMMEND_ARTIST_TREND",
+            "PAGE_RECOMMEND_MUSIC_FM_LIST"
         ]
 
         var kind: BlockKind? {
             switch blockCode {
-            case "HOMEPAGE_BLOCK_TOPLIST": .charts
-            case "HOMEPAGE_BLOCK_OLD_SUBSCRIBE_ARTIST_NEW": .followedArtists
-            case "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG_ALBUM": .newReleases
+            case "HOMEPAGE_BLOCK_TOPLIST", "PAGE_RECOMMEND_RANK": .charts
+            case "HOMEPAGE_BLOCK_OLD_SUBSCRIBE_ARTIST_NEW", "PAGE_RECOMMEND_ARTIST_TREND": .followedArtists
+            case "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG_ALBUM", "PAGE_RECOMMEND_NEW_SONG_AND_ALBUM": .newReleases
+            case "PAGE_RECOMMEND_RADAR": .radarPlaylists
+            case "PAGE_RECOMMEND_SPECIAL_CLOUD_VILLAGE_PLAYLIST": .recommendedPlaylists
+            case "PAGE_RECOMMEND_SCENE_PLAYLIST_LOCATION",
+                 "PAGE_RECOMMEND_FEELING_PLAYLIST_LOCATION",
+                 "PAGE_RECOMMEND_COMBINATION",
+                 "PAGE_RECOMMEND_MIXED_ARTIST_PLAYLIST",
+                 "PAGE_RECOMMEND_FIRM_PLAYLIST",
+                 "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST": .officialPlaylists
+            case "PAGE_RECOMMEND_RED_SIMILAR_SONG", "PAGE_RECOMMEND_PRIVATE_RCMD_SONG": .recommendedSongs
             default: BlockKind(rawValue: blockCode)
             }
         }
@@ -136,7 +184,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             if Self.excludedBlockCodes.contains(upper) { return true }
             if Self.excludedCodeTokens.contains(where: { upper.contains($0) }) { return true }
             let normalizedTitle = title.filter { !$0.isWhitespace }
-            if normalizedTitle == "视频合辑" || normalizedTitle == "音乐日历" { return true }
+            if normalizedTitle == "视频合辑" || normalizedTitle == "音乐日历" || normalizedTitle == "最近常听" { return true }
             if normalizedTitle.contains("播客") || normalizedTitle.contains("有声书") { return true }
             return false
         }
@@ -147,6 +195,8 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             switch blockCode {
             case "NEOMUSIC_NEW_SONGS": return .newSongs
             case "NEOMUSIC_RECOMMENDED_PLAYLISTS": return .recommendedPlaylists
+            case "PAGE_RECOMMEND_RED_SIMILAR_SONG": return .likedSongs
+            case "PAGE_RECOMMEND_PRIVATE_RCMD_SONG": return .songRecommendations
             default: break
             }
             switch kind {
@@ -168,15 +218,24 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         var shelfKind: NeteaseHomeShelfKind? {
             guard !isNonMusicBlock,
                   !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            if Self.placeholderBlockCodes.contains(blockCode) {
+                return resources.contains(where: \.isDisplayable) ? .placeholder : nil
+            }
             var songCount = 0
             var coverCount = 0
+            var placeholderCount = 0
             for resource in resources where resource.isDisplayable {
                 let type = resource.resourceType?.lowercased() ?? ""
                 if type == "song" {
                     if resource.song != nil { songCount += 1 }
                 } else if ["list", "playlist", "album", "artist"].contains(type) {
                     coverCount += 1
+                } else if type == "placeholder" {
+                    placeholderCount += 1
                 }
+            }
+            if placeholderCount > 0 && songCount == 0 && coverCount == 0 {
+                return .placeholder
             }
             guard songCount + coverCount > 0 else { return nil }
             if kind == .recommendedSongs || kind == .vipSongs || blockCode == "NEOMUSIC_NEW_SONGS" {
@@ -273,8 +332,12 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         var isDisplayable: Bool { !title.isEmpty && (resourceType?.lowercased() != "song" || song != nil) }
         var numericID: Int64? { resourceID.flatMap(Int64.init) }
         var isSupportedMusicResource: Bool {
+            let type = resourceType?.lowercased() ?? ""
+            if type == "placeholder" {
+                return !(resourceID ?? "").isEmpty && !title.isEmpty
+            }
             guard let numericID, numericID > 0 else { return false }
-            return ["song", "list", "playlist", "album", "artist"].contains(resourceType?.lowercased() ?? "")
+            return ["song", "list", "playlist", "album", "artist"].contains(type)
         }
         var title: String { uiElement?.mainTitle?.title ?? song?.title ?? "" }
         var artworkURL: URL? { NeteaseMusicClient.url(uiElement?.image?.imageUrl) ?? song?.artworkURL }
@@ -286,6 +349,16 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         }
         init(song: NeteaseMusicSong) {
             resourceType = "song"; resourceID = String(song.id); uiElement = nil; self.song = song
+        }
+        init(resourceType: String, resourceID: String, title: String, subtitle: String?, image: String?, song: NeteaseMusicSong? = nil) {
+            self.resourceType = resourceType
+            self.resourceID = resourceID
+            self.uiElement = .init(
+                mainTitle: .init(title: title),
+                subTitle: subtitle.map { .init(title: $0) },
+                image: image.map { .init(imageUrl: $0) }
+            )
+            self.song = song
         }
         init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -313,7 +386,478 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             }
             else { result.append(block) }
         }
-        return .init(blocks: result, hasMore: page.hasMore, cursor: page.cursor)
+        return .init(blocks: result, hasMore: page.hasMore, cursor: page.cursor, heroCards: heroCards ?? page.heroCards)
+    }
+}
+
+nonisolated enum NeteaseRecommendPageParser {
+    struct ParsedPage: Sendable {
+        let heroCards: [NeteaseHomeFeed.HeroCard]
+        let blocks: [NeteaseHomeFeed.Block]
+        let hasMore: Bool
+        let nextCursor: String?
+        let blockCodeOrderList: String?
+        let algDemoteBlockCodeOrderList: String?
+        let callbackParameters: String?
+        let rawPositionCodes: [String]
+    }
+
+    static let defaultFallbackOrder: [String] = [
+        "PAGE_RECOMMEND_DAILY_RECOMMEND", "PAGE_RECOMMEND_FANS_GROUP_LEADER",
+        "PAGE_RECOMMEND_VIP_SMALL_CARD", "PAGE_RECOMMEND_VIP_MODULE", "PAGE_RECOMMEND_BANNER_6",
+        "PAGE_RECOMMEND_RADAR", "PAGE_RECOMMEND_BANNER_1", "PAGE_RECOMMEND_FEELING_PLAYLIST_LOCATION",
+        "PAGE_RECOMMEND_SHORTCUT", "PAGE_RECOMMEND_SCENE_PLAYLIST_LOCATION", "PAGE_RECOMMEND_COMBINATION",
+        "PAGE_RECOMMEND_SPECIAL_CLOUD_VILLAGE_PLAYLIST", "PAGE_RECOMMEND_SURVEY", "PAGE_RECOMMEND_FIRM_PLAYLIST",
+        "PAGE_RECOMMEND_RANK", "PAGE_RECOMMEND_NEW_SONG_AND_ALBUM", "PAGE_RECOMMEND_RED_SIMILAR_SONG",
+        "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST", "PAGE_RECOMMEND_PRIVATE_RCMD_SONG", "PAGE_RECOMMEND_ARTIST_TREND",
+        "PAGE_RECOMMEND_PODCAST_RADIO_PROGRAM"
+    ]
+
+    private static let excludedPositionCodes: Set<String> = [
+        "PAGE_RECOMMEND_SHORTCUT",
+        "PAGE_RECOMMEND_SURVEY",
+        "PAGE_RECOMMEND_FANS_GROUP_LEADER",
+        "PAGE_RECOMMEND_VIP_SMALL_CARD",
+        "PAGE_RECOMMEND_VIP_MODULE"
+    ]
+
+    private static let excludedPositionTokens: [String] = [
+        "PODCAST", "AUDIOBOOK", "AUDIO_BOOK", "VOICE",
+        "BANNER", "SURVEY", "FANS_GROUP", "VIP_", "AD_", "LIVE", "VIDEO", "GAME"
+    ]
+
+    static func cleanCoverURL(_ raw: String?) -> URL? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let stripped: String
+        if let queryIndex = raw.firstIndex(of: "?"), raw.contains("music.126.net") {
+            stripped = String(raw[..<queryIndex])
+        } else {
+            stripped = raw
+        }
+        return NeteaseMusicClient.url(stripped)
+    }
+
+    static func parsePage(from data: Data) throws -> ParsedPage {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = root["data"] as? [String: Any] else {
+            throw NeteaseAccountError.invalidResponse
+        }
+        let rawBlocks = (payload["blocks"] as? [[String: Any]]) ?? []
+        var heroCards: [NeteaseHomeFeed.HeroCard] = []
+        var blocks: [NeteaseHomeFeed.Block] = []
+        var rawPositions: [String] = []
+
+        for rawBlock in rawBlocks {
+            guard let positionCode = rawBlock["positionCode"] as? String, !positionCode.isEmpty else { continue }
+            rawPositions.append(positionCode)
+
+            if positionCode == "PAGE_RECOMMEND_DAILY_RECOMMEND" {
+                if let dsl = rawBlock["dslData"] as? [String: Any] {
+                    heroCards.append(contentsOf: parseHeroCards(from: dsl))
+                }
+                continue
+            }
+
+            if isExcluded(positionCode: positionCode, rawBlock: rawBlock) {
+                continue
+            }
+
+            guard let dsl = rawBlock["dslData"] as? [String: Any] else { continue }
+            if let parsed = parseMusicBlock(positionCode: positionCode, dsl: dsl) {
+                blocks.append(parsed)
+            }
+        }
+
+        let hasMore = (payload["hasMore"] as? Bool) == true
+        let cursorString: String? = {
+            if let value = payload["cursor"] as? String, !value.isEmpty { return value }
+            if let value = payload["cursor"] as? Int { return String(value) }
+            if let value = payload["cursor"] as? Int64 { return String(value) }
+            return nil
+        }()
+
+        return ParsedPage(
+            heroCards: heroCards,
+            blocks: blocks,
+            hasMore: hasMore,
+            nextCursor: cursorString,
+            blockCodeOrderList: payload["blockCodeOrderList"] as? String,
+            algDemoteBlockCodeOrderList: payload["algDemoteBlockCodeOrderList"] as? String,
+            callbackParameters: payload["callbackParameters"] as? String,
+            rawPositionCodes: rawPositions
+        )
+    }
+
+    private static func isExcluded(positionCode: String, rawBlock: [String: Any]) -> Bool {
+        let upper = positionCode.uppercased()
+        if excludedPositionCodes.contains(upper) { return true }
+        if excludedPositionTokens.contains(where: { upper.contains($0) }) { return true }
+        if let nativeData = rawBlock["nativeData"] as? [String: Any], nativeData["banners"] != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func isExcludedHeroResource(_ item: [String: Any]) -> Bool {
+        let type = (item["resourceType"] as? String ?? "").lowercased()
+        let moduleType = (item["moduleType"] as? String ?? "").lowercased()
+        let subTitle = (item["subTitle"] as? String ?? "")
+        if type.contains("podcast") || type.contains("voice") || type.contains("dj") || type.contains("ad") {
+            return true
+        }
+        if moduleType.contains("podcast") || moduleType.contains("voice") || moduleType.contains("ad") {
+            return true
+        }
+        if subTitle.contains("播客") || subTitle.contains("有声书") || subTitle.contains("广告") {
+            return true
+        }
+        return false
+    }
+
+    private static func parseHeroCards(from dsl: [String: Any]) -> [NeteaseHomeFeed.HeroCard] {
+        guard let content = findContentNode(in: dsl, depth: 4),
+              let resources = (content["resources"] ?? content["items"]) as? [[String: Any]] else {
+            return []
+        }
+        var cards: [NeteaseHomeFeed.HeroCard] = []
+        var seenIDs = Set<String>()
+        for (index, item) in resources.enumerated() {
+            if isExcludedHeroResource(item) { continue }
+            let rawType = (item["resourceType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resourceID = stringValue(item["resourceId"]) ?? ""
+            let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let singleLine = (item["singleLineTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let subTitle = (item["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cover = cleanCoverURL((item["coverImg"] as? String) ?? (item["coverUrl"] as? String))
+
+            let kind: NeteaseHomeFeed.HeroCard.Kind
+            switch rawType {
+            case "dailySongs": kind = .dailySongs
+            case "star": kind = .heartMode
+            case "fm": kind = .privateRoaming
+            case "playList", "playlist", "list": kind = .playlist
+            case "similarArtist": kind = .similarArtist
+            case "similarSong": kind = .similarSong
+            default: kind = .placeholder
+            }
+
+            let eyebrow = subTitle.isEmpty ? defaultEyebrow(for: kind) : subTitle
+            let resolvedTitle = title.isEmpty ? eyebrow : title
+            guard !resolvedTitle.isEmpty else { continue }
+            let cardID = "\(kind.rawValue):\(resourceID.isEmpty ? String(index) : resourceID)"
+            guard seenIDs.insert(cardID).inserted else { continue }
+            let artists = parseHeroArtists(from: item, fallbackResourceID: resourceID, fallbackTitle: resolvedTitle, fallbackCover: cover)
+            cards.append(NeteaseHomeFeed.HeroCard(
+                id: cardID,
+                kind: kind,
+                eyebrow: eyebrow,
+                title: resolvedTitle,
+                subtitle: singleLine,
+                resourceID: resourceID,
+                artworkURL: cover ?? artists?.first?.artworkURL,
+                artists: artists
+            ))
+        }
+        return cards
+    }
+
+    private static func parseHeroArtists(
+        from item: [String: Any],
+        fallbackResourceID: String,
+        fallbackTitle: String,
+        fallbackCover: URL?
+    ) -> [NeteaseHomeFeed.HeroCard.ArtistBadge]? {
+        if let ext = item["resourceExtInfo"] as? [String: Any],
+           let rawArtists = ext["artists"] as? [[String: Any]] {
+            var parsed: [NeteaseHomeFeed.HeroCard.ArtistBadge] = []
+            var seen = Set<Int64>()
+            for artist in rawArtists {
+                guard let id = int64Value(artist["id"]), id > 0, seen.insert(id).inserted else { continue }
+                let name = (artist["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let cover = cleanCoverURL((artist["imgUrl"] as? String) ?? (artist["picUrl"] as? String) ?? (artist["img1v1Url"] as? String))
+                parsed.append(.init(id: id, name: name, artworkURL: cover))
+            }
+            if !parsed.isEmpty { return parsed }
+        }
+        guard (item["resourceType"] as? String) == "similarArtist" else { return nil }
+        let ids = parseIDArray(from: fallbackResourceID)
+        guard !ids.isEmpty else { return nil }
+        let names = fallbackTitle
+            .split(whereSeparator: { $0 == "、" || $0 == "," || $0 == "，" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return ids.enumerated().map { idx, id in
+            .init(
+                id: id,
+                name: idx < names.count ? names[idx] : "",
+                artworkURL: idx == 0 ? fallbackCover : nil
+            )
+        }
+    }
+
+    private static func parseIDArray(from raw: String) -> [Int64] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if let data = trimmed.data(using: .utf8),
+           let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+            var seen = Set<Int64>()
+            return array.compactMap(int64Value).filter { $0 > 0 && seen.insert($0).inserted }
+        }
+        var seen = Set<Int64>()
+        return trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .split(separator: ",")
+            .compactMap { Int64($0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\"'")))) }
+            .filter { $0 > 0 && seen.insert($0).inserted }
+    }
+
+    private static func defaultEyebrow(for kind: NeteaseHomeFeed.HeroCard.Kind) -> String {
+        switch kind {
+        case .dailySongs: "每日推荐"
+        case .heartMode: "心动模式"
+        case .privateRoaming: "私人漫游"
+        case .playlist: "精选歌单"
+        case .similarArtist: "相似艺人"
+        case .similarSong: "相似歌曲"
+        case .placeholder: "推荐"
+        }
+    }
+
+    private static func parseMusicBlock(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
+        if positionCode == "PAGE_RECOMMEND_ARTIST_TREND" {
+            return parseArtistTrendPlaceholder(positionCode: positionCode, dsl: dsl)
+        }
+
+        guard let contentNode = findContentNode(in: dsl, depth: 4) else { return nil }
+        let title = extractTitle(positionCode: positionCode, dsl: dsl, content: contentNode)
+        guard !title.isEmpty else { return nil }
+
+        // 1. Grouped song rows (e.g. PAGE_RECOMMEND_RED_SIMILAR_SONG, PAGE_RECOMMEND_PRIVATE_RCMD_SONG)
+        if let innerContent = contentNode["content"] as? [String: Any],
+           let groups = innerContent["items"] as? [[String: Any]] {
+            var creatives: [NeteaseHomeFeed.Creative] = []
+            for (groupIndex, group) in groups.enumerated() {
+                let rawSongs = (group["items"] as? [[String: Any]]) ?? []
+                var resources: [NeteaseHomeFeed.Resource] = []
+                for songDict in rawSongs {
+                    guard let songID = int64Value(songDict["resourceId"]), songID > 0 else { continue }
+                    let songTitle = (songDict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    guard !songTitle.isEmpty else { continue }
+                    let artist = (songDict["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let cover = cleanCoverURL((songDict["coverUrl"] as? String) ?? (songDict["coverImg"] as? String))
+                    let song = NeteaseMusicSong(
+                        id: songID,
+                        title: songTitle,
+                        artist: artist,
+                        album: "",
+                        artworkURL: cover,
+                        duration: 0
+                    )
+                    resources.append(NeteaseHomeFeed.Resource(song: song))
+                }
+                if !resources.isEmpty {
+                    creatives.append(NeteaseHomeFeed.Creative(
+                        creativeId: "\(positionCode)#\(groupIndex)",
+                        creativeType: "songGroup",
+                        uiElement: nil,
+                        resources: resources
+                    ))
+                }
+            }
+            guard !creatives.isEmpty else { return nil }
+            return NeteaseHomeFeed.Block(
+                blockCode: positionCode,
+                uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
+                creatives: creatives
+            )
+        }
+
+        // 2. Flat resources/items shelf (playlists, toplists, or unimplemented card styles -> placeholder)
+        guard let rawResources = (contentNode["resources"] ?? contentNode["items"]) as? [[String: Any]],
+              !rawResources.isEmpty else {
+            return nil
+        }
+
+        let isRadar = positionCode == "PAGE_RECOMMEND_RADAR"
+        var parsedResources: [NeteaseHomeFeed.Resource] = []
+        var placeholderResources: [NeteaseHomeFeed.Resource] = []
+
+        for (idx, item) in rawResources.enumerated() {
+            let rawType = (item["resourceType"] as? String ?? "").lowercased()
+            if rawType.contains("podcast") || rawType.contains("dj") || rawType.contains("voice") { continue }
+            let rawID = stringValue(item["resourceId"]) ?? ""
+            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawSub = (item["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cover = cleanCoverURL((item["coverImg"] as? String) ?? (item["coverUrl"] as? String))?.absoluteString
+
+            if ["playlist", "list", "toplist"].contains(rawType),
+               let numericID = Int64(rawID), numericID > 0 {
+                let displayTitle: String
+                if isRadar,
+                   let ext = item["resourceExtInfo"] as? [String: Any],
+                   let coverText = ext["coverText"] as? [String],
+                   !coverText.isEmpty {
+                    let joined = coverText.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    displayTitle = joined.isEmpty ? rawTitle : joined
+                } else {
+                    displayTitle = rawTitle
+                }
+                guard !displayTitle.isEmpty else { continue }
+                let subtitle = isRadar ? "云音乐私人雷达" : (rawSub.isEmpty ? nil : rawSub)
+                parsedResources.append(NeteaseHomeFeed.Resource(
+                    resourceType: "list",
+                    resourceID: String(numericID),
+                    title: displayTitle,
+                    subtitle: subtitle,
+                    image: cover
+                ))
+            } else if rawType == "album" || rawType == "artist",
+                      let numericID = Int64(rawID), numericID > 0, !rawTitle.isEmpty {
+                parsedResources.append(NeteaseHomeFeed.Resource(
+                    resourceType: rawType,
+                    resourceID: String(numericID),
+                    title: rawTitle,
+                    subtitle: rawSub.isEmpty ? nil : rawSub,
+                    image: cover
+                ))
+            } else if !rawTitle.isEmpty {
+                placeholderResources.append(NeteaseHomeFeed.Resource(
+                    resourceType: "placeholder",
+                    resourceID: rawID.isEmpty ? "\(positionCode)#\(idx)" : rawID,
+                    title: rawTitle,
+                    subtitle: rawSub.isEmpty ? nil : rawSub,
+                    image: cover
+                ))
+            }
+        }
+
+        if !parsedResources.isEmpty {
+            return NeteaseHomeFeed.Block(
+                blockCode: positionCode,
+                uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
+                creatives: [.init(creativeId: positionCode, creativeType: nil, uiElement: nil, resources: parsedResources)]
+            )
+        }
+
+        if !placeholderResources.isEmpty {
+            return NeteaseHomeFeed.Block(
+                blockCode: positionCode,
+                uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
+                creatives: [.init(creativeId: positionCode, creativeType: "placeholder", uiElement: nil, resources: placeholderResources)]
+            )
+        }
+
+        return nil
+    }
+
+    private static func parseArtistTrendPlaceholder(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
+        var title = ""
+        var rawItems: [[String: Any]] = []
+        for value in dsl.values {
+            guard let dict = value as? [String: Any] else { continue }
+            if title.isEmpty, let blockTitle = dict["blockTitle"] as? String, !blockTitle.isEmpty {
+                title = blockTitle
+            }
+            if rawItems.isEmpty, let items = dict["items"] as? [[String: Any]], !items.isEmpty {
+                rawItems = items
+            }
+        }
+        if title.isEmpty { title = "你关注的艺人新动向" }
+        guard !rawItems.isEmpty else { return nil }
+        let resources: [NeteaseHomeFeed.Resource] = rawItems.enumerated().compactMap { idx, item in
+            let itemTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !itemTitle.isEmpty else { return nil }
+            let artist = (item["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let tagText = (item["tagText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let desc = [tagText, artist].filter { !$0.isEmpty }.joined(separator: " · ")
+            let cover = cleanCoverURL((item["coverUrl"] as? String) ?? (item["coverImg"] as? String))?.absoluteString
+            let rawID = stringValue(item["resourceId"]) ?? "\(positionCode)#\(idx)"
+            return NeteaseHomeFeed.Resource(
+                resourceType: "placeholder",
+                resourceID: rawID,
+                title: itemTitle,
+                subtitle: desc.isEmpty ? nil : desc,
+                image: cover
+            )
+        }
+        guard !resources.isEmpty else { return nil }
+        return NeteaseHomeFeed.Block(
+            blockCode: positionCode,
+            uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
+            creatives: [.init(creativeId: positionCode, creativeType: "placeholder", uiElement: nil, resources: resources)]
+        )
+    }
+
+    private static func findContentNode(in node: [String: Any], depth: Int) -> [String: Any]? {
+        if node["resources"] is [[String: Any]] || node["items"] is [[String: Any]] || node["content"] is [String: Any] {
+            return node
+        }
+        guard depth > 0 else { return nil }
+        if let blockResource = node["blockResource"] as? [String: Any],
+           let found = findContentNode(in: blockResource, depth: depth - 1) {
+            return found
+        }
+        let ignoredKeys: Set<String> = ["header", "extInfo", "track", "log", "client"]
+        for key in node.keys.sorted() where !ignoredKeys.contains(key) {
+            if let child = node[key] as? [String: Any],
+               let found = findContentNode(in: child, depth: depth - 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func extractTitle(positionCode: String, dsl: [String: Any], content: [String: Any]) -> String {
+        let candidates: [String?] = [
+            (content["header"] as? [String: Any])?["title"] as? String,
+            content["title"] as? String,
+            (dsl["header"] as? [String: Any])?["title"] as? String,
+            dsl["title"] as? String
+        ]
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        if positionCode == "PAGE_RECOMMEND_RADAR" { return "雷达歌单" }
+        if positionCode == "PAGE_RECOMMEND_RANK" { return "排行榜" }
+        return ""
+    }
+
+    private static func stringValue(_ raw: Any?) -> String? {
+        if let str = raw as? String, !str.isEmpty { return str }
+        if let num = raw as? Int64 { return String(num) }
+        if let num = raw as? Int { return String(num) }
+        if let num = raw as? NSNumber { return num.stringValue }
+        return nil
+    }
+
+    private static func int64Value(_ raw: Any?) -> Int64? {
+        if let num = raw as? Int64 { return num }
+        if let num = raw as? Int { return Int64(num) }
+        if let str = raw as? String { return Int64(str) }
+        if let num = raw as? NSNumber { return num.int64Value }
+        return nil
+    }
+
+    static func enrichSongs(in blocks: [NeteaseHomeFeed.Block], lookup: [Int64: NeteaseMusicSong]) -> [NeteaseHomeFeed.Block] {
+        guard !lookup.isEmpty else { return blocks }
+        return blocks.map { block in
+            guard block.shelfKind == .songs, let creatives = block.creatives else { return block }
+            let updatedCreatives = creatives.map { creative -> NeteaseHomeFeed.Creative in
+                let updatedResources = (creative.resources ?? []).map { resource -> NeteaseHomeFeed.Resource in
+                    guard let song = resource.song, let enriched = lookup[song.id] else { return resource }
+                    return NeteaseHomeFeed.Resource(song: enriched)
+                }
+                return NeteaseHomeFeed.Creative(
+                    creativeId: creative.creativeId,
+                    creativeType: creative.creativeType,
+                    uiElement: creative.uiElement,
+                    resources: updatedResources
+                )
+            }
+            return NeteaseHomeFeed.Block(blockCode: block.blockCode, uiElement: block.uiElement, creatives: updatedCreatives)
+        }
     }
 }
 
@@ -326,74 +870,224 @@ extension NeteaseMusicClient {
         return response.data
     }
 
+    @concurrent func homeRecommendFeed(credential: NeteaseCredential?, refresh: Bool = false) async throws -> NeteaseHomeFeed {
+        var allHeroCards: [NeteaseHomeFeed.HeroCard] = []
+        var allBlocks: [NeteaseHomeFeed.Block] = []
+        var loadedPositions: [String] = []
+        var cursor = "0"
+        var seenCursors = Set<String>()
+        var blockCodeOrderList: String?
+        var algDemoteOrder = Self.jsonString(NeteaseRecommendPageParser.defaultFallbackOrder) ?? "[]"
+        var callbackParameters = ""
+
+        for pageIndex in 1...6 {
+            try Task.checkCancellation()
+            let fields = Self.recommendPageFields(
+                pageIndex: pageIndex,
+                refresh: refresh,
+                cursor: cursor,
+                loadedPositions: loadedPositions,
+                blockCodeOrderList: blockCodeOrderList,
+                algDemoteOrder: pageIndex == 1 ? algDemoteOrder : nil,
+                callbackParameters: callbackParameters
+            )
+            let raw = try await transport.request(
+                path: "/api/link/page/rcmd/resource/show",
+                fields: fields,
+                credential: credential,
+                profile: .recommend,
+                retryTLS: true
+            )
+            try Task.checkCancellation()
+            let parsed = try NeteaseRecommendPageParser.parsePage(from: raw)
+            if allHeroCards.isEmpty { allHeroCards = parsed.heroCards }
+            for block in parsed.blocks where !allBlocks.contains(where: { $0.contentIdentity == block.contentIdentity }) {
+                allBlocks.append(block)
+            }
+            for pos in parsed.rawPositionCodes where !loadedPositions.contains(pos) {
+                loadedPositions.append(pos)
+            }
+            if let demote = parsed.algDemoteBlockCodeOrderList, !demote.isEmpty {
+                algDemoteOrder = demote
+            }
+            guard parsed.hasMore,
+                  let nextCursor = parsed.nextCursor,
+                  !nextCursor.isEmpty,
+                  nextCursor != cursor,
+                  seenCursors.insert(nextCursor).inserted else {
+                break
+            }
+            cursor = nextCursor
+            blockCodeOrderList = parsed.blockCodeOrderList
+            callbackParameters = parsed.callbackParameters ?? ""
+        }
+
+        // Batch-enrich recommended songs with full metadata (duration, album, artists) in a single call.
+        var seenSongIDs = Set<Int64>()
+        let songIDs = allBlocks
+            .filter { $0.shelfKind == .songs }
+            .flatMap { $0.resources.compactMap(\.song?.id) }
+            .filter { $0 > 0 && seenSongIDs.insert($0).inserted }
+        if !songIDs.isEmpty, let enriched = try? await songs(ids: Array(songIDs.prefix(100)), credential: credential) {
+            let lookup = Dictionary(enriched.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            allBlocks = NeteaseRecommendPageParser.enrichSongs(in: allBlocks, lookup: lookup)
+        }
+
+        return NeteaseHomeFeed(blocks: allBlocks, hasMore: false, cursor: nil, heroCards: allHeroCards)
+    }
+
+    /// Builds a continuous station queue for a Similar Artists hero card by interleaving
+    /// the seed artists' signature tracks and expanding with related artists when needed.
+    @concurrent func similarArtistStationSongs(
+        artistIDs: [Int64],
+        credential: NeteaseCredential?
+    ) async throws -> [NeteaseMusicSong] {
+        var seenIDs = Set<Int64>()
+        let uniqueSeedIDs = artistIDs.filter { $0 > 0 && seenIDs.insert($0).inserted }
+        guard !uniqueSeedIDs.isEmpty else { throw NeteaseHomeActionError.emptySongs }
+
+        let primaryIDs = Array(uniqueSeedIDs.prefix(3))
+        let seedTracksByArtist = await fetchHotSongsByArtist(ids: primaryIDs, credential: credential)
+
+        var orderedBuckets: [[NeteaseMusicSong]] = primaryIDs.compactMap { id in
+            guard let tracks = seedTracksByArtist[id], !tracks.isEmpty else { return nil }
+            return tracks
+        }
+
+        if let firstArtistID = primaryIDs.first {
+            let related = (try? await similarArtists(id: firstArtistID, credential: credential)) ?? []
+            let extraIDs = related.map(\.id).filter { $0 > 0 && seenIDs.insert($0).inserted }.prefix(2)
+            if !extraIDs.isEmpty {
+                let extraTracksByArtist = await fetchHotSongsByArtist(ids: Array(extraIDs), credential: credential)
+                for id in extraIDs {
+                    if let tracks = extraTracksByArtist[id], !tracks.isEmpty {
+                        orderedBuckets.append(tracks)
+                    }
+                }
+            }
+        }
+
+        var station: [NeteaseMusicSong] = []
+        var seenSongs = Set<Int64>()
+        let maxPerArtist = 15
+        for round in 0..<maxPerArtist {
+            for bucket in orderedBuckets {
+                guard round < bucket.count else { continue }
+                let song = bucket[round]
+                guard song.id > 0, !song.unavailable, seenSongs.insert(song.id).inserted else { continue }
+                station.append(song)
+                if station.count >= 45 { break }
+            }
+            if station.count >= 45 { break }
+        }
+
+        guard !station.isEmpty else { throw NeteaseHomeActionError.emptySongs }
+        return station
+    }
+
+    @concurrent private func fetchHotSongsByArtist(
+        ids: [Int64],
+        credential: NeteaseCredential?
+    ) async -> [Int64: [NeteaseMusicSong]] {
+        await withTaskGroup(of: (Int64, [NeteaseMusicSong]).self) { group in
+            for id in ids {
+                group.addTask {
+                    let detail = try? await self.artistDetail(id: id, credential: credential)
+                    let valid = (detail?.songs ?? []).filter { $0.id > 0 && !$0.unavailable }
+                    return (id, valid)
+                }
+            }
+            var result: [Int64: [NeteaseMusicSong]] = [:]
+            for await (id, songs) in group {
+                result[id] = songs
+            }
+            return result
+        }
+    }
+
+    private nonisolated static func recommendPageFields(
+        pageIndex: Int,
+        refresh: Bool,
+        cursor: String,
+        loadedPositions: [String],
+        blockCodeOrderList: String?,
+        algDemoteOrder: String?,
+        callbackParameters: String
+    ) -> [String: any Sendable] {
+        let isFirst = pageIndex == 1
+        let refreshAction = isFirst ? (refresh ? "pull" : "init") : "loadMore"
+        let extDict: [String: Any] = [
+            "fmName": ["fmTitle": "漫游", "fmLongTitle": "私人漫游"],
+            "currentExploreHomeType": "main",
+            "homeFrameworkType": "fastPlay",
+            "homeReqSource": "home",
+            "network": "wifi",
+            "refreshAction": refreshAction,
+            "firstRequestPerLaunch": isFirst && !refresh,
+            "clientMobileSize": #"{"width":720,"length":1475}"#,
+            "noteHomeType": "note"
+        ]
+        let adExtDict: [String: Any] = [
+            "homePageType": 1,
+            "sourceFrame": "rcmd",
+            "teenMode": false
+        ]
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        var fields: [String: any Sendable] = [
+            "pageCode": "HOME_RECOMMEND_PAGE",
+            "isFirstScreen": isFirst ? "true" : "false",
+            "cursor": cursor,
+            "refresh": "true",
+            "widthDp": "393",
+            "heightDp": "852",
+            "loadedPositionCodes": loadedPositions.isEmpty ? "" : (jsonString(loadedPositions) ?? ""),
+            "clientCacheBlockCode": "[]",
+            "callbackParameters": callbackParameters,
+            "extJson": jsonString(extDict) ?? "{}",
+            "pageStyleType": "cutBlock",
+            "adExtJson": jsonString(adExtDict) ?? "{}",
+            "reqTimeStamp": String(Int64(Date().timeIntervalSince1970 * 1000)),
+            "clientTime": formatter.string(from: Date()),
+            "ruleJson": "{}"
+        ]
+        if let algDemoteOrder { fields["algDemoteBlockCodeOrderList"] = algDemoteOrder }
+        if let blockCodeOrderList { fields["blockCodeOrderList"] = blockCodeOrderList }
+        return fields
+    }
+
+    private nonisolated static func jsonString(_ object: Any) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     #if DEBUG
     @concurrent func rawHomeFeedReport(credential: NeteaseCredential?) async throws -> String {
         var lines: [String] = [
-            "登录状态：\(credential == nil ? "未登录（匿名）" : "已登录真实账号")"
+            "接口：新版推荐页 (/api/link/page/rcmd/resource/show)",
+            "登录状态：\(credential == nil ? "未登录（匿名）" : "已登录真实账号")",
+            ""
         ]
-        var cursor: String?
-        var seenCursors = Set<String>()
-        var pageIndex = 0
-        var blockIndex = 0
-
-        while pageIndex < 8 {
-            try Task.checkCancellation()
-            pageIndex += 1
-            var fields: [String: any Sendable] = ["refresh": pageIndex == 1]
-            if let cursor, !cursor.isEmpty { fields["cursor"] = cursor }
-            let raw = try await transport.request(path: "/api/homepage/block/page", fields: fields, credential: credential, retryTLS: true)
-            guard let root = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                  let data = root["data"] as? [String: Any] else {
-                lines.append("第 \(pageIndex) 页：无法解析 data 字典")
-                break
+        let feed = try await homeRecommendFeed(credential: credential, refresh: true)
+        if let heroCards = feed.heroCards, !heroCards.isEmpty {
+            lines.append("【首屏大卡】(\(heroCards.count) 张，已过滤播客/广告)")
+            for (idx, card) in heroCards.enumerated() {
+                lines.append("  \(idx + 1). [\(card.kind.rawValue)] \(card.eyebrow) | \(card.title)")
             }
-            if pageIndex == 1 {
-                let pageConfig = data["pageConfig"] as? [String: Any]
-                let mode = (pageConfig?["homepageMode"] as? String) ?? "未知"
-                lines.append("homepageMode：\(mode)")
-                lines.append("data 顶层字段：\(data.keys.sorted().joined(separator: ", "))")
-                lines.append("")
+            lines.append("")
+        }
+        lines.append("【推荐流板块】(\(feed.blocks.count) 栏，已过滤播客/广告/最近常听)")
+        for (idx, block) in feed.blocks.enumerated() {
+            let kind = block.shelfKind?.rawValue ?? "none"
+            let samples = block.resources.prefix(4).map(\.title).joined(separator: " / ")
+            lines.append(String(format: "[%02d] %@ | kind=%@ | %@ (%d 项)",
+                                idx + 1, block.blockCode, kind, block.title, block.resources.count))
+            if !samples.isEmpty {
+                lines.append("     样本：\(samples)")
             }
-            let blocks = (data["blocks"] as? [[String: Any]]) ?? []
-            for block in blocks {
-                blockIndex += 1
-                let code = (block["blockCode"] as? String) ?? "(无代号)"
-                let showType = (block["showType"] as? String) ?? "-"
-                let ui = block["uiElement"] as? [String: Any]
-                let subTitle = (ui?["subTitle"] as? [String: Any])?["title"] as? String
-                let mainTitle = (ui?["mainTitle"] as? [String: Any])?["title"] as? String
-                let title = subTitle ?? mainTitle ?? ""
-                let creatives = (block["creatives"] as? [[String: Any]]) ?? []
-                var resourceTypes: [String] = []
-                var samples: [String] = []
-                for creative in creatives {
-                    if let cTitle = ((creative["uiElement"] as? [String: Any])?["mainTitle"] as? [String: Any])?["title"] as? String,
-                       !cTitle.isEmpty, samples.count < 5, !samples.contains(cTitle) {
-                        samples.append(cTitle)
-                    }
-                    let resources = (creative["resources"] as? [[String: Any]]) ?? []
-                    for res in resources {
-                        if let rt = res["resourceType"] as? String, !resourceTypes.contains(rt) {
-                            resourceTypes.append(rt)
-                        }
-                        if let rTitle = ((res["uiElement"] as? [String: Any])?["mainTitle"] as? [String: Any])?["title"] as? String,
-                           !rTitle.isEmpty, samples.count < 5, !samples.contains(rTitle) {
-                            samples.append(rTitle)
-                        }
-                    }
-                }
-                let hasDSL = block["dslData"] != nil
-                lines.append(String(format: "[%02d] P%d | %@ | showType=%@%@",
-                                    blockIndex, pageIndex, code, showType, hasDSL ? " | 含dslData" : ""))
-                lines.append("     标题：\(title.isEmpty ? "（无标题）" : title) | 资源类型：\(resourceTypes.isEmpty ? "-" : resourceTypes.joined(separator: ","))")
-                if !samples.isEmpty {
-                    lines.append("     样本：\(samples.joined(separator: " / "))")
-                }
-            }
-            let hasMore = (data["hasMore"] as? Bool) == true
-            let nextCursor = data["cursor"] as? String
-            guard hasMore, let nextCursor, !nextCursor.isEmpty, seenCursors.insert(nextCursor).inserted else { break }
-            cursor = nextCursor
         }
         return lines.joined(separator: "\n")
     }

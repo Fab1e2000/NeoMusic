@@ -1,6 +1,8 @@
 import SwiftUI
 import Observation
 import UIKit
+import CoreImage
+import FrontAMCore
 
 struct HomeFeaturedCoverCardItem: Identifiable, Equatable {
     enum Action: Equatable {
@@ -33,21 +35,67 @@ struct HomeFeaturedCoverCardItem: Identifiable, Equatable {
     }
 }
 
+struct HomeSimilarArtistPortrait: Identifiable, Equatable {
+    let id: Int64
+    let name: String
+    @ArtworkResource var artwork: Artwork
+
+    init(id: Int64, name: String, artwork: Artwork) {
+        self.id = id
+        self.name = name
+        self.artwork = artwork
+    }
+}
+
+struct HomeSimilarArtistsCardItem: Identifiable, Equatable {
+    let id: String
+    let eyebrow: String
+    let title: String
+    let artistIDs: [Int64]
+    let portraits: [HomeSimilarArtistPortrait]
+}
+
+struct HomeHeroPlaceholderCardItem: Identifiable, Equatable {
+    let id: String
+    let eyebrow: String
+    let title: String
+    let subtitle: String
+}
+
+struct HomePlaceholderItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+}
+
+struct HomePlaceholderSection: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let items: [HomePlaceholderItem]
+}
+
 enum HomeHeroDeckItem: Identifiable, Equatable {
     case quickAction(HomeQuickActionItem)
     case coverCard(HomeFeaturedCoverCardItem)
+    case similarArtists(HomeSimilarArtistsCardItem)
+    case placeholder(HomeHeroPlaceholderCardItem)
 
     var id: String {
         switch self {
         case .quickAction(let item): "quick:\(item.id.rawValue)"
         case .coverCard(let card): "cover:\(card.id)"
+        case .similarArtists(let card): "similarArtists:\(card.id)"
+        case .placeholder(let card): "placeholder:\(card.id)"
         }
     }
 }
 
 @MainActor @Observable final class HomeHeroDeckModel {
     var items: [HomeHeroDeckItem] = []
+    var placeholderSections: [String: HomePlaceholderSection] = [:]
+    var similarArtistStates: [String: HomeQuickActionState] = [:]
     var playSimilarSeed: (Int64, String) -> Void = { _, _ in }
+    var playSimilarArtists: (String, [Int64], String) -> Void = { _, _, _ in }
 }
 
 struct NeoMusicHomeFeedView: View {
@@ -102,6 +150,17 @@ struct NeoMusicHomeFeedView: View {
                                         playSimilarSeed: heroModel.playSimilarSeed
                                     )
                                     .id(entry.id)
+                                case .similarArtists(let card):
+                                    HomeSimilarArtistsHeroCard(
+                                        card: card,
+                                        state: heroModel.similarArtistStates[card.id] ?? .idle
+                                    ) {
+                                        heroModel.playSimilarArtists(card.id, card.artistIDs, card.title)
+                                    }
+                                    .id(entry.id)
+                                case .placeholder(let card):
+                                    HomeHeroPlaceholderHeroCard(card: card)
+                                        .id(entry.id)
                                 }
                             }
                         }
@@ -112,6 +171,15 @@ struct NeoMusicHomeFeedView: View {
                     .scrollIndicators(.hidden)
                     .scrollClipDisabled()
                     .scrollPosition(id: $heroScrollID, anchor: .leading)
+                    .onChange(of: displayedHeroItems.map(\.id), initial: true) { _, ids in
+                        guard let firstID = ids.first else {
+                            heroScrollID = nil
+                            return
+                        }
+                        if heroScrollID == nil || !ids.contains(where: { $0 == heroScrollID }) {
+                            heroScrollID = firstID
+                        }
+                    }
                     .accessibilityIdentifier("home.quick-actions")
                 }
                 ForEach(model.feedIssues.filter { $0.sectionID == nil }) { issue in
@@ -119,16 +187,20 @@ struct NeoMusicHomeFeedView: View {
                         .padding(.horizontal, HomeMetrics.margin)
                 }
                 ForEach(model.sections) { section in
-                    let issue = model.feedIssues.first { $0.sectionID == section.id }
-                    NeoMusicHomeContentShelf(
-                        section: section,
-                        issue: issue,
-                        ownerID: model.navigationOwnerID,
-                        sources: artworkSources,
-                        prepareNavigation: model.prepareNavigation,
-                        retry: { if let issue { await model.retryIssue(issue.id) } }
-                    ) { item in
-                        model.play(section.id, item.id)
+                    if let placeholder = heroModel.placeholderSections[section.id] {
+                        HomePlaceholderShelf(section: placeholder)
+                    } else {
+                        let issue = model.feedIssues.first { $0.sectionID == section.id }
+                        NeoMusicHomeContentShelf(
+                            section: section,
+                            issue: issue,
+                            ownerID: model.navigationOwnerID,
+                            sources: artworkSources,
+                            prepareNavigation: model.prepareNavigation,
+                            retry: { if let issue { await model.retryIssue(issue.id) } }
+                        ) { item in
+                            model.play(section.id, item.id)
+                        }
                     }
                 }
                 if model.isLoading && model.sections.isEmpty {
@@ -155,6 +227,365 @@ struct NeoMusicHomeFeedView: View {
         .libraryNavigationTitle("主页")
         .libraryHomeNavigation(title: "主页")
         .toolbar { AccountToolbar() }
+    }
+}
+
+struct SimilarArtistCardPalette: Equatable, Sendable {
+    let topRed: Double
+    let topGreen: Double
+    let topBlue: Double
+    let bottomRed: Double
+    let bottomGreen: Double
+    let bottomBlue: Double
+
+    static let fallback = SimilarArtistCardPalette(
+        topRed: 0.44, topGreen: 0.04, topBlue: 0.06,
+        bottomRed: 0.89, bottomGreen: 0.08, bottomBlue: 0.12
+    )
+
+    static let neutralGraphite = SimilarArtistCardPalette(
+        topRed: 0.15, topGreen: 0.16, topBlue: 0.19,
+        bottomRed: 0.30, bottomGreen: 0.33, bottomBlue: 0.38
+    )
+
+    var topColor: Color { Color(.sRGB, red: topRed, green: topGreen, blue: topBlue) }
+    var bottomColor: Color { Color(.sRGB, red: bottomRed, green: bottomGreen, blue: bottomBlue) }
+
+    var bottomUIColor: UIColor {
+        UIColor(red: bottomRed, green: bottomGreen, blue: bottomBlue, alpha: 1)
+    }
+
+    var eyebrowColor: Color {
+        CollectionPagePalette(background: bottomUIColor, isDark: true).secondaryColor
+    }
+
+    /// Reuses FrontAMCore's k-means artwork clustering and chroma-weighted accent selection,
+    /// then maps the dominant hue into an Apple Music-style top-dark to bottom-vivid vertical ramp
+    /// while capping bottom OKLab lightness so crisp white typography always remains legible.
+    static func extract(from cgImage: CGImage) -> SimilarArtistCardPalette {
+        autoreleasepool {
+            let candidates = AlbumArtworkBackdrop.candidates(from: CIImage(cgImage: cgImage))
+            return from(candidates: candidates)
+        }
+    }
+
+    static func from(candidates: [AlbumArtworkBackdrop.Candidate]) -> SimilarArtistCardPalette {
+        let accents = candidates.filter { $0.weight >= 0.04 && $0.chroma >= 0.10 }
+        let selected = accents.max { $0.weight * $0.chroma < $1.weight * $1.chroma }
+            ?? candidates.max { $0.weight < $1.weight }
+        guard let color = selected?.color else { return .fallback }
+
+        var hue: CGFloat = 0
+        var saturation: CGFloat = 0
+        var brightness: CGFloat = 0
+        var alpha: CGFloat = 0
+        guard UIColor(red: color.red, green: color.green, blue: color.blue, alpha: 1)
+            .getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha) else {
+            return .fallback
+        }
+
+        if saturation < 0.14 {
+            return .neutralGraphite
+        }
+
+        let vividSat = min(max(Double(saturation), 0.68), 0.96)
+        let bottomB = solveLegibleBottomBrightness(hue: Double(hue), saturation: vividSat, maxOKLabL: 0.59)
+        let topB = max(0.20, bottomB * 0.46)
+        let topRGB = hsbToSRGB(hue: Double(hue), saturation: vividSat, brightness: topB)
+        let bottomRGB = hsbToSRGB(hue: Double(hue), saturation: vividSat, brightness: bottomB)
+
+        return SimilarArtistCardPalette(
+            topRed: topRGB.r, topGreen: topRGB.g, topBlue: topRGB.b,
+            bottomRed: bottomRGB.r, bottomGreen: bottomRGB.g, bottomBlue: bottomRGB.b
+        )
+    }
+
+    private static func solveLegibleBottomBrightness(hue: Double, saturation: Double, maxOKLabL: Double) -> Double {
+        let maxB = 0.94
+        if okLabLightness(hue: hue, saturation: saturation, brightness: maxB) <= maxOKLabL {
+            return maxB
+        }
+        var low = 0.42
+        var high = maxB
+        for _ in 0..<12 {
+            let mid = (low + high) * 0.5
+            if okLabLightness(hue: hue, saturation: saturation, brightness: mid) <= maxOKLabL {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    private static func okLabLightness(hue: Double, saturation: Double, brightness: Double) -> Double {
+        let rgb = hsbToSRGB(hue: hue, saturation: saturation, brightness: brightness)
+        let lr = ArtworkColorSpace.sRGBToLinear(rgb.r, power: pow)
+        let lg = ArtworkColorSpace.sRGBToLinear(rgb.g, power: pow)
+        let lb = ArtworkColorSpace.sRGBToLinear(rgb.b, power: pow)
+        return ArtworkColorSpace.linearToOKLab(r: lr, g: lg, b: lb, cubeRoot: cbrt).l
+    }
+
+    private static func hsbToSRGB(hue: Double, saturation: Double, brightness: Double) -> (r: Double, g: Double, b: Double) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(hue: hue, saturation: saturation, brightness: brightness, alpha: 1)
+            .getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (Double(min(1, max(0, r))), Double(min(1, max(0, g))), Double(min(1, max(0, b))))
+    }
+}
+
+@MainActor private enum SimilarArtistCardPaletteCache {
+    static var byURL: [URL: SimilarArtistCardPalette] = [:]
+}
+
+struct HomeSimilarArtistsHeroCard: View {
+    let card: HomeSimilarArtistsCardItem
+    let state: HomeQuickActionState
+    let action: () -> Void
+    @Environment(\.artworkLoadAction) private var loadArtwork
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var palette: SimilarArtistCardPalette = .fallback
+
+    private var isLoading: Bool { state == .loading }
+
+    private var primaryFileURL: URL? {
+        guard let primary = card.portraits.first else { return nil }
+        if case .file(let url) = primary.artwork { return url }
+        if let id = primary.artwork.loadID { return loadArtwork.provider.resolvedURL(for: id) }
+        return nil
+    }
+
+    private var eyebrowText: String {
+        switch state {
+        case .idle: card.eyebrow
+        case .loading: "正在准备播放"
+        case .failed: "轻点重试"
+        }
+    }
+
+    private var accessibilityHintText: String {
+        if case .failed = state { return "重新尝试播放相似艺人电台" }
+        return "开始播放相似艺人推荐歌曲"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Spacer(minLength: textSize.isAccessibilitySize ? HomeMetrics.heroHeight - DesignTokens.Spacing.heroCardInset : 0)
+                Text(eyebrowText)
+                    .font(.footnote)
+                    .foregroundStyle(Color(.sRGB, white: 0.55, opacity: 1))
+                    .blendMode(.plusLighter)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+                Text(card.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(DesignTokens.Spacing.heroCardInset)
+            .frame(width: HomeMetrics.heroWidth, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: textSize.isAccessibilitySize)
+            .frame(minHeight: HomeMetrics.heroHeight, alignment: .bottomLeading)
+            .background {
+                ZStack(alignment: .topLeading) {
+                    LinearGradient(
+                        colors: [palette.topColor, palette.bottomColor],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    artistCluster
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                Text(verbatim: "NeoMusic")
+                    .font(.system(size: 15, weight: .heavy)).tracking(-0.5)
+                    .scaleEffect(x: 1.2, y: 1, anchor: .trailing)
+                    .foregroundStyle(.white)
+                    .padding(.top, 8).padding(.trailing, 11)
+                    .accessibilityHidden(true)
+            }
+            .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+            .background {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
+                    .fill(Color(.systemBackground))
+                    .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 12)
+            }
+            .contentShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading)
+        .animation(.easeInOut(duration: 0.35), value: palette)
+        .task(id: primaryFileURL) {
+            await resolvePalette()
+        }
+        .accessibilityLabel("\(card.eyebrow)，\(card.title)")
+        .accessibilityValue(isLoading ? "正在准备播放" : "")
+        .accessibilityHint(accessibilityHintText)
+        .accessibilityIdentifier("home.hero-similar-artists.\(card.id)")
+    }
+
+    @ViewBuilder
+    private var artistCluster: some View {
+        let portraits = Array(card.portraits.prefix(3))
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            if portraits.indices.contains(0) {
+                portraitCircle(portraits[0], diameter: 142, index: 0)
+                    .position(x: portraits.count == 1 ? HomeMetrics.heroWidth * 0.5 : 87, y: 86)
+            }
+            if portraits.indices.contains(1) {
+                portraitCircle(portraits[1], diameter: 80, index: 1)
+                    .position(x: 192, y: 140)
+            }
+            if portraits.indices.contains(2) {
+                portraitCircle(portraits[2], diameter: 72, index: 2)
+                    .position(x: 127, y: 191)
+            }
+        }
+        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+        .allowsHitTesting(false)
+    }
+
+    private func portraitCircle(_ portrait: HomeSimilarArtistPortrait, diameter: CGFloat, index: Int) -> some View {
+        ZStack {
+            Circle().fill(Color.black.opacity(0.16))
+            ArtworkView(
+                artwork: portrait.artwork,
+                contentID: "hero-similar-artist:\(card.id):\(index):\(portrait.id)",
+                cornerRadius: 0,
+                showsBorder: false,
+                fillsSlot: true
+            )
+            .environment(\.nativeArtworkSurfaceEnabled, false)
+        }
+        .frame(width: diameter, height: diameter)
+        .clipShape(Circle())
+    }
+
+    private func resolvePalette() async {
+        guard let url = primaryFileURL else { return }
+        if let cached = SimilarArtistCardPaletteCache.byURL[url] {
+            palette = cached
+            return
+        }
+        let image = await loadArtwork.provider.loadThumbnail(url, pixels: 128)
+        guard !Task.isCancelled, let cgImage = image?.cgImage else { return }
+        let extracted = await Task.detached(priority: .utility) {
+            SimilarArtistCardPalette.extract(from: cgImage)
+        }.value
+        guard !Task.isCancelled else { return }
+        SimilarArtistCardPaletteCache.byURL[url] = extracted
+        palette = extracted
+    }
+}
+
+struct HomeHeroPlaceholderHeroCard: View {
+    let card: HomeHeroPlaceholderCardItem
+    @Environment(\.dynamicTypeSize) private var textSize
+    @ScaledMetric(relativeTo: .caption) private var eyebrowSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .footnote) private var subtitleSize: CGFloat = 13
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("占位样式")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+
+            Spacer(minLength: textSize.isAccessibilitySize ? 60 : 0)
+
+            if !card.eyebrow.isEmpty {
+                Text(card.eyebrow)
+                    .font(.system(size: eyebrowSize, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+            }
+            Text(card.title)
+                .font(.title3.bold())
+                .foregroundStyle(.primary)
+                .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+            if !card.subtitle.isEmpty {
+                Text(card.subtitle)
+                    .font(.system(size: subtitleSize))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(textSize.isAccessibilitySize ? nil : 1)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(DesignTokens.Spacing.heroCardInset)
+        .frame(width: HomeMetrics.heroWidth, alignment: .leading)
+        .frame(minHeight: HomeMetrics.heroHeight, alignment: .bottomLeading)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
+        .overlay {
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.heroCard)
+                .strokeBorder(Color.secondary.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+        }
+        .accessibilityLabel("\(card.eyebrow)，\(card.title)，样式占位")
+        .accessibilityIdentifier("home.hero-placeholder.\(card.id)")
+    }
+}
+
+private struct HomePlaceholderShelf: View {
+    let section: HomePlaceholderSection
+    @ScaledMetric(relativeTo: .title3) private var headingSize: CGFloat = 20
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: HomeMetrics.headingSpacing) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(section.title)
+                    .font(.system(size: headingSize, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("home.heading.\(section.id)")
+                Text("占位样式")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .padding(.horizontal, HomeMetrics.margin)
+
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: HomeMetrics.cardSpacing) {
+                    ForEach(section.items) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
+                                .fill(Color(.secondarySystemBackground))
+                                .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
+                                        .strokeBorder(Color.secondary.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                                }
+                                .overlay {
+                                    Image(systemName: "square.dashed")
+                                        .font(.title2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            Text(item.title)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            if !item.subtitle.isEmpty {
+                                Text(item.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: HomeMetrics.artworkSize, alignment: .leading)
+                        .accessibilityIdentifier("home.placeholder-item.\(item.id)")
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+            .scrollIndicators(.hidden)
+            .accessibilityIdentifier("home.placeholder-shelf.\(section.id)")
+        }
     }
 }
 
@@ -832,6 +1263,9 @@ private struct NeoMusicHomeCoverCard: View {
         heroDeckModel.playSimilarSeed = { [weak self] seedID, seedTitle in
             self?.requestSimilarHeroPlayback(seedSongID: seedID, seedTitle: seedTitle)
         }
+        heroDeckModel.playSimilarArtists = { [weak self] cardID, artistIDs, stationTitle in
+            self?.requestSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
+        }
         player.recommendationOwner = { [weak self] song in
             guard let self, let home = account.home, let user = effectiveOwnerID,
                   self.owner == String(user), !account.isLoggingOut, home.userID == user, home.canRequestHeartRecommendations,
@@ -1395,12 +1829,30 @@ private struct NeoMusicHomeCoverCard: View {
         if feedPlaylistCovers.session != session || model.sections != sections { model.sections = sections }
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
         feedArtwork = [:]
+        var nextPlaceholders: [String: HomePlaceholderSection] = [:]
         if matches, let home {
             var usedSectionIDs = Set<String>()
             var blockIDMap: [(NeteaseHomeFeed.Block, String)] = []
             for block in displayBlocks {
+                guard let shelfKind = block.shelfKind, !block.title.isEmpty else { continue }
                 let uniqueID = Self.uniqueSectionID(base: block.id, used: &usedSectionIDs)
                 blockIDMap.append((block, uniqueID))
+                if shelfKind == .placeholder {
+                    let placeholderItems = block.resources.filter(\.isDisplayable).map { res in
+                        HomePlaceholderItem(
+                            id: res.id,
+                            title: res.title,
+                            subtitle: res.uiElement?.subTitle?.title ?? ""
+                        )
+                    }
+                    if !placeholderItems.isEmpty {
+                        nextPlaceholders[uniqueID] = HomePlaceholderSection(
+                            id: uniqueID,
+                            title: block.title,
+                            items: placeholderItems
+                        )
+                    }
+                }
             }
             let sectionsByID = Dictionary(model.sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             for (block, sectionID) in blockIDMap {
@@ -1420,28 +1872,24 @@ private struct NeoMusicHomeCoverCard: View {
                 }
             }
         }
+        if heroDeckModel.placeholderSections != nextPlaceholders {
+            heroDeckModel.placeholderSections = nextPlaceholders
+        }
         if model.feedIssues != issues { model.feedIssues = issues }
         publishQuickActions()
     }
 
     static func feedIssues(_ home: NeteaseHomeStore?) -> [HomeFeedIssue] {
-        guard let home else { return [] }
-        let blocks = home.displayFeedBlocks
-        func sectionID(for category: NeteaseHomeCategory, fallbackCode: String) -> String {
-            blocks.first { $0.category == category }?.id ?? fallbackCode
-        }
-        let sources: [(NeteaseHomeStore.RetrySource, String, String?, String?)] = [
-            (.feed, "推荐内容", nil, home.feedError),
-            (.recommendations, "推荐歌单", sectionID(for: .recommendedPlaylists, fallbackCode: "NEOMUSIC_RECOMMENDED_PLAYLISTS"), home.recommendationsError),
-            (.followedReleases, "你关注的艺人新动向", sectionID(for: .followedArtists, fallbackCode: "NEOMUSIC_FOLLOWED_RELEASES"), home.followedReleasesError),
-            (.newSongs, "新歌速递", sectionID(for: .newSongs, fallbackCode: "NEOMUSIC_NEW_SONGS"), home.newSongsError),
-            (.charts, "排行榜", sectionID(for: .charts, fallbackCode: "NEOMUSIC_CHARTS"), home.chartsError)
+        guard let home, let message = home.feedError else { return [] }
+        return [
+            HomeFeedIssue(
+                id: NeteaseHomeStore.RetrySource.feed.rawValue,
+                title: "推荐内容",
+                message: message,
+                sectionID: nil,
+                isRetrying: home.refreshingSources.contains(.feed)
+            )
         ]
-        return sources.compactMap { source, title, targetSectionID, message in
-            guard let message else { return nil }
-            return HomeFeedIssue(id: source.rawValue, title: title, message: message, sectionID: targetSectionID,
-                                 isRetrying: home.refreshingSources.contains(source))
-        }
     }
 
     private static func uniqueSectionID(base: String, used: inout Set<String>) -> String {
@@ -1455,11 +1903,16 @@ private struct NeoMusicHomeCoverCard: View {
                              playlistCreator: (Int64) -> String? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         var usedSectionIDs = Set<String>()
-        var sections: [HomeContentSection] = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks).compactMap { block in
+        let sections: [HomeContentSection] = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks).compactMap { block in
             guard let shelfKind = block.shelfKind, !block.title.isEmpty else { return nil }
             let sectionID = uniqueSectionID(base: block.id, used: &usedSectionIDs)
             let category = block.category
             var seen = Set<String>()
+
+            if shelfKind == .placeholder {
+                guard block.resources.contains(where: \.isDisplayable) else { return nil }
+                return .init(id: sectionID, title: block.title, kind: .covers, items: [])
+            }
 
             if shelfKind == .songs {
                 let creatives = block.creatives ?? []
@@ -1550,20 +2003,6 @@ private struct NeoMusicHomeCoverCard: View {
             }
             guard !items.isEmpty else { return nil }
             return .init(id: sectionID, title: block.title, kind: .covers, items: items)
-        }
-
-        let existingIDs = Set(sections.map(\.id))
-        for issue in issues {
-            guard let sectionID = issue.sectionID, !existingIDs.contains(sectionID) else { continue }
-            let placeholder = HomeContentSection(id: sectionID, title: issue.title, kind: .covers, items: [])
-            switch sectionID {
-            case "NEOMUSIC_RECOMMENDED_PLAYLISTS":
-                sections.insert(placeholder, at: min(sections.count, 1))
-            case "NEOMUSIC_FOLLOWED_RELEASES":
-                sections.insert(placeholder, at: min(sections.count, 3))
-            default:
-                sections.append(placeholder)
-            }
         }
         return sections
     }
@@ -1763,68 +2202,163 @@ private struct NeoMusicHomeCoverCard: View {
         var mixedDeck: [HomeHeroDeckItem] = []
         var usedPlaylistIDs = Set<Int64>()
 
-        if let dailyCard = quickItemsByAction[.dailySongs] {
-            mixedDeck.append(.quickAction(dailyCard))
-        }
-
-        if matches, let home {
-            let releases = home.heroReleaseCandidates
-            let playlists = home.heroFeaturedPlaylists
-
-            if let firstRelease = releases.first, let built = makeReleaseHeroCard(firstRelease) {
-                if let remote = built.remote { nextHeroArtwork[remote, default: []].append(built.card.$artwork) }
-                mixedDeck.append(.coverCard(built.card))
-            } else if let firstPlaylist = playlists.first, let built = makePlaylistHeroCard(firstPlaylist, home: home) {
-                usedPlaylistIDs.insert(built.playlistID)
-                if !built.isRadar {
-                    nextHeroPlaylistCovers.register(built.card.$artwork, playlist: built.playlistID, remote: built.remote)
+        if matches, let home, !home.heroCards.isEmpty {
+            for card in home.heroCards {
+                switch card.kind {
+                case .dailySongs:
+                    if let dailyCard = quickItemsByAction[.dailySongs] {
+                        mixedDeck.append(.quickAction(dailyCard))
+                    }
+                case .heartMode:
+                    if let heartCard = quickItemsByAction[.heartMode] {
+                        mixedDeck.append(.quickAction(heartCard))
+                    }
+                case .privateRoaming:
+                    if let roamingCard = quickItemsByAction[.privateRoaming] {
+                        mixedDeck.append(.quickAction(roamingCard))
+                    }
+                case .playlist:
+                    if let playlistID = Int64(card.resourceID), playlistID > 0 {
+                        let category = home.officialPlaylistCategory(id: playlistID)
+                        let cachedDetail = home.cachedDetail(id: playlistID)
+                        let creator = cachedDetail?.playlist.creator ?? (card.eyebrow.contains("雷达") ? "云音乐私人雷达" : "")
+                        let radar = RadarPlaylistTheme.match(title: cachedDetail?.playlist.title ?? card.eyebrow, creator: creator, category: category)
+                            ?? RadarPlaylistTheme.match(title: card.title, creator: creator, category: category)
+                        let remote = cachedDetail?.playlist.artworkURL ?? card.artworkURL
+                        let cover = radar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
+                            ?? feedPlaylistArtwork(id: playlistID, fallback: card.artworkURL, home: home)
+                        let coverCard = HomeFeaturedCoverCardItem(
+                            id: "playlist:\(playlistID)",
+                            eyebrow: card.eyebrow,
+                            title: card.title,
+                            subtitle: card.subtitle,
+                            artwork: cover,
+                            albumBackdrop: radar?.detailBackdrop,
+                            action: .navigate(.playlist("home:playlist:\(playlistID)"))
+                        )
+                        if radar == nil {
+                            nextHeroPlaylistCovers.register(coverCard.$artwork, playlist: playlistID, remote: remote)
+                        }
+                        mixedDeck.append(.coverCard(coverCard))
+                    } else {
+                        mixedDeck.append(.placeholder(.init(
+                            id: card.id,
+                            eyebrow: card.eyebrow,
+                            title: card.title,
+                            subtitle: card.subtitle
+                        )))
+                    }
+                case .similarArtist:
+                    let artists = card.artists ?? []
+                    let artistIDs = artists.map(\.id)
+                    let primaryName = artists.first?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let stationTitle = primaryName.isEmpty ? card.title : "\(primaryName) 与类似艺人"
+                    var portraits: [HomeSimilarArtistPortrait] = []
+                    for badge in artists.prefix(3) {
+                        let portrait = HomeSimilarArtistPortrait(
+                            id: badge.id,
+                            name: badge.name,
+                            artwork: artwork(badge.artworkURL)
+                        )
+                        if let remote = badge.artworkURL {
+                            nextHeroArtwork[remote, default: []].append(portrait.$artwork)
+                        }
+                        portraits.append(portrait)
+                    }
+                    if portraits.isEmpty, let fallbackCover = card.artworkURL {
+                        let portrait = HomeSimilarArtistPortrait(id: 0, name: primaryName, artwork: artwork(fallbackCover))
+                        nextHeroArtwork[fallbackCover, default: []].append(portrait.$artwork)
+                        portraits.append(portrait)
+                    }
+                    if !artistIDs.isEmpty {
+                        mixedDeck.append(.similarArtists(.init(
+                            id: card.id,
+                            eyebrow: "相似艺人",
+                            title: stationTitle,
+                            artistIDs: artistIDs,
+                            portraits: portraits
+                        )))
+                    } else {
+                        mixedDeck.append(.placeholder(.init(
+                            id: card.id,
+                            eyebrow: card.eyebrow,
+                            title: card.title,
+                            subtitle: card.subtitle
+                        )))
+                    }
+                case .similarSong, .placeholder:
+                    mixedDeck.append(.placeholder(.init(
+                        id: card.id,
+                        eyebrow: card.eyebrow,
+                        title: card.title,
+                        subtitle: card.subtitle
+                    )))
                 }
-                mixedDeck.append(.coverCard(built.card))
-            }
-
-            if let heartCard = quickItemsByAction[.heartMode] {
-                mixedDeck.append(.quickAction(heartCard))
-            }
-
-            if let seed = resolveSimilarHeroSeed(home: home) {
-                let trimmedArtist = seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-                let similarCard = HomeFeaturedCoverCardItem(
-                    id: "similar:\(seed.id)",
-                    eyebrow: "从「\(seed.title)」听起",
-                    title: "相似歌曲推荐",
-                    subtitle: trimmedArtist.isEmpty ? "为你连续播放相似曲风" : "\(trimmedArtist) 与相似曲风",
-                    artwork: seed.artwork,
-                    action: .playSimilar(seedSongID: seed.id, seedTitle: seed.title)
-                )
-                if let remote = seed.remoteURL {
-                    nextHeroArtwork[remote, default: []].append(similarCard.$artwork)
-                }
-                mixedDeck.append(.coverCard(similarCard))
-            }
-
-            if let roamingCard = quickItemsByAction[.privateRoaming] {
-                mixedDeck.append(.quickAction(roamingCard))
-            }
-
-            if releases.count >= 2, let built = makeReleaseHeroCard(releases[1]) {
-                if let remote = built.remote { nextHeroArtwork[remote, default: []].append(built.card.$artwork) }
-                mixedDeck.append(.coverCard(built.card))
-            } else if let candidatePlaylist = playlists.first(where: { ($0.numericID ?? 0) > 0 && !usedPlaylistIDs.contains($0.numericID!) }),
-                      let built = makePlaylistHeroCard(candidatePlaylist, home: home) {
-                usedPlaylistIDs.insert(built.playlistID)
-                if !built.isRadar {
-                    nextHeroPlaylistCovers.register(built.card.$artwork, playlist: built.playlistID, remote: built.remote)
-                }
-                mixedDeck.append(.coverCard(built.card))
-            }
-
-            if let hotCard = quickItemsByAction[.hotSongs] {
-                mixedDeck.append(.quickAction(hotCard))
             }
         } else {
-            if let heartCard = quickItemsByAction[.heartMode] { mixedDeck.append(.quickAction(heartCard)) }
-            if let roamingCard = quickItemsByAction[.privateRoaming] { mixedDeck.append(.quickAction(roamingCard)) }
-            if let hotCard = quickItemsByAction[.hotSongs] { mixedDeck.append(.quickAction(hotCard)) }
+            if let dailyCard = quickItemsByAction[.dailySongs] {
+                mixedDeck.append(.quickAction(dailyCard))
+            }
+
+            if matches, let home {
+                let releases = home.heroReleaseCandidates
+                let playlists = home.heroFeaturedPlaylists
+
+                if let firstRelease = releases.first, let built = makeReleaseHeroCard(firstRelease) {
+                    if let remote = built.remote { nextHeroArtwork[remote, default: []].append(built.card.$artwork) }
+                    mixedDeck.append(.coverCard(built.card))
+                } else if let firstPlaylist = playlists.first, let built = makePlaylistHeroCard(firstPlaylist, home: home) {
+                    usedPlaylistIDs.insert(built.playlistID)
+                    if !built.isRadar {
+                        nextHeroPlaylistCovers.register(built.card.$artwork, playlist: built.playlistID, remote: built.remote)
+                    }
+                    mixedDeck.append(.coverCard(built.card))
+                }
+
+                if let heartCard = quickItemsByAction[.heartMode] {
+                    mixedDeck.append(.quickAction(heartCard))
+                }
+
+                if let seed = resolveSimilarHeroSeed(home: home) {
+                    let trimmedArtist = seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let similarCard = HomeFeaturedCoverCardItem(
+                        id: "similar:\(seed.id)",
+                        eyebrow: "从「\(seed.title)」听起",
+                        title: "相似歌曲推荐",
+                        subtitle: trimmedArtist.isEmpty ? "为你连续播放相似曲风" : "\(trimmedArtist) 与相似曲风",
+                        artwork: seed.artwork,
+                        action: .playSimilar(seedSongID: seed.id, seedTitle: seed.title)
+                    )
+                    if let remote = seed.remoteURL {
+                        nextHeroArtwork[remote, default: []].append(similarCard.$artwork)
+                    }
+                    mixedDeck.append(.coverCard(similarCard))
+                }
+
+                if let roamingCard = quickItemsByAction[.privateRoaming] {
+                    mixedDeck.append(.quickAction(roamingCard))
+                }
+
+                if releases.count >= 2, let built = makeReleaseHeroCard(releases[1]) {
+                    if let remote = built.remote { nextHeroArtwork[remote, default: []].append(built.card.$artwork) }
+                    mixedDeck.append(.coverCard(built.card))
+                } else if let candidatePlaylist = playlists.first(where: { ($0.numericID ?? 0) > 0 && !usedPlaylistIDs.contains($0.numericID!) }),
+                          let built = makePlaylistHeroCard(candidatePlaylist, home: home) {
+                    usedPlaylistIDs.insert(built.playlistID)
+                    if !built.isRadar {
+                        nextHeroPlaylistCovers.register(built.card.$artwork, playlist: built.playlistID, remote: built.remote)
+                    }
+                    mixedDeck.append(.coverCard(built.card))
+                }
+
+                if let hotCard = quickItemsByAction[.hotSongs] {
+                    mixedDeck.append(.quickAction(hotCard))
+                }
+            } else {
+                if let heartCard = quickItemsByAction[.heartMode] { mixedDeck.append(.quickAction(heartCard)) }
+                if let roamingCard = quickItemsByAction[.privateRoaming] { mixedDeck.append(.quickAction(roamingCard)) }
+                if let hotCard = quickItemsByAction[.hotSongs] { mixedDeck.append(.quickAction(hotCard)) }
+            }
         }
 
         heroPlaylistCovers = nextHeroPlaylistCovers
@@ -1844,6 +2378,68 @@ private struct NeoMusicHomeCoverCard: View {
                 return (action, state)
             })
         if model.quickActionStates != states { model.quickActionStates = states }
+
+        let similarArtistStates: [String: HomeQuickActionState] = Dictionary(uniqueKeysWithValues:
+            (matches ? home?.similarArtistStates ?? [:] : [:]).map { key, value in
+                let state: HomeQuickActionState
+                switch value {
+                case .loading: state = .loading
+                case .failed(let message): state = .failed(message)
+                }
+                return (key, state)
+            })
+        if heroDeckModel.similarArtistStates != similarArtistStates {
+            heroDeckModel.similarArtistStates = similarArtistStates
+        }
+    }
+
+    func requestSimilarArtistsPlayback(cardID: String, artistIDs: [Int64], stationTitle: String) {
+        guard !artistIDs.isEmpty else { return }
+        LibraryHaptics.lightImpact()
+        guard LibraryNetworkAccess.allowOnlineAction() else { return }
+        cancelPendingPlayback()
+        pendingFeedPlayback = nil
+        pendingQuickAction = nil
+        pendingSimilarSeed = nil
+        model.quickActionRoute = nil
+        model.quickActionPreview = nil
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
+        let revision = home.sessionRevision, userID = effectiveOwnerID
+        let playbackID = playbackRevision
+        playbackTask = Task { [weak self] in
+            defer {
+                if let self, self.playbackRevision == playbackID { self.playbackTask = nil }
+            }
+            do {
+                try Task.checkCancellation()
+                let songs = try await home.performSimilarArtistStation(cardID: cardID, artistIDs: artistIDs)
+                guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID,
+                      home.userID == userID else { return }
+                if !songs.isEmpty {
+                    let continuation = userID.map {
+                        PlaybackQueueContinuation(ownerID: String($0), kind: .similarArtistRoaming, sourceIDs: artistIDs)
+                    }
+                    self.player.requestPlay(
+                        songs.map(self.mapSong),
+                        from: stationTitle.isEmpty ? "相似艺人" : stationTitle,
+                        shuffled: false,
+                        continuation: continuation,
+                        givesFeedback: false,
+                        onStarted: { [weak self, weak selectedHome = home] in
+                            guard let self, let selectedHome, selectedHome.sessionRevision == revision,
+                                  let continuation else { return }
+                            self.beginRoamingContinuation(continuation)
+                        }
+                    )
+                }
+            } catch is CancellationError {
+            } catch {
+                guard let self, !Task.isCancelled, self.playbackRevision == playbackID,
+                      home.sessionRevision == revision, self.effectiveOwnerID == userID else { return }
+                self.container.toasts.show(.error(error.localizedDescription))
+            }
+        }
     }
 
     func requestSimilarHeroPlayback(seedSongID: Int64, seedTitle: String) {
@@ -2058,7 +2654,23 @@ private struct NeoMusicHomeCoverCard: View {
         let known = Set(player.occurrences.map(\.song.id))
         let revision = home.sessionRevision
         do {
-            let songs = try await home.nextRoamingSongs()
+            let songs: [NeteaseMusicSong]
+            switch continuation.kind {
+            case .similarArtistRoaming:
+                if let ids = continuation.sourceIDs, !ids.isEmpty {
+                    songs = try await home.nextSimilarRoamingSongs(sourceType: .artist, sourceIDs: ids)
+                } else {
+                    songs = try await home.nextRoamingSongs()
+                }
+            case .similarSongRoaming:
+                if let ids = continuation.sourceIDs, !ids.isEmpty {
+                    songs = try await home.nextSimilarRoamingSongs(sourceType: .song, sourceIDs: ids)
+                } else {
+                    songs = try await home.nextRoamingSongs()
+                }
+            case .recommendations, nil:
+                songs = try await home.nextRoamingSongs()
+            }
             try Task.checkCancellation()
             guard roamingGeneration == generation else { return }
             guard player.continuation == continuation, account.home === home, home.sessionRevision == revision,

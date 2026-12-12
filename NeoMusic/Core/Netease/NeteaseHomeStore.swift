@@ -24,6 +24,10 @@ import Observation
     private(set) var refreshingSources: Set<RetrySource> = []
     private(set) var quickActionStates: [NeteaseHomeQuickAction: NeteaseHomeQuickActionState] = [:]
 
+    var heroCards: [NeteaseHomeFeed.HeroCard] {
+        feed?.heroCards ?? []
+    }
+
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {
         var working: [NeteaseHomeFeed.Block] = []
         var seenIdentities = Set<String>()
@@ -34,38 +38,6 @@ import Observation
                 }
             }
         }
-
-        let hasNativeRecommendedPlaylists = working.contains { $0.category == .recommendedPlaylists }
-        if !hasNativeRecommendedPlaylists {
-            let playlistFallback = NeteaseHomeSupplemental.block(
-                code: "NEOMUSIC_RECOMMENDED_PLAYLISTS",
-                title: "推荐歌单",
-                resources: recommendations.map {
-                    .init(type: "list", id: $0.id, title: $0.title, artist: $0.creator, image: $0.artworkURL?.absoluteString)
-                }
-            )
-            if playlistFallback.hasDisplayableResources {
-                working.insert(playlistFallback, at: min(working.count, 1))
-            }
-        }
-
-        let hasNativeFollowed = working.contains { $0.category == .followedArtists }
-        if !hasNativeFollowed, let followedReleases, followedReleases.hasDisplayableResources {
-            working.insert(followedReleases, at: min(working.count, 3))
-        }
-
-        let hasNativeNewReleases = working.contains {
-            $0.category == .newSongs || $0.blockCode.hasPrefix("HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG")
-        }
-        if !hasNativeNewReleases, let newSongs, newSongs.hasDisplayableResources {
-            working.append(newSongs)
-        }
-
-        let hasNativeCharts = working.contains { $0.category == .charts }
-        if !hasNativeCharts, let charts, charts.hasDisplayableResources {
-            working.append(charts)
-        }
-
         return working
     }
 
@@ -151,6 +123,8 @@ import Observation
     @ObservationIgnored private var likedSeedID: Int64?
     @ObservationIgnored private var likedSongs: [Int64: NeteaseMusicSong] = [:]
     @ObservationIgnored private var quickActionTasks: [NeteaseHomeQuickAction: Task<NeteaseHomeQuickActionResult, Error>] = [:]
+    @ObservationIgnored private var similarArtistTasks: [String: Task<[NeteaseMusicSong], Error>] = [:]
+    private(set) var similarArtistStates: [String: NeteaseHomeQuickActionState] = [:]
     @ObservationIgnored private var actionSongs: [NeteaseMusicSong] = []
     @ObservationIgnored private var referencedSongs: [Int64: NeteaseMusicSong] = [:]
     @ObservationIgnored private var roamingTask: Task<RoamingCache, Error>?
@@ -223,8 +197,8 @@ import Observation
             artworkLoader.takePending(into: &pending)
             cacheWriter.takePending(into: &pending)
             refreshTask = nil; refreshID = nil; sourceTasks = [:]; sourceTaskIDs = [:]; refreshingSources = []
-            quickActionTasks = [:]; roamingTask = nil; roamingCache = nil
-            quickActionStates = [:]; likedPlaylistID = nil; likedSongIDs = []; likedSeedID = nil; likedSongs = [:]; actionSongs = []; referencedSongs = [:]
+            quickActionTasks = [:]; similarArtistTasks = [:]; roamingTask = nil; roamingCache = nil
+            quickActionStates = [:]; similarArtistStates = [:]; likedPlaylistID = nil; likedSongIDs = []; likedSeedID = nil; likedSongs = [:]; actionSongs = []; referencedSongs = [:]
             detailTasks = [:]; queueArtworkTasks = [:]
             userID = nil; credential = nil; restored = false
             cache = Cache(); recommendations = []; daily = nil; songCatalog = []; feed = nil; feedError = nil
@@ -297,20 +271,16 @@ import Observation
             async let charts: Void = refreshSource(.charts, credential: credential, revision: revision, force: force)
             async let followed: Void = refreshSource(.followedReleases, credential: credential, revision: revision, force: force)
             async let roaming: Void = refreshRoaming(force: force)
-            let deferNewSongs = feedHasNewSongs
-            async let eagerNewSongs: Void = deferNewSongs ? () : refreshSource(.newSongs, credential: credential, revision: revision, force: force)
             await feed
-            async let deferredNewSongs: Void = deferNewSongs ? refreshSource(.newSongs, credential: credential, revision: revision, force: force) : ()
-            async let recommendations: Void = refreshSource(.recommendations, credential: credential, revision: revision, force: force)
             await charts
             if revision == generation, !Task.isCancelled {
                 await refreshQuickActionCovers(force: force)
             }
-            _ = await (daily, eagerNewSongs, deferredNewSongs, recommendations, followed, roaming)
+            _ = await (daily, followed, roaming)
             if revision == generation, refreshID == id {
                 refreshTask = nil; refreshID = nil
-                if !Task.isCancelled, recommendationsError == nil, dailyError == nil, feedError == nil,
-                   chartsError == nil, followedReleasesError == nil, newSongsError == nil { lastRefresh = Date() }
+                if !Task.isCancelled, dailyError == nil, feedError == nil,
+                   chartsError == nil, followedReleasesError == nil { lastRefresh = Date() }
             }
         }
         refreshTask = task
@@ -723,6 +693,88 @@ import Observation
         guard sessionScope.isCurrent(revision) else { throw CancellationError() }
         return try result.get()
     }
+
+    func performSimilarArtistStation(cardID: String, artistIDs: [Int64]) async throws -> [NeteaseMusicSong] {
+        if let existing = similarArtistTasks[cardID] {
+            let revision = generation
+            let result = await withTaskCancellationHandler { await existing.result } onCancel: { existing.cancel() }
+            guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+            return try result.get()
+        }
+        let revision = generation, credential = credential
+        similarArtistStates[cardID] = .loading
+        onChange?()
+        let task = Task<[NeteaseMusicSong], Error> {
+            defer { if generation == revision { similarArtistTasks[cardID] = nil } }
+            do {
+                let songs: [NeteaseMusicSong]
+                if let credential {
+                    let roaming = try await client.similarRoamingFM(
+                        sourceType: .artist,
+                        sourceIDs: artistIDs,
+                        credential: credential,
+                        limit: 9
+                    )
+                    if !roaming.isEmpty {
+                        songs = roaming
+                    } else {
+                        songs = try await client.similarArtistStationSongs(artistIDs: artistIDs, credential: credential)
+                    }
+                } else {
+                    songs = try await client.similarArtistStationSongs(artistIDs: artistIDs, credential: nil)
+                }
+                try Task.checkCancellation()
+                guard generation == revision else { throw CancellationError() }
+                var seen = Set<Int64>()
+                let valid = songs.filter { $0.id > 0 && !$0.unavailable && seen.insert($0.id).inserted }
+                guard !valid.isEmpty else { throw NeteaseHomeActionError.emptySongs }
+                actionSongs = valid
+                rebuildSongCatalog()
+                similarArtistStates[cardID] = nil
+                onChange?()
+                return valid
+            } catch {
+                sessionScope.report(error, revision: revision, signedIn: credential != nil)
+                if generation == revision {
+                    similarArtistStates[cardID] = Task.isCancelled || error is CancellationError ? nil : .failed(error.localizedDescription)
+                    onChange?()
+                }
+                throw error
+            }
+        }
+        similarArtistTasks[cardID] = task
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+        guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+        return try result.get()
+    }
+
+    func nextSimilarRoamingSongs(
+        sourceType: NeteaseSimilarRoamingSourceType,
+        sourceIDs: [Int64]
+    ) async throws -> [NeteaseMusicSong] {
+        guard let credential else { throw NeteaseAccountError.authenticationRequired }
+        let revision = generation
+        do {
+            let fetched = try await client.similarRoamingFM(
+                sourceType: sourceType,
+                sourceIDs: sourceIDs,
+                credential: credential,
+                limit: 9
+            )
+            try Task.checkCancellation()
+            guard generation == revision else { throw CancellationError() }
+            var seen = Set<Int64>()
+            let valid = fetched.filter { $0.id > 0 && !$0.unavailable && seen.insert($0.id).inserted }
+            if !valid.isEmpty {
+                for song in valid { referencedSongs[song.id] = song }
+                rebuildSongCatalog()
+            }
+            return valid
+        } catch {
+            sessionScope.report(error, revision: revision, signedIn: true)
+            throw error
+        }
+    }
     private static func playlist(_ resource: NeteaseHomeFeed.Resource) -> NeteaseMusicPlaylist {
         .init(id: resource.numericID!, title: resource.title, creator: resource.uiElement?.subTitle?.title ?? "",
               creatorID: 0, artworkURL: resource.artworkURL, trackCount: 0, isFavorites: false)
@@ -757,27 +809,10 @@ import Observation
 
     private func refreshFeed(credential: NeteaseCredential?, revision: UUID, force: Bool) async {
         do {
-            let shouldShuffle = force && feed != nil
-            var value = try await client.homeFeed(credential: credential, refresh: shouldShuffle)
+            let shouldShuffle = force && feed?.heroCards != nil
+            let value = try await client.homeRecommendFeed(credential: credential, refresh: shouldShuffle)
             try Task.checkCancellation()
             guard generation == revision else { return }
-            if feed == nil, value.hasMore == true, !value.blocks.isEmpty {
-                publishFeed(value)
-            }
-            var cursors = Set<String>()
-            var resources = Set(value.blocks.flatMap { $0.resources.map(\.id) })
-            while value.hasMore == true, let cursor = value.cursor, !cursor.isEmpty, cursors.insert(cursor).inserted {
-                try Task.checkCancellation()
-                let page = try await client.homeFeed(credential: credential, cursor: cursor)
-                try Task.checkCancellation()
-                let additional = Set(page.blocks.flatMap { $0.resources.map(\.id) }).subtracting(resources)
-                value = value.merging(page)
-                if additional.isEmpty { break }
-                resources.formUnion(additional)
-            }
-            try Task.checkCancellation()
-            guard generation == revision else { return }
-            value = .init(blocks: value.blocks, hasMore: false, cursor: nil)
             save(value, key: "feed")
             publishFeed(value)
         } catch is CancellationError {} catch {
@@ -1108,7 +1143,9 @@ import Observation
     func cachedArtworkURL(remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
     private func requestDisplayedArtwork() {
-        let heroURLs = heroReleaseCandidates.compactMap(\.resource.artworkURL)
+        let heroURLs = heroCards.compactMap(\.artworkURL)
+            + heroCards.flatMap { ($0.artists ?? []).compactMap(\.artworkURL) }
+            + heroReleaseCandidates.compactMap(\.resource.artworkURL)
             + heroFeaturedPlaylists.compactMap(\.artworkURL)
             + [fallbackSimilarSeedSong?.artworkURL].compactMap { $0 }
         let urls = heroURLs

@@ -90,6 +90,11 @@ extension NeteaseHomeFeed.Resource {
     }
 }
 
+enum NeteaseSimilarRoamingSourceType: String, Codable, Sendable, Equatable {
+    case artist
+    case song
+}
+
 extension NeteaseMusicClient {
     @concurrent func intelligenceModeSongs(playlistID: Int64, seedSongID: Int64,
                                            credential: NeteaseCredential) async throws -> [NeteaseMusicSong] {
@@ -106,6 +111,29 @@ extension NeteaseMusicClient {
                                limit: Int = 30) async throws -> [NeteaseMusicSong] {
         let response: NeteaseHomeSupplemental.SongBatch = try await read("/api/v1/radio/get",
             ["mode": mode, "limit": min(max(limit, 1), 50)], credential)
+        return response.songs
+    }
+    @concurrent func similarRoamingFM(
+        sourceType: NeteaseSimilarRoamingSourceType,
+        sourceIDs: [Int64],
+        credential: NeteaseCredential,
+        limit: Int = 9
+    ) async throws -> [NeteaseMusicSong] {
+        var seen = Set<Int64>()
+        let uniqueIDs = sourceIDs.filter { $0 > 0 && seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return [] }
+        let encodedIDs = "[\(uniqueIDs.map(String.init).joined(separator: ","))]"
+        let bounded = min(max(limit, 1), 9)
+        let response: NeteaseHomeSupplemental.SongBatch = try await read(
+            "/api/v1/radio/get",
+            [
+                "mode": "SIMILAR",
+                "sourceType": sourceType.rawValue,
+                "sourceIds": encodedIDs,
+                "limit": bounded
+            ],
+            credential
+        )
         return response.songs
     }
     @concurrent func similarSongs(id: Int64, credential: NeteaseCredential?, limit: Int = 50) async throws -> [NeteaseMusicSong] {

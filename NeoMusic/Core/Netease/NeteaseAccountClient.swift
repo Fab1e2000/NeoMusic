@@ -5,7 +5,7 @@ import Foundation
 import Security
 
 final class NeteaseAccountClient: Sendable {
-    enum EAPIProfile: Sendable { case account, playback, search, clientLog }
+    enum EAPIProfile: Sendable { case account, playback, search, clientLog, recommend }
     private let session: URLSession
     let deviceID: String
     private let sessionCookies = SessionCookies()
@@ -91,12 +91,37 @@ final class NeteaseAccountClient: Sendable {
         let url = URL(string: domain + "/eapi/" + path.dropFirst(5))!
         let (storage, cookie) = sessionCookies.snapshot(for: credential, url: url)
         let timestamp = Date().timeIntervalSince1970
+        let timestampMs = Int64(timestamp * 1000)
         let usesDesktopProfile = profile == .account || profile == .clientLog
         let iosAppVersion = "9.0.90", iosOSVersion = "18.0"
         var header: [String: String]
         let cookies: [String: String]
+        let userAgent: String
 
-        if usesDesktopProfile {
+        if profile == .recommend {
+            header = [
+                "os": "android",
+                "osver": "14",
+                "appver": "9.6.05",
+                "channel": "netease",
+                "versioncode": "9006005",
+                "mobilename": "Pixel 8",
+                "buildver": "260923162310",
+                "resolution": "2268x1080",
+                "deviceId": deviceID,
+                "__csrf": credential?.csrf ?? "",
+                "requestId": "\(timestampMs)_\(String(Int.random(in: 1000...9999)))"
+            ]
+            if let credential { header["MUSIC_U"] = credential.musicU }
+            var values = header
+            values["sDeviceId"] = deviceID
+            values["WNMCID"] = "\(deviceID.prefix(6).lowercased()).\(timestampMs).01.0"
+            values["WEVNSM"] = "1.0.0"
+            values["_ntes_nuid"] = String(deviceID.prefix(32))
+            if cookie == nil { values["NMTID"] = "00O" + Self.randomHex(byteCount: 19) }
+            cookies = values
+            userAgent = "NeteaseMusic/9.6.05.260923162310(9006005);Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Build/AP2A)"
+        } else if usesDesktopProfile {
             let clientOS = profile == .clientLog ? "osx" : "pc"
             header = [
                 "os": clientOS,
@@ -109,10 +134,11 @@ final class NeteaseAccountClient: Sendable {
                 "deviceId": deviceID,
                 "buildver": String(Int(timestamp)),
                 "__csrf": credential?.csrf ?? "",
-                "requestId": "\(Int64(timestamp * 1000))_\(String(Int.random(in: 1000...9999)))"
+                "requestId": "\(timestampMs)_\(String(Int.random(in: 1000...9999)))"
             ]
             if let credential { header["MUSIC_U"] = credential.musicU }
             cookies = header
+            userAgent = "NeteaseMusic \(iosAppVersion)/5038 (iPhone; iOS 16.2; zh_CN)"
         } else {
             header = [
                 "os": "ios",
@@ -121,7 +147,7 @@ final class NeteaseAccountClient: Sendable {
                 "buildver": String(Int(timestamp)),
                 "channel": "distribution",
                 "__csrf": credential?.csrf ?? "",
-                "requestId": "\(Int64(timestamp * 1000))_0000"
+                "requestId": "\(timestampMs)_0000"
             ]
             if let credential { header["MUSIC_U"] = credential.musicU }
             var values = ["os": "ios", "appver": iosAppVersion, "__remember_me": "true"]
@@ -130,12 +156,24 @@ final class NeteaseAccountClient: Sendable {
                 if let csrf = credential.csrf { values["__csrf"] = csrf }
             }
             cookies = values
+            userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS \(iosOSVersion.replacingOccurrences(of: ".", with: "_")) like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
         }
 
         if let cookie { header[cookie.name] = cookie.value }
         var payload = fields
-        payload["header"] = header
-        payload["e_r"] = false
+        if profile == .recommend {
+            let headerJSON: String
+            do {
+                headerJSON = String(decoding: try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys]), as: UTF8.self)
+            } catch {
+                throw NeteaseAccountError.requestEncoding
+            }
+            payload["header"] = headerJSON
+            payload["e_r"] = true
+        } else {
+            payload["header"] = header
+            payload["e_r"] = false
+        }
         let json: String
         do { json = String(decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self) }
         catch { throw NeteaseAccountError.requestEncoding }
@@ -147,10 +185,7 @@ final class NeteaseAccountClient: Sendable {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue(usesDesktopProfile
-            ? "NeteaseMusic \(iosAppVersion)/5038 (iPhone; iOS 16.2; zh_CN)"
-            : "Mozilla/5.0 (iPhone; CPU iPhone OS \(iosOSVersion.replacingOccurrences(of: ".", with: "_")) like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
-            forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if usesDesktopProfile { request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer") }
         request.setValue(Self.cookieHeader(fields: cookies, sessionCookie: cookie), forHTTPHeaderField: "Cookie")
         request.httpBody = Data(("params=" + Self.hexEncoded(encrypted, uppercase: true)).utf8)
@@ -182,7 +217,13 @@ final class NeteaseAccountClient: Sendable {
     private func responseData(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, profile: EAPIProfile, retryTLS: Bool) async throws -> Data {
         try Task.checkCancellation()
         let request = try prepareEAPIRequest(credential: credential, path: path, fields: fields, profile: profile)
-        return try await validatedData(for: request, retryTLS: retryTLS || profile == .playback)
+        let raw = try await validatedData(for: request, retryTLS: retryTLS || profile == .playback)
+        guard profile == .recommend, !raw.isEmpty else { return raw }
+        let firstNonWhitespace = raw.first { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }
+        if firstNonWhitespace == UInt8(ascii: "{") || firstNonWhitespace == UInt8(ascii: "[") {
+            return raw
+        }
+        return (try? Self.decrypt(raw)) ?? raw
     }
 
     private func validatedData(for request: PreparedRequest, retryTLS: Bool) async throws -> Data {
@@ -515,6 +556,26 @@ final class NeteaseAccountClient: Sendable {
             }
         }
         guard status == kCCSuccess else { throw NeteaseAccountError.requestEncoding }
+        output.count = length
+        return output
+    }
+
+    static func decrypt(_ data: Data) throws -> Data {
+        guard !data.isEmpty else { throw NeteaseAccountError.invalidResponse }
+        let key = "e82ckenh8dichen8"
+        var output = Data(count: data.count + kCCBlockSizeAES128)
+        let capacity = output.count
+        var length = 0
+        let status = output.withUnsafeMutableBytes { destination in
+            data.withUnsafeBytes { source in
+                key.withCString { key in
+                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding | kCCOptionECBMode), key, kCCKeySizeAES128, nil,
+                            source.baseAddress, data.count, destination.baseAddress, capacity, &length)
+                }
+            }
+        }
+        guard status == kCCSuccess else { throw NeteaseAccountError.invalidResponse }
         output.count = length
         return output
     }

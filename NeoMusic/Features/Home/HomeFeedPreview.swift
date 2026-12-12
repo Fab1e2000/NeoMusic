@@ -140,6 +140,14 @@ struct HomeFeedPreview: View {
                             }
                         )
                         .id(entry.id)
+                    case .similarArtists(let card):
+                        HomeSimilarArtistsHeroCard(card: card, state: .idle) {
+                            selected = "播放「\(card.title)」"
+                        }
+                        .id(entry.id)
+                    case .placeholder(let card):
+                        HomeHeroPlaceholderHeroCard(card: card)
+                            .id(entry.id)
                     }
                 }
             }

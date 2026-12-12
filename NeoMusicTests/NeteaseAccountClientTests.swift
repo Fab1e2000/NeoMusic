@@ -1,6 +1,9 @@
 import CommonCrypto
+import CoreGraphics
 import CryptoKit
 import Foundation
+import FrontAMCore
+import SwiftUI
 import Synchronization
 import XCTest
 @testable import NeoMusic
@@ -669,7 +672,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertTrue(newSongPlayback.givesFeedback)
     }
 
-    func testDisplayFeedBlocksInsertsSupplementalsOnlyWhenAbsentFromNativeFeed() async throws {
+    func testDisplayFeedBlocksPreservesNativeFeedWithoutInsertingSupplementals() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -725,14 +728,12 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             sparseStore.displayFeedBlocks.map(\.title),
             [
                 "根据你喜欢的歌曲推荐",
-                "推荐歌单",
                 "你的雷达歌单",
-                "你关注的艺人新动向",
-                "专属你的「夜晚」精选",
-                "新歌速递",
-                "排行榜"
+                "专属你的「夜晚」精选"
             ]
         )
+        XCTAssertEqual(sparseStore.heroReleaseCandidates.map(\.resource.numericID), [601])
+        XCTAssertEqual(sparseStore.hotChartID, 801)
 
         let richNativeFeed = NeteaseHomeFeed(
             blocks: [
@@ -913,7 +914,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(secondJSON["wifi"] as? Int, 1)
     }
 
-    func testHomeFeedSendsRefreshFalseOnInitialLoadAndRefreshTrueOnlyWhenShufflingLoadedFeed() async throws {
+    func testHomeFeedSendsInitOnInitialLoadAndPullOnlyWhenShufflingLoadedRecommendFeed() async throws {
         NeteaseCaptureURLProtocol.captured.withLock { $0 = [] }
         let configuration = NeteaseAccountClient.sessionConfiguration()
         configuration.protocolClasses = [NeteaseCaptureURLProtocol.self]
@@ -936,14 +937,185 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         await store.refresh(force: true)
 
         let feedRequests = NeteaseCaptureURLProtocol.captured.withLock { $0 }.filter {
-            $0.url?.path == "/eapi/homepage/block/page"
+            $0.url?.path == "/eapi/link/page/rcmd/resource/show"
         }
         XCTAssertEqual(feedRequests.count, 2)
         guard feedRequests.count == 2 else { return }
         let firstPayload = try decodeEAPIPayload(feedRequests[0])
         let secondPayload = try decodeEAPIPayload(feedRequests[1])
-        XCTAssertEqual(firstPayload["refresh"] as? Bool, false)
-        XCTAssertEqual(secondPayload["refresh"] as? Bool, true)
+        let firstExt = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((firstPayload["extJson"] as? String ?? "").utf8)) as? [String: Any])
+        let secondExt = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((secondPayload["extJson"] as? String ?? "").utf8)) as? [String: Any])
+        XCTAssertEqual(firstExt["refreshAction"] as? String, "init")
+        XCTAssertEqual(secondExt["refreshAction"] as? String, "pull")
+    }
+
+    func testRecommendPageParserFiltersPodcastsAdsShortcutKeepsDynamicSongTitleAndBuildsPlaceholders() throws {
+        let json = #"""
+        {
+          "code": 200,
+          "data": {
+            "hasMore": false,
+            "cursor": 18,
+            "blocks": [
+              {
+                "positionCode": "PAGE_RECOMMEND_DAILY_RECOMMEND",
+                "dslData": {
+                  "blockResource": {
+                    "title": "每日推荐",
+                    "resources": [
+                      {"resourceType": "dailySongs", "resourceId": "1540959188", "title": "每日推荐", "singleLineTitle": "今日限定好歌推荐", "subTitle": "每日推荐"},
+                      {"resourceType": "similarArtist", "resourceId": "[\"1\",\"2\"]", "title": "wotaku、syudou", "singleLineTitle": "从你喜欢的艺人听起", "subTitle": "相似艺人", "resourceExtInfo": {"artists": [{"id": 1, "name": "wotaku", "imgUrl": "http://p1.music.126.net/a1.jpg"}, {"id": 2, "name": "syudou", "imgUrl": "http://p1.music.126.net/a2.jpg"}]}},
+                      {"resourceType": "fm", "resourceId": "2749390432", "title": "魔女(真)", "singleLineTitle": "多样频道无限畅听", "subTitle": "漫游"},
+                      {"resourceType": "star", "resourceId": "7800125682", "title": "心动模式", "singleLineTitle": "红心歌曲和相似推荐", "subTitle": "心动模式"},
+                      {"resourceType": "playList", "resourceId": "3136952023", "title": "今天从《暗闇》听起", "singleLineTitle": "反复聆听你爱的歌", "subTitle": "雷达歌单"},
+                      {"resourceType": "similarSong", "resourceId": "[\"10\",\"11\"]", "title": "とめどなき白情、ARCADIA", "singleLineTitle": "从你喜欢的歌听起", "subTitle": "相似歌曲"},
+                      {"resourceType": "podcast", "resourceId": "999", "title": "每日播客", "subTitle": "每日播客", "moduleType": "daily_podcast"}
+                    ]
+                  }
+                }
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_BANNER_1",
+                "nativeData": {"banners": [{"typeTitle": "活动", "showAdTag": true}]}
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_PRIVATE_RCMD_SONG",
+                "dslData": {
+                  "home_common_rcmd_songs_module_in_test_a72pm4gprt": {
+                    "header": {"title": "猜你喜欢的日文好歌"},
+                    "content": {
+                      "items": [
+                        {"items": [
+                          {"resourceType": "song", "resourceId": "2129586762", "title": "零和Zero-Sum", "artistName": "平行四界", "coverUrl": "http://p1.music.126.net/a.jpg?imageView=1&thumbnail=150y150"},
+                          {"resourceType": "song", "resourceId": "2040000970", "title": "かたちなきもの", "artistName": "ヰ世界情緒", "coverUrl": "http://p1.music.126.net/b.jpg"}
+                        ]}
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_SHORTCUT",
+                "dslData": {"data": {"title": "最近常听", "resources": [{"resourceType": "list", "resourceId": "405569177", "title": "肖邦"}]}}
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_RADAR",
+                "dslData": {
+                  "home_radar_playlist_module_0ptbr73ni1": {
+                    "blockResource": {
+                      "title": "你的雷达歌单",
+                      "resources": [
+                        {"resourceType": "playList", "resourceId": "3136952023", "title": "今天从《暗闇》听起", "resourceExtInfo": {"coverText": ["私人", "雷达"]}}
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_RANK",
+                "dslData": {
+                  "rcmd_rank_module_l0hao53bru": {
+                    "title": "排行榜",
+                    "resources": [
+                      {"resourceType": "toplist", "resourceId": "71385702", "title": "ACG榜", "subTitle": "无中生有"}
+                    ]
+                  }
+                }
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_ARTIST_TREND",
+                "dslData": {
+                  "home_artist_new_trends_title_8lb5pwsdoe": {"blockTitle": "你关注的艺人新动向"},
+                  "artist_new_trends_list_v2_zywcdj9tlh": {
+                    "items": [
+                      {"resourceType": "album", "resourceId": "413614581", "title": "r e v e l a t 1 0 n s", "subTitle": "STARSET", "tagText": "新专辑"},
+                      {"resourceType": "song", "resourceId": "3465168506", "title": "ジェスチャ", "subTitle": "DECO*27", "tagText": "新单曲"}
+                    ]
+                  }
+                }
+              },
+              {
+                "positionCode": "PAGE_RECOMMEND_PODCAST_RADIO_PROGRAM",
+                "dslData": {"title": "根据你听过的热门节目推荐", "items": []}
+              }
+            ]
+          }
+        }
+        """#
+
+        let parsed = try NeteaseRecommendPageParser.parsePage(from: Data(json.utf8))
+        XCTAssertEqual(parsed.heroCards.map(\.kind), [.dailySongs, .similarArtist, .privateRoaming, .heartMode, .playlist, .similarSong])
+        XCTAssertEqual(parsed.heroCards[1].artists?.map(\.name), ["wotaku", "syudou"])
+        XCTAssertEqual(parsed.heroCards[1].artists?.first?.artworkURL?.absoluteString, "https://p1.music.126.net/a1.jpg")
+        XCTAssertEqual(parsed.blocks.map(\.title), ["猜你喜欢的日文好歌", "你的雷达歌单", "排行榜", "你关注的艺人新动向"])
+        XCTAssertEqual(parsed.blocks.map(\.shelfKind), [.songs, .covers, .covers, .placeholder])
+        XCTAssertEqual(parsed.blocks[0].resources.first?.song?.artworkURL?.absoluteString, "https://p1.music.126.net/a.jpg")
+        XCTAssertEqual(parsed.blocks[1].resources.first?.title, "私人雷达")
+        XCTAssertEqual(parsed.blocks[2].resources.first?.resourceType, "list")
+        XCTAssertEqual(parsed.blocks[3].resources.map(\.title), ["r e v e l a t 1 0 n s", "ジェスチャ"])
+        XCTAssertEqual(parsed.blocks[3].resources.first?.uiElement?.subTitle?.title, "新专辑 · STARSET")
+
+        let sections = HomeMusicIntegration.feedSections(
+            NeteaseHomeFeed(blocks: parsed.blocks, hasMore: false, cursor: nil, heroCards: parsed.heroCards),
+            ownerID: "7",
+            artwork: { _ in .playlist }
+        )
+        XCTAssertEqual(sections.map(\.title), ["猜你喜欢的日文好歌", "你的雷达歌单", "排行榜", "你关注的艺人新动向"])
+        XCTAssertEqual(sections[0].kind, .songs)
+        XCTAssertEqual(sections[3].items.count, 0)
+    }
+
+    func testSimilarArtistCardPalettePreservesHueCapsBrightYellowAndHandlesNeutral() throws {
+        func makeSolidImage(r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {
+            let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [r, g, b, 1])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let vividRed = SimilarArtistCardPalette.extract(from: try makeSolidImage(r: 0.92, g: 0.10, b: 0.12))
+        XCTAssertGreaterThan(vividRed.bottomRed, vividRed.topRed)
+        XCTAssertGreaterThan(vividRed.bottomRed, 0.80)
+        XCTAssertLessThan(vividRed.topRed, 0.55)
+
+        let brightYellow = SimilarArtistCardPalette.extract(from: try makeSolidImage(r: 0.99, g: 0.95, b: 0.10))
+        let yellowBottom = AlbumArtworkBackdrop(red: brightYellow.bottomRed, green: brightYellow.bottomGreen, blue: brightYellow.bottomBlue)
+        XCTAssertEqual(yellowBottom.colorScheme, .dark)
+
+        let neutralGray = SimilarArtistCardPalette.extract(from: try makeSolidImage(r: 0.22, g: 0.22, b: 0.23))
+        XCTAssertEqual(neutralGray, SimilarArtistCardPalette.neutralGraphite)
+    }
+
+    func testSimilarRoamingFMSendsOfficialSimilarArtistRadioPayload() async throws {
+        NeteaseCaptureURLProtocol.captured.withLock { $0 = [] }
+        let configuration = NeteaseAccountClient.sessionConfiguration()
+        configuration.protocolClasses = [NeteaseCaptureURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        let client = NeteaseMusicClient(transport: transport)
+        let credential = try NeteaseCredential(musicU: "fixture-session")
+
+        let songs = try await client.similarRoamingFM(
+            sourceType: .artist,
+            sourceIDs: [34758827, 47734911, 31265126],
+            credential: credential,
+            limit: 9
+        )
+        XCTAssertEqual(songs.map(\.id), [3360515719])
+
+        let captured = NeteaseCaptureURLProtocol.captured.withLock { $0 }
+        let request = try XCTUnwrap(captured.first(where: { $0.url?.path == "/eapi/v1/radio/get" }))
+        let payload = try decodeEAPIPayload(request)
+        XCTAssertEqual(payload["mode"] as? String, "SIMILAR")
+        XCTAssertEqual(payload["sourceType"] as? String, "artist")
+        XCTAssertEqual(payload["sourceIds"] as? String, "[34758827,47734911,31265126]")
+        XCTAssertEqual(payload["limit"] as? Int, 9)
     }
 
     private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {
@@ -996,7 +1168,11 @@ private final class NeteaseCaptureURLProtocol: URLProtocol, @unchecked Sendable 
         Self.captured.withLock { $0.append(copy) }
         let path = request.url?.path ?? ""
         let body: String
-        if path == "/eapi/homepage/block/page" {
+        if path == "/eapi/link/page/rcmd/resource/show" {
+            body = #"{"code":200,"data":{"blocks":[{"positionCode":"PAGE_RECOMMEND_DAILY_RECOMMEND","dslData":{"blockResource":{"title":"每日推荐","resources":[{"resourceType":"dailySongs","resourceId":"1","title":"每日推荐","subTitle":"每日推荐"}]}}},{"positionCode":"PAGE_RECOMMEND_SPECIAL_CLOUD_VILLAGE_PLAYLIST","dslData":{"blockResource":{"title":"推荐歌单","resources":[{"resourceType":"playList","resourceId":"101","title":"精选歌单"}]}}}],"hasMore":false,"cursor":10}}"#
+        } else if path == "/eapi/v1/radio/get" {
+            body = #"{"code":200,"data":[{"id":3360515719,"name":"INTERNET ANGEL","duration":240000,"artists":[{"id":47734911,"name":"Aiobahn +81"}],"album":{"id":10,"name":"NEEDY GIRL OVERDOSE","picUrl":"http://p1.music.126.net/angel.jpg"}}]}"#
+        } else if path == "/eapi/homepage/block/page" {
             body = #"{"code":200,"data":{"blocks":[{"blockCode":"HOMEPAGE_BLOCK_PLAYLIST_RCMD","uiElement":{"subTitle":{"title":"推荐歌单"}},"creatives":[{"creativeId":"1","resources":[{"resourceType":"list","resourceId":"101","uiElement":{"mainTitle":{"title":"精选歌单"}}}]}]}],"hasMore":false}}"#
         } else {
             body = #"{"code":200,"data":{}}"#

@@ -12,13 +12,19 @@ struct PlaybackQueueContinuation: Codable, Equatable, Sendable {
     let id: UUID
     let ownerID: String
 
-    enum Kind: String, Codable { case recommendations }
+    enum Kind: String, Codable {
+        case recommendations
+        case similarArtistRoaming
+        case similarSongRoaming
+    }
     let kind: Kind?
+    let sourceIDs: [Int64]?
 
-    init(ownerID: String, id: UUID = UUID(), kind: Kind? = nil) {
+    init(ownerID: String, id: UUID = UUID(), kind: Kind? = nil, sourceIDs: [Int64]? = nil) {
         self.kind = kind
         self.id = id
         self.ownerID = ownerID
+        self.sourceIDs = sourceIDs
     }
 }
 
