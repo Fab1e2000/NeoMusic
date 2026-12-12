@@ -2327,7 +2327,14 @@ private struct NeoMusicHomeCoverCard: View {
                              playlistCreator: (Int64) -> String? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         var usedSectionIDs = Set<String>()
-        let sections: [HomeContentSection] = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks).compactMap { block in
+        let expandedBlocks = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks)
+        var radarPlaylistIDs: Set<Int64> = [RadarPlaylistTheme.primaryPrivateRadarID]
+        for block in expandedBlocks where block.category == .radarPlaylists {
+            for resource in block.resources {
+                if let id = resource.numericID, id > 0 { radarPlaylistIDs.insert(id) }
+            }
+        }
+        let sections: [HomeContentSection] = expandedBlocks.compactMap { block in
             guard let shelfKind = block.shelfKind, !block.title.isEmpty else { return nil }
             let sectionID = uniqueSectionID(base: block.id, used: &usedSectionIDs)
             let category = block.category
@@ -2394,8 +2401,12 @@ private struct NeoMusicHomeCoverCard: View {
                             action: .navigate(.artist("catalog:artist:\(id)"))
                         )
                     case "list", "playlist":
-                        seen.insert(resource.id)
                         let creator = playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
+                        if category != .radarPlaylists,
+                           radarPlaylistIDs.contains(id) || RadarPlaylistTheme.match(title: resource.title, creator: creator, category: nil) != nil {
+                            return nil
+                        }
+                        seen.insert(resource.id)
                         let title = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
                         let cover = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
                             .map(RadarPlaylistArtworkStore.cardArtwork(for:))
@@ -2958,7 +2969,7 @@ private struct NeoMusicHomeCoverCard: View {
         if let active = activeHeroStation,
            active.key == key,
            active.queueGeneration == player.queueGeneration,
-           player.current != nil {
+           player.hasCurrent {
             syncActiveHeroStationProgress()
             if !player.isPlaying {
                 player.togglePlayback()

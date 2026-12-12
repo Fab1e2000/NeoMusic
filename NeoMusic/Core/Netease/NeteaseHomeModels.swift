@@ -164,6 +164,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             "HOMEPAGE_BLOCK_NEW_HOT_COMMENT",
             "HOMEPAGE_VOICEBOOK_RCMD",
             "PAGE_RECOMMEND_SHORTCUT",
+            "PAGE_RECOMMEND_INSPIRATION_PLAYLIST",
             "PAGE_RECOMMEND_SURVEY",
             "PAGE_RECOMMEND_FANS_GROUP_LEADER",
             "PAGE_RECOMMEND_VIP_SMALL_CARD",
@@ -177,7 +178,6 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         ]
 
         private static let placeholderBlockCodes: Set<String> = [
-            "PAGE_RECOMMEND_ARTIST_TREND",
             "PAGE_RECOMMEND_MUSIC_FM_LIST"
         ]
 
@@ -193,7 +193,8 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
                  "PAGE_RECOMMEND_COMBINATION",
                  "PAGE_RECOMMEND_MIXED_ARTIST_PLAYLIST",
                  "PAGE_RECOMMEND_FIRM_PLAYLIST",
-                 "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST": .officialPlaylists
+                 "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST",
+                 "PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD": .officialPlaylists
             case "PAGE_RECOMMEND_RED_SIMILAR_SONG", "PAGE_RECOMMEND_PRIVATE_RCMD_SONG": .recommendedSongs
             default: BlockKind(rawValue: blockCode)
             }
@@ -261,6 +262,12 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
                 return .placeholder
             }
             guard songCount + coverCount > 0 else { return nil }
+            if blockCode == "PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD" {
+                return coverCount > 0 ? .covers : nil
+            }
+            if blockCode == "PAGE_RECOMMEND_ARTIST_TREND" {
+                return .covers
+            }
             if kind == .recommendedSongs || kind == .vipSongs || blockCode == "NEOMUSIC_NEW_SONGS" {
                 return songCount > 0 ? .songs : nil
             }
@@ -438,6 +445,7 @@ nonisolated enum NeteaseRecommendPageParser {
 
     private static let excludedPositionCodes: Set<String> = [
         "PAGE_RECOMMEND_SHORTCUT",
+        "PAGE_RECOMMEND_INSPIRATION_PLAYLIST",
         "PAGE_RECOMMEND_SURVEY",
         "PAGE_RECOMMEND_FANS_GROUP_LEADER",
         "PAGE_RECOMMEND_VIP_SMALL_CARD",
@@ -719,50 +727,94 @@ nonisolated enum NeteaseRecommendPageParser {
 
     private static func parseMusicBlock(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
         if positionCode == "PAGE_RECOMMEND_ARTIST_TREND" {
-            return parseArtistTrendPlaceholder(positionCode: positionCode, dsl: dsl)
+            return parseArtistTrendBlock(positionCode: positionCode, dsl: dsl)
         }
 
         guard let contentNode = findContentNode(in: dsl, depth: 4) else { return nil }
         let title = extractTitle(positionCode: positionCode, dsl: dsl, content: contentNode)
         guard !title.isEmpty else { return nil }
 
-        // 1. Grouped song rows (e.g. PAGE_RECOMMEND_RED_SIMILAR_SONG, PAGE_RECOMMEND_PRIVATE_RCMD_SONG)
+        // 1. Grouped rows (may contain songs like PAGE_RECOMMEND_RED_SIMILAR_SONG
+        //    OR playlists like PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD)
         if let innerContent = contentNode["content"] as? [String: Any],
            let groups = innerContent["items"] as? [[String: Any]] {
-            var creatives: [NeteaseHomeFeed.Creative] = []
+            var songCreatives: [NeteaseHomeFeed.Creative] = []
+            var coverResources: [NeteaseHomeFeed.Resource] = []
+            var seenCoverIDs = Set<String>()
+
             for (groupIndex, group) in groups.enumerated() {
-                let rawSongs = (group["items"] as? [[String: Any]]) ?? []
-                var resources: [NeteaseHomeFeed.Resource] = []
-                for songDict in rawSongs {
-                    guard let songID = int64Value(songDict["resourceId"]), songID > 0 else { continue }
-                    let songTitle = (songDict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    guard !songTitle.isEmpty else { continue }
-                    let artist = (songDict["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let cover = cleanCoverURL((songDict["coverUrl"] as? String) ?? (songDict["coverImg"] as? String))
-                    let song = NeteaseMusicSong(
-                        id: songID,
-                        title: songTitle,
-                        artist: artist,
-                        album: "",
-                        artworkURL: cover,
-                        duration: 0
-                    )
-                    resources.append(NeteaseHomeFeed.Resource(song: song))
+                let rawItems = (group["items"] as? [[String: Any]]) ?? []
+                var groupSongs: [NeteaseHomeFeed.Resource] = []
+                for itemDict in rawItems {
+                    let rawType = (itemDict["resourceType"] as? String ?? "").lowercased()
+                    if rawType.contains("podcast") || rawType.contains("dj") || rawType.contains("voice") {
+                        continue
+                    }
+                    let action = (itemDict["action"] as? String ?? "").lowercased()
+                    guard let numericID = int64Value(itemDict["resourceId"]), numericID > 0 else { continue }
+                    let itemTitle = (itemDict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    guard !itemTitle.isEmpty else { continue }
+                    let coverURL = cleanCoverURL((itemDict["coverUrl"] as? String) ?? (itemDict["coverImg"] as? String))
+
+                    let isPlaylist = ["playlist", "list", "toplist"].contains(rawType)
+                        || action.contains("playlist/detail")
+                        || action.hasPrefix("orpheus://playlist/")
+                    if isPlaylist {
+                        let key = "list:\(numericID)"
+                        guard seenCoverIDs.insert(key).inserted else { continue }
+                        let sub = (itemDict["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        coverResources.append(NeteaseHomeFeed.Resource(
+                            resourceType: "list",
+                            resourceID: String(numericID),
+                            title: itemTitle,
+                            subtitle: sub.isEmpty ? nil : sub,
+                            image: coverURL?.absoluteString
+                        ))
+                    } else if rawType == "album" || rawType == "artist" {
+                        let key = "\(rawType):\(numericID)"
+                        guard seenCoverIDs.insert(key).inserted else { continue }
+                        let sub = (itemDict["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        coverResources.append(NeteaseHomeFeed.Resource(
+                            resourceType: rawType,
+                            resourceID: String(numericID),
+                            title: itemTitle,
+                            subtitle: sub.isEmpty ? nil : sub,
+                            image: coverURL?.absoluteString
+                        ))
+                    } else if rawType.isEmpty || rawType == "song" {
+                        let artist = (itemDict["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let song = NeteaseMusicSong(
+                            id: numericID,
+                            title: itemTitle,
+                            artist: artist,
+                            album: "",
+                            artworkURL: coverURL,
+                            duration: 0
+                        )
+                        groupSongs.append(NeteaseHomeFeed.Resource(song: song))
+                    }
                 }
-                if !resources.isEmpty {
-                    creatives.append(NeteaseHomeFeed.Creative(
+                if !groupSongs.isEmpty {
+                    songCreatives.append(NeteaseHomeFeed.Creative(
                         creativeId: "\(positionCode)#\(groupIndex)",
                         creativeType: "songGroup",
                         uiElement: nil,
-                        resources: resources
+                        resources: groupSongs
                     ))
                 }
             }
-            guard !creatives.isEmpty else { return nil }
+            if !coverResources.isEmpty && songCreatives.isEmpty {
+                return NeteaseHomeFeed.Block(
+                    blockCode: positionCode,
+                    uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
+                    creatives: [.init(creativeId: positionCode, creativeType: nil, uiElement: nil, resources: coverResources)]
+                )
+            }
+            guard !songCreatives.isEmpty else { return nil }
             return NeteaseHomeFeed.Block(
                 blockCode: positionCode,
                 uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
-                creatives: creatives
+                creatives: songCreatives
             )
         }
 
@@ -844,7 +896,7 @@ nonisolated enum NeteaseRecommendPageParser {
         return nil
     }
 
-    private static func parseArtistTrendPlaceholder(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
+    private static func parseArtistTrendBlock(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
         var title = ""
         var rawItems: [[String: Any]] = []
         for value in dsl.values {
@@ -858,27 +910,59 @@ nonisolated enum NeteaseRecommendPageParser {
         }
         if title.isEmpty { title = "你关注的艺人新动向" }
         guard !rawItems.isEmpty else { return nil }
-        let resources: [NeteaseHomeFeed.Resource] = rawItems.enumerated().compactMap { idx, item in
+        let resources: [NeteaseHomeFeed.Resource] = rawItems.compactMap { item in
+            let rawType = (item["resourceType"] as? String ?? "").lowercased()
+            if rawType.contains("podcast") || rawType.contains("dj") || rawType.contains("voice") { return nil }
+            guard let numericID = int64Value(item["resourceId"]), numericID > 0 else { return nil }
             let itemTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !itemTitle.isEmpty else { return nil }
             let artist = (item["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let tagText = (item["tagText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let desc = [tagText, artist].filter { !$0.isEmpty }.joined(separator: " · ")
-            let cover = cleanCoverURL((item["coverUrl"] as? String) ?? (item["coverImg"] as? String))?.absoluteString
-            let rawID = stringValue(item["resourceId"]) ?? "\(positionCode)#\(idx)"
-            return NeteaseHomeFeed.Resource(
-                resourceType: "placeholder",
-                resourceID: rawID,
-                title: itemTitle,
-                subtitle: desc.isEmpty ? nil : desc,
-                image: cover
-            )
+            let coverURL = cleanCoverURL((item["coverUrl"] as? String) ?? (item["coverImg"] as? String))
+
+            switch rawType {
+            case "album":
+                return NeteaseHomeFeed.Resource(
+                    resourceType: "album",
+                    resourceID: String(numericID),
+                    title: itemTitle,
+                    subtitle: artist.isEmpty ? nil : artist,
+                    image: coverURL?.absoluteString
+                )
+            case "song":
+                let song = NeteaseMusicSong(
+                    id: numericID,
+                    title: itemTitle,
+                    artist: artist,
+                    album: "",
+                    artworkURL: coverURL,
+                    duration: 0
+                )
+                return NeteaseHomeFeed.Resource(song: song)
+            case "playlist", "list", "toplist":
+                return NeteaseHomeFeed.Resource(
+                    resourceType: "list",
+                    resourceID: String(numericID),
+                    title: itemTitle,
+                    subtitle: artist.isEmpty ? nil : artist,
+                    image: coverURL?.absoluteString
+                )
+            case "artist":
+                return NeteaseHomeFeed.Resource(
+                    resourceType: "artist",
+                    resourceID: String(numericID),
+                    title: itemTitle,
+                    subtitle: artist.isEmpty ? nil : artist,
+                    image: coverURL?.absoluteString
+                )
+            default:
+                return nil
+            }
         }
         guard !resources.isEmpty else { return nil }
         return NeteaseHomeFeed.Block(
             blockCode: positionCode,
             uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
-            creatives: [.init(creativeId: positionCode, creativeType: "placeholder", uiElement: nil, resources: resources)]
+            creatives: [.init(creativeId: positionCode, creativeType: nil, uiElement: nil, resources: resources)]
         )
     }
 
@@ -937,7 +1021,10 @@ nonisolated enum NeteaseRecommendPageParser {
     static func enrichSongs(in blocks: [NeteaseHomeFeed.Block], lookup: [Int64: NeteaseMusicSong]) -> [NeteaseHomeFeed.Block] {
         guard !lookup.isEmpty else { return blocks }
         return blocks.map { block in
-            guard block.shelfKind == .songs, let creatives = block.creatives else { return block }
+            guard let creatives = block.creatives,
+                  creatives.contains(where: { ($0.resources ?? []).contains(where: { $0.song != nil }) }) else {
+                return block
+            }
             let updatedCreatives = creatives.map { creative -> NeteaseHomeFeed.Creative in
                 let updatedResources = (creative.resources ?? []).map { resource -> NeteaseHomeFeed.Resource in
                     guard let song = resource.song, let enriched = lookup[song.id] else { return resource }
@@ -1019,7 +1106,6 @@ extension NeteaseMusicClient {
         // Batch-enrich recommended songs with full metadata (duration, album, artists) in a single call.
         var seenSongIDs = Set<Int64>()
         let songIDs = allBlocks
-            .filter { $0.shelfKind == .songs }
             .flatMap { $0.resources.compactMap(\.song?.id) }
             .filter { $0 > 0 && seenSongIDs.insert($0).inserted }
         if !songIDs.isEmpty, let enriched = try? await songs(ids: Array(songIDs.prefix(100)), credential: credential) {
