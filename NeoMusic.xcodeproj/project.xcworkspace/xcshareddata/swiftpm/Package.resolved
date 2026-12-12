@@ -1,5 +1,5 @@
 {
-  "originHash" : "8852999672910e3c7db7f250ec99e9450d280739c6d82d663b3c3e5581944591",
+  "originHash" : "205e5c1fe8d4ebf6ade5951568ce3f2b6efd966d88729d935276a5dbbd0505ef",
   "pins" : [
     {
       "identity" : "cxxtaglib",
@@ -8,6 +8,15 @@
       "state" : {
         "revision" : "9e499ea0a69d107791ac0a2fe9d6a59cf401c6f9",
         "version" : "2.3.2"
+      }
+    },
+    {
+      "identity" : "ffmpeg-kit-spm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/codewithtamim/ffmpeg-kit-spm.git",
+      "state" : {
+        "revision" : "f931c15092b8dc740a1944083e5622a0f1a3ca77",
+        "version" : "1.0.1"
       }
     },
     {
