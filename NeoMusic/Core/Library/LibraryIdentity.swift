@@ -100,6 +100,7 @@ enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
     case account(ownerID: String, playlistID: Int64)
     case homePlaylist(playlistID: Int64)
     case daily(ownerID: String, date: String)
+    case styleDaily(ownerID: String)
     case downloaded(playlistID: Int64)
     case local(id: String)
 
@@ -132,6 +133,12 @@ enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
                     return
                 }
             }
+        } else if rawValue.hasPrefix("home:style-daily:") {
+            let ownerPart = rawValue.dropFirst("home:style-daily:".count)
+            if !ownerPart.isEmpty, !ownerPart.contains(":") {
+                self = .styleDaily(ownerID: String(ownerPart))
+                return
+            }
         } else if rawValue.hasPrefix("downloaded:playlist:") {
             let idPart = rawValue.dropFirst("downloaded:playlist:".count)
             if !idPart.contains(":"), let id = Int64(idPart) {
@@ -148,6 +155,7 @@ enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
         case .account(let ownerID, let playlistID): "netease-playlist:\(ownerID):\(playlistID)"
         case .homePlaylist(let playlistID): "home:playlist:\(playlistID)"
         case .daily(let ownerID, let date): "home:daily:\(ownerID):\(date)"
+        case .styleDaily(let ownerID): "home:style-daily:\(ownerID)"
         case .downloaded(let playlistID): "downloaded:playlist:\(playlistID)"
         case .local(let id): id
         }
@@ -156,13 +164,13 @@ enum PlaylistRouteIdentity: Equatable, Hashable, Sendable {
     var onlinePlaylistNumber: Int64? {
         switch self {
         case .account(_, let id), .homePlaylist(let id), .downloaded(let id): id
-        case .favorites, .daily, .local: nil
+        case .favorites, .daily, .styleDaily, .local: nil
         }
     }
 
     var isHomeRoute: Bool {
         switch self {
-        case .homePlaylist, .daily: true
+        case .homePlaylist, .daily, .styleDaily: true
         default: false
         }
     }

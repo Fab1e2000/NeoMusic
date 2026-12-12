@@ -118,6 +118,150 @@ final class NeteaseMusicClient: Sendable {
         var seen = Set<Int64>()
         return response.data.dailySongs.filter { seen.insert($0.id).inserted }.map(\.model)
     }
+    @concurrent func styleDailyRecommendations(credential: NeteaseCredential) async throws -> (tags: [NeteaseStyleTag], songs: [NeteaseMusicSong]) {
+        struct SongsWrapper: Decodable {
+            struct Payload: Decodable { let dailySongs: [NeteaseSongPayload.Home]? }
+            let data: Payload?
+        }
+        let path = "/api/homepage/category/daily/song/list"
+        let rawData: Data
+        let decodedSongs: [NeteaseSongPayload.Home]
+        do {
+            let first = try await transport.request(path: path, fields: [:], credential: credential, retryTLS: true)
+            if let wrapper = try? JSONDecoder().decode(SongsWrapper.self, from: first),
+               let list = wrapper.data?.dailySongs {
+                rawData = first
+                decodedSongs = list
+            } else {
+                throw NeteaseAccountError.invalidResponse
+            }
+        } catch NeteaseAccountError.invalidResponse {
+            let webData = try await transport.requestWeb(path: path, fields: [:], credential: credential, retryTLS: true)
+            guard let wrapper = try? JSONDecoder().decode(SongsWrapper.self, from: webData),
+                  let list = wrapper.data?.dailySongs else {
+                throw NeteaseAccountError.invalidResponse
+            }
+            rawData = webData
+            decodedSongs = list
+        }
+        var seen = Set<Int64>()
+        let songs = decodedSongs.map(\.model).filter { $0.id > 0 && seen.insert($0.id).inserted }
+        let tags = Self.parseStyleTagsFromDailyResponse(rawData)
+        return (tags, songs)
+    }
+    @concurrent func styleDailyConfigs(credential: NeteaseCredential) async throws -> [NeteaseStyleCategory] {
+        let path = "/api/homepage/daily/song/config/get"
+        let rawData: Data
+        do {
+            rawData = try await transport.request(path: path, fields: [:], credential: credential, retryTLS: true)
+        } catch NeteaseAccountError.invalidResponse {
+            rawData = try await transport.requestWeb(path: path, fields: [:], credential: credential, retryTLS: true)
+        }
+        return Self.parseStyleCategories(from: rawData)
+    }
+    @concurrent func saveStyleDailyTag(categoryID: Int64, tagIDs: [Int64], credential: NeteaseCredential) async throws {
+        let idsLiteral = tagIDs.map(String.init).joined(separator: ",")
+        let tagsJSON = #"{"tagIds":[\#(idsLiteral)],"categoryId":\#(categoryID)}"#
+        let path = "/api/homepage/daily/song/tag/save"
+        struct SaveResponse: Decodable { let code: Int }
+        let response: SaveResponse = try await read(path, ["tags": tagsJSON], credential)
+        guard response.code == 200 else {
+            throw NeteaseAccountError.server(response.code)
+        }
+    }
+
+    private nonisolated static func parseInt64(_ raw: Any?) -> Int64? {
+        if let n = raw as? Int64 { return n }
+        if let n = raw as? Int { return Int64(n) }
+        if let n = raw as? NSNumber { return n.int64Value }
+        if let s = raw as? String { return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private nonisolated static func parseStyleTagsFromDailyResponse(_ data: Data) -> [NeteaseStyleTag] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = root["data"] as? [String: Any] else {
+            return []
+        }
+        let categories = extractCategories(from: payload["tags"] ?? payload)
+        return categories.flatMap(\.tags)
+    }
+
+    nonisolated static func parseStyleCategories(from data: Data) -> [NeteaseStyleCategory] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        let target = root["data"] ?? root
+        return extractCategories(from: target)
+    }
+
+    private nonisolated static func extractCategories(from node: Any) -> [NeteaseStyleCategory] {
+        var collected: [(id: Int64, name: String, tags: [NeteaseStyleTag])] = []
+        var seenTags = Set<String>()
+
+        func appendCategory(id: Int64, name: String, rawTags: [[String: Any]]) {
+            var parsed: [NeteaseStyleTag] = []
+            for rawTag in rawTags {
+                guard let tagID = parseInt64(rawTag["tagId"] ?? rawTag["id"]), tagID > 0 else { continue }
+                let tagName = ((rawTag["tagName"] ?? rawTag["name"] ?? rawTag["title"]) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !tagName.isEmpty else { continue }
+                let catID = parseInt64(rawTag["categoryId"]) ?? id
+                let catName = ((rawTag["categoryName"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? name
+                let tag = NeteaseStyleTag(
+                    tagID: tagID,
+                    tagName: tagName,
+                    categoryID: catID,
+                    categoryName: catName
+                )
+                if seenTags.insert(tag.id).inserted {
+                    parsed.append(tag)
+                }
+            }
+            guard !parsed.isEmpty else { return }
+            let effectiveID = parsed.first?.categoryID ?? id
+            if let existingIndex = collected.firstIndex(where: { $0.id == effectiveID && (!$0.name.isEmpty || name.isEmpty) }) {
+                collected[existingIndex].tags.append(contentsOf: parsed)
+            } else {
+                collected.append((effectiveID, name, parsed))
+            }
+        }
+
+        func walk(_ current: Any, depth: Int) {
+            guard depth <= 5 else { return }
+            if let array = current as? [Any] {
+                for element in array { walk(element, depth: depth + 1) }
+                return
+            }
+            guard let dict = current as? [String: Any] else { return }
+            let catID = parseInt64(dict["categoryId"] ?? dict["id"]) ?? 1000
+            let catName = ((dict["categoryName"] ?? dict["name"] ?? dict["title"]) as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            for tagListKey in ["tagVOList", "tagList", "tags", "subTagList", "children"] {
+                if let tagDicts = dict[tagListKey] as? [[String: Any]],
+                   tagDicts.contains(where: { $0["tagId"] != nil || $0["tagName"] != nil }) {
+                    appendCategory(id: catID, name: catName, rawTags: tagDicts)
+                }
+            }
+
+            for (key, value) in dict {
+                if key == "dailySongs" || key == "orderSongs" || key == "recommendReasons" { continue }
+                if value is [String: Any] || value is [Any] {
+                    walk(value, depth: depth + 1)
+                }
+            }
+        }
+
+        walk(node, depth: 0)
+        return collected.map {
+            NeteaseStyleCategory(
+                categoryID: $0.id,
+                categoryName: $0.name.isEmpty ? "曲风" : $0.name,
+                tags: $0.tags
+            )
+        }
+    }
     @concurrent func likedIDs(userID: Int64, credential: NeteaseCredential) async throws -> Set<Int64> {
         struct Response: Decodable { let ids: [Int64] }
         let response: Response = try await read("/api/song/like/get", ["uid": userID], credential)

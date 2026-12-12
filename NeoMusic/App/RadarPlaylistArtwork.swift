@@ -42,7 +42,7 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
 
         // 1. 语种私人雷达（优先于“私人雷达”通用词）
         if display.contains("雷达") {
-            if display.contains("华语") { return .mandopopRadar }
+            if display.contains("华语") || display.contains("粤语") { return .mandopopRadar }
             if display.contains("欧美") { return .westernRadar }
             if display.contains("日系") || display.contains("日语") { return .jpopRadar }
             if display.contains("韩系") || display.contains("韩语") { return .kpopRadar }
@@ -63,8 +63,12 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             return .privateRadar
         }
 
-        // 3. 同源衍生个性歌单（限定官方/雷达来源，避免误伤自建歌单）
+        // 3. 同源衍生个性歌单及官方雷达宣传语标题（限定官方/雷达来源，避免误伤自建歌单）
         if isRadarSource {
+            if display.contains("怀旧") || display.contains("许久未听") || display.contains("重温") {
+                return .nostalgiaRadar
+            }
+            if display.contains("反复爱听") { return .privateRadar }
             if display.contains("青春回声") { return .youthEcho }
             if display.contains("热评好歌") || (display.contains("热评") && display.contains("推荐")) {
                 return .hotComments
@@ -291,8 +295,14 @@ struct RadarPlaylistDetailScope<Content: View>: View {
     var body: some View {
         let resolvedTheme: RadarPlaylistTheme? = {
             guard !disabled else { return nil }
+            let resolvedCategory = PlaylistRouteIdentity(playlistID).onlinePlaylistNumber.flatMap {
+                account?.home?.officialPlaylistCategory(id: $0)
+            }
             if let item = library.playlist(playlistID),
-               let matched = RadarPlaylistTheme.match(title: item.title, creator: item.subtitle ?? "") {
+               let matched = RadarPlaylistTheme.match(title: item.title, creator: item.subtitle ?? "", category: resolvedCategory) {
+                if matched == .genericRadar, let fallbackTheme, fallbackTheme != .genericRadar {
+                    return fallbackTheme
+                }
                 return matched
             }
             return fallbackTheme

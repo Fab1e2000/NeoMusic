@@ -1968,25 +1968,58 @@ private struct NeoMusicHomeCoverCard: View {
     private func radarTheme(for id: Int64, title: String? = nil, creator: String? = nil, category: NeteaseHomeCategory? = nil, home: NeteaseHomeStore? = nil) -> RadarPlaylistTheme? {
         let resolvedHome = home ?? account.home
         let resolvedCategory = category ?? resolvedHome?.officialPlaylistCategory(id: id)
+        var genericFallback: RadarPlaylistTheme?
+
         if let detail = resolvedHome?.cachedDetail(id: id),
            let matched = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: resolvedCategory) {
-            return matched
+            if matched != .genericRadar { return matched }
+            genericFallback = matched
         }
         if let title, let matched = RadarPlaylistTheme.match(title: title, creator: creator ?? "", category: resolvedCategory) {
-            return matched
+            if matched != .genericRadar { return matched }
+            genericFallback = genericFallback ?? matched
         }
         if let blocks = resolvedHome?.displayFeedBlocks {
             for block in blocks {
                 if let res = block.resources.first(where: { $0.numericID == id }) {
                     let sub = res.uiElement?.subTitle?.title ?? ""
                     if let matched = RadarPlaylistTheme.match(title: res.title, creator: sub, category: block.category ?? resolvedCategory) {
-                        return matched
+                        if matched != .genericRadar { return matched }
+                        genericFallback = genericFallback ?? matched
                     }
+                }
+            }
+        }
+        if let heroCards = resolvedHome?.heroCards {
+            for card in heroCards where card.kind == .playlist && Int64(card.resourceID) == id {
+                if let matched = RadarPlaylistTheme.heroTheme(
+                    playlistID: id,
+                    cardTitle: card.title,
+                    cardEyebrow: card.eyebrow,
+                    detailTitle: resolvedHome?.cachedDetail(id: id)?.playlist.title,
+                    detailCreator: resolvedHome?.cachedDetail(id: id)?.playlist.creator,
+                    category: resolvedCategory
+                ) {
+                    if matched != .genericRadar { return matched }
+                    genericFallback = genericFallback ?? matched
                 }
             }
         }
         if id == RadarPlaylistTheme.primaryPrivateRadarID {
             return .privateRadar
+        }
+        return genericFallback
+    }
+
+    private func feedRadarDisplayTitle(for id: Int64, home: NeteaseHomeStore? = nil) -> String? {
+        let resolvedHome = home ?? account.home
+        guard let blocks = resolvedHome?.displayFeedBlocks else { return nil }
+        for block in blocks where block.category == .radarPlaylists {
+            if let res = block.resources.first(where: { $0.numericID == id }) {
+                let clean = NeteasePlaylistTitle.display(res.title, creator: res.uiElement?.subTitle?.title ?? "", category: .radarPlaylists)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.contains("雷达") { return clean }
+            }
         }
         return nil
     }
@@ -2144,7 +2177,7 @@ private struct NeoMusicHomeCoverCard: View {
                 let cover = artwork(remote)
                 if value.0.artwork != cover { loaded[id]?.0.artwork = cover; covers[id] = cover }
             }
-            if id.hasPrefix("home:daily:"), let remote = value.1.first?.artworkURL, urls.contains(remote) {
+            if id.hasPrefix("home:daily:") || id.hasPrefix("home:style-daily:"), let remote = value.1.first?.artworkURL, urls.contains(remote) {
                 let cover = artwork(remote)
                 if value.0.artwork != cover { loaded[id]?.0.artwork = cover; covers[id] = cover }
             }
@@ -2707,7 +2740,7 @@ private struct NeoMusicHomeCoverCard: View {
     private func publishQuickActions() {
         let home = account.home
         let matches = home?.userID == effectiveOwnerID
-        let quickItemsByAction: [HomeQuickAction: HomeQuickActionItem] = Dictionary(uniqueKeysWithValues:
+        var quickItemsByAction: [HomeQuickAction: HomeQuickActionItem] = Dictionary(uniqueKeysWithValues:
             Self.featuredCards.map { card -> (HomeQuickAction, HomeQuickActionItem) in
                 let action = NeteaseHomeQuickAction(rawValue: card.action.rawValue)!
                 let cover = matches ? home?.quickActionArtwork(action).map { artwork($0) } : nil
@@ -2728,6 +2761,28 @@ private struct NeoMusicHomeCoverCard: View {
                 return (card.action, .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration))
             }
         )
+        if matches, let home {
+            let styleCover = home.quickActionArtwork(.styleDailySongs).map { artwork($0) }
+            let tag = home.styleDailyTagLabel
+            let artists = home.styleDailyArtistNames
+            let styleSubtitle: String
+            if !tag.isEmpty && !artists.isEmpty {
+                let credits = HeroArtistCreditsFormatter.fitForCurrentTrait(artists)
+                styleSubtitle = credits.isEmpty ? "当前曲风 · \(tag)" : "\(tag) · \(credits)"
+            } else if !tag.isEmpty {
+                styleSubtitle = "当前曲风 · \(tag)"
+            } else if !artists.isEmpty {
+                styleSubtitle = HeroArtistCreditsFormatter.fitForCurrentTrait(artists)
+            } else {
+                styleSubtitle = ""
+            }
+            quickItemsByAction[.styleDailySongs] = .init(
+                action: .styleDailySongs,
+                artwork: styleCover,
+                subtitle: styleSubtitle,
+                artworkExpiresAt: styleCover != nil ? home.dailyArtworkExpiresAt : nil
+            )
+        }
         let items = Self.featuredCards.compactMap { quickItemsByAction[$0.action] }
         if model.quickActions != items { model.quickActions = items }
 
@@ -2743,6 +2798,10 @@ private struct NeoMusicHomeCoverCard: View {
                 case .dailySongs:
                     if let dailyCard = quickItemsByAction[.dailySongs] {
                         mixedDeck.append(.quickAction(dailyCard))
+                    }
+                case .styleDailySongs:
+                    if let styleCard = quickItemsByAction[.styleDailySongs] {
+                        mixedDeck.append(.quickAction(styleCard))
                     }
                 case .heartMode:
                     if let heartCard = quickItemsByAction[.heartMode] {
@@ -3350,6 +3409,12 @@ private struct NeoMusicHomeCoverCard: View {
                     let sameSnapshotArtwork = snapshot.id == displayedDailyID ? displayedDailyArtwork : nil
                     let cover = sameSnapshotArtwork ?? self.artwork(snapshot.songs.first?.artworkURL)
                     self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover, albumBackdrop: HomeMetrics.dailyDetailBackdrop))
+                case .styleDaily(let snapshot):
+                    guard let userID else { return }
+                    let route = LibraryRoute.playlist("home:style-daily:\(userID)")
+                    let cover = self.artwork(snapshot.songs.first?.artworkURL)
+                    let subtitle = snapshot.activeTagLabel.isEmpty ? snapshot.date : snapshot.activeTagLabel
+                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "风格推荐", subtitle: subtitle, artwork: cover, albumBackdrop: HomeMetrics.styleDailyBackdrop))
                 case .playlist(let playlist):
                     let radarTheme: RadarPlaylistTheme? = action == .privateRadar
                         ? (RadarPlaylistTheme.match(title: playlist.title, creator: playlist.creator, category: .radarPlaylists) ?? .privateRadar)
@@ -3561,10 +3626,24 @@ private struct NeoMusicHomeCoverCard: View {
             || detail.playlist.isOfficialChart
         let resolvedCoverURL = detail.displayArtworkURL(ownerID: account.home?.userID, isChart: isChart)
             ?? (isChart ? account.home?.chartFirstSongArtworkURL(id: detail.playlist.id, detail: detail) : nil)
-        let cover = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: category)
-            .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+        let matchedRadar = radarTheme(for: detail.playlist.id, title: detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let cover = matchedRadar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
             ?? artwork(resolvedCoverURL)
-        let title = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let rawDisplayTitle = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let title: String
+        if let matchedRadar, !rawDisplayTitle.contains("雷达") {
+            if let feedTitle = feedRadarDisplayTitle(for: detail.playlist.id) {
+                title = feedTitle
+            } else if [.nostalgiaRadar, .privateRadar, .newSongRadar, .timeRadar, .treasureRadar,
+                       .fanRadar, .mysteryRadar, .hotRadar, .vipRadar, .mandopopRadar,
+                       .westernRadar, .jpopRadar, .kpopRadar].contains(matchedRadar) {
+                title = matchedRadar.defaultHeroTitle
+            } else {
+                title = rawDisplayTitle
+            }
+        } else {
+            title = rawDisplayTitle
+        }
         var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, sourceOwnerID: owner, subtitle: NeteaseBrandText.display(detail.playlist.creator))
         item.description = NeteaseBrandText.display(detail.playlist.description ?? "")
         item.updatedAt = detail.playlist.updateTime
@@ -3574,12 +3653,51 @@ private struct NeoMusicHomeCoverCard: View {
         detailLibrary.setOnlineHasMore(id, !detail.isComplete, totalCount: detail.orderedTrackIDs.count)
         updateDetail(id, item: item, songs: detail.songs, clearError: clearError)
     }
+    private func applyStyleDailySnapshot(_ snapshot: NeteaseStyleDailySnapshot, id: String) {
+        let cover = snapshot.songs.first?.artworkURL.map { artwork($0) }
+            ?? detailLibrary.playlist(id)?.artwork ?? .playlist
+        let subtitle = snapshot.activeTagLabel.isEmpty ? snapshot.date : snapshot.activeTagLabel
+        var item = LibraryPlaylistItem(id: id, title: "风格推荐", artwork: cover, sourceOwnerID: owner, subtitle: subtitle)
+        item.isReadOnlyContent = true
+        detailLibrary.setPlaylistDetailReceived(true, for: id)
+        loaded[id] = (item, snapshot.songs)
+        updateDetail(id, item: item, songs: snapshot.songs, clearError: true)
+    }
+
+    func switchStyleDailyTag(_ tag: NeteaseStyleTag, routeID: String) {
+        guard let home = account.home, home.userID == effectiveOwnerID else { return }
+        guard LibraryNetworkAccess.allowOnlineAction() else { return }
+        LibraryHaptics.lightImpact()
+        let revision = home.sessionRevision
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let snapshot = try await home.selectStyleDailyTag(tag)
+                guard home.sessionRevision == revision, self.owner == self.effectiveOwnerID.map(String.init) else { return }
+                self.applyStyleDailySnapshot(snapshot, id: routeID)
+                self.publishQuickActions()
+                self.syncCachedSongs(home.cachedSongs, home: home, preferAsync: false)
+            } catch is CancellationError {
+            } catch {
+                guard home.sessionRevision == revision else { return }
+                self.container.toasts.show(.error(error.localizedDescription))
+            }
+        }
+    }
+
     private func restoreCachedDetail(_ id: String) {
         guard let home = account.home, home.userID == effectiveOwnerID,
-              owner == effectiveOwnerID.map(String.init),
-              case .homePlaylist(let number) = PlaylistRouteIdentity(id),
-              let detail = home.cachedDetail(id: number) else { return }
-        applyDetail(detail, id: id, clearError: false)
+              owner == effectiveOwnerID.map(String.init) else { return }
+        switch PlaylistRouteIdentity(id) {
+        case .homePlaylist(let number):
+            guard let detail = home.cachedDetail(id: number) else { return }
+            applyDetail(detail, id: id, clearError: false)
+        case .styleDaily(let styleOwner) where styleOwner == owner:
+            guard let snapshot = home.currentStyleDailySnapshot, !snapshot.songs.isEmpty else { return }
+            applyStyleDailySnapshot(snapshot, id: id)
+        default:
+            return
+        }
     }
     private func load(_ id: String, complete: Bool = false, loadMore: Bool = false, force: Bool = false) async throws {
         guard let home = account.home, let session = detailLoadSession else { throw CancellationError() }
@@ -3605,6 +3723,10 @@ private struct NeoMusicHomeCoverCard: View {
                 detailLibrary.setPlaylistDetailReceived(true, for: id)
                 loaded[id] = (item, snapshot.songs)
                 updateDetail(id, item: item, songs: snapshot.songs, clearError: true)
+            case .styleDaily(let styleOwner) where styleOwner == owner:
+                let snapshot = try await home.loadStyleDailySnapshot(force: force)
+                guard !Task.isCancelled, detailLoadSession == session else { throw CancellationError() }
+                applyStyleDailySnapshot(snapshot, id: id)
             default:
                 throw NeteaseAccountError.invalidResponse
             }
@@ -3625,10 +3747,12 @@ private struct NeoMusicHomeCoverCard: View {
     }
 
     fileprivate func canOpenDetail(_ id: String) -> Bool {
-        if case .daily(let snapshotOwner, _) = PlaylistRouteIdentity(id) {
+        switch PlaylistRouteIdentity(id) {
+        case .daily(let snapshotOwner, _), .styleDaily(let snapshotOwner):
             return snapshotOwner == effectiveOwnerID.map(String.init)
+        default:
+            return true
         }
-        return true
     }
 
     private var profileByline: String {
@@ -3643,6 +3767,7 @@ private struct NeoMusicHomeCoverCard: View {
         guard routeIdentity.isHomeRoute else { return nil }
         var placeholder = LibraryPlaylistItem(id: id, title: {
             if case .daily = routeIdentity { return "每日推荐" }
+            if case .styleDaily = routeIdentity { return "风格推荐" }
             return "播放列表"
         }(), artwork: .playlist)
         placeholder.isReadOnlyContent = true
@@ -3704,7 +3829,22 @@ private struct NeoMusicHomeCoverCard: View {
         }
         let isDaily: Bool
         if case .daily = routeIdentity { isDaily = true } else { isDaily = false }
+        let isStyleDaily: Bool
+        if case .styleDaily = routeIdentity { isStyleDaily = true } else { isStyleDaily = false }
         let resolvedSongActions = songActions(forPlaylist: id)
+        if isStyleDaily {
+            return AnyView(StyleDailyDetailScope(
+                routeID: id,
+                byline: profileByline,
+                account: account,
+                onSelectTag: { [weak self] tag in self?.switchStyleDailyTag(tag, routeID: id) }
+            ) {
+                HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
+                    .modifier(HomeCollectionLifecycle(id: id, integration: self))
+                    .environment(\.collectionMenuActions, collection)
+                    .environment(\.songMenuActions, resolvedSongActions)
+            })
+        }
         return AnyView(RadarPlaylistDetailScope(
             playlistID: id,
             library: detailLibrary,
@@ -4000,6 +4140,9 @@ private struct NeoMusicHomeCoverCard: View {
         case .daily(_, let date):
             daily = true
             referenceID = date
+        case .styleDaily:
+            daily = true
+            referenceID = "style-\(account.home?.currentStyleDailySnapshot?.date ?? "today")"
         case .homePlaylist(let id):
             daily = false
             referenceID = String(id)
@@ -4049,6 +4192,156 @@ private struct HomeCollectionLifecycle: ViewModifier {
         } else {
             ContentUnavailableView("每日推荐已不可用", systemImage: "music.note.list",
                                    description: Text("请登录生成这份推荐的网易云账号后再试。"))
+        }
+    }
+}
+
+private struct StyleDailyDetailScope<Content: View>: View {
+    let routeID: String
+    let byline: String
+    let account: NeteaseAccount
+    let onSelectTag: (NeteaseStyleTag) -> Void
+    @ViewBuilder let content: () -> Content
+
+    private var artistsBackground: Color { Color(.sRGB, red: 107 / 255, green: 67 / 255, blue: 218 / 255) }
+
+    var body: some View {
+        let home = account.home
+        let tagLabel = home?.styleDailyTagLabel ?? ""
+        let caption = tagLabel.isEmpty ? "今天更新" : "当前曲风：\(tagLabel) · 今天更新"
+        let style = FeaturedPlaylistDetailStyle(
+            byline: byline,
+            updateCaption: caption,
+            backdrop: HomeMetrics.styleDailyBackdrop,
+            artistsBackground: artistsBackground,
+            headerArtwork: AnyView(EmptyView()),
+            usesRelativeUpdateDate: false,
+            allowsCollectAndDownload: false,
+            featuredRibbonAction: .styleDailySongs,
+            headerAccessory: AnyView(
+                StyleDailyTagSwitcherMenu(
+                    account: account,
+                    onSelectTag: onSelectTag
+                )
+            )
+        )
+        content()
+            .environment(\.featuredPlaylistDetailStyle, style)
+    }
+}
+
+private struct StyleDailyTagSwitcherMenu: View {
+    let account: NeteaseAccount
+    let onSelectTag: (NeteaseStyleTag) -> Void
+
+    private var activeTagIDs: Set<Int64> {
+        Set((account.home?.currentStyleDailySnapshot?.activeTags ?? []).map(\.tagID))
+    }
+
+    var body: some View {
+        let home = account.home
+        let categories = home?.styleCategories ?? []
+        let activeLabel = home?.styleDailyTagLabel ?? ""
+        let isSwitching = home?.isSwitchingStyleTag == true
+        let totalTags = categories.reduce(0) { $0 + $1.tags.count }
+        let selectedIDs = activeTagIDs
+
+        Group {
+            if isSwitching {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                    Text(activeLabel.isEmpty ? "正在切换曲风…" : "正在切换…")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.white.opacity(0.18), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.75)
+                }
+            } else {
+                Menu {
+                    if categories.isEmpty {
+                        let fallbackTags = home?.currentStyleDailySnapshot?.activeTags ?? []
+                        if fallbackTags.isEmpty {
+                            Text("正在载入可选曲风…")
+                        } else {
+                            ForEach(fallbackTags) { tag in
+                                Button {
+                                    onSelectTag(tag)
+                                } label: {
+                                    Label(tag.tagName, systemImage: "checkmark")
+                                }
+                            }
+                        }
+                    } else if categories.count == 1 || totalTags <= 16 {
+                        ForEach(categories) { category in
+                            Section(category.categoryName) {
+                                ForEach(category.tags) { tag in
+                                    Button {
+                                        guard !selectedIDs.contains(tag.tagID) else { return }
+                                        onSelectTag(tag)
+                                    } label: {
+                                        if selectedIDs.contains(tag.tagID) {
+                                            Label(tag.tagName, systemImage: "checkmark")
+                                        } else {
+                                            Text(tag.tagName)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ForEach(categories) { category in
+                            let containsActive = category.tags.contains { selectedIDs.contains($0.tagID) }
+                            Menu {
+                                ForEach(category.tags) { tag in
+                                    Button {
+                                        guard !selectedIDs.contains(tag.tagID) else { return }
+                                        onSelectTag(tag)
+                                    } label: {
+                                        if selectedIDs.contains(tag.tagID) {
+                                            Label(tag.tagName, systemImage: "checkmark")
+                                        } else {
+                                            Text(tag.tagName)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                if containsActive {
+                                    Label(category.categoryName, systemImage: "checkmark")
+                                } else {
+                                    Text(category.categoryName)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption.weight(.semibold))
+                        Text(activeLabel.isEmpty ? "切换曲风" : "切换曲风 · \(activeLabel)")
+                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .opacity(0.85)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.white.opacity(0.18), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.75)
+                    }
+                }
+                .accessibilityLabel(activeLabel.isEmpty ? "切换风格推荐曲风" : "当前曲风 \(activeLabel)，轻点切换")
+            }
+        }
+        .task {
+            await account.home?.ensureStyleCategoriesLoaded()
         }
     }
 }

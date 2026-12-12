@@ -192,8 +192,12 @@ import Observation
     }
 
     private(set) var daily: NeteaseDailySnapshot?
+    private(set) var styleDaily: NeteaseStyleDailySnapshot?
+    private(set) var styleCategories: [NeteaseStyleCategory] = []
+    private(set) var isSwitchingStyleTag = false
     private(set) var recommendationsError: String?
     private(set) var dailyError: String?
+    private(set) var styleDailyError: String?
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onDetailChange: ((Int64) -> Void)?
     @ObservationIgnored var onArtworkChange: ((Set<URL>) -> Void)?
@@ -292,11 +296,12 @@ import Observation
             quickActionStates = [:]; similarArtistStates = [:]; likedPlaylistID = nil; likedSongIDs = []; likedSeedID = nil; likedSongs = [:]; actionSongs = []; referencedSongs = [:]
             detailTasks = [:]; queueArtworkTasks = [:]
             userID = nil; credential = nil; restored = false
-            cache = Cache(); recommendations = []; daily = nil; songCatalog = []; feed = nil; feedError = nil
+            cache = Cache(); recommendations = []; daily = nil; styleDaily = nil; styleCategories = []; isSwitchingStyleTag = false
+            songCatalog = []; feed = nil; feedError = nil
             charts = nil; followedReleases = nil; chartsError = nil; followedReleasesError = nil
             newSongs = nil; newSongsError = nil
             refreshedDetails = [:]; lastRefresh = nil
-            recommendationsError = nil; dailyError = nil; onChange?()
+            recommendationsError = nil; dailyError = nil; styleDailyError = nil; onChange?()
             await sessionScope.cancelAndDrain(pending).value
             guard revision == generation, !Task.isCancelled else { return }
             userID = session?.profile.userID; credential = session?.credential
@@ -304,6 +309,8 @@ import Observation
             var batchKeys = ["recommendations", "feed", "home-charts", "home-new-songs"]
             if signedIn {
                 batchKeys.append("daily:" + date)
+                batchKeys.append("style-daily:" + date)
+                batchKeys.append("style-categories")
                 batchKeys.append("home-followed")
                 batchKeys.append("home-roaming")
             }
@@ -312,6 +319,8 @@ import Observation
             let decoder = JSONDecoder()
             let loadedRecommendations = rawBatch["recommendations"].flatMap { try? decoder.decode([NeteaseMusicPlaylist].self, from: $0) } ?? []
             let today = signedIn ? rawBatch["daily:" + date].flatMap { try? decoder.decode(NeteaseDailySnapshot.self, from: $0) } : nil
+            let todayStyle = signedIn ? rawBatch["style-daily:" + date].flatMap { try? decoder.decode(NeteaseStyleDailySnapshot.self, from: $0) } : nil
+            let loadedStyleCategories = signedIn ? rawBatch["style-categories"].flatMap { try? decoder.decode([NeteaseStyleCategory].self, from: $0) } : nil
             var snapshots: [String: NeteaseDailySnapshot] = [:]
             if signedIn, let today, Self.matches(today, key: date) {
                 snapshots[date] = today
@@ -323,6 +332,10 @@ import Observation
             followedReleases = signedIn ? rawBatch["home-followed"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) } : nil
             newSongs = rawBatch["home-new-songs"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) }
             roamingCache = signedIn ? rawBatch["home-roaming"].flatMap { try? decoder.decode(RoamingCache.self, from: $0) } : nil
+            if signedIn, let todayStyle, todayStyle.date == date {
+                styleDaily = todayStyle
+            }
+            styleCategories = loadedStyleCategories ?? []
             rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
@@ -359,6 +372,8 @@ import Observation
         refreshID = id; refreshIsForced = force
         let task = sessionScope.task { [self] in
             async let daily: Void = refreshDaily(credential: credential, revision: revision)
+            async let styleDaily: Void = refreshStyleDaily(credential: credential, revision: revision)
+            async let styleConfigs: Void = refreshStyleCategoriesIfNeeded(credential: credential, revision: revision, force: force)
             async let feed: Void = refreshSource(.feed, credential: credential, revision: revision, force: force)
             async let charts: Void = refreshSource(.charts, credential: credential, revision: revision, force: force)
             async let followed: Void = refreshSource(.followedReleases, credential: credential, revision: revision, force: force)
@@ -368,7 +383,7 @@ import Observation
             if revision == generation, !Task.isCancelled {
                 await refreshQuickActionCovers(force: force)
             }
-            _ = await (daily, followed, roaming)
+            _ = await (daily, styleDaily, styleConfigs, followed, roaming)
             if revision == generation, refreshID == id {
                 refreshTask = nil; refreshID = nil
                 if !Task.isCancelled, dailyError == nil, feedError == nil,
@@ -507,6 +522,7 @@ import Observation
     func canOpenCachedQuickAction(_ action: NeteaseHomeQuickAction) -> Bool {
         switch action {
         case .dailySongs: currentDailySnapshot?.songs.isEmpty == false
+        case .styleDailySongs: currentStyleDailySnapshot?.songs.isEmpty == false
         case .hotSongs: hotChart?.numericID.flatMap { cachedDetail(id: $0) }?.hasInitialPage == true
         case .privateRadar: radarPlaylist?.numericID.flatMap { cachedDetail(id: $0) }?.hasInitialPage == true
         default: false
@@ -516,6 +532,7 @@ import Observation
     func quickActionArtwork(_ action: NeteaseHomeQuickAction) -> URL? {
         switch action {
         case .dailySongs: currentDailySnapshot?.songs.first?.artworkURL
+        case .styleDailySongs: currentStyleDailySnapshot?.songs.first?.artworkURL
         case .hotSongs: hotChart?.numericID.flatMap { chartFirstSongArtworkURL(id: $0) }
         case .heartMode: likedSeedID.flatMap { likedSongs[$0]?.artworkURL }
         case .privateRadar: radarPlaylist?.artworkURL
@@ -527,6 +544,28 @@ import Observation
     private var currentDailySnapshot: NeteaseDailySnapshot? {
         guard let daily, daily.date == Self.day(now()) else { return nil }
         return daily
+    }
+
+    var currentStyleDailySnapshot: NeteaseStyleDailySnapshot? {
+        guard let styleDaily, styleDaily.date == Self.day(now()) else { return nil }
+        return styleDaily
+    }
+
+    var styleDailyTagLabel: String {
+        if let active = currentStyleDailySnapshot?.activeTagLabel, !active.isEmpty {
+            return active
+        }
+        if let card = heroCard(kind: .styleDailySongs) {
+            let trimmed = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed != "风格推荐", trimmed != "每日推荐" {
+                return trimmed
+            }
+        }
+        return ""
+    }
+
+    var styleDailyArtistNames: [String] {
+        Self.uniqueArtistNames(from: currentStyleDailySnapshot?.songs ?? [])
     }
 
     var dailyArtistNames: [String] {
@@ -861,6 +900,16 @@ import Observation
                         throw NeteaseHomeActionError.emptySongs
                     }
                     result = .daily(daily)
+                case .styleDailySongs:
+                    if currentStyleDailySnapshot?.songs.isEmpty != false {
+                        await refreshStyleDaily(credential: credential, revision: revision)
+                    }
+                    try Task.checkCancellation()
+                    guard let styleSnapshot = currentStyleDailySnapshot, !styleSnapshot.songs.isEmpty else {
+                        if let styleDailyError { throw NeteaseHomeActionError.requestFailed(styleDailyError) }
+                        throw NeteaseHomeActionError.emptySongs
+                    }
+                    result = .styleDaily(styleSnapshot)
                 case .hotSongs:
                     if hotChart == nil {
                         let value = try await client.homeCharts(credential: credential)
@@ -1205,6 +1254,120 @@ import Observation
             if generation == revision, !Task.isCancelled { dailyError = error.localizedDescription; onChange?() }
         }
     }
+    private func refreshStyleDaily(credential: NeteaseCredential?, revision: UUID) async {
+        guard let credential else { return }
+        do {
+            try Task.checkCancellation()
+            let date = Self.day(now())
+            let fetched = try await client.styleDailyRecommendations(credential: credential)
+            try Task.checkCancellation()
+            guard generation == revision else { return }
+            let previous = styleDaily
+            let sameContent = previous?.date == date
+                && previous?.songs.map(\.id) == fetched.songs.map(\.id)
+                && previous?.activeTags == fetched.tags
+            let snapshot = NeteaseStyleDailySnapshot(
+                date: date,
+                activeTags: fetched.tags,
+                songs: fetched.songs,
+                id: sameContent ? previous!.id : UUID().uuidString
+            )
+            styleDaily = snapshot
+            styleDailyError = nil
+            rebuildSongCatalog()
+            save(snapshot, key: "style-daily:" + date)
+            onChange?()
+            requestDisplayedArtwork()
+            requestArtwork(fetched.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL))
+        } catch is CancellationError {} catch {
+            sessionScope.report(error, revision: revision, signedIn: true)
+            if generation == revision, !Task.isCancelled {
+                styleDailyError = error.localizedDescription
+                onChange?()
+            }
+        }
+    }
+
+    private func refreshStyleCategoriesIfNeeded(credential: NeteaseCredential?, revision: UUID, force: Bool) async {
+        guard let credential else { return }
+        if !force, !styleCategories.isEmpty { return }
+        do {
+            try Task.checkCancellation()
+            let categories = try await client.styleDailyConfigs(credential: credential)
+            try Task.checkCancellation()
+            guard generation == revision, !categories.isEmpty else { return }
+            styleCategories = categories
+            save(categories, key: "style-categories")
+            onChange?()
+        } catch {}
+    }
+
+    func ensureStyleCategoriesLoaded() async {
+        guard styleCategories.isEmpty, let credential else { return }
+        await refreshStyleCategoriesIfNeeded(credential: credential, revision: generation, force: true)
+    }
+
+    func loadStyleDailySnapshot(force: Bool = false) async throws -> NeteaseStyleDailySnapshot {
+        guard let credential else { throw NeteaseHomeActionError.loginRequired }
+        let revision = generation
+        if styleCategories.isEmpty {
+            Task { @MainActor [weak self] in
+                await self?.ensureStyleCategoriesLoaded()
+            }
+        }
+        if !force, let current = currentStyleDailySnapshot, !current.songs.isEmpty {
+            return current
+        }
+        await refreshStyleDaily(credential: credential, revision: revision)
+        try Task.checkCancellation()
+        guard generation == revision else { throw CancellationError() }
+        if let current = currentStyleDailySnapshot, !current.songs.isEmpty {
+            return current
+        }
+        if let styleDailyError {
+            throw NeteaseHomeActionError.requestFailed(styleDailyError)
+        }
+        throw NeteaseHomeActionError.emptySongs
+    }
+
+    func selectStyleDailyTag(_ tag: NeteaseStyleTag) async throws -> NeteaseStyleDailySnapshot {
+        guard let credential else { throw NeteaseHomeActionError.loginRequired }
+        let revision = generation
+        isSwitchingStyleTag = true
+        onChange?()
+        defer {
+            if generation == revision {
+                isSwitchingStyleTag = false
+                onChange?()
+            }
+        }
+        do {
+            try await client.saveStyleDailyTag(categoryID: tag.categoryID, tagIDs: [tag.tagID], credential: credential)
+            try Task.checkCancellation()
+            guard generation == revision else { throw CancellationError() }
+            let fetched = try await client.styleDailyRecommendations(credential: credential)
+            try Task.checkCancellation()
+            guard generation == revision else { throw CancellationError() }
+            let date = Self.day(now())
+            let resolvedTags = fetched.tags.isEmpty ? [tag] : fetched.tags
+            let snapshot = NeteaseStyleDailySnapshot(
+                date: date,
+                activeTags: resolvedTags,
+                songs: fetched.songs
+            )
+            styleDaily = snapshot
+            styleDailyError = nil
+            rebuildSongCatalog()
+            save(snapshot, key: "style-daily:" + date)
+            onChange?()
+            requestArtwork(fetched.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL))
+            return snapshot
+        } catch {
+            sessionScope.report(error, revision: revision, signedIn: true)
+            throw error
+        }
+    }
+
     var cachedSongs: [NeteaseMusicSong] { userID == nil ? [] : songCatalog }
     func restoreCachedSongs(ids: Set<Int64>) async -> [NeteaseMusicSong] {
         guard userID != nil, !ids.isEmpty, !Task.isCancelled else { return [] }
@@ -1262,6 +1425,7 @@ import Observation
     }
     private func rebuildSongCatalog() {
         let songs = cache.details.values.flatMap(\.songs) + cache.snapshots.values.flatMap(\.songs)
+            + (styleDaily?.songs ?? [])
             + displayFeedBlocks.flatMap { $0.resources.compactMap(\.song) }
             + heroCards.compactMap(\.seedSong)
             + actionSongs + (roamingCache?.songs ?? [])

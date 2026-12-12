@@ -17,6 +17,41 @@ struct NeteaseDailySnapshot: Codable, Sendable, Identifiable {
     }
 }
 
+struct NeteaseStyleTag: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let tagID: Int64
+    let tagName: String
+    let categoryID: Int64
+    let categoryName: String
+
+    var id: String { "\(categoryID):\(tagID)" }
+}
+
+struct NeteaseStyleCategory: Codable, Sendable, Equatable, Identifiable {
+    let categoryID: Int64
+    let categoryName: String
+    let tags: [NeteaseStyleTag]
+
+    var id: Int64 { categoryID }
+}
+
+struct NeteaseStyleDailySnapshot: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let date: String
+    let activeTags: [NeteaseStyleTag]
+    let songs: [NeteaseMusicSong]
+
+    var activeTagLabel: String {
+        activeTags.map(\.tagName).filter { !$0.isEmpty }.joined(separator: " / ")
+    }
+
+    init(date: String, activeTags: [NeteaseStyleTag], songs: [NeteaseMusicSong], id: String = UUID().uuidString) {
+        self.id = id
+        self.date = date
+        self.activeTags = activeTags
+        self.songs = songs
+    }
+}
+
 enum NeteaseHomeCategory: String, CaseIterable, Codable, Sendable {
     case likedSongs, songRecommendations, recommendedPlaylists, radarPlaylists
     case charts, followedArtists, scenePlaylists, newSongs
@@ -497,7 +532,7 @@ enum NeteasePlaylistTitle {
 }
 
 enum NeteaseHomeQuickAction: String, CaseIterable, Sendable {
-    case dailySongs, hotSongs, heartMode, privateRadar, privateRoaming, similarSongs
+    case dailySongs, styleDailySongs, hotSongs, heartMode, privateRadar, privateRoaming, similarSongs
 }
 
 enum NeteaseHomeQuickActionState: Equatable, Sendable {
@@ -507,6 +542,7 @@ enum NeteaseHomeQuickActionState: Equatable, Sendable {
 
 enum NeteaseHomeQuickActionResult: Sendable {
     case daily(NeteaseDailySnapshot)
+    case styleDaily(NeteaseStyleDailySnapshot)
     case playlist(NeteaseMusicPlaylist)
     case songs([NeteaseMusicSong])
     case roaming(id: UUID, songs: [NeteaseMusicSong])
@@ -540,6 +576,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
 
         enum Kind: String, Codable, Sendable, Equatable {
             case dailySongs
+            case styleDailySongs
             case heartMode
             case privateRoaming
             case playlist
@@ -1032,9 +1069,13 @@ nonisolated enum NeteaseRecommendPageParser {
         }
         var cards: [NeteaseHomeFeed.HeroCard] = []
         var seenIDs = Set<String>()
+        var seenPrimaryDaily = false
+        var seenStyleDaily = false
         for (index, item) in resources.enumerated() {
             if isExcludedHeroResource(item) { continue }
             let rawType = (item["resourceType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let moduleType = (item["moduleType"] as? String ?? "").lowercased()
+            let action = (item["action"] as? String ?? "").lowercased()
             let resourceID = stringValue(item["resourceId"]) ?? ""
             let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let singleLine = (item["singleLineTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1042,8 +1083,26 @@ nonisolated enum NeteaseRecommendPageParser {
             let cover = cleanCoverURL((item["coverImg"] as? String) ?? (item["coverUrl"] as? String))
 
             let kind: NeteaseHomeFeed.HeroCard.Kind
+            let lowerType = rawType.lowercased()
             switch rawType {
-            case "dailySongs": kind = .dailySongs
+            case _ where rawType == "dailySongs" || (lowerType.contains("daily") && lowerType.contains("song")):
+                let isExplicitStyle = lowerType.contains("style")
+                    || lowerType.contains("category")
+                    || moduleType.contains("style")
+                    || moduleType.contains("category")
+                    || action.contains("style")
+                    || action.contains("category")
+                    || subTitle.contains("风格")
+                    || title.contains("风格")
+                    || singleLine.contains("风格")
+                if isExplicitStyle || seenPrimaryDaily {
+                    if seenStyleDaily { continue }
+                    seenStyleDaily = true
+                    kind = .styleDailySongs
+                } else {
+                    seenPrimaryDaily = true
+                    kind = .dailySongs
+                }
             case "star": kind = .heartMode
             case "fm": kind = .privateRoaming
             case "playList", "playlist", "list": kind = .playlist
@@ -1187,6 +1246,7 @@ nonisolated enum NeteaseRecommendPageParser {
     private static func defaultEyebrow(for kind: NeteaseHomeFeed.HeroCard.Kind) -> String {
         switch kind {
         case .dailySongs: "每日推荐"
+        case .styleDailySongs: "风格推荐"
         case .heartMode: "心动模式"
         case .privateRoaming: "私人漫游"
         case .playlist: "精选歌单"
