@@ -281,6 +281,7 @@ struct RadarPlaylistDetailScope<Content: View>: View {
     let playlistID: String
     let library: PlaylistLibrary
     let fallbackTheme: RadarPlaylistTheme?
+    var fallbackMemory: NeteaseMemoryPlaylist.Descriptor? = nil
     var nickname: String? = nil
     let disabled: Bool
     @ViewBuilder let content: () -> Content
@@ -296,9 +297,19 @@ struct RadarPlaylistDetailScope<Content: View>: View {
             return fallbackTheme
         }()
         let resolvedNickname = nickname ?? account?.profile?.nickname
-        content()
-            .environment(\.featuredPlaylistDetailStyle,
-                         resolvedTheme.map { RadarPlaylistArtworkStore.detailStyle(for: $0, nickname: resolvedNickname) })
+        if let resolvedTheme {
+            content()
+                .environment(\.featuredPlaylistDetailStyle,
+                             RadarPlaylistArtworkStore.detailStyle(for: resolvedTheme, nickname: resolvedNickname))
+        } else {
+            MemoryPlaylistDetailScope(
+                playlistID: playlistID,
+                library: library,
+                fallbackDescriptor: fallbackMemory,
+                disabled: disabled,
+                content: content
+            )
+        }
     }
 }
 

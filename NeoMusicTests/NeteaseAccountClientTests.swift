@@ -1185,6 +1185,112 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(NeteaseHomeStore.radarArtistSubtitle(from: []), "")
     }
 
+    func testMemoryPlaylistTitleAndDescriptorFormatting() {
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("2026年 | 八月歌单", creator: "云村听歌足迹", category: .scenePlaylists),
+            "八月歌单"
+        )
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("2026年|七月歌单", creator: "云村听歌足迹", category: nil),
+            "七月歌单"
+        )
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("2026年｜六月歌单", creator: "云村听歌足迹", category: .scenePlaylists),
+            "六月歌单"
+        )
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("2024年度报告歌单", creator: "云村听歌足迹", category: .scenePlaylists),
+            "2024年度报告歌单"
+        )
+        // Normal official scene playlist behavior stays intact.
+        XCTAssertEqual(
+            NeteasePlaylistTitle.display("私人雷达 | 根据你的红心歌曲每日更新", creator: "云音乐私人雷达", category: .radarPlaylists),
+            "私人雷达"
+        )
+
+        let monthly = NeteaseMemoryPlaylist.parseDescriptor(
+            rawTitle: "2026年 | 八月歌单",
+            creator: "云村听歌足迹",
+            description: "8月听歌5时12分，基于你的月度听歌数据生成专属歌单",
+            artistsFallback: ["nerdneko", "ヰ世界情緒", "V.A."]
+        )
+        XCTAssertEqual(monthly?.title, "八月歌单")
+        XCTAssertEqual(monthly?.year, 2026)
+        XCTAssertEqual(monthly?.month, 8)
+        XCTAssertEqual(monthly?.primaryBadge, "08")
+        XCTAssertEqual(monthly?.monthAbbreviation, "Aug")
+        XCTAssertEqual(monthly?.byline, "2026年 · 云村听歌足迹")
+        XCTAssertEqual(monthly?.updateCaption, "8月听歌5时12分 · 每月3号更新")
+        XCTAssertEqual(monthly?.artistsText, "nerdneko、ヰ世界情緒、V.A.")
+
+        let annual = NeteaseMemoryPlaylist.parseDescriptor(
+            rawTitle: "2024年度报告歌单",
+            creator: "云村听歌足迹",
+            artistsFallback: ["ヰ世界情緒", "ユリイ・カノン", "Wonder-K"]
+        )
+        XCTAssertEqual(annual?.title, "2024年度报告歌单")
+        XCTAssertEqual(annual?.isAnnual, true)
+        XCTAssertEqual(annual?.primaryBadge, "2024")
+        XCTAssertEqual(annual?.byline, "云村听歌足迹")
+        XCTAssertEqual(annual?.updateCaption, "2024年度听歌足迹")
+    }
+
+    func testRecommendPageParsesMonthYearMemoryPlaylists() throws {
+        let json: [String: Any] = [
+            "code": 200,
+            "data": [
+                "blocks": [
+                    [
+                        "positionCode": "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST",
+                        "dslData": [
+                            "blockResource": [
+                                "title": "回忆歌单",
+                                "resources": [
+                                    [
+                                        "resourceType": "playList",
+                                        "resourceId": "8001",
+                                        "title": "你的足迹",
+                                        "subTitle": "nerdneko、ヰ世界情緒、V.A.",
+                                        "coverImg": "https://p1.music.126.net/memory-aug.jpg",
+                                        "extInfo": [
+                                            "year": 2026,
+                                            "month": 8
+                                        ]
+                                    ],
+                                    [
+                                        "resourceType": "playList",
+                                        "resourceId": "8002",
+                                        "title": "你的足迹",
+                                        "subTitle": "ヰ世界情緒、ユリイ・カノン、Wonder-K",
+                                        "coverImg": "https://p1.music.126.net/memory-2024.jpg",
+                                        "extInfo": [
+                                            "yearText": "2024",
+                                            "specialText": "2024年度报告歌单"
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                "hasMore": false,
+                "cursor": "1"
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let parsed = try NeteaseRecommendPageParser.parsePage(from: data)
+        let block = try XCTUnwrap(parsed.blocks.first(where: { $0.blockCode == NeteaseMemoryPlaylist.blockCode }))
+        XCTAssertEqual(block.title, "回忆歌单")
+        XCTAssertEqual(block.resources.count, 2)
+        XCTAssertEqual(block.resources[0].title, "八月歌单")
+        XCTAssertEqual(block.resources[0].memoryMeta?.year, 2026)
+        XCTAssertEqual(block.resources[0].memoryMeta?.month, 8)
+        XCTAssertEqual(block.resources[0].memoryMeta?.artistsText, "nerdneko、ヰ世界情緒、V.A.")
+        XCTAssertEqual(block.resources[1].title, "2024年度报告歌单")
+        XCTAssertEqual(block.resources[1].memoryMeta?.year, 2024)
+        XCTAssertEqual(block.resources[1].memoryMeta?.isAnnual, true)
+    }
+
     private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {
         let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         let hex = String(body.dropFirst("params=".count))

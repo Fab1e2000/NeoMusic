@@ -237,8 +237,8 @@ final class NeteaseMusicClient: Sendable {
         struct Creator: Decodable { let userId: Int64; let nickname: String }
         struct Track: Decodable { let id: Int64; let at: Double? }
         let id: Int64; let name: String; let creator: Creator; let coverImgUrl: String?; let trackCount: Int; let specialType: Int?; let subscribed: Bool?; let trackIds: [Track]?; let tracks: [Song]?; let createTime: Double?; let updateTime: Double?
-        let description: String?; let privacy: Int?; let coverImgId: Int64?
-        var model: NeteaseMusicPlaylist { .init(id: id, title: name, creator: creator.nickname, creatorID: creator.userId, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }, description: description, privacy: privacy, specialType: specialType, coverID: coverImgId) }
+        let description: String?; let updateFrequency: String?; let privacy: Int?; let coverImgId: Int64?
+        var model: NeteaseMusicPlaylist { .init(id: id, title: name, creator: creator.nickname, creatorID: creator.userId, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }, description: description, updateFrequency: updateFrequency, privacy: privacy, specialType: specialType, coverID: coverImgId) }
     }
     typealias Song = NeteaseSongPayload.Music
 }

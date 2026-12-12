@@ -72,7 +72,8 @@ import Observation
         var result: [NeteaseHomeFeed.Resource] = []
         var seenIDs = Set<Int64>()
         let preferredBlocks = displayFeedBlocks.filter {
-            $0.category == .recommendedPlaylists || $0.category == .radarPlaylists || $0.category == .scenePlaylists
+            $0.blockCode != NeteaseMemoryPlaylist.blockCode
+                && ($0.category == .recommendedPlaylists || $0.category == .radarPlaylists || $0.category == .scenePlaylists)
         }
         for block in preferredBlocks {
             for resource in block.resources where resource.isDisplayable && ["list", "playlist"].contains(resource.resourceType?.lowercased() ?? "") {
@@ -235,7 +236,8 @@ import Observation
             rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
-            for id in Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 }) {
+            let cachedRestoreIDs = Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 } + memoryPlaylistIDs)
+            for id in cachedRestoreIDs {
                 _ = try? await restoreCachedDetail(id: id)
                 guard revision == generation, !Task.isCancelled else { return }
             }
@@ -489,6 +491,33 @@ import Observation
         return radarPlaylist?.numericID
     }
 
+    var memoryPlaylistIDs: [Int64] {
+        var ids: [Int64] = []
+        var seen = Set<Int64>()
+        for block in displayFeedBlocks where block.blockCode == NeteaseMemoryPlaylist.blockCode {
+            for resource in block.resources where ["list", "playlist"].contains(resource.resourceType?.lowercased() ?? "") {
+                guard let id = resource.numericID, id > 0, seen.insert(id).inserted else { continue }
+                ids.append(id)
+                if ids.count >= 8 { return ids }
+            }
+        }
+        return ids
+    }
+
+    func memoryResource(id: Int64) -> NeteaseHomeFeed.Resource? {
+        for block in displayFeedBlocks where block.blockCode == NeteaseMemoryPlaylist.blockCode {
+            if let match = block.resources.first(where: { $0.numericID == id }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    func memoryArtistNames(playlistID: Int64) -> [String] {
+        guard let songs = cache.details[playlistID]?.songs else { return [] }
+        return Self.uniqueArtistNames(from: songs, maxSongs: 20, maxNames: 6)
+    }
+
     func radarArtistNames(playlistID: Int64) -> [String] {
         guard let songs = cache.details[playlistID]?.songs else { return [] }
         return Self.uniqueArtistNames(from: songs)
@@ -535,7 +564,27 @@ import Observation
     private func refreshQuickActionCovers(force: Bool) async {
         async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
         async let radar: Void = refreshQuickActionPreview(id: heroRadarPlaylistID, trackLimit: 18, force: force)
-        _ = await (hot, radar)
+        async let memories: Void = refreshMemoryPlaylistPreviews(force: force)
+        _ = await (hot, radar, memories)
+    }
+
+    private func refreshMemoryPlaylistPreviews(force: Bool) async {
+        let ids = memoryPlaylistIDs
+        guard !ids.isEmpty else { return }
+        let tasks = ids.map { id in
+            Task { @MainActor in
+                await self.refreshQuickActionPreview(id: id, trackLimit: 12, force: force)
+            }
+        }
+        await withTaskCancellationHandler {
+            for task in tasks {
+                await task.value
+            }
+        } onCancel: {
+            for task in tasks {
+                task.cancel()
+            }
+        }
     }
 
     private func refreshQuickActionPreview(id: Int64?, trackLimit: Int, force: Bool) async {

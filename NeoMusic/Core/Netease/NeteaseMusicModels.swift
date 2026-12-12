@@ -25,6 +25,7 @@ struct NeteaseMusicPlaylist: Codable, Sendable, Equatable, Identifiable {
     var createTime: Date? = nil
     var updateTime: Date? = nil
     var description: String? = nil
+    var updateFrequency: String? = nil
     var privacy: Int? = nil
     var specialType: Int? = nil
     var coverID: Int64? = nil

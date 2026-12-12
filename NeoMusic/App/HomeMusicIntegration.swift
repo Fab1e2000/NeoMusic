@@ -183,6 +183,7 @@ enum HomeHeroDeckItem: Identifiable, Equatable {
 
 @MainActor @Observable final class HomeHeroDeckModel {
     var items: [HomeHeroDeckItem] = []
+    var memorySections: [String: HomeMemorySection] = [:]
     var placeholderSections: [String: HomePlaceholderSection] = [:]
     var similarArtistStates: [String: HomeQuickActionState] = [:]
     var playSimilarSeed: (Int64, String) -> Void = { _, _ in }
@@ -296,7 +297,14 @@ struct NeoMusicHomeFeedView: View {
                         .padding(.horizontal, HomeMetrics.margin)
                 }
                 ForEach(model.sections) { section in
-                    if let placeholder = heroModel.placeholderSections[section.id] {
+                    if let memory = heroModel.memorySections[section.id] {
+                        HomeMemoryPlaylistShelf(
+                            section: memory,
+                            ownerID: model.navigationOwnerID,
+                            sources: artworkSources,
+                            prepareNavigation: model.prepareNavigation
+                        )
+                    } else if let placeholder = heroModel.placeholderSections[section.id] {
                         HomePlaceholderShelf(section: placeholder)
                     } else {
                         let issue = model.feedIssues.first { $0.sectionID == section.id }
@@ -2000,6 +2008,7 @@ private struct NeoMusicHomeCoverCard: View {
         let route = "home:playlist:\(number)"
         if detailLibrary.playlist(route) != nil { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
         if number == home.hotChartID { publishQuickActions() }
+        if home.memoryResource(id: number) != nil { publishFeed() }
         retainReferencedSongs()
         syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
         refreshRetainedArtwork(contentChanged: true)
@@ -2248,12 +2257,14 @@ private struct NeoMusicHomeCoverCard: View {
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(matches ? displayFeed : nil, issues: issues, ownerID: owner,
             playlistCreator: { home?.cachedDetail(id: $0)?.playlist.creator },
+            playlistDetail: { home?.cachedDetail(id: $0) },
             artwork: { self.artwork($0) }, playlistArtwork: { self.feedPlaylistArtwork(id: $0, fallback: $1, home: home) })
         let session = matches ? home?.sessionRevision : nil
         if feedPlaylistCovers.session != session || model.sections != sections { model.sections = sections }
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
         feedArtwork = [:]
         var nextPlaceholders: [String: HomePlaceholderSection] = [:]
+        var nextMemories: [String: HomeMemorySection] = [:]
         if matches, let home {
             var usedSectionIDs = Set<String>()
             var blockIDMap: [(NeteaseHomeFeed.Block, String)] = []
@@ -2261,7 +2272,47 @@ private struct NeoMusicHomeCoverCard: View {
                 guard let shelfKind = block.shelfKind, !block.title.isEmpty else { continue }
                 let uniqueID = Self.uniqueSectionID(base: block.id, used: &usedSectionIDs)
                 blockIDMap.append((block, uniqueID))
-                if shelfKind == .placeholder {
+                if block.blockCode == NeteaseMemoryPlaylist.blockCode {
+                    var seenIDs = Set<Int64>()
+                    let memoryItems: [HomeMemoryCardItem] = block.resources.compactMap { res in
+                        guard ["list", "playlist"].contains(res.resourceType?.lowercased() ?? ""),
+                              let id = res.numericID, id > 0, seenIDs.insert(id).inserted else { return nil }
+                        let cached = home.cachedDetail(id: id)
+                        let descriptor = NeteaseMemoryPlaylist.parseDescriptor(
+                            rawTitle: cached?.playlist.title ?? res.title,
+                            creator: cached?.playlist.creator ?? "",
+                            blockCode: block.blockCode,
+                            meta: res.memoryMeta,
+                            description: cached?.playlist.description,
+                            updateFrequency: cached?.playlist.updateFrequency,
+                            artistsFallback: home.memoryArtistNames(playlistID: id)
+                        ) ?? NeteaseMemoryPlaylist.Descriptor(
+                            period: .footprint,
+                            title: res.title,
+                            eyebrow: NeteaseMemoryPlaylist.defaultEyebrow,
+                            artistsText: res.uiElement?.subTitle?.title ?? "",
+                            byline: NeteaseMemoryPlaylist.creatorName,
+                            updateCaption: nil
+                        )
+                        let remote = cached?.playlist.artworkURL ?? res.artworkURL
+                        let item = HomeMemoryCardItem(
+                            id: res.id,
+                            playlistID: id,
+                            descriptor: descriptor,
+                            artwork: feedPlaylistArtwork(id: id, fallback: remote, home: home),
+                            route: .playlist("home:playlist:\(id)")
+                        )
+                        feedPlaylistCovers.register(item.$artwork, playlist: id, remote: remote)
+                        return item
+                    }
+                    if !memoryItems.isEmpty {
+                        nextMemories[uniqueID] = HomeMemorySection(
+                            id: uniqueID,
+                            title: block.title,
+                            items: memoryItems
+                        )
+                    }
+                } else if shelfKind == .placeholder {
                     let placeholderItems = block.resources.filter(\.isDisplayable).map { res in
                         HomePlaceholderItem(
                             id: res.id,
@@ -2280,7 +2331,8 @@ private struct NeoMusicHomeCoverCard: View {
             }
             let sectionsByID = Dictionary(model.sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             for (block, sectionID) in blockIDMap {
-                guard let section = sectionsByID[sectionID] else { continue }
+                guard block.blockCode != NeteaseMemoryPlaylist.blockCode,
+                      let section = sectionsByID[sectionID] else { continue }
                 let itemsByID = Dictionary(section.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 for resource in block.resources {
                     guard let item = itemsByID[resource.id] else { continue }
@@ -2295,6 +2347,9 @@ private struct NeoMusicHomeCoverCard: View {
                     }
                 }
             }
+        }
+        if heroDeckModel.memorySections != nextMemories {
+            heroDeckModel.memorySections = nextMemories
         }
         if heroDeckModel.placeholderSections != nextPlaceholders {
             heroDeckModel.placeholderSections = nextPlaceholders
@@ -2325,6 +2380,7 @@ private struct NeoMusicHomeCoverCard: View {
 
     static func feedSections(_ feed: NeteaseHomeFeed?, issues: [HomeFeedIssue] = [], ownerID: String? = nil,
                              playlistCreator: (Int64) -> String? = { _ in nil },
+                             playlistDetail: (Int64) -> NeteasePlaylistDetail? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         var usedSectionIDs = Set<String>()
         let expandedBlocks = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks)
@@ -2407,6 +2463,28 @@ private struct NeoMusicHomeCoverCard: View {
                             return nil
                         }
                         seen.insert(resource.id)
+                        if block.blockCode == NeteaseMemoryPlaylist.blockCode {
+                            let cached = playlistDetail(id)
+                            let artistsFallback = cached.map { NeteaseHomeStore.uniqueArtistNames(from: $0.songs, maxSongs: 20, maxNames: 6) } ?? []
+                            let descriptor = NeteaseMemoryPlaylist.parseDescriptor(
+                                rawTitle: cached?.playlist.title ?? resource.title,
+                                creator: cached?.playlist.creator ?? creator,
+                                blockCode: block.blockCode,
+                                meta: resource.memoryMeta,
+                                description: cached?.playlist.description,
+                                updateFrequency: cached?.playlist.updateFrequency,
+                                artistsFallback: artistsFallback
+                            )
+                            let cover = playlistArtwork?(id, cached?.playlist.artworkURL ?? resource.artworkURL)
+                                ?? artwork(cached?.playlist.artworkURL ?? resource.artworkURL)
+                            return .init(
+                                id: resource.id,
+                                title: descriptor?.title ?? resource.title,
+                                subtitle: descriptor?.artistsText ?? "",
+                                artwork: cover,
+                                action: .navigate(.playlist("home:playlist:\(id)"))
+                            )
+                        }
                         let title = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
                         let cover = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
                             .map(RadarPlaylistArtworkStore.cardArtwork(for:))
@@ -3585,10 +3663,27 @@ private struct NeoMusicHomeCoverCard: View {
             featuredByline = isHotChart ? profileByline : nil
         }
         let fallbackRadarTheme: RadarPlaylistTheme?
+        let fallbackMemoryDescriptor: NeteaseMemoryPlaylist.Descriptor?
         if case .homePlaylist(let number) = routeIdentity, !isHotChart {
             fallbackRadarTheme = radarTheme(for: number)
+            if fallbackRadarTheme == nil, let home = account.home {
+                let cached = home.cachedDetail(id: number)
+                let memoryResource = home.memoryResource(id: number)
+                fallbackMemoryDescriptor = NeteaseMemoryPlaylist.parseDescriptor(
+                    rawTitle: cached?.playlist.title ?? memoryResource?.title ?? "",
+                    creator: cached?.playlist.creator ?? "",
+                    blockCode: memoryResource != nil ? NeteaseMemoryPlaylist.blockCode : nil,
+                    meta: memoryResource?.memoryMeta,
+                    description: cached?.playlist.description,
+                    updateFrequency: cached?.playlist.updateFrequency,
+                    artistsFallback: home.memoryArtistNames(playlistID: number)
+                )
+            } else {
+                fallbackMemoryDescriptor = nil
+            }
         } else {
             fallbackRadarTheme = nil
+            fallbackMemoryDescriptor = nil
         }
         let isDaily: Bool
         if case .daily = routeIdentity { isDaily = true } else { isDaily = false }
@@ -3597,6 +3692,7 @@ private struct NeoMusicHomeCoverCard: View {
             playlistID: id,
             library: detailLibrary,
             fallbackTheme: fallbackRadarTheme,
+            fallbackMemory: fallbackMemoryDescriptor,
             nickname: account.profile?.nickname,
             disabled: isHotChart || isDaily
         ) {

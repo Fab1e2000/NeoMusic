@@ -28,13 +28,363 @@ enum NeteaseHomeShelfKind: String, Codable, Sendable, Equatable {
     case placeholder
 }
 
+struct NeteaseMemoryPlaylistMeta: Codable, Sendable, Equatable {
+    var year: Int?
+    var month: Int?
+    var isAnnual: Bool = false
+    var eyebrow: String? = nil
+    var artistsText: String? = nil
+    var rawTitle: String? = nil
+}
+
+enum NeteaseMemoryPlaylist {
+    static let blockCode = "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST"
+    static let creatorName = "云村听歌足迹"
+    static let defaultEyebrow = "你的足迹"
+    static let defaultMonthlyUpdateCaption = "每月3号更新"
+
+    enum Period: Equatable, Sendable {
+        case monthly(year: Int?, month: Int)
+        case annual(year: Int)
+        case footprint
+    }
+
+    struct Descriptor: Equatable, Sendable {
+        let period: Period
+        let title: String
+        let eyebrow: String
+        let artistsText: String
+        let byline: String
+        let updateCaption: String?
+
+        var year: Int? {
+            switch period {
+            case .monthly(let year, _): year
+            case .annual(let year): year
+            case .footprint: nil
+            }
+        }
+
+        var month: Int? {
+            switch period {
+            case .monthly(_, let month): month
+            case .annual, .footprint: nil
+            }
+        }
+
+        var isAnnual: Bool {
+            if case .annual = period { return true }
+            return false
+        }
+
+        var primaryBadge: String? {
+            switch period {
+            case .monthly(_, let month): String(format: "%02d", month)
+            case .annual(let year): String(year)
+            case .footprint: nil
+            }
+        }
+
+        var monthAbbreviation: String? {
+            guard let month else { return nil }
+            return NeteaseMemoryPlaylist.englishMonthAbbreviation(month)
+        }
+
+        var secondaryBadge: String? {
+            switch period {
+            case .monthly(let year, _): year.map(String.init)
+            case .annual: "年度报告"
+            case .footprint: nil
+            }
+        }
+    }
+
+    private static let chineseMonths: [(String, Int)] = [
+        ("十二", 12), ("十一", 11), ("十", 10),
+        ("九", 9), ("八", 8), ("七", 7), ("六", 6),
+        ("五", 5), ("四", 4), ("三", 3), ("二", 2), ("一", 1)
+    ]
+
+    private static let englishMonths: [(String, Int)] = [
+        ("january", 1), ("february", 2), ("march", 3), ("april", 4),
+        ("may", 5), ("june", 6), ("july", 7), ("august", 8),
+        ("september", 9), ("october", 10), ("november", 11), ("december", 12),
+        ("jan", 1), ("feb", 2), ("mar", 3), ("apr", 4),
+        ("jun", 6), ("jul", 7), ("aug", 8), ("sep", 9), ("sept", 9),
+        ("oct", 10), ("nov", 11), ("dec", 12)
+    ]
+
+    static func chineseMonthName(_ month: Int) -> String? {
+        switch month {
+        case 1: "一月"
+        case 2: "二月"
+        case 3: "三月"
+        case 4: "四月"
+        case 5: "五月"
+        case 6: "六月"
+        case 7: "七月"
+        case 8: "八月"
+        case 9: "九月"
+        case 10: "十月"
+        case 11: "十一月"
+        case 12: "十二月"
+        default: nil
+        }
+    }
+
+    static func englishMonthAbbreviation(_ month: Int) -> String? {
+        switch month {
+        case 1: "Jan"
+        case 2: "Feb"
+        case 3: "Mar"
+        case 4: "Apr"
+        case 5: "May"
+        case 6: "Jun"
+        case 7: "Jul"
+        case 8: "Aug"
+        case 9: "Sep"
+        case 10: "Oct"
+        case 11: "Nov"
+        case 12: "Dec"
+        default: nil
+        }
+    }
+
+    static func isMemoryCreator(_ creator: String) -> Bool {
+        creator.trimmingCharacters(in: .whitespacesAndNewlines) == creatorName
+    }
+
+    static func conciseTitle(rawTitle: String, creator: String) -> String? {
+        guard let descriptor = parseDescriptor(rawTitle: rawTitle, creator: creator) else { return nil }
+        return descriptor.title
+    }
+
+    static func parseDescriptor(
+        rawTitle: String,
+        creator: String,
+        blockCode: String? = nil,
+        meta: NeteaseMemoryPlaylistMeta? = nil,
+        description: String? = nil,
+        updateFrequency: String? = nil,
+        artistsFallback: [String] = []
+    ) -> Descriptor? {
+        let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCreator = creator.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchesBlock = blockCode == Self.blockCode
+        let matchesCreator = isMemoryCreator(trimmedCreator)
+        let matchesTitlePattern = matchesMemoryTitlePattern(trimmedTitle)
+        guard matchesBlock || matchesCreator || meta != nil || matchesTitlePattern else {
+            return nil
+        }
+
+        let sourceCandidates = [trimmedTitle, meta?.rawTitle ?? ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var parsedYear: Int?
+        var parsedMonth: Int?
+        var parsedAnnual = false
+
+        for candidate in sourceCandidates {
+            if parsedYear == nil { parsedYear = extractYear(from: candidate) }
+            if parsedMonth == nil { parsedMonth = extractMonth(from: candidate) }
+            if candidate.contains("年度") || candidate.contains("年报") { parsedAnnual = true }
+        }
+
+        if parsedYear == nil { parsedYear = meta?.year }
+        if parsedMonth == nil { parsedMonth = meta?.month }
+        if !parsedAnnual, meta?.isAnnual == true { parsedAnnual = true }
+
+        let trimmedDescription = (description ?? "")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if parsedMonth == nil, !trimmedDescription.isEmpty {
+            parsedMonth = extractMonth(from: trimmedDescription)
+        }
+        if parsedYear == nil, !trimmedDescription.isEmpty {
+            parsedYear = extractYear(from: trimmedDescription)
+        }
+        if !parsedAnnual, parsedMonth == nil, trimmedDescription.contains("年度") {
+            parsedAnnual = true
+        }
+
+        let period: Period
+        if let month = parsedMonth, (1...12).contains(month) {
+            period = .monthly(year: parsedYear, month: month)
+        } else if let year = parsedYear, (parsedAnnual || matchesBlock || matchesCreator || matchesTitlePattern) {
+            period = .annual(year: year)
+        } else {
+            period = .footprint
+        }
+
+        let title: String
+        switch period {
+        case .monthly(_, let month):
+            title = (chineseMonthName(month) ?? "\(month)月") + "歌单"
+        case .annual(let year):
+            let cleanedAnnual = cleanedBarSuffix(trimmedTitle)
+            if cleanedAnnual.contains("\(year)") && (cleanedAnnual.contains("年度") || cleanedAnnual.contains("年报")) {
+                title = cleanedAnnual
+            } else if cleanedAnnual.contains("年度") || cleanedAnnual.contains("年报") {
+                title = "\(year)\(cleanedAnnual)"
+            } else {
+                title = "\(year)年度报告歌单"
+            }
+        case .footprint:
+            let candidate = cleanedBarSuffix(trimmedTitle)
+            title = candidate.isEmpty ? defaultEyebrow : candidate
+        }
+
+        let eyebrow: String = {
+            if let value = meta?.eyebrow?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+            return defaultEyebrow
+        }()
+
+        let artistsText: String = {
+            if let value = meta?.artistsText?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+            let cleaned = artistsFallback
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return cleaned.prefix(4).joined(separator: "、")
+        }()
+
+        let byline: String = {
+            switch period {
+            case .monthly(let year, _):
+                if let year { return "\(year)年 · \(creatorName)" }
+                return creatorName
+            case .annual, .footprint:
+                return creatorName
+            }
+        }()
+
+        let cadence: String? = {
+            let explicit = updateFrequency?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !explicit.isEmpty { return explicit }
+            if case .monthly = period { return defaultMonthlyUpdateCaption }
+            return nil
+        }()
+
+        let updateCaption: String? = {
+            if !trimmedDescription.isEmpty {
+                let boilerplateMarkers = ["，基于你的月度听歌数据", ",基于你的月度听歌数据", "，基于你的听歌数据", ",基于你的听歌数据"]
+                for marker in boilerplateMarkers {
+                    if let range = trimmedDescription.range(of: marker) {
+                        let prefix = String(trimmedDescription[..<range.lowerBound])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !prefix.isEmpty {
+                            if let cadence { return "\(prefix) · \(cadence)" }
+                            return prefix
+                        }
+                    }
+                }
+                if let cadence, !trimmedDescription.contains(cadence), trimmedDescription.count + cadence.count <= 26 {
+                    return "\(trimmedDescription) · \(cadence)"
+                }
+                return trimmedDescription
+            }
+            if let cadence { return cadence }
+            if case .annual(let year) = period { return "\(year)年度听歌足迹" }
+            return nil
+        }()
+
+        return Descriptor(
+            period: period,
+            title: title,
+            eyebrow: eyebrow,
+            artistsText: artistsText,
+            byline: byline,
+            updateCaption: updateCaption
+        )
+    }
+
+    private static func matchesMemoryTitlePattern(_ title: String) -> Bool {
+        guard !title.isEmpty else { return false }
+        if title.contains("年度报告歌单") { return true }
+        let isBar: (Character) -> Bool = { $0 == "|" || $0 == "｜" }
+        guard let first = title.firstIndex(where: isBar) else { return false }
+        let left = title[..<first].trimmingCharacters(in: .whitespacesAndNewlines)
+        let last = title.lastIndex(where: isBar) ?? first
+        let right = title[title.index(after: last)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard extractYear(from: left) != nil else { return false }
+        return right.hasSuffix("月歌单") || right.contains("年度报告")
+    }
+
+    private static func cleanedBarSuffix(_ title: String) -> String {
+        let isBar: (Character) -> Bool = { $0 == "|" || $0 == "｜" }
+        guard let first = title.firstIndex(where: isBar) else { return title }
+        let left = title[..<first].trimmingCharacters(in: .whitespacesAndNewlines)
+        let last = title.lastIndex(where: isBar) ?? first
+        let right = title[title.index(after: last)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if !right.isEmpty { return right }
+        return left
+    }
+
+    static func extractYear(from text: String) -> Int? {
+        guard !text.isEmpty else { return nil }
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let regex = try? NSRegularExpression(pattern: #"(?<!\d)(20[1-9]\d)(?!\d)"#),
+           let match = regex.firstMatch(in: text, range: fullRange),
+           let value = Int(ns.substring(with: match.range(at: 1))) {
+            return value
+        }
+        if let regex = try? NSRegularExpression(pattern: #"(?<!\d)([1-9]\d)\s*年"#),
+           let match = regex.firstMatch(in: text, range: fullRange),
+           let short = Int(ns.substring(with: match.range(at: 1))) {
+            return 2000 + short
+        }
+        return nil
+    }
+
+    static func extractMonth(from text: String) -> Int? {
+        guard !text.isEmpty else { return nil }
+        for (token, number) in chineseMonths {
+            if text.contains("\(token)月") {
+                return number
+            }
+        }
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let regex = try? NSRegularExpression(pattern: #"(?<!\d)(1[0-2]|0?[1-9])\s*月"#),
+           let match = regex.firstMatch(in: text, range: fullRange),
+           let value = Int(ns.substring(with: match.range(at: 1))),
+           (1...12).contains(value) {
+            return value
+        }
+        if let regex = try? NSRegularExpression(pattern: #"(?<!\d)20[1-9]\d[-/.](1[0-2]|0?[1-9])(?!\d)"#),
+           let match = regex.firstMatch(in: text, range: fullRange),
+           let value = Int(ns.substring(with: match.range(at: 1))),
+           (1...12).contains(value) {
+            return value
+        }
+        let lowered = text.lowercased()
+        let words = lowered.split { !$0.isLetter }
+        for word in words {
+            if let match = englishMonths.first(where: { $0.0 == word }) {
+                return match.1
+            }
+        }
+        return nil
+    }
+}
+
 enum NeteasePlaylistTitle {
     private static let editorialCreators: Set<String> = [
         "云音乐官方歌单", "云音乐私人雷达", "云音乐VIP", "云音乐游戏酱",
-        "云音乐电音星球", "云音乐运动星球", "云音乐古典星球", "云音乐KPOP星球"
+        "云音乐电音星球", "云音乐运动星球", "云音乐古典星球", "云音乐KPOP星球",
+        NeteaseMemoryPlaylist.creatorName
     ]
 
     static func display(_ title: String, creator: String, category: @autoclosure () -> NeteaseHomeCategory?) -> String {
+        if let memoryTitle = NeteaseMemoryPlaylist.conciseTitle(rawTitle: title, creator: creator) {
+            return memoryTitle
+        }
         let isBar: (Character) -> Bool = { $0 == "|" || $0 == "｜" }
         guard let first = title.firstIndex(where: isBar) else { return title }
         let source = category()
@@ -355,6 +705,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         let resourceID: String?
         let uiElement: Element?
         let song: NeteaseMusicSong?
+        var memoryMeta: NeteaseMemoryPlaylistMeta? = nil
         var id: String {
             let type = resourceType?.lowercased() ?? ""
             return (type == "playlist" ? "list" : type) + "/" + (resourceID ?? song.map { String($0.id) } ?? "")
@@ -371,16 +722,16 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         }
         var title: String { uiElement?.mainTitle?.title ?? song?.title ?? "" }
         var artworkURL: URL? { NeteaseMusicClient.url(uiElement?.image?.imageUrl) ?? song?.artworkURL }
-        enum CodingKeys: String, CodingKey { case resourceType, resourceId, uiElement, resourceExtInfo, song }
+        enum CodingKeys: String, CodingKey { case resourceType, resourceId, uiElement, resourceExtInfo, song, memoryMeta }
         private typealias FeedSong = NeteaseSongPayload.Home
         private struct Extra: Decodable {
             let songData: FeedSong?
             let song: FeedSong?
         }
         init(song: NeteaseMusicSong) {
-            resourceType = "song"; resourceID = String(song.id); uiElement = nil; self.song = song
+            resourceType = "song"; resourceID = String(song.id); uiElement = nil; self.song = song; self.memoryMeta = nil
         }
-        init(resourceType: String, resourceID: String, title: String, subtitle: String?, image: String?, song: NeteaseMusicSong? = nil) {
+        init(resourceType: String, resourceID: String, title: String, subtitle: String?, image: String?, song: NeteaseMusicSong? = nil, memoryMeta: NeteaseMemoryPlaylistMeta? = nil) {
             self.resourceType = resourceType
             self.resourceID = resourceID
             self.uiElement = .init(
@@ -389,6 +740,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
                 image: image.map { .init(imageUrl: $0) }
             )
             self.song = song
+            self.memoryMeta = memoryMeta
         }
         init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -397,6 +749,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             uiElement = try c.decodeIfPresent(Element.self, forKey: .uiElement)
             let extra = try? c.decode(Extra.self, forKey: .resourceExtInfo)
             song = (try? c.decode(NeteaseMusicSong.self, forKey: .song)) ?? extra?.songData?.model ?? extra?.song?.model
+            memoryMeta = try c.decodeIfPresent(NeteaseMemoryPlaylistMeta.self, forKey: .memoryMeta)
         }
         func encode(to encoder: any Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -404,6 +757,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             try c.encodeIfPresent(resourceID, forKey: .resourceId)
             try c.encodeIfPresent(uiElement, forKey: .uiElement)
             try c.encodeIfPresent(song, forKey: .song)
+            try c.encodeIfPresent(memoryMeta, forKey: .memoryMeta)
         }
     }
     func merging(_ page: Self) -> Self {
@@ -825,6 +1179,7 @@ nonisolated enum NeteaseRecommendPageParser {
         }
 
         let isRadar = positionCode == "PAGE_RECOMMEND_RADAR"
+        let isMemory = positionCode == NeteaseMemoryPlaylist.blockCode
         var parsedResources: [NeteaseHomeFeed.Resource] = []
         var placeholderResources: [NeteaseHomeFeed.Resource] = []
 
@@ -838,6 +1193,26 @@ nonisolated enum NeteaseRecommendPageParser {
 
             if ["playlist", "list", "toplist"].contains(rawType),
                let numericID = Int64(rawID), numericID > 0 {
+                if isMemory {
+                    let memoryMeta = parseMemoryPlaylistMeta(from: item)
+                    let descriptor = NeteaseMemoryPlaylist.parseDescriptor(
+                        rawTitle: memoryMeta.rawTitle ?? rawTitle,
+                        creator: "",
+                        blockCode: positionCode,
+                        meta: memoryMeta
+                    )
+                    let displayTitle = descriptor?.title ?? (rawTitle.isEmpty ? NeteaseMemoryPlaylist.defaultEyebrow : rawTitle)
+                    let subtitle = memoryMeta.artistsText ?? (rawSub.isEmpty ? nil : rawSub)
+                    parsedResources.append(NeteaseHomeFeed.Resource(
+                        resourceType: "list",
+                        resourceID: String(numericID),
+                        title: displayTitle,
+                        subtitle: subtitle,
+                        image: cover,
+                        memoryMeta: memoryMeta
+                    ))
+                    continue
+                }
                 let displayTitle: String
                 if isRadar,
                    let ext = item["resourceExtInfo"] as? [String: Any],
@@ -894,6 +1269,120 @@ nonisolated enum NeteaseRecommendPageParser {
         }
 
         return nil
+    }
+
+    private static func parseMemoryPlaylistMeta(from item: [String: Any]) -> NeteaseMemoryPlaylistMeta {
+        var containers: [[String: Any]] = [item]
+        for key in ["extInfo", "resourceExtInfo", "uiElement", "extraMap", "trackExtInfo", "ext"] {
+            if let dict = item[key] as? [String: Any] {
+                containers.append(dict)
+            }
+        }
+        let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let eyebrow = rawTitle.isEmpty ? NeteaseMemoryPlaylist.defaultEyebrow : rawTitle
+
+        var year: Int?
+        var month: Int?
+        var isAnnual = false
+        var rawPlaylistTitle: String?
+        var artistsText: String?
+
+        let yearKeys = ["year", "yearText", "yearStr", "reportYear", "memoryYear"]
+        let monthKeys = ["month", "monthNum", "monthText", "monthStr", "monthEn", "enMonth", "monthName"]
+        let dateTextKeys = ["date", "dateText", "timeText", "time", "specialText", "badge", "label", "mainTitle", "playlistName", "name", "singleLineTitle", "subTitle"]
+        let artistKeys = ["subTitle", "singleLineTitle", "desc", "description", "artistNames", "artistsText", "bottomText"]
+
+        for dict in containers {
+            if year == nil {
+                for key in yearKeys {
+                    if let num = int64Value(dict[key]), (2010...2099).contains(Int(num)) {
+                        year = Int(num)
+                        break
+                    }
+                    if let str = dict[key] as? String, let parsed = NeteaseMemoryPlaylist.extractYear(from: str) {
+                        year = parsed
+                        break
+                    }
+                }
+            }
+            if month == nil {
+                for key in monthKeys {
+                    if let num = int64Value(dict[key]), (1...12).contains(Int(num)) {
+                        month = Int(num)
+                        break
+                    }
+                    if let str = dict[key] as? String {
+                        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let exact = Int(trimmed), (1...12).contains(exact) {
+                            month = exact
+                            break
+                        }
+                        if let parsed = NeteaseMemoryPlaylist.extractMonth(from: trimmed) {
+                            month = parsed
+                            break
+                        }
+                    }
+                }
+            }
+            if let coverText = dict["coverText"] as? [String] {
+                let joined = coverText.joined(separator: " ")
+                if year == nil { year = NeteaseMemoryPlaylist.extractYear(from: joined) }
+                if month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: joined) }
+                if joined.contains("年度") || joined.contains("年报") { isAnnual = true }
+            }
+            for key in dateTextKeys {
+                guard let str = dict[key] as? String else { continue }
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if rawPlaylistTitle == nil, (trimmed.contains("月歌单") || trimmed.contains("年度报告")) {
+                    rawPlaylistTitle = trimmed
+                }
+                if year == nil { year = NeteaseMemoryPlaylist.extractYear(from: trimmed) }
+                if month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: trimmed) }
+                if trimmed.contains("年度") || trimmed.contains("年报") { isAnnual = true }
+            }
+            if artistsText == nil {
+                if let rawArtists = dict["artists"] as? [[String: Any]] {
+                    let names = rawArtists.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if !names.isEmpty { artistsText = names.joined(separator: "、") }
+                } else if let rawArtists = dict["artists"] as? [String] {
+                    let names = rawArtists.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if !names.isEmpty { artistsText = names.joined(separator: "、") }
+                } else {
+                    for key in artistKeys {
+                        guard let str = dict[key] as? String else { continue }
+                        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty,
+                              trimmed != NeteaseMemoryPlaylist.defaultEyebrow,
+                              trimmed != NeteaseMemoryPlaylist.creatorName,
+                              !trimmed.hasPrefix("每月"),
+                              !trimmed.contains("月歌单"),
+                              !trimmed.contains("年度报告") else { continue }
+                        if Int(trimmed) == nil {
+                            artistsText = trimmed
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        if let action = item["action"] as? String, !action.isEmpty {
+            if year == nil { year = NeteaseMemoryPlaylist.extractYear(from: action) }
+            if month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: action) }
+        }
+        if !isAnnual, month == nil, year != nil {
+            isAnnual = true
+        }
+
+        return NeteaseMemoryPlaylistMeta(
+            year: year,
+            month: month,
+            isAnnual: isAnnual,
+            eyebrow: eyebrow,
+            artistsText: artistsText,
+            rawTitle: rawPlaylistTitle
+        )
     }
 
     private static func parseArtistTrendBlock(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
