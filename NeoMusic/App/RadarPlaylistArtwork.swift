@@ -29,10 +29,45 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     // 通用雷达兜底（1）
     case genericRadar = "generic_radar"
 
+    private static let dedicatedRadarCreators: Set<String> = [
+        "云音乐私人雷达", "NeoMusic 私人雷达"
+    ]
+
     private static let radarCreators: Set<String> = [
         "云音乐私人雷达", "云音乐官方歌单", "云音乐VIP",
         "NeoMusic 私人雷达", "NeoMusic 官方歌单", "NeoMusic VIP"
     ]
+
+    /// 网易云官方雷达/同源衍生个性歌单在不带“雷达”字样且尚未拿到创建者信息时的独立标题别名。
+    /// 仅用于非雷达首页栏目拦截，按完整标题或竖线分段精确匹配，避免误伤普通歌单。
+    private static let standaloneOfficialRadarTitles: Set<String> = [
+        "怀旧精选",
+        "青春回声",
+        "热评好歌",
+        "热门红心",
+        "红心好歌",
+        "你曾经听过",
+        "曾经听过的好歌",
+        "本周为你精选",
+        "每周精选",
+        "反复爱听",
+        "反复聆听你爱的歌",
+        "重温许久未听",
+        "许久未听的好歌"
+    ]
+
+    static func matchesOfficialRadarAlias(title: String) -> Bool {
+        let stripped = NeteasePlaylistTitle.stripListeningDotPrefix(title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return false }
+        if stripped.contains("雷达") || standaloneOfficialRadarTitles.contains(stripped) {
+            return true
+        }
+        let segments = stripped.split { $0 == "|" || $0 == "｜" }
+            .map { NeteasePlaylistTitle.stripListeningDotPrefix(String($0)).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return segments.contains { standaloneOfficialRadarTitles.contains($0) }
+    }
 
     static func match(title: String, creator: String = "", category: NeteaseHomeCategory? = nil) -> Self? {
         let display = NeteasePlaylistTitle.display(title, creator: creator, category: category)
@@ -80,7 +115,7 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         }
 
         // 4. 通用雷达兜底
-        if category == .radarPlaylists || (isRadarSource && display.contains("雷达")) {
+        if category == .radarPlaylists || dedicatedRadarCreators.contains(cleanCreator) || (isRadarSource && display.contains("雷达")) {
             return .genericRadar
         }
         return nil

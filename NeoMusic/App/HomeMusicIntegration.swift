@@ -1933,7 +1933,14 @@ private struct NeoMusicHomeCoverCard: View {
         let route = "home:playlist:\(number)"
         if detailLibrary.playlist(route) != nil { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
         if number == home.hotChartID { publishQuickActions() }
-        if home.memoryResource(id: number) != nil { publishFeed() }
+        let isLeakedRadarInFeed = RadarPlaylistTheme.match(
+            title: detail.playlist.title,
+            creator: detail.playlist.creator,
+            category: nil
+        ) != nil && home.displayFeedBlocks.contains { block in
+            block.category != .radarPlaylists && block.resources.contains { $0.numericID == number }
+        }
+        if home.memoryResource(id: number) != nil || isLeakedRadarInFeed { publishFeed() }
         retainReferencedSongs()
         syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
         refreshRetainedArtwork(contentChanged: true)
@@ -2192,7 +2199,24 @@ private struct NeoMusicHomeCoverCard: View {
         let displayBlocks = home?.displayFeedBlocks ?? []
         let displayFeed = home != nil ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
         let issues = matches ? Self.feedIssues(home) : []
+        var heroRadarIDs = Set<Int64>()
+        if matches, let home {
+            for card in home.heroCards where card.kind == .playlist {
+                if let playlistID = Int64(card.resourceID), playlistID > 0,
+                   RadarPlaylistTheme.heroTheme(
+                       playlistID: playlistID,
+                       cardTitle: card.title,
+                       cardEyebrow: card.eyebrow,
+                       detailTitle: home.cachedDetail(id: playlistID)?.playlist.title,
+                       detailCreator: home.cachedDetail(id: playlistID)?.playlist.creator,
+                       category: home.officialPlaylistCategory(id: playlistID)
+                   ) != nil {
+                    heroRadarIDs.insert(playlistID)
+                }
+            }
+        }
         let sections = Self.feedSections(matches ? displayFeed : nil, issues: issues, ownerID: owner,
+            knownRadarPlaylistIDs: heroRadarIDs,
             playlistCreator: { home?.cachedDetail(id: $0)?.playlist.creator },
             playlistDetail: { home?.cachedDetail(id: $0) },
             artwork: { self.artwork($0) }, playlistArtwork: { self.feedPlaylistArtwork(id: $0, fallback: $1, home: home) })
@@ -2331,12 +2355,14 @@ private struct NeoMusicHomeCoverCard: View {
     }
 
     static func feedSections(_ feed: NeteaseHomeFeed?, issues: [HomeFeedIssue] = [], ownerID: String? = nil,
+                             knownRadarPlaylistIDs: Set<Int64> = [],
                              playlistCreator: (Int64) -> String? = { _ in nil },
                              playlistDetail: (Int64) -> NeteasePlaylistDetail? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         var usedSectionIDs = Set<String>()
         let expandedBlocks = (feed?.blocks ?? []).flatMap(\.expandedMusicBlocks)
-        var radarPlaylistIDs: Set<Int64> = [RadarPlaylistTheme.primaryPrivateRadarID]
+        var radarPlaylistIDs = knownRadarPlaylistIDs
+        radarPlaylistIDs.insert(RadarPlaylistTheme.primaryPrivateRadarID)
         for block in expandedBlocks where block.category == .radarPlaylists {
             for resource in block.resources {
                 if let id = resource.numericID, id > 0 { radarPlaylistIDs.insert(id) }
@@ -2409,14 +2435,19 @@ private struct NeoMusicHomeCoverCard: View {
                             action: .navigate(.artist("catalog:artist:\(id)"))
                         )
                     case "list", "playlist":
-                        let creator = playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
+                        let cached = playlistDetail(id)
+                        let creator = cached?.playlist.creator ?? playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
+                        let detailTitle = cached?.playlist.title
                         if category != .radarPlaylists,
-                           radarPlaylistIDs.contains(id) || RadarPlaylistTheme.match(title: resource.title, creator: creator, category: nil) != nil {
+                           radarPlaylistIDs.contains(id)
+                            || RadarPlaylistTheme.match(title: resource.title, creator: creator, category: nil) != nil
+                            || detailTitle.map({ RadarPlaylistTheme.match(title: $0, creator: creator, category: nil) != nil }) == true
+                            || RadarPlaylistTheme.matchesOfficialRadarAlias(title: resource.title)
+                            || detailTitle.map(RadarPlaylistTheme.matchesOfficialRadarAlias(title:)) == true {
                             return nil
                         }
                         seen.insert(resource.id)
                         if block.blockCode == NeteaseMemoryPlaylist.blockCode {
-                            let cached = playlistDetail(id)
                             let artistsFallback = cached.map { NeteaseHomeStore.uniqueArtistNames(from: $0.songs, maxSongs: 20, maxNames: 6) } ?? []
                             let descriptor = NeteaseMemoryPlaylist.parseDescriptor(
                                 rawTitle: cached?.playlist.title ?? resource.title,

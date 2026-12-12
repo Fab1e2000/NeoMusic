@@ -1325,6 +1325,76 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(block.resources[1].memoryMeta?.isAnnual, true)
     }
 
+    func testNonRadarSectionFiltersRadarAliasesMetadataAndDedicatedCreator() throws {
+        let json: [String: Any] = [
+            "code": 200,
+            "data": [
+                "blocks": [
+                    [
+                        "positionCode": "PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD",
+                        "dslData": [
+                            "home_interest_rcmd": [
+                                "title": "试试这些？你可能感兴趣的",
+                                "content": [
+                                    "items": [
+                                        [
+                                            "items": [
+                                                [
+                                                    "resourceType": "playList",
+                                                    "resourceId": "9001",
+                                                    "title": "怀旧精选"
+                                                ],
+                                                [
+                                                    "resourceType": "playList",
+                                                    "resourceId": "9002",
+                                                    "title": "今天从《暗闇》听起",
+                                                    "moduleType": "radar"
+                                                ],
+                                                [
+                                                    "resourceType": "playList",
+                                                    "resourceId": "9003",
+                                                    "title": "反复聆听",
+                                                    "resourceExtInfo": ["coverText": ["怀旧", "雷达"]]
+                                                ],
+                                                [
+                                                    "resourceType": "playList",
+                                                    "resourceId": "9004",
+                                                    "title": "今天从《夜航星》听起"
+                                                ],
+                                                [
+                                                    "resourceType": "playList",
+                                                    "resourceId": "9005",
+                                                    "title": "80年代怀旧老歌精选"
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                "hasMore": false,
+                "cursor": "1"
+            ]
+        ]
+
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let parsed = try NeteaseRecommendPageParser.parsePage(from: data)
+        let block = try XCTUnwrap(parsed.blocks.first(where: { $0.blockCode == "PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD" }))
+        // 9002 (moduleType=radar) and 9003 (coverText contains 雷达) are dropped at parse time.
+        XCTAssertEqual(block.resources.compactMap(\.numericID), [9001, 9004, 9005])
+
+        let sections = HomeMusicIntegration.feedSections(
+            NeteaseHomeFeed(blocks: parsed.blocks, hasMore: false, cursor: nil),
+            playlistCreator: { id in id == 9004 ? "云音乐私人雷达" : nil },
+            artwork: { _ in .playlist }
+        )
+        let interestSection = try XCTUnwrap(sections.first(where: { $0.title == "试试这些？你可能感兴趣的" }))
+        // 9001 ("怀旧精选") and 9004 (creator "云音乐私人雷达") are intercepted; 9005 ("80年代怀旧老歌精选") stays.
+        XCTAssertEqual(interestSection.items.map(\.title), ["80年代怀旧老歌精选"])
+    }
+
     private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {
         let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         let hex = String(body.dropFirst("params=".count))
