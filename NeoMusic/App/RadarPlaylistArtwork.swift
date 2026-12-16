@@ -299,7 +299,7 @@ private struct RadarDetailHeroArtwork: View {
         if theme == .privateRadar {
             RadarHeroWaveBackdrop(
                 theme: theme,
-                isActive: isAppeared && scenePhase == .active,
+                isActive: isAppeared && scenePhase != .background,
                 centerYFraction: 0.50
             )
             .onAppear { isAppeared = true }
@@ -901,8 +901,9 @@ enum RadarHeroWaveGeometry {
     }
 }
 
+@MainActor
 private enum RadarHeroWaveClock {
-    static let epoch = Date.now
+    static let clock = ForegroundAnimationClock()
 }
 
 struct RadarHeroWaveBackdrop: View {
@@ -912,8 +913,8 @@ struct RadarHeroWaveBackdrop: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || !isActive)) { tick in
-            let elapsed = reduceMotion ? 0 : max(0, tick.date.timeIntervalSince(RadarHeroWaveClock.epoch))
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || !isActive)) { _ in
+            let elapsed = reduceMotion ? 0 : RadarHeroWaveClock.clock.elapsed()
             Canvas { context, size in
                 context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.paperRGB.color))
                 let center = CGPoint(

@@ -893,7 +893,7 @@ struct HomeRadarPlaylistHeroCard: View {
         .background {
             RadarHeroWaveBackdrop(
                 theme: card.theme,
-                isActive: coverVisible && scenePhase == .active
+                isActive: coverVisible && scenePhase != .background
             )
         }
         .overlay(alignment: .topTrailing) {
