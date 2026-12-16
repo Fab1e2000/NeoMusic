@@ -58,7 +58,7 @@ import Observation
         self.playlistLibrary = playlistLibrary ?? container.playlistLibrary
     }
     private var store: NeteaseArtistStore? { account.artists }
-    private var owner: Int64? { account.profile?.userID }
+    private var owner: Int64? { account.isLoggingOut ? nil : account.sessionOwnerID }
     func connect() {
         guard !connected else { return }; connected = true
         store?.onContentChange = { [weak self] in self?.publish($0) }
@@ -140,7 +140,8 @@ import Observation
     }
     private func observe() {
         withObservationTracking {
-            _ = account.profile; _ = account.music?.userID; _ = account.isLoggingOut
+            _ = account.profile; _ = account.validationState; _ = account.hasRestored
+            _ = account.music?.userID; _ = account.isLoggingOut
             _ = account.music?.likedIDs; _ = account.music?.likedAt
         } onChange: { [weak self] in Task { @MainActor in self?.observe() } }
         if sessionRevision != store?.sessionRevision || displayedOwner != owner { publish(.reset) }

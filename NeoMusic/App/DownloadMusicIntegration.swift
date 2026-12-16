@@ -389,7 +389,13 @@ final class DownloadMusicIntegration {
             var item = LibraryPlaylistItem(id: id, title: title, artwork: cover, subtitle: NeteaseBrandText.display(collection.artist))
             item.isDownloadedSnapshot = true
             items.append(container.playlistLibrary.applyingDownloadedPreference(to: item)); contents[id] = songs
-            if let owner = account.music?.userID, owner == collection.ownerID { aliases[id] = "netease-playlist:\(owner):\(collection.id)" }
+            if let owner = account.music?.userID, owner == collection.ownerID {
+                if account.music?.playlists.first(where: \.isFavorites)?.id == collection.id {
+                    aliases[id] = "favorites"
+                } else {
+                    aliases[id] = "netease-playlist:\(owner):\(collection.id)"
+                }
+            }
         }
         container.playlistLibrary.replaceDownloadedPlaylists(items: items, songs: contents, onlineAliases: aliases)
         publishStates()
@@ -676,8 +682,13 @@ final class DownloadMusicIntegration {
             if collection.kind == .album {
                 routes = [.album("catalog:album:\(collection.id)")]
             } else {
-                routes = ["netease-playlist:\(collection.ownerID):\(collection.id)",
-                          "downloaded:playlist:\(collection.id)", "home:playlist:\(collection.id)"].map(LibraryRoute.playlist)
+                var playlistRoutes = ["netease-playlist:\(collection.ownerID):\(collection.id)",
+                                      "downloaded:playlist:\(collection.id)", "home:playlist:\(collection.id)"].map(LibraryRoute.playlist)
+                if let music = account.music, music.userID == collection.ownerID,
+                   music.playlists.first(where: \.isFavorites)?.id == collection.id {
+                    playlistRoutes.append(.playlist("favorites"))
+                }
+                routes = playlistRoutes
             }
             for route in routes {
                 collections[route] = .init(members: members, totalCount: collection.orderedSongIDs.count,

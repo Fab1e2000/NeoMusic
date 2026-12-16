@@ -465,8 +465,17 @@ import Foundation
             finishReadiness(.success(()))
         case .paused:
             guard !player.isSeeking, player.state == .paused else { return }
-            if wantsPlayback { player.resume() }
-            else { finishStandbyIfReady() }
+            if wantsPlayback {
+                player.resume()
+            } else {
+                finishStandbyIfReady()
+                if isLoading, let duration = playbackDuration, player.progress >= duration - 0.05 {
+                    audio?.onBufferedDurationChanged = nil
+                    isLoading = false
+                    audio?.volume = 1
+                    finishReadiness(.success(()))
+                }
+            }
         case .buffering:
             guard player.state == .buffering else { return }
             if wantsPlayback || player.isSeeking { isLoading = true }

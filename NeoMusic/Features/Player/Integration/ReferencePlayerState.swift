@@ -53,15 +53,19 @@ import FrontAMPlayer
     var isShuffled: Bool { model.isShuffled }
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
     var canPlayNext: Bool { model.canSkipForward }
+    private var previousIndex: Int {
+        if currentQueueIndex > 0 { return currentQueueIndex - 1 }
+        if repeatMode == .all && !model.queueContinues && count > 1 { return count - 1 }
+        return -1
+    }
     var canPlayPrevious: Bool {
-        let prevIndex = currentQueueIndex > 0 ? currentQueueIndex - 1 : (repeatMode == .all ? count - 1 : -1)
-        return model.occurrences.indices.contains(prevIndex)
+        model.occurrences.indices.contains(previousIndex)
     }
     private var count: Int { model.occurrences.count }
-    var previousInOrder: PlayerAdjacentTrack? { item(at: currentQueueIndex > 0 ? currentQueueIndex - 1 : repeatMode == .all ? count - 1 : -1) }
+    var previousInOrder: PlayerAdjacentTrack? { item(at: previousIndex) }
     var nextInOrder: PlayerAdjacentTrack? { item(at: currentQueueIndex + 1 < count ? currentQueueIndex + 1 : repeatMode == .all && !model.queueContinues ? 0 : -1) }
     var adjacentArtworkURLs: [URL] {
-        let prevIdx = currentQueueIndex > 0 ? currentQueueIndex - 1 : (repeatMode == .all ? count - 1 : -1)
+        let prevIdx = previousIndex
         let nextIdx = currentQueueIndex + 1 < count ? currentQueueIndex + 1 : (repeatMode == .all && !model.queueContinues ? 0 : -1)
         var result: [URL] = []
         if model.occurrences.indices.contains(prevIdx), let url = model.occurrences[prevIdx].song.artworkURL {

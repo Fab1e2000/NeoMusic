@@ -302,16 +302,24 @@ final class NowPlayingModel {
     }
 
     func skipBackward() {
-        if liveElapsed > 3 || previous == nil {
+        if liveElapsed > 3 {
             seek(to: 0, source: .previous)
-        } else {
-            let targetIndex = currentIndex - 1
-            if occurrences.indices.contains(targetIndex) {
-                history.returnToPrevious(generation: playbackGeneration, entry: currentEntryID,
-                    targetEntry: occurrences[targetIndex].id, owner: resolvedOnlineOwnerID)
-            }
-            select(targetIndex)
+            return
         }
+        let targetIndex: Int? = if occurrences.indices.contains(currentIndex - 1) {
+            currentIndex - 1
+        } else if repeatMode == .all, !queueContinues, occurrences.count > 1 {
+            occurrences.count - 1
+        } else {
+            nil
+        }
+        guard let targetIndex else {
+            seek(to: 0, source: .previous)
+            return
+        }
+        history.returnToPrevious(generation: playbackGeneration, entry: currentEntryID,
+            targetEntry: occurrences[targetIndex].id, owner: resolvedOnlineOwnerID)
+        select(targetIndex)
     }
 
     func select(_ index: Int, at position: Double = 0) {

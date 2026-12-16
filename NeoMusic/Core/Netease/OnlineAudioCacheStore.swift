@@ -78,6 +78,7 @@ final class OnlineAudioCacheStore {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var currentOwner: Int64?
     @ObservationIgnored private var pruneTask: Task<Void, Never>?
+    @ObservationIgnored private var storageTask: Task<Void, Never>?
 
     init(directory: URL, defaults: UserDefaults = .standard) {
         self.root = directory
@@ -98,7 +99,7 @@ final class OnlineAudioCacheStore {
         let accountDir = accountDirectory(owner)
         let audioDir = audioDirectory(owner)
         let byteLimit = limit.byteLimit
-        Task { [weak self] in
+        enqueueStorage { [weak self] in
             let bytes = await Self.prepareOwnerStorage(
                 root: root,
                 accountDir: accountDir,
@@ -121,9 +122,13 @@ final class OnlineAudioCacheStore {
             currentOwner = nil
         }
         let accountDir = accountDirectory(owner)
-        Task { [weak self] in
+        enqueueStorage { [weak self] in
             await Self.removeDirectory(accountDir)
-            await self?.refreshUsage()
+            guard let self, self.currentOwner == nil else { return }
+            let bytes = await Self.directorySize(self.root)
+            if self.currentOwner == nil {
+                self.cachedBytes = bytes
+            }
         }
     }
 
@@ -183,19 +188,25 @@ final class OnlineAudioCacheStore {
                         try? FileManager.default.removeItem(at: completedPartialURL)
                         return
                     }
-                    let effectiveLimit = self.limit.byteLimit
-                    let updatedBytes = await Self.commitCompletedPartial(
-                        partialURL: completedPartialURL,
-                        audioDir: audioDir,
-                        destination: destination,
-                        expectedBytes: expectedBytes,
-                        expectedChecksum: expectedChecksum,
-                        maxSingleFileBytes: min(effectiveLimit, Self.maxSingleFileBytes),
-                        byteLimit: min(byteLimit, effectiveLimit),
-                        reportedSize: size
-                    )
-                    if let updatedBytes, self.currentOwner == owner {
-                        self.cachedBytes = updatedBytes
+                    self.enqueueStorage { [weak self] in
+                        guard let self, self.currentOwner == owner, self.limit.isEnabled else {
+                            try? FileManager.default.removeItem(at: completedPartialURL)
+                            return
+                        }
+                        let effectiveLimit = self.limit.byteLimit
+                        let updatedBytes = await Self.commitCompletedPartial(
+                            partialURL: completedPartialURL,
+                            audioDir: audioDir,
+                            destination: destination,
+                            expectedBytes: expectedBytes,
+                            expectedChecksum: expectedChecksum,
+                            maxSingleFileBytes: min(effectiveLimit, Self.maxSingleFileBytes),
+                            byteLimit: min(byteLimit, effectiveLimit),
+                            reportedSize: size
+                        )
+                        if let updatedBytes, self.currentOwner == owner {
+                            self.cachedBytes = updatedBytes
+                        }
                     }
                 }
             }
@@ -203,6 +214,9 @@ final class OnlineAudioCacheStore {
     }
 
     func refreshUsage() async {
+        if let pending = storageTask {
+            await pending.value
+        }
         let targetDir = currentOwner.map(audioDirectory) ?? root
         let bytes = await Self.directorySize(targetDir)
         cachedBytes = bytes
@@ -215,18 +229,34 @@ final class OnlineAudioCacheStore {
         pruneTask?.cancel()
         pruneTask = nil
         let target = currentOwner.map(accountDirectory) ?? root
-        await Self.removeDirectory(target)
-        cachedBytes = 0
+        let task = enqueueStorage { [weak self] in
+            await Self.removeDirectory(target)
+            guard let self else { return }
+            self.cachedBytes = 0
+        }
+        await task.value
     }
 
     // MARK: - Private
+
+    @discardableResult
+    private func enqueueStorage(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = storageTask
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        storageTask = task
+        return task
+    }
 
     private func schedulePrune() {
         pruneTask?.cancel()
         guard let owner = currentOwner else { return }
         let audioDir = audioDirectory(owner)
         let byteLimit = limit.byteLimit
-        pruneTask = Task { [weak self] in
+        pruneTask = enqueueStorage { [weak self] in
+            guard !Task.isCancelled else { return }
             let bytes = await Self.pruneDirectory(audioDir, byteLimit: byteLimit, preserving: nil)
             guard !Task.isCancelled, let self, self.currentOwner == owner else { return }
             self.cachedBytes = bytes

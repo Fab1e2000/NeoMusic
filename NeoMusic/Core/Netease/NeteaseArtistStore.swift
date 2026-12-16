@@ -414,6 +414,11 @@ final class NeteaseArtistStore {
     private func setSubscription(id: Int64, subscribed: Bool, artist: Bool) async throws {
         guard let credential else { throw NeteaseAccountError.authenticationRequired }
         let token = revision, key = "write:\(artist):\(id)"
+        while let pending = tasks[key] {
+            await pending.value
+            try check(token)
+        }
+        guard self.credential == credential else { throw CancellationError() }
         await run(key, token: token) { [self] in
             var failure: Error?
             do {

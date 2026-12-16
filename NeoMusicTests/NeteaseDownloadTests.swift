@@ -1169,6 +1169,23 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let index = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: root.appending(path: "index.json")))
         XCTAssertTrue(index.jobs.isEmpty)
     }
+
+    func testOptionalArtworkCancellationCompletesWithoutHanging() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PendingDownloadProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "https://example.com/cover.jpg"))
+
+        for _ in 0..<8 {
+            let fetch = Task {
+                await NeteaseDownloadStore.optionalArtwork(url, session: session)
+            }
+            fetch.cancel()
+            let data = await fetch.value
+            XCTAssertNil(data)
+        }
+    }
 }
 
 private final class PendingDownloadProtocol: URLProtocol, @unchecked Sendable {

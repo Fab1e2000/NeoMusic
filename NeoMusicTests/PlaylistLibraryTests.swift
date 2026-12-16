@@ -265,6 +265,20 @@ final class PlaylistLibraryTests: XCTestCase {
         XCTAssertEqual(library.playlist("favorites")?.title, "喜爱歌曲")
     }
 
+    func testDownloadedFavoritesSnapshotHidesWhileSignedInAndShowsWhenSignedOut() {
+        let library = library()
+        let snapshotID = PlaylistRouteIdentity.downloadedID(99)
+        let snapshot = LibraryPlaylistItem(id: snapshotID, title: "喜欢的音乐", artwork: .playlist)
+
+        library.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "1")
+        library.replaceDownloadedPlaylists(items: [snapshot], songs: [snapshotID: [song("a")]],
+                                           onlineAliases: [snapshotID: "favorites"])
+        XCTAssertFalse(library.playlists.contains { $0.id == snapshotID })
+
+        library.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
+        XCTAssertTrue(library.playlists.contains { $0.id == snapshotID })
+    }
+
     func testAddingASongRecordsWhenItJoinedAndRestoresThatTime() async throws {
         let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -70,6 +70,8 @@ final class NeteaseMusicStore {
     @ObservationIgnored private var detailDates: [Int64: Date] = [:]
     @ObservationIgnored private var failedLoads: [Int64: LoadMode] = [:]
     @ObservationIgnored private var refreshedAt: Date?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshIsForced = false
     @ObservationIgnored private var listWriteRevision = UUID()
     @ObservationIgnored private var writingPlaylistIDs: Set<Int64> = []
     @ObservationIgnored private var detailTasks: [Int64: Task<Bool, Never>] = [:]
@@ -185,6 +187,8 @@ final class NeteaseMusicStore {
         credential = nil; userID = nil; restored = false
         var pending = SessionTaskBag()
         detailTasks.removeAll()
+        refreshTask = nil
+        refreshIsForced = false
         writingPlaylistIDs.removeAll()
         favoriteTasks.removeAll()
         pendingLikes.removeAll()
@@ -230,19 +234,37 @@ final class NeteaseMusicStore {
     }
 
     func refresh(force: Bool = false) async {
-        guard let userID, !isLoading, !Task.isCancelled else { return }
-        if !force, let refreshedAt, Date().timeIntervalSince(refreshedAt) < 300 { return }
-        let interval = PerformanceDiagnostics.begin("MusicRefresh")
-        defer { PerformanceDiagnostics.end("MusicRefresh", interval) }
-        isLoading = true; error = nil; onChange?()
+        guard let userID, !Task.isCancelled else { return }
         let revision = generation
-        defer { if generation == revision { isLoading = false; onChange?() } }
-        async let listsReady = refreshPlaylists(userID: userID, revision: revision)
-        async let likesReady = refreshLikes(userID: userID, revision: revision)
-        let success = await (listsReady, likesReady)
-        guard generation == revision, !Task.isCancelled else { return }
-        if success.0 && success.1 { refreshedAt = Date() }
-        if let favorites = playlists.first(where: \.isFavorites) { await loadPlaylist(id: favorites.id, force: force) }
+        while let existing = refreshTask {
+            let existingForced = refreshIsForced
+            await existing.value
+            guard generation == revision, !Task.isCancelled else { return }
+            if !force || existingForced { return }
+        }
+        if !force, let refreshedAt, Date().timeIntervalSince(refreshedAt) < 300 { return }
+        let task = sessionScope.task { [self] in
+            let interval = PerformanceDiagnostics.begin("MusicRefresh")
+            defer { PerformanceDiagnostics.end("MusicRefresh", interval) }
+            isLoading = true; error = nil; onChange?()
+            defer {
+                if generation == revision {
+                    refreshTask = nil
+                    refreshIsForced = false
+                    isLoading = false
+                    onChange?()
+                }
+            }
+            async let listsReady = refreshPlaylists(userID: userID, revision: revision)
+            async let likesReady = refreshLikes(userID: userID, revision: revision)
+            let success = await (listsReady, likesReady)
+            guard generation == revision, !Task.isCancelled else { return }
+            if success.0 && success.1 { refreshedAt = Date() }
+            if let favorites = playlists.first(where: \.isFavorites) { await loadPlaylist(id: favorites.id, force: force) }
+        }
+        refreshTask = task
+        refreshIsForced = force
+        await task.value
     }
 
     private func refreshPlaylists(userID: Int64, revision: UUID) async -> Bool {

@@ -999,16 +999,17 @@ import Observation
     }
 
     func performSimilarArtistStation(cardID: String, artistIDs: [Int64]) async throws -> [NeteaseMusicSong] {
-        if let existing = similarArtistTasks[cardID] {
-            let revision = generation
-            let result = await withTaskCancellationHandler { await existing.result } onCancel: { existing.cancel() }
+        try Task.checkCancellation()
+        let revision = generation, credential = credential
+        while let existing = similarArtistTasks[cardID] {
+            let result = await existing.result
             guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+            if case .failure = result, existing.isCancelled { continue }
             return try result.get()
         }
-        let revision = generation, credential = credential
         similarArtistStates[cardID] = .loading
         onChange?()
-        let task = Task<[NeteaseMusicSong], Error> {
+        let task: Task<[NeteaseMusicSong], Error> = sessionScope.throwingTask { [self] in
             defer { if generation == revision { similarArtistTasks[cardID] = nil } }
             do {
                 let songs: [NeteaseMusicSong]
@@ -1053,16 +1054,17 @@ import Observation
     }
 
     func performSimilarSongStation(cardID: String, songIDs: [Int64]) async throws -> [NeteaseMusicSong] {
-        if let existing = similarArtistTasks[cardID] {
-            let revision = generation
-            let result = await withTaskCancellationHandler { await existing.result } onCancel: { existing.cancel() }
+        try Task.checkCancellation()
+        let revision = generation, credential = credential
+        while let existing = similarArtistTasks[cardID] {
+            let result = await existing.result
             guard sessionScope.isCurrent(revision) else { throw CancellationError() }
+            if case .failure = result, existing.isCancelled { continue }
             return try result.get()
         }
-        let revision = generation, credential = credential
         similarArtistStates[cardID] = .loading
         onChange?()
-        let task = Task<[NeteaseMusicSong], Error> {
+        let task: Task<[NeteaseMusicSong], Error> = sessionScope.throwingTask { [self] in
             defer { if generation == revision { similarArtistTasks[cardID] = nil } }
             do {
                 let firstSeedID = songIDs.first

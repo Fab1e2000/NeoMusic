@@ -58,6 +58,7 @@ final class NeteaseAccount {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var validationID: UUID?
     @ObservationIgnored private var validationTask: Task<Void, Never>?
+    @ObservationIgnored private var validationValidatesSession = false
     @ObservationIgnored private var loginID: UUID?
     @ObservationIgnored private var loginTask: Task<Void, Error>?
     @ObservationIgnored private var loginRecoveryTask: Task<Void, Never>?
@@ -149,7 +150,17 @@ final class NeteaseAccount {
 
     func restore() async {
         if let logoutTask { _ = await logoutTask.result; return }
-        if let validationTask { await validationTask.value; return }
+        if let validationTask {
+            let validates = validationValidatesSession
+            await validationTask.value
+            if validates { return }
+            guard logoutTask == nil, !isAuthenticating, !Task.isCancelled else { return }
+            if hasRestored {
+                guard session != nil else { return }
+                await validate(restoring: false)
+                return
+            }
+        }
         guard !hasRestored, !isAuthenticating, !Task.isCancelled else { return }
         await validate(restoring: true)
     }
@@ -197,12 +208,24 @@ final class NeteaseAccount {
     }
 
     private func validate(restoring: Bool, refreshContent: Bool = true, validateSession: Bool = true) async {
-        if let validationTask { await validationTask.value; return }
+        let startGeneration = generation
+        while let existing = validationTask {
+            let existingValidates = validationValidatesSession
+            await existing.value
+            if existingValidates || !validateSession { return }
+            guard generation == startGeneration, logoutTask == nil, !isAuthenticating, !Task.isCancelled else { return }
+            if restoring && hasRestored { return }
+        }
         let id = UUID(), revision = generation
         validationID = id
+        validationValidatesSession = validateSession
         let task = Task { [self] in
             defer {
-                if validationID == id { validationTask = nil; validationID = nil }
+                if validationID == id {
+                    validationTask = nil
+                    validationID = nil
+                    validationValidatesSession = false
+                }
             }
             var previousState = validationState
             do {

@@ -376,11 +376,12 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
                 if (frame_pts < 0.0) frame_pts = 0.0;
             }
 
-            int64_t delay = swr_get_delay(decoder->swr_ctx, decoder->codec_ctx->sample_rate);
+            int in_sample_rate = decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : decoder->out_sample_rate;
+            int64_t delay = swr_get_delay(decoder->swr_ctx, in_sample_rate);
             int max_out = (int)av_rescale_rnd(
                 delay + decoder->frame->nb_samples,
                 decoder->out_sample_rate,
-                decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : decoder->out_sample_rate,
+                in_sample_rate,
                 AV_ROUND_UP
             );
             if (max_out <= 0) {
@@ -423,7 +424,11 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
                 }
                 if (frame_pts < decoder->target_seek_seconds) {
                     int skip = (int)llround((decoder->target_seek_seconds - frame_pts) * (double)decoder->out_sample_rate);
-                    if (skip > 0 && skip < count) {
+                    if (skip >= count) {
+                        decoder->current_pts_seconds = frame_end;
+                        continue;
+                    }
+                    if (skip > 0) {
                         head = skip;
                         count -= skip;
                         effective_pts = decoder->target_seek_seconds;

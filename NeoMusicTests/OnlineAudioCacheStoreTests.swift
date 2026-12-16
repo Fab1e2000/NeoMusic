@@ -149,4 +149,45 @@ final class OnlineAudioCacheStoreTests: XCTestCase {
         XCTAssertNotNil(store.cachedFileURL(owner: owner, songID: 99, stream: stream))
         XCTAssertEqual(store.cachedBytes, Int64(payload.count))
     }
+
+    func testRemoveFollowedImmediatelyByOpenForSameOwnerPreservesNewCache() async throws {
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OnlineAudioCacheStore(directory: dir, defaults: defaults)
+        let owner: Int64 = 77
+        let staleDir = dir.appendingPathComponent("\(owner)/Audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
+        let staleFile = staleDir.appendingPathComponent("stale.flac")
+        try Data(repeating: 0x01, count: 1024).write(to: staleFile)
+
+        store.open(owner: owner)
+        await store.refreshUsage()
+        XCTAssertEqual(store.cachedBytes, 1024)
+
+        // Simulate same-account re-login where remove(owner:) and open(owner:) happen back-to-back.
+        store.remove(owner: owner)
+        store.open(owner: owner)
+        await store.refreshUsage()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleFile.path))
+        XCTAssertEqual(store.cachedBytes, 0)
+
+        let payload = Data(repeating: 0x7E, count: 4096)
+        let stream = makeStream(id: 505, quality: .lossless, ext: "flac", size: Int64(payload.count))
+        let config = store.makeStreamCacheConfiguration(owner: owner, songID: 505, stream: stream, isCellular: false)
+        let partialURL = try XCTUnwrap(config.partialFileURL)
+        try FileManager.default.createDirectory(at: partialURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try payload.write(to: partialURL)
+        config.onComplete?(partialURL, Int64(payload.count))
+        for _ in 0..<40 where store.cachedFileURL(owner: owner, songID: 505, stream: stream) == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        await store.refreshUsage()
+
+        XCTAssertNotNil(store.cachedFileURL(owner: owner, songID: 505, stream: stream))
+        XCTAssertEqual(store.cachedBytes, Int64(payload.count))
+    }
 }

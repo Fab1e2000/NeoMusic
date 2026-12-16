@@ -750,6 +750,7 @@ final class NeteaseDownloadStore {
     }
 
     private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
         private let limit: Int
         private var data = Data()
         private var continuation: CheckedContinuation<Data?, Never>?
@@ -760,11 +761,23 @@ final class NeteaseDownloadStore {
             self.continuation = continuation
         }
 
+        func cancel() {
+            finish(nil)
+        }
+
         private func finish(_ result: Data?) {
-            guard !finished else { return }
-            finished = true
-            continuation?.resume(returning: result)
-            continuation = nil
+            let pending: CheckedContinuation<Data?, Never>?
+            lock.lock()
+            if finished {
+                pending = nil
+            } else {
+                finished = true
+                pending = continuation
+                continuation = nil
+                data.removeAll(keepingCapacity: false)
+            }
+            lock.unlock()
+            pending?.resume(returning: result)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -775,25 +788,73 @@ final class NeteaseDownloadStore {
                 completionHandler(.cancel)
                 return
             }
-            if response.expectedContentLength > 0 {
+            lock.lock()
+            let cancelled = finished
+            if !cancelled, response.expectedContentLength > 0 {
                 data.reserveCapacity(Int(response.expectedContentLength))
             }
-            completionHandler(.allow)
+            lock.unlock()
+            completionHandler(cancelled ? .cancel : .allow)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-            guard !finished else { return }
-            if data.count + chunk.count > limit {
-                data.removeAll(keepingCapacity: false)
-                finish(nil)
-                dataTask.cancel()
+            lock.lock()
+            if finished {
+                lock.unlock()
                 return
             }
-            data.append(chunk)
+            let exceeded = data.count + chunk.count > limit
+            if exceeded {
+                data.removeAll(keepingCapacity: false)
+            } else {
+                data.append(chunk)
+            }
+            lock.unlock()
+            if exceeded {
+                finish(nil)
+                dataTask.cancel()
+            }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-            finish(error == nil ? data : nil)
+            lock.lock()
+            let result = (!finished && error == nil) ? data : nil
+            lock.unlock()
+            finish(result)
+        }
+    }
+
+    private final class ArtworkRequestCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private let task: URLSessionDataTask
+        private var delegate: BoundedDataDelegate?
+        private var cancelled = false
+
+        init(task: URLSessionDataTask) {
+            self.task = task
+        }
+
+        func attach(_ delegate: BoundedDataDelegate) {
+            lock.lock()
+            self.delegate = delegate
+            let alreadyCancelled = cancelled
+            lock.unlock()
+            if alreadyCancelled {
+                delegate.cancel()
+                task.cancel()
+                return
+            }
+            task.delegate = delegate
+            task.resume()
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let current = delegate
+            lock.unlock()
+            task.cancel()
+            current?.cancel()
         }
     }
 
@@ -807,7 +868,7 @@ final class NeteaseDownloadStore {
 
     @concurrent static func optionalArtwork(_ url: URL?, session: URLSession, limit: Int = 20_000_000) async -> Data? {
         guard let url, !Task.isCancelled else { return nil }
-        let task = session.dataTask(with: url)
+        let cancellation = ArtworkRequestCancellation(task: session.dataTask(with: url))
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
@@ -815,11 +876,10 @@ final class NeteaseDownloadStore {
                     return
                 }
                 let delegate = BoundedDataDelegate(limit: limit, continuation: continuation)
-                task.delegate = delegate
-                task.resume()
+                cancellation.attach(delegate)
             }
         } onCancel: {
-            task.cancel()
+            cancellation.cancel()
         }
     }
     private func restartTransfersForNetworkPolicy() async {

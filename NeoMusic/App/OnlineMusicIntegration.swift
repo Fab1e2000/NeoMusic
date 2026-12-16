@@ -622,7 +622,9 @@ final class OnlineLibraryIntegration {
                 container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
             }
         }
-        let localFavoritesCount = container.songLibrary.localSongs.filter(\.isFavorite).count
+        let localFavoritesCount = container.songLibrary.localSongs.filter {
+            $0.isFavorite && container.catalog.downloadedOnlineSongID?($0.id) == nil
+        }.count
         for item in container.playlistLibrary.playlists where item.sourceOwnerID == ownerID || item.id == "favorites" {
             guard let id = Self.playlistID(item.id, music: music) else {
                 container.playlistLibrary.setOnlineHasMore(item.id, false)
@@ -747,9 +749,15 @@ final class OnlineLibraryIntegration {
         }
         var covers: [String: Artwork] = [:]
         for item in music.playlists {
-            let isRadar = item.creatorID != owner &&
+            let isOwnPlaylist = item.creatorID == owner
+            let isRadar = !isOwnPlaylist &&
                 RadarPlaylistTheme.match(title: item.title, creator: item.creator, category: account.home?.officialPlaylistCategory(id: item.id)) != nil
-            if !isRadar, let remote = item.artworkURL, urls.contains(remote) {
+            guard !isRadar else { continue }
+            let isChart = !isOwnPlaylist && (account.home?.isChartPlaylist(id: item.id, playlist: item) == true || item.isOfficialChart)
+            let remote = isChart
+                ? (music.loadedPlaylistCover(id: item.id) ?? account.home?.chartFirstSongArtworkURL(id: item.id))
+                : item.artworkURL
+            if let remote, urls.contains(remote) {
                 covers[PlaylistRouteIdentity.accountID(owner: owner, playlistID: item.id)] = artwork(remote, music: music, placeholder: .playlist)
             }
         }

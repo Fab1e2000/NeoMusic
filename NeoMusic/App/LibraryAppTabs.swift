@@ -64,6 +64,11 @@ struct LibraryAppTabs<Library: View>: View {
                         return searchNavigation.makeNavigationController(root: searchContent, rootTitle: id.title)
                     }
                     return UIHostingController(rootView: EmptyView())
+                }, updateNavigationAppearance: searchNavigation.map { navigation in
+                    { style in
+                        navigation.navigationController?.navigationBar.overrideUserInterfaceStyle =
+                            navigation.navigationBarColorScheme.map { UIUserInterfaceStyle($0) } ?? style
+                    }
                 })
             default:
                 guard let route = id.rootRoute else { return nil }

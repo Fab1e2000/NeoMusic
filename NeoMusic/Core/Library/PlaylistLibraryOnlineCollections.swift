@@ -64,7 +64,7 @@ extension PlaylistLibrary {
     }
 
     func publishDownloadedPlaylists(onto base: [LibraryPlaylistItem]) {
-        let onlineIDs = Set(base.filter { $0.sourceOwnerID != nil }.map(\.id))
+        let onlineIDs = Set(base.filter { $0.sourceOwnerID != nil || ($0.id == "favorites" && onlineOwnerID != nil) }.map(\.id))
         let visible = downloadedSnapshotItems.filter { item in
             guard let alias = downloadedOnlineAliases[item.id] else { return true }
             return !onlineIDs.contains(alias)

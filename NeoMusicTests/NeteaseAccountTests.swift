@@ -1207,6 +1207,30 @@ final class NeteaseAccountTests: XCTestCase {
         XCTAssertNil(storage.saved)
         XCTAssertNil(account.error)
     }
+
+    func testRevalidateDuringCacheOnlyRestorationStillValidatesSession() async throws {
+        let storage = AccountTestStorage()
+        storage.saved = NeteaseSavedSession(profile: first, credential: try credential("saved"))
+        let read = AccountTestRequest<Void>()
+        storage.beforeRead = { try await read.value() }
+        var validations = 0
+        let account = makeAccount(storage, validate: { _ in
+            validations += 1
+            return self.first
+        })
+
+        let cached = Task { await account.restoreCachedContent() }
+        await read.started.wait()
+        let revalidate = Task { await account.revalidate() }
+        await Task.yield()
+        read.finish(.success(()))
+        await cached.value
+        await revalidate.value
+
+        XCTAssertEqual(storage.reads, 1)
+        XCTAssertEqual(validations, 1)
+        XCTAssertEqual(account.validationState, .valid)
+    }
 }
 
 @MainActor

@@ -1017,4 +1017,46 @@ import XCTest
         XCTAssertGreaterThan(laterElapsed, startElapsed + 0.3, "Timeline anchor must advance elapsed smoothly")
         XCTAssertLessThanOrEqual(timeCallbacks - callbacksAfterStart, 3, "Main thread must not receive 60Hz tick storms")
     }
+
+    func testCorruptFileFailureDuringAutoplayActivationPublishesErrorSnapshot() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let corrupt = root.appendingPathComponent("broken.wav")
+        try Data("broken".utf8).write(to: corrupt)
+
+        let activation = SessionActivation()
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { try await activation.activate() })
+        defer { engine.shutdown() }
+
+        let heldErrorSnapshot = Mutex<(@Sendable () -> Void)?>(nil)
+        _ = await engine.debugBackendState()
+        await Task { @PlaybackAudioActor in
+            let deliver = backend.onSnapshot
+            backend.onSnapshot = { snapshot in
+                let held = heldErrorSnapshot.withLock { slot -> Bool in
+                    guard snapshot.error != nil, slot == nil else { return false }
+                    slot = { deliver?(snapshot) }
+                    return true
+                }
+                if held { return }
+                deliver?(snapshot)
+            }
+        }.value
+
+        engine.load(url: corrupt, autoplay: true)
+        try await waitUntil({ await activation.count == 1 && heldErrorSnapshot.withLock({ $0 != nil }) })
+
+        // Complete session activation before the sequence-S error snapshot arrives on MainActor,
+        // advancing commandSequence to S+1 so the earlier failure snapshot is dropped.
+        try await activation.complete()
+        let deliverStaleError = try XCTUnwrap(heldErrorSnapshot.withLock { $0 })
+        deliverStaleError()
+
+        try await waitUntil({ engine.error != nil && !engine.isPlaying && !engine.isLoading })
+        XCTAssertNotNil(engine.error)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.isLoading)
+    }
 }

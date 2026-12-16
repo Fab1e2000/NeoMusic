@@ -208,7 +208,14 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                 if totalLength < 0 {
                     return 0
                 }
-                // Retry once from cursor if connection ended early.
+                // Retry from cursor if connection ended early, bounded by maxConsecutiveRetries when no progress is made.
+                if activeTaskOffset <= activeTaskStart {
+                    consecutiveErrors += 1
+                    if consecutiveErrors >= Self.maxConsecutiveRetries {
+                        terminalError = URLError(.cannotLoadFromNetwork)
+                        return -1
+                    }
+                }
                 startTaskLocked(from: cursor, endOffset: nil)
             }
 
@@ -420,16 +427,31 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     private func writeToStorageLocked(at offset: Int64, data: Data) {
         guard !data.isEmpty else { return }
         if fd >= 0 {
+            var writtenTotal = 0
+            var writeErrno: Int32 = 0
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
-                var writtenTotal = 0
                 while writtenTotal < data.count {
                     let result = Foundation.pwrite(fd, base + writtenTotal, data.count - writtenTotal, off_t(offset) + off_t(writtenTotal))
-                    if result <= 0 { break }
+                    if result < 0 {
+                        if errno == EINTR { continue }
+                        writeErrno = errno
+                        break
+                    }
+                    if result == 0 {
+                        writeErrno = EIO
+                        break
+                    }
                     writtenTotal += result
                 }
             }
-            insertCachedRangeLocked(offset..<(offset + Int64(data.count)))
+            if writtenTotal > 0 {
+                insertCachedRangeLocked(offset..<(offset + Int64(writtenTotal)))
+            }
+            if writtenTotal < data.count {
+                let code = POSIXErrorCode(rawValue: writeErrno) ?? .EIO
+                terminalError = POSIXError(code)
+            }
             return
         }
 
@@ -531,8 +553,16 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         }
 
         guard http.statusCode == 200 || http.statusCode == 206 else {
-            if http.statusCode == 416, totalLength >= 0, activeTaskStart >= totalLength {
-                activeTaskEnded = true
+            if http.statusCode == 416 {
+                if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                   let total = Self.parseUnsatisfiableRangeTotal(rangeHeader), total >= 0 {
+                    totalLength = total
+                }
+                if totalLength >= 0, activeTaskStart >= totalLength {
+                    activeTaskEnded = true
+                } else {
+                    terminalError = URLError(.badServerResponse)
+                }
             } else {
                 terminalError = URLError(.badServerResponse)
             }
@@ -617,5 +647,14 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         guard let start = bounds.first.flatMap({ Int64($0) }) else { return nil }
         let total = rangeAndTotal[1] == "*" ? nil : Int64(rangeAndTotal[1])
         return (start, total)
+    }
+
+    private static func parseUnsatisfiableRangeTotal(_ header: String) -> Int64? {
+        // Format: "bytes */34567890"
+        let parts = header.split(separator: " ")
+        guard parts.count == 2 else { return nil }
+        let rangeAndTotal = parts[1].split(separator: "/")
+        guard rangeAndTotal.count == 2, rangeAndTotal[0] == "*" else { return nil }
+        return Int64(rangeAndTotal[1])
     }
 }

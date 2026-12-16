@@ -148,6 +148,49 @@ final class FFmpegAudioTests: XCTestCase {
             XCTAssertLessThan(seekMs, 3000, "Seek took too long: \(seekMs)ms")
         }
     }
+
+    func testReplayFromEOFAndPausedSeekToEOFStayCleanOnSamePlayer() throws {
+        let fileURL = Self.fixturesDir.appendingPathComponent("cbr.mp3")
+        let data = try Data(contentsOf: fileURL)
+        let server = try LocalRangeHTTPServer(data: data)
+        defer { server.stop() }
+
+        let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+        defer { player.stop() }
+        let box = TestStateBox()
+        player.onError = { err in box.error = err }
+
+        // 1. Start playing, wait until opened and decoded near EOF, then seek to EOF while paused.
+        player.play(url: server.url, initialPosition: 0, startPlaying: false)
+        let openDeadline = Date().addingTimeInterval(4.0)
+        while (player.duration <= 0 || player.state == .buffering) && box.error == nil && Date() < openDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertNil(box.error)
+        XCTAssertEqual(player.state, .paused)
+
+        // Seek to EOF while paused: must transition cleanly to .paused (not stay stuck in .buffering).
+        player.seek(to: player.duration + 1.0, resumeAfterSeek: false)
+        let eofDeadline = Date().addingTimeInterval(4.0)
+        while (player.isSeeking || player.state == .buffering) && box.error == nil && Date() < eofDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertNil(box.error)
+        XCTAssertFalse(player.isSeeking)
+        XCTAssertEqual(player.state, .paused, "Paused seek to EOF must not stay stuck in buffering")
+
+        // 2. Immediately restart playback with a non-zero initialPosition on the SAME player while
+        // the prior decode thread is parked in its EOF loop; old session must not steal seek or report error.
+        let replayTarget = max(0.5, player.duration * 0.4)
+        player.play(url: server.url, initialPosition: replayTarget, startPlaying: true)
+        let replayDeadline = Date().addingTimeInterval(4.0)
+        while (player.isSeeking || player.state != .playing) && box.error == nil && Date() < replayDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertNil(box.error, "Restarting play() on same FFmpegStreamPlayer must not fail from prior thread")
+        XCTAssertEqual(player.state, .playing)
+        XCTAssertEqual(player.progress, replayTarget, accuracy: 0.2)
+    }
 }
 
 private final class TestStateBox: @unchecked Sendable {

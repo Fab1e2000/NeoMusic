@@ -896,6 +896,41 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(likeCommand.isActive)
         await model.flushQueuePersistence()
     }
+
+    func testSkipBackwardWrapsInRepeatAllOnlyWhenEligible() {
+        let model = NowPlayingModel(queue: [song("a"), song("b"), song("c")], currentIndex: 0, isPlaying: false, elapsed: 1)
+        defer { model.shutdownPlayback() }
+        let source = NeoMusicPlaybackSource(model: model)
+
+        model.repeatMode = .all
+        XCTAssertEqual(source.previousInOrder?.index, 2)
+        model.skipBackward()
+        XCTAssertEqual(model.currentIndex, 2)
+
+        model.select(0)
+        model.repeatMode = .off
+        XCTAssertNil(source.previousInOrder)
+        model.skipBackward()
+        XCTAssertEqual(model.currentIndex, 0)
+
+        model.repeatMode = .one
+        XCTAssertNil(source.previousInOrder)
+        model.skipBackward()
+        XCTAssertEqual(model.currentIndex, 0)
+
+        model.play([song("single")], from: "Single", shuffled: false)
+        model.repeatMode = .all
+        XCTAssertNil(source.previousInOrder)
+        model.skipBackward()
+        XCTAssertEqual(model.currentIndex, 0)
+
+        let continuation = PlaybackQueueContinuation(ownerID: "42")
+        model.play([song("r1"), song("r2")], startingAt: 0, from: "Radio", continuation: continuation)
+        model.repeatMode = .all
+        XCTAssertNil(source.previousInOrder)
+        model.skipBackward()
+        XCTAssertEqual(model.currentIndex, 0)
+    }
 }
 
 private final class ArtworkRequestBox: @unchecked Sendable {

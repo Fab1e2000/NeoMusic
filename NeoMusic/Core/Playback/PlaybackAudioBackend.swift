@@ -113,6 +113,9 @@ final class PlaybackAudioBackend {
         discardAutoMix()
         graph.invalidateOutputTap()
         player.recoverAfterConfigurationChange()
+        if incoming.itemID != nil {
+            incoming.recoverAfterConfigurationChange()
+        }
         prepareAutoMix()
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -122,6 +125,9 @@ final class PlaybackAudioBackend {
         let observed = player
         player.onChange = { [weak self, weak observed] in
             guard let self, self.player === observed else { return }
+            if self.isGaplessArmed, self.player.isLoading {
+                self.cancelGapless()
+            }
             if self.isPlaying, self.player.error != nil, !(self.isCrossfading && self.mixStartHostTime != nil) {
                 self.isPlaying = false
                 self.player.pause()
@@ -228,8 +234,12 @@ final class PlaybackAudioBackend {
     }
 
     func play(generation: Int, sequence: UInt64) {
-        guard acceptsTransport(generation: generation, sequence: sequence), player.itemID != nil, player.error == nil else { return }
+        guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
+        guard player.itemID != nil, player.error == nil else {
+            emitSnapshot(force: true)
+            return
+        }
         isPlaying = true
         player.play()
         if isCrossfading { incoming.play() }
@@ -251,10 +261,14 @@ final class PlaybackAudioBackend {
     }
 
     func seek(to seconds: Double, generation: Int, sequence: UInt64) {
-        guard acceptsTransport(generation: generation, sequence: sequence), player.itemID != nil else { return }
+        guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
         // A seek for the outgoing track still advances the snapshot sequence after automatic handoff.
         guard generation == self.generation else { return }
+        guard player.itemID != nil, player.error == nil else {
+            emitSnapshot(force: true)
+            return
+        }
         cancelFade()
         cancelGapless()
         discardAutoMix()

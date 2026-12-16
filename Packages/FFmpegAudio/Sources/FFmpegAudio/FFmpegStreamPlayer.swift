@@ -41,6 +41,7 @@ private final class PCMRingBuffer: @unchecked Sendable {
     private var countFrames: Int = 0
     private var headPTSSeconds: Double = 0
     private var sampleRate: Double
+    private var activeSessionID: UInt64 = 0
 
     init(capacityFrames: Int, channels: Int, sampleRate: Double) {
         self.capacityFrames = capacityFrames
@@ -73,19 +74,26 @@ private final class PCMRingBuffer: @unchecked Sendable {
         return headPTSSeconds
     }
 
-    func reset(ptsSeconds: Double) {
+    func reset(ptsSeconds: Double, sessionID: UInt64? = nil, matchingSessionID: UInt64? = nil) {
         os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        if let matchingSessionID, activeSessionID != matchingSessionID {
+            return
+        }
+        if let sessionID {
+            activeSessionID = sessionID
+        }
         readIndex = 0
         writeIndex = 0
         countFrames = 0
         headPTSSeconds = ptsSeconds
-        os_unfair_lock_unlock(&lock)
     }
 
-    func write(frames: UnsafePointer<Float>, count: Int, ptsSeconds: Double) -> Int {
+    func write(frames: UnsafePointer<Float>, count: Int, ptsSeconds: Double, sessionID: UInt64) -> Int {
         guard count > 0 else { return 0 }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
+        guard activeSessionID == sessionID else { return 0 }
 
         let available = capacityFrames - countFrames
         let toWrite = min(count, available)
@@ -166,6 +174,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     private var _waitingAfterSeek: Bool = false
     private var _pendingSeekTarget: Double?
     private var _seekEpoch: UInt64 = 0
+    private var _sessionID: UInt64 = 0
     private var _stopRequested: Bool = false
     private var _volume: Float = 1
 
@@ -236,7 +245,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
 
         let startPos = max(0, initialPosition)
-        stateLock.withLock {
+        let sessionID = stateLock.withLock { () -> UInt64 in
+            self._sessionID &+= 1
+            let currentSessionID = self._sessionID
             self.mediaSource = source
             self.decoder = dec
             self._stopRequested = false
@@ -251,17 +262,22 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             self._reachedEOF = false
             self._eofNotified = false
             self._state = .buffering
+            ringBuffer.reset(ptsSeconds: startPos, sessionID: currentSessionID)
+            return currentSessionID
         }
-        ringBuffer.reset(ptsSeconds: startPos)
         notifyState(.buffering)
 
         let sendableDec = SendableDecoderPointer(raw: dec)
         let thread = Thread { [weak self] in
-            self?.runDecodeLoop(decoder: sendableDec.raw, source: source, initialPosition: startPos)
+            self?.runDecodeLoop(sessionID: sessionID, decoder: sendableDec.raw, source: source, initialPosition: startPos)
         }
         thread.name = "com.neomusic.ffmpeg.decode"
         thread.qualityOfService = .userInitiated
-        stateLock.withLock { self.decodeThread = thread }
+        stateLock.withLock {
+            if self._sessionID == sessionID {
+                self.decodeThread = thread
+            }
+        }
         thread.start()
     }
 
@@ -326,7 +342,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     }
 
     public func stop() {
-        let (dec, src) = stateLock.withLock { () -> (OpaquePointer?, ChunkedHTTPMediaSource?) in
+        let src = stateLock.withLock { () -> ChunkedHTTPMediaSource? in
+            _sessionID &+= 1
             _stopRequested = true
             _isOpened = false
             _wantsPlaying = false
@@ -334,14 +351,16 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             _waitingAfterSeek = false
             _pendingSeekTarget = nil
             _state = .stopped
-            let d = decoder
+            if let dec = decoder {
+                // Interrupt under stateLock so `runDecodeLoop` cannot destroy `dec` before this atomic store completes.
+                ff_audio_interrupt(dec)
+                decoder = nil
+            }
             let s = mediaSource
-            decoder = nil
             mediaSource = nil
             decodeThread = nil
-            return (d, s)
+            return s
         }
-        if let dec { ff_audio_interrupt(dec) }
         src?.close()
         signalDecodeThread()
     }
@@ -373,13 +392,17 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 memset(outFloats, 0, totalSamples * MemoryLayout<Float>.size)
                 return noErr
             }
-            stateLock.withLock {
+            let transitioned = stateLock.withLock { () -> Bool in
                 if _state == .buffering && _wantsPlaying && !_isSeeking && _pendingSeekTarget == nil {
                     _waitingAfterSeek = false
                     _state = .playing
+                    return true
                 }
+                return false
             }
-            notifyState(.playing)
+            if transitioned {
+                notifyState(.playing)
+            }
         }
 
         guard let (framesRead, newPTS, remaining) = ringBuffer.tryRead(into: outFloats, count: requested) else {
@@ -438,9 +461,20 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
     // MARK: - Background Decode Loop
 
-    private func runDecodeLoop(decoder: OpaquePointer, source: ChunkedHTTPMediaSource, initialPosition: Double) {
+    private func runDecodeLoop(sessionID: UInt64, decoder: OpaquePointer, source: ChunkedHTTPMediaSource, initialPosition: Double) {
         let opaque = Unmanaged.passRetained(source).toOpaque()
         defer {
+            stateLock.withLock {
+                if self.decoder == decoder {
+                    self.decoder = nil
+                }
+                if self.mediaSource === source {
+                    self.mediaSource = nil
+                }
+                if self._sessionID == sessionID {
+                    self.decodeThread = nil
+                }
+            }
             ff_audio_destroy(decoder)
             source.close()
             Unmanaged<ChunkedHTTPMediaSource>.fromOpaque(opaque).release()
@@ -457,43 +491,46 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             &durationSeconds
         )
 
-        if isStopRequested() { return }
+        if !isSessionActive(sessionID) { return }
 
         guard openStatus == 0 else {
-            reportError(FFmpegAudioError.openFailed(openStatus))
+            reportError(FFmpegAudioError.openFailed(openStatus), sessionID: sessionID)
             return
         }
 
-        stateLock.withLock {
+        let stillActive = stateLock.withLock { () -> Bool in
+            guard !_stopRequested, _sessionID == sessionID else { return false }
             _isOpened = true
             _duration = durationSeconds
+            return true
         }
+        guard stillActive else { return }
 
         let decodeChunkFrames = 4096
         let pcmBuffer = UnsafeMutablePointer<Float>.allocate(capacity: decodeChunkFrames * channels)
         defer { pcmBuffer.deallocate() }
 
-        while !isStopRequested() {
+        while isSessionActive(sessionID) {
             // 1. Process any pending seek request immediately.
-            if let (seekTarget, epoch) = takePendingSeek() {
+            if let (seekTarget, epoch) = takePendingSeek(sessionID: sessionID) {
                 ff_audio_clear_interrupt(decoder)
                 source.clearInterrupt(epoch: epoch)
-                ringBuffer.reset(ptsSeconds: seekTarget)
+                ringBuffer.reset(ptsSeconds: seekTarget, matchingSessionID: sessionID)
 
                 let seekStatus = ff_audio_seek(decoder, seekTarget)
-                if isStopRequested() { return }
+                if !isSessionActive(sessionID) { return }
                 // If another seek arrived while we were seeking, loop around and process the newest one immediately.
-                if hasPendingSeek() { continue }
+                if hasPendingSeek(sessionID: sessionID) { continue }
 
                 if seekStatus < 0 {
                     // If seek failed due to transient interrupt, retry loop; otherwise report error.
-                    if hasPendingSeek() || isStopRequested() { continue }
-                    reportError(FFmpegAudioError.decodeFailed(seekStatus))
+                    if hasPendingSeek(sessionID: sessionID) || !isSessionActive(sessionID) { continue }
+                    reportError(FFmpegAudioError.decodeFailed(seekStatus), sessionID: sessionID)
                     return
                 }
 
                 stateLock.withLock {
-                    if _pendingSeekTarget == nil {
+                    if !_stopRequested, _sessionID == sessionID, _pendingSeekTarget == nil {
                         _isSeeking = false
                         _progress = seekTarget
                     }
@@ -503,7 +540,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             // 2. Wait for space in PCM ring buffer (or wake immediately on seek/stop).
             if ringBuffer.freeFrames < decodeChunkFrames {
                 decodeCondition.lock()
-                while ringBuffer.freeFrames < decodeChunkFrames && !isStopRequested() && !hasPendingSeek() {
+                while ringBuffer.freeFrames < decodeChunkFrames && isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
                     decodeCondition.wait(until: Date().addingTimeInterval(0.05))
                 }
                 decodeCondition.unlock()
@@ -515,12 +552,12 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             var ptsSeconds: Double = 0
             let readStatus = ff_audio_read_pcm(decoder, pcmBuffer, Int32(decodeChunkFrames), &framesRead, &ptsSeconds)
 
-            if isStopRequested() { return }
-            if hasPendingSeek() { continue }
+            if !isSessionActive(sessionID) { return }
+            if hasPendingSeek(sessionID: sessionID) { continue }
 
             if readStatus == FF_AUDIO_INTERRUPTED {
                 // Defensive guard: if no new seek is pending, clear any stale interrupt so decoding never stalls.
-                if !hasPendingSeek() && !isStopRequested() {
+                if !hasPendingSeek(sessionID: sessionID) && isSessionActive(sessionID) {
                     let epoch = stateLock.withLock { _seekEpoch }
                     ff_audio_clear_interrupt(decoder)
                     source.clearInterrupt(epoch: epoch)
@@ -529,15 +566,23 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             }
             if readStatus == FF_AUDIO_EOF {
                 var eofTransition: FFmpegPlayerState?
-                stateLock.withLock {
+                let accepted = stateLock.withLock { () -> Bool in
+                    guard !_stopRequested, _sessionID == sessionID else { return false }
                     _reachedEOF = true
                     _isSeeking = false
-                    if _wantsPlaying, _state == .buffering, _pendingSeekTarget == nil {
+                    if _state == .buffering, _pendingSeekTarget == nil {
                         _waitingAfterSeek = false
-                        _state = .playing
-                        eofTransition = .playing
+                        if _wantsPlaying {
+                            _state = .playing
+                            eofTransition = .playing
+                        } else {
+                            _state = .paused
+                            eofTransition = .paused
+                        }
                     }
+                    return true
                 }
+                guard accepted else { return }
                 if let eofTransition {
                     notifyState(eofTransition)
                 }
@@ -545,25 +590,26 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 onBufferedDurationChanged?(buffered)
                 // Stay alive until stopped or user seeks back from EOF.
                 decodeCondition.lock()
-                while !isStopRequested() && !hasPendingSeek() {
+                while isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
                     decodeCondition.wait(until: Date().addingTimeInterval(0.1))
                 }
                 decodeCondition.unlock()
                 continue
             }
             if readStatus != FF_AUDIO_OK {
-                reportError(FFmpegAudioError.decodeFailed(readStatus))
+                reportError(FFmpegAudioError.decodeFailed(readStatus), sessionID: sessionID)
                 return
             }
 
             if framesRead > 0 {
                 var offsetFrames = 0
                 let total = Int(framesRead)
-                while offsetFrames < total && !isStopRequested() && !hasPendingSeek() {
+                while offsetFrames < total && isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
                     let written = ringBuffer.write(
                         frames: pcmBuffer + offsetFrames * channels,
                         count: total - offsetFrames,
-                        ptsSeconds: ptsSeconds + Double(offsetFrames) / sampleRate
+                        ptsSeconds: ptsSeconds + Double(offsetFrames) / sampleRate,
+                        sessionID: sessionID
                     )
                     if written > 0 {
                         offsetFrames += written
@@ -574,7 +620,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                     }
                 }
 
-                if isStopRequested() || hasPendingSeek() { continue }
+                if !isSessionActive(sessionID) || hasPendingSeek(sessionID: sessionID) { continue }
 
                 let buffered = bufferedDuration
                 onBufferedDurationChanged?(buffered)
@@ -583,7 +629,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 // without depending solely on Core Audio render callbacks to wake state transitions.
                 var transitionedState: FFmpegPlayerState?
                 stateLock.withLock {
-                    guard _state == .buffering, !_isSeeking, _pendingSeekTarget == nil else { return }
+                    guard !_stopRequested, _sessionID == sessionID,
+                          _state == .buffering, !_isSeeking, _pendingSeekTarget == nil else { return }
                     let threshold = _waitingAfterSeek ? seekReadyFrames : startupBufferFrames
                     if _wantsPlaying {
                         if ringBuffer.usedFrames >= threshold {
@@ -604,17 +651,17 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
     }
 
-    private func isStopRequested() -> Bool {
-        stateLock.withLock { _stopRequested }
+    private func isSessionActive(_ sessionID: UInt64) -> Bool {
+        stateLock.withLock { !_stopRequested && _sessionID == sessionID }
     }
 
-    private func hasPendingSeek() -> Bool {
-        stateLock.withLock { _pendingSeekTarget != nil }
+    private func hasPendingSeek(sessionID: UInt64) -> Bool {
+        stateLock.withLock { !_stopRequested && _sessionID == sessionID && _pendingSeekTarget != nil }
     }
 
-    private func takePendingSeek() -> (Double, UInt64)? {
+    private func takePendingSeek(sessionID: UInt64) -> (Double, UInt64)? {
         stateLock.withLock {
-            guard let target = _pendingSeekTarget else { return nil }
+            guard !_stopRequested, _sessionID == sessionID, let target = _pendingSeekTarget else { return nil }
             _pendingSeekTarget = nil
             return (target, _seekEpoch)
         }
@@ -631,12 +678,17 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         DispatchQueue.main.async { cb?(newState) }
     }
 
-    private func reportError(_ error: Error) {
-        stateLock.withLock {
+    private func reportError(_ error: Error, sessionID: UInt64? = nil) {
+        let shouldReport = stateLock.withLock { () -> Bool in
+            if let sessionID, _stopRequested || _sessionID != sessionID {
+                return false
+            }
             _state = .error
             _wantsPlaying = false
             _isSeeking = false
+            return true
         }
+        guard shouldReport else { return }
         notifyState(.error)
         let cb = onError
         DispatchQueue.main.async { cb?(error) }

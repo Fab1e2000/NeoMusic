@@ -95,14 +95,15 @@ final class SearchMusicIntegration {
             sessionOwner = owner
             queryTask?.cancel(); queryID = UUID()
             if changedOwner { clearSearchSelection() }
-            resources = [:]; artworkURLs = [:]; publishedSongs = [:]
+            resources = [:]; resourceIDsByArtworkURL = [:]; artworkURLs = [:]; publishedSongs = [:]
+            artworkBatcher.cancel()
             lastPublished = [:]
             container.songLibrary.replaceExternalSongs([], source: "search")
             model.cachedGroups = [:]; model.groups = []; model.suggestions = []; model.categoryItems = []
             Task { await store?.loadCategories() }
             if !changedOwner {
                 if let category = model.category { model.onCategory?(category) }
-                if !model.query.isEmpty { runQuery() }
+                if !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { runQuery() }
             }
         }
         publish()
@@ -150,7 +151,8 @@ final class SearchMusicIntegration {
         guard let store, isCurrentSession else { return nil }
         queryTask?.cancel()
         let id = UUID(); queryID = id
-        let query = model.query, kind = model.kind, submitted = model.submitted
+        let query = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = model.kind, submitted = model.submitted
         if displayedQuery != query {
             displayedQuery = query
             model.cachedGroups = [:]; model.groups = []
@@ -227,7 +229,8 @@ final class SearchMusicIntegration {
     }
 
     private func matchesCurrentRequest(_ store: NeteaseSearchStore) -> Bool {
-        store.request?.query == model.query && store.request?.kind.rawValue == model.kind.rawValue
+        let query = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !query.isEmpty && store.request?.query == query && store.request?.kind.rawValue == model.kind.rawValue
     }
 
     private func publishStatus(_ store: NeteaseSearchStore) {
@@ -272,6 +275,12 @@ final class SearchMusicIntegration {
         mapItem(resource, retainingPreviousArtwork: true)
     }
     private func mapItem(_ resource: NeteaseSearchResource, retainingPreviousArtwork: Bool) -> MusicSearchItem {
+        if let previousURL = resources[resource.id]?.artworkURL, previousURL != resource.artworkURL {
+            resourceIDsByArtworkURL[previousURL]?.remove(resource.id)
+            if resourceIDsByArtworkURL[previousURL]?.isEmpty == true {
+                resourceIDsByArtworkURL.removeValue(forKey: previousURL)
+            }
+        }
         resources[resource.id] = resource
         if let url = resource.artworkURL {
             resourceIDsByArtworkURL[url, default: []].insert(resource.id)
@@ -355,14 +364,16 @@ final class SearchMusicIntegration {
     private func publishArtwork(_ urls: Set<URL>) {
         guard isCurrentSession else { return }
         var affected: [NeteaseSearchResource] = []
+        var seen = Set<String>()
         for url in urls {
             guard let ids = resourceIDsByArtworkURL[url] else { continue }
-            for rid in ids {
+            for rid in ids where seen.insert(rid).inserted {
                 if let resource = resources[rid] { affected.append(resource) }
             }
         }
         guard !affected.isEmpty else { return }
-        let replacements = Dictionary(uniqueKeysWithValues: affected.map { ($0.id, mapItem($0, retainingPreviousArtwork: false)) })
+        let replacements = Dictionary(affected.map { ($0.id, mapItem($0, retainingPreviousArtwork: false)) },
+                                      uniquingKeysWith: { _, latest in latest })
         let songs = Dictionary(replacements.values.compactMap(\.song).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         player.updateArtwork(songs)
         func update(_ items: [MusicSearchItem]) {
