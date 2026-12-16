@@ -57,16 +57,16 @@ final class NowPlayingModel {
         }
     }
 
-    var occurrences: [QueueOccurrence] { didSet { queueRevision &+= 1; updateRemoteCommandAvailability() } }
+    var occurrences: [QueueOccurrence] { didSet { queueRevision &+= 1; updateRemoteCommandAvailability(); if !applyingState { onWidgetStateChange?() } } }
     var queue: [LibrarySongItem] { occurrences.map(\.song) }
     var entryIDs: [UUID] { occurrences.map(\.id) }
     private(set) var queueRevision: UInt64 = 0
     private(set) var playbackGeneration: UInt64 = 0
     private(set) var queueGeneration: UInt64 = 0
-    var currentIndex: Int { didSet { updateRemoteCommandAvailability() } }
+    var currentIndex: Int { didSet { updateRemoteCommandAvailability(); if !applyingState { onWidgetStateChange?() } } }
     var originalOrder: [UUID] = []
     private var applyingState = false
-    var isPlaying: Bool
+    var isPlaying: Bool { didSet { if !applyingState, oldValue != isPlaying { onWidgetStateChange?() } } }
     @ObservationIgnored private var idleAnchorTimestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var storedElapsed: Double {
         didSet {
@@ -95,6 +95,7 @@ final class NowPlayingModel {
             }
             updateRemoteCommandAvailability()
             saveQueue()
+            if !applyingState { onWidgetStateChange?() }
         }
     }
     var isShuffled = false { didSet {
@@ -620,6 +621,7 @@ final class NowPlayingModel {
 
     @ObservationIgnored var resolveFavoriteState: (@MainActor (LibrarySongItem) -> Bool?)?
     @ObservationIgnored var toggleFavoriteAction: (@MainActor (LibrarySongItem) -> Void)?
+    @ObservationIgnored var onWidgetStateChange: (@MainActor () -> Void)?
 
     func configurePlayback(resolveURL: @escaping (String) -> URL?, persistenceURL: URL) {
         self.resolveURL = resolveURL
@@ -1424,7 +1426,10 @@ final class NowPlayingModel {
             changed = history.updateArtwork(hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID,
                                             lookup: { historyArtwork[$0] }) || changed
         }
-        if changed || currentChanged { cachedQueueContent = nil }
+        if changed || currentChanged {
+            cachedQueueContent = nil
+            onWidgetStateChange?()
+        }
         if currentChanged { updateNowPlaying() }
     }
 
@@ -1609,6 +1614,7 @@ final class NowPlayingModel {
     }
 
     private func updateNowPlaying() {
+        defer { onWidgetStateChange?() }
         guard hasCurrent, let mediaSession else { return }
         let playbackRate = timelineAnchor.rate
         lastPublishedPlaybackRate = playbackRate

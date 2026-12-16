@@ -689,6 +689,7 @@ import Observation
     }
 
     var currentDailySnapshotID: String? { currentDailySnapshot?.id }
+    var currentDailySongs: [NeteaseMusicSong] { currentDailySnapshot?.songs ?? [] }
 
     var dailyArtworkExpiresAt: Date? {
         let date = now()

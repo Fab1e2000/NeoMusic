@@ -33,6 +33,8 @@ targets:
     platform: iOS
     sources:
       - path: NeoMusic
+        excludes:
+          - "*.entitlements"
     dependencies:
       - package: FrontAM
         product: FrontAMPlayer
@@ -49,6 +51,8 @@ targets:
         product: FrontAMPages
       - package: Nuke
         product: Nuke
+      - target: NeoMusicWidget
+        embed: true
     info:
       path: NeoMusic/Info.plist
       properties:
@@ -64,6 +68,7 @@ targets:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: NeoMusicIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.elsterlee.NeoMusic
+        CODE_SIGN_ENTITLEMENTS: NeoMusic/NeoMusic.entitlements
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: NeoMusic
         INFOPLIST_KEY_NSCameraUsageDescription: 拍摄照片作为播放列表封面。
@@ -73,6 +78,32 @@ targets:
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_OBJC_BRIDGING_HEADER: NeoMusic/NeoMusic-Bridging-Header.h
+  NeoMusicWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: NeoMusicWidget
+        excludes:
+          - "*.entitlements"
+      - path: NeoMusic/Core/Widget/NowPlayingWidgetSnapshot.swift
+    info:
+      path: NeoMusicWidget/Info.plist
+      properties:
+        CFBundleDisplayName: NeoMusic
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.elsterlee.NeoMusic.Widget
+        CODE_SIGN_ENTITLEMENTS: NeoMusicWidget/NeoMusicWidget.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: 0.2.1
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1"
   NeoMusicTests:
     type: bundle.unit-test
     platform: iOS

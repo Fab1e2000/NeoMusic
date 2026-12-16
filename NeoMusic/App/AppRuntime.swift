@@ -2,6 +2,8 @@ import SwiftUI
 
 @MainActor
 final class AppRuntime {
+    static let shared = AppRuntime()
+
     let container: AppContainer
     let account: NeteaseAccount
     let onlineLibrary: OnlineLibraryIntegration
@@ -29,12 +31,16 @@ final class AppRuntime {
 
     func start() {
         guard startupTask == nil else { return }
+        NowPlayingWidgetCoordinator.shared.attach(runtime: self)
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }
             let interval = PerformanceDiagnostics.begin("StartupRestore")
             defer { PerformanceDiagnostics.end("StartupRestore", interval) }
             downloads.requestLogin = { [weak self] in self?.home.showsLogin = true }
-            onlineLibrary.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
+            onlineLibrary.onPublication = { [weak self] in
+                self?.downloads.scheduleMetadataPublication()
+                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+            }
             search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
             search.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
             downloads.connect()
@@ -53,6 +59,7 @@ final class AppRuntime {
             await downloads.publishMetadataAsync()
             guard !Task.isCancelled else { return }
             completeRestoredPlayback()
+            NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: true)
             await prepareInitialLibraryArtwork()
             guard !Task.isCancelled else { return }
             container.runtime.completeInitialPresentation()
@@ -64,6 +71,7 @@ final class AppRuntime {
             guard !Task.isCancelled else { return }
             await onlineLibrary.finishPendingPublication()
             await downloads.finishPendingMetadataPublication()
+            NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
         }
     }
 
@@ -125,6 +133,7 @@ final class AppRuntime {
             foregroundResumeTask = nil
             container.player.saveQueueForBackground()
             container.playlistLibrary.saveForBackground()
+            NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: true)
             Task { await AlbumArtworkBackdropPreparer.shared.flush() }
             return
         }
@@ -159,6 +168,7 @@ final class AppRuntime {
         case .signedIn(let value): owner = value
         }
         container.runtime.completeInitialPlaybackRestoration(ownerID: owner, songs: container.allSongs)
+        NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
     }
 
     private func restoreInitialOnlineContent() async {

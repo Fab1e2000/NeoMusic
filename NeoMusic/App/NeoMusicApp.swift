@@ -20,7 +20,7 @@ struct NeoMusicApp: App {
             defer { PerformanceDiagnostics.end("ImageCachePreparation", preparation) }
             ArtworkImagePipeline.configureMemoryCache()
         }
-        let runtime = AppRuntime()
+        let runtime = AppRuntime.shared
         LibraryNetworkAccess.configure(isOffline: { [music = runtime.account.music] in music?.isOffline == true },
                                        toasts: runtime.container.toasts)
         _runtime = State(initialValue: runtime)

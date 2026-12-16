@@ -1478,7 +1478,13 @@ private struct NeoMusicHomeCoverCard: View {
     let detailLibrary = PlaylistLibrary(playlists: [], folders: [])
     var showsLogin = false
     var openNowPlaying: () -> Void = {}
+    var onWidgetContentChange: (() -> Void)?
     private(set) var cachedSongs: [LibrarySongItem] = []
+
+    var cachedDailySongsForWidget: [LibrarySongItem] {
+        guard let userID = effectiveOwnerID, let home = account.home, home.userID == userID else { return [] }
+        return home.currentDailySongs.filter { !$0.unavailable }.map(mapSong)
+    }
     private let account: NeteaseAccount
     private let container: AppContainer
     private let player: NowPlayingModel
@@ -1885,6 +1891,7 @@ private struct NeoMusicHomeCoverCard: View {
         hasConnectedPublish = true
         syncCachedSongs(values, home: account.home?.userID == effectiveOwnerID ? account.home : nil, preferAsync: allowAsync)
         refreshRetainedArtwork(contentChanged: true)
+        onWidgetContentChange?()
     }
 
     private func resumePendingActions() {
