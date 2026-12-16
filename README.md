@@ -25,13 +25,19 @@ open NeoMusic-Development.xcworkspace
 
 ## 本机验证
 
-使用开发工作区构建受影响的 target。核心逻辑改动可在 Xcode Test Navigator 运行对应的 `NeoMusicTests` 测试类，或指定模拟器进行定向测试，例如：
+使用开发工作区构建受影响的 target。若问题只在独立工程中出现，用 `NeoMusic.xcodeproj` 复验并记录锁定的 FrontAM 版本。仅修改文档时核对内容和链接即可。
+
+界面改动按用户提供的 Apple Music 参照，复现相同的起始状态和手势，检查操作过程与结束状态。例如从浅色主页打开深色歌单再返回，观察底栏图标与播放键是否同步变色。可参照[底栏配色记录](docs/Uneed2no.md)选取录屏中的对照帧。交付时注明实际观察到的效果和仍需用户体验确认的部分。
+
+核心逻辑改动可在 Xcode Test Navigator 运行对应的 `NeoMusicTests` 测试类，或指定模拟器进行定向测试，例如：
 
 ```sh
 xcodebuild -workspace NeoMusic-Development.xcworkspace -scheme NeoMusic \
   -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
   -only-testing:NeoMusicTests/LocalMusicScanTests test
 ```
+
+将 `SIMULATOR_UDID` 设为可用模拟器的标识，并将示例测试类替换为受影响的类。
 
 模块边界与第三方来源检查也可在本地运行：
 
