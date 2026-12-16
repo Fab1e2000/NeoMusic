@@ -80,9 +80,21 @@ struct HomeRadarPlaylistCardItem: Identifiable, Equatable {
     let route: LibraryRoute
 }
 
+@MainActor
 enum HeroArtistCreditsFormatter {
     static let overflowSuffix = "以及其它"
     static let defaultWidth: CGFloat = HomeMetrics.heroWidth - DesignTokens.Spacing.heroCardInset - 14 - 6
+
+    private struct CacheKey: Hashable {
+        let names: [String]
+        let widthTenths: Int
+        let maxLines: Int
+        let fontName: String
+        let fontSizeTenths: Int
+        let lineSpacingTenths: Int
+    }
+
+    private static var cache: [CacheKey: String] = [:]
 
     static func fit(
         _ names: [String],
@@ -93,20 +105,34 @@ enum HeroArtistCreditsFormatter {
     ) -> String {
         let cleaned = names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !cleaned.isEmpty, maxWidth > 0, maxLines > 0 else { return "" }
+        let key = CacheKey(
+            names: cleaned,
+            widthTenths: Int((maxWidth * 10).rounded()),
+            maxLines: maxLines,
+            fontName: font.fontName,
+            fontSizeTenths: Int((font.pointSize * 10).rounded()),
+            lineSpacingTenths: Int((lineSpacing * 10).rounded())
+        )
+        if let hit = cache[key] { return hit }
         let full = cleaned.joined(separator: "、")
+        let result: String
         if lineCount(of: full, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
-            return full
-        }
-        var best: String?
-        for count in 1..<cleaned.count {
-            let candidate = cleaned.prefix(count).joined(separator: "、") + overflowSuffix
-            if lineCount(of: candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
-                best = candidate
-            } else {
-                break
+            result = full
+        } else {
+            var best: String?
+            for count in 1..<cleaned.count {
+                let candidate = cleaned.prefix(count).joined(separator: "、") + overflowSuffix
+                if lineCount(of: candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+                    best = candidate
+                } else {
+                    break
+                }
             }
+            result = best ?? (cleaned[0] + overflowSuffix)
         }
-        return best ?? (cleaned[0] + overflowSuffix)
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = result
+        return result
     }
 
     static func fitForCurrentTrait(_ names: [String], maxLines: Int? = nil, maxWidth: CGFloat = defaultWidth) -> String {
@@ -1504,6 +1530,7 @@ private struct NeoMusicHomeCoverCard: View {
     @ObservationIgnored private var projectedLikedAt: [Int64: Date] = [:]
     @ObservationIgnored private var cachedSongIndices: [String: Int] = [:]
     @ObservationIgnored private var hasConnectedPublish = false
+    @ObservationIgnored private var scheduledPublishTask: Task<Void, Never>?
     @ObservationIgnored private let projectionCache = OnlineSongProjectionCache()
     private let artworkBatcher = ArtworkUpdateBatcher()
     @ObservationIgnored private var roamingFill: Task<Void, Never>?
@@ -1602,7 +1629,7 @@ private struct NeoMusicHomeCoverCard: View {
                 playlistLibrary.markPlayed(id)
             }
         }
-        account.home?.onChange = { [weak self] in self?.publish() }
+        account.home?.onChange = { [weak self] in self?.schedulePublish() }
         account.home?.onDetailChange = { [weak self] in self?.publishDetail($0) }
         account.home?.onArtworkChange = { [weak self] in self?.scheduleArtworkPublish($0) }
         detailLibrary.loadOnlinePlaylist = { [weak self] id in
@@ -1670,7 +1697,7 @@ private struct NeoMusicHomeCoverCard: View {
         } onChange: { [weak self] in
             Task { @MainActor in self?.observe() }
         }
-        publish()
+        schedulePublish()
         syncCollectedPlaylists()
         refreshOpenCollectionFavorites()
     }
@@ -1773,7 +1800,28 @@ private struct NeoMusicHomeCoverCard: View {
                 }
             }
     }
+    private var hasPendingAuthenticatedAction: Bool {
+        pending != nil || pendingQuickAction != nil || pendingSimilarSeed != nil || pendingFeedPlayback != nil
+    }
+
+    private func schedulePublish() {
+        let currentOwner = effectiveOwnerID.map(String.init)
+        guard hasConnectedPublish, owner == currentOwner, !hasPendingAuthenticatedAction else {
+            publish()
+            return
+        }
+        guard scheduledPublishTask == nil else { return }
+        scheduledPublishTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledPublishTask = nil
+            self.publish()
+        }
+    }
+
     private func publish() {
+        scheduledPublishTask?.cancel()
+        scheduledPublishTask = nil
         let currentOwner = effectiveOwnerID.map(String.init)
         if owner != currentOwner {
             if player.continuation?.ownerID != currentOwner { player.stopAutomaticContinuation() }
@@ -1931,7 +1979,8 @@ private struct NeoMusicHomeCoverCard: View {
                                       session: home.sessionRevision, cover: artwork(resolvedRemote))
         }
         let route = "home:playlist:\(number)"
-        if detailLibrary.playlist(route) != nil { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
+        let hasOpenDetail = detailLibrary.playlist(route) != nil
+        if hasOpenDetail { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
         if number == home.hotChartID { publishQuickActions() }
         let isLeakedRadarInFeed = RadarPlaylistTheme.match(
             title: detail.playlist.title,
@@ -1940,10 +1989,14 @@ private struct NeoMusicHomeCoverCard: View {
         ) != nil && home.displayFeedBlocks.contains { block in
             block.category != .radarPlaylists && block.resources.contains { $0.numericID == number }
         }
-        if home.memoryResource(id: number) != nil || isLeakedRadarInFeed { publishFeed() }
-        retainReferencedSongs()
-        syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
-        refreshRetainedArtwork(contentChanged: true)
+        if hasOpenDetail {
+            if home.memoryResource(id: number) != nil || isLeakedRadarInFeed { publishFeed() }
+            retainReferencedSongs()
+            syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
+            refreshRetainedArtwork(contentChanged: true)
+        } else {
+            schedulePublish()
+        }
     }
 
     private func syncCachedSongs(_ values: [NeteaseMusicSong], home: NeteaseHomeStore?, preferAsync: Bool) {

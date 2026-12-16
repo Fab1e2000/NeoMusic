@@ -804,6 +804,8 @@ private struct ArtistCatalogDestination: View {
     let integration: ArtistMusicIntegration
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.libraryNavigationPreview) private var navigationPreview
+    @State private var needsForegroundReload = false
+    @State private var foregroundReloadTask: Task<Void, Never>?
     var body: some View {
         Group {
             if let id = ArtistMusicIntegration.number(route) {
@@ -824,7 +826,25 @@ private struct ArtistCatalogDestination: View {
         }.environment(\.songMenuActions, integration.songActions(route))
         .environment(\.collectionMenuActions, integration.collectionActions)
         .task(id: "\(route):\(integration.sessionIdentity)") { await integration.load(route) }
-        .onChange(of: scenePhase) { old, new in if old == .background, new != .background { Task { await integration.load(route) } } }
+        .onChange(of: scenePhase) { _, new in
+            if new == .background {
+                needsForegroundReload = true
+                foregroundReloadTask?.cancel()
+                foregroundReloadTask = nil
+            } else if new == .active, needsForegroundReload {
+                needsForegroundReload = false
+                foregroundReloadTask?.cancel()
+                foregroundReloadTask = Task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled else { return }
+                    await integration.load(route)
+                }
+            }
+        }
+        .onDisappear {
+            foregroundReloadTask?.cancel()
+            foregroundReloadTask = nil
+        }
     }
 
     @ViewBuilder private func artistPage(_ detail: ArtistDetail) -> some View {

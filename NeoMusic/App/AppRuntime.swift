@@ -11,6 +11,8 @@ final class AppRuntime {
     let search: SearchMusicIntegration
     let downloads: DownloadMusicIntegration
     private(set) var startupTask: Task<Void, Never>?
+    private var needsForegroundRefresh = false
+    private var foregroundResumeTask: Task<Void, Never>?
 
     init(account: NeteaseAccount? = nil, container: AppContainer = .shared) {
         let account = account ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
@@ -118,13 +120,31 @@ final class AppRuntime {
     func sceneDidChange(from previous: ScenePhase, to phase: ScenePhase) {
         guard startupTask != nil else { return }
         if phase == .background {
+            needsForegroundRefresh = true
+            foregroundResumeTask?.cancel()
+            foregroundResumeTask = nil
             container.player.saveQueueForBackground()
             container.playlistLibrary.saveForBackground()
             Task { await AlbumArtworkBackdropPreparer.shared.flush() }
+            return
         }
-        if previous == .background, phase != .background, container.runtime.isInitialPresentationReady {
-            Task { await container.runtime.refresh() }
-            Task { await account.revalidate() }
+        if phase == .active, needsForegroundRefresh, container.runtime.isInitialPresentationReady {
+            needsForegroundRefresh = false
+            foregroundResumeTask?.cancel()
+            foregroundResumeTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(450))
+                guard let self, !Task.isCancelled else { return }
+                let revalidation = Task { [weak self] in
+                    await self?.account.revalidate()
+                }
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else {
+                    revalidation.cancel()
+                    return
+                }
+                await self.container.runtime.refresh()
+                await revalidation.value
+            }
         }
     }
 

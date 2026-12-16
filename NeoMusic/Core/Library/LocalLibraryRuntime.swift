@@ -55,6 +55,7 @@ final class LocalLibraryRuntime {
     private var cacheWarning: String?
     private var hasRestoredTrackCache = false
     private var hasRestoredPlaylists = false
+    private var hasCompletedDiskRefresh = false
     private let scanner = LocalMusicScanner()
     private let cache: LocalLibraryTrackCache
     let root: URL
@@ -306,21 +307,29 @@ final class LocalLibraryRuntime {
             }
         }
         let previouslyPublished = cachedTracks
+        let previousFailed = failedIDs
         let tracks = try await cache.write(result.tracks, to: trackIndexURL)
         failedIDs = failed
-        if tracks != cachedTracks { apply(tracks) }
-        playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failed,
-                                       failedDirectories: result.failedDirectoryPaths)
-        player.reconcileAvailability(songForID: visibleSong(id:))
+        let tracksChanged = tracks != previouslyPublished
+        let failedChanged = failed != previousFailed
+        let needsReconcile = !hasCompletedDiskRefresh || tracksChanged || failedChanged || !result.failedDirectoryPaths.isEmpty
+        if tracksChanged { apply(tracks) }
+        if needsReconcile {
+            playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failed,
+                                           failedDirectories: result.failedDirectoryPaths)
+            player.reconcileAvailability(songForID: visibleSong(id:))
+        }
         var messages = result.issues
         if result.unsupportedCount > 0 { messages.insert("跳过 \(result.unsupportedCount) 个不支持的音频文件。", at: 0) }
-        status = messages.isEmpty ? cacheWarning : messages.joined(separator: "\n")
+        let nextStatus = messages.isEmpty ? cacheWarning : messages.joined(separator: "\n")
+        if status != nextStatus { status = nextStatus }
         isInitialLibraryReady = true
-        if cacheWarning == nil, failed.isEmpty, result.failedDirectoryPaths.isEmpty,
+        if needsReconcile, cacheWarning == nil, failed.isEmpty, result.failedDirectoryPaths.isEmpty,
            hasRestoredPlaylists, hasRestoredPlayback {
             let live = liveArtworkReferences()
             try await cache.reclaimOrphanedArtwork(at: trackIndexURL, previousTracks: previouslyPublished, retaining: live)
         }
+        hasCompletedDiskRefresh = true
     }
 
     private func liveArtworkReferences() -> [URL] {
@@ -470,9 +479,14 @@ actor LocalLibraryTrackCache {
 
     @discardableResult
     func write(_ tracks: [LocalTrack], to url: URL) async throws -> [LocalTrack] {
+        let previous = saved?.url == url ? saved?.tracks : nil
+        if let previous, previous == tracks,
+           tracks.allSatisfy({ $0.artworkData == nil && ($0.artworkKey == nil || $0.artworkBackdrop != nil) }),
+           FileManager.default.fileExists(atPath: url.path) {
+            return tracks
+        }
         let normalized = try await externalizeArtwork(tracks, at: url)
         try Task.checkCancellation()
-        let previous = saved?.url == url ? saved?.tracks : nil
         _ = try sqliteStore.applyDiff(previous: previous, next: normalized, at: url)
         if let legacyURL = Self.legacyJSONURL(for: url),
            FileManager.default.fileExists(atPath: legacyURL.path) {
