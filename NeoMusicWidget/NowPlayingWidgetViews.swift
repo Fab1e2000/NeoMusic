@@ -12,7 +12,7 @@ struct NowPlayingWidgetEntryView: View {
         let fileName = entry.snapshot.current?.artworkFileName
         let image = Self.loadImage(fileName: fileName)
         Color.clear
-            .containerBackground(for: .widget) {
+            .overlay {
                 if let image {
                     Image(uiImage: image)
                         .resizable()
@@ -24,6 +24,14 @@ struct NowPlayingWidgetEntryView: View {
                         backdrop: entry.snapshot.current?.backdrop,
                         isFullColor: isFullColor
                     )
+                }
+            }
+            .clipped()
+            .containerBackground(for: .widget) {
+                if isFullColor {
+                    WidgetBackdropGradient(backdrop: entry.snapshot.current?.backdrop)
+                } else {
+                    Color.clear
                 }
             }
     }
