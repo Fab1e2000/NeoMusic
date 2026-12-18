@@ -4,8 +4,11 @@ import UIKit
 
 @MainActor final class PlaybackMediaSession {
     private nonisolated static let artworkMaxPixels = 1024
+    private nonisolated static let playingElapsedDriftTolerance: Double = 0.5
+    private nonisolated static let pausedElapsedDriftTolerance: Double = 0.05
 
     struct Metadata {
+        var id: String = ""
         var title: String
         var artist: String
         var album: String
@@ -14,6 +17,48 @@ import UIKit
         var queueIndex: Int? = nil
         var queueCount: Int? = nil
     }
+
+    private struct PublishedSnapshot {
+        var id: String
+        var title: String
+        var artist: String
+        var album: String
+        var duration: Double
+        var playbackRate: Double
+        var queueIndex: Int?
+        var queueCount: Int?
+        var anchorElapsed: Double
+        var anchorUptime: TimeInterval
+
+        func expectedElapsed(at uptime: TimeInterval) -> Double {
+            guard playbackRate > 0 else { return anchorElapsed }
+            let delta = max(0, uptime - anchorUptime)
+            let projected = anchorElapsed + delta * playbackRate
+            return duration > 0 ? min(duration, projected) : projected
+        }
+
+        func matchesContent(
+            id: String,
+            title: String,
+            artist: String,
+            album: String,
+            duration: Double,
+            playbackRate: Double,
+            queueIndex: Int?,
+            queueCount: Int?
+        ) -> Bool {
+            self.id == id
+                && self.title == title
+                && self.artist == artist
+                && self.album == album
+                && abs(self.duration - duration) < 0.05
+                && (self.playbackRate == 0) == (playbackRate == 0)
+                && abs(self.playbackRate - playbackRate) < 0.02
+                && self.queueIndex == queueIndex
+                && self.queueCount == queueCount
+        }
+    }
+
     private var targets: [(MPRemoteCommand, Any)] = []
     private var artworkDataCount: Int?
     private var artworkDataHash: Int?
@@ -23,6 +68,9 @@ import UIKit
     private var lastCanSkipForward: Bool?
     private var lastCanFavorite: Bool?
     private var lastIsFavorite: Bool?
+    private var lastPublished: PublishedSnapshot?
+    private var lastPublishedPlaybackState: MPNowPlayingPlaybackState?
+    private(set) var publishCount: Int = 0
 
     init(play: @escaping @MainActor () -> Void, pause: @escaping @MainActor () -> Void,
          togglePlayPause: (@MainActor () -> Void)? = nil,
@@ -103,10 +151,27 @@ import UIKit
         return UIImage(cgImage: cgImage)
     }
 
+    private func applyDecodedArtwork(_ artwork: MPMediaItemArtwork) {
+        self.artwork = artwork
+        let center = MPNowPlayingInfoCenter.default()
+        guard var info = center.nowPlayingInfo else { return }
+        if var last = lastPublished {
+            let now = ProcessInfo.processInfo.systemUptime
+            let currentElapsed = last.expectedElapsed(at: now)
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentElapsed
+            last.anchorElapsed = currentElapsed
+            last.anchorUptime = now
+            lastPublished = last
+        }
+        info[MPMediaItemPropertyArtwork] = artwork
+        center.nowPlayingInfo = info
+    }
+
     func update(_ metadata: Metadata, elapsed: Double, duration: Double, playbackRate: Double) {
         let sig = Self.quickArtworkSignature(metadata.artwork)
         let dataChanged = sig?.count != artworkDataCount || sig?.hash != artworkDataHash
-        if dataChanged || artworkURL != metadata.artworkURL {
+        let artworkChanged = dataChanged || artworkURL != metadata.artworkURL
+        if artworkChanged {
             artworkTask?.cancel()
             artworkURL = metadata.artworkURL
             artworkDataCount = sig?.count
@@ -117,8 +182,7 @@ import UIKit
                     guard let image = await LocalArtworkImages.load(url, pixels: Self.artworkMaxPixels), !Task.isCancelled,
                           let self, self.artworkURL == url else { return }
                     let artwork = MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
-                    self.artwork = artwork
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] = artwork
+                    self.applyDecodedArtwork(artwork)
                 }
             } else if let data = metadata.artwork {
                 let targetCount = sig?.count
@@ -128,28 +192,74 @@ import UIKit
                           let self, self.artworkURL == nil,
                           self.artworkDataCount == targetCount, self.artworkDataHash == targetHash else { return }
                     let artwork = MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
-                    self.artwork = artwork
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] = artwork
+                    self.applyDecodedArtwork(artwork)
                 }
             }
         }
+        let safeElapsed = elapsed.isFinite ? max(0, elapsed) : 0
+        let safeDuration = duration.isFinite ? max(0, duration) : 0
         let safeRate = playbackRate.isFinite ? max(0, playbackRate) : 0
+        let validQueue: (index: Int, count: Int)? = if let queueIndex = metadata.queueIndex,
+                                                       let queueCount = metadata.queueCount,
+                                                       queueCount > 0, queueIndex >= 0, queueIndex < queueCount {
+            (queueIndex, queueCount)
+        } else {
+            nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let center = MPNowPlayingInfoCenter.default()
+        if !artworkChanged,
+           center.nowPlayingInfo != nil,
+           let last = lastPublished,
+           last.matchesContent(
+               id: metadata.id,
+               title: metadata.title,
+               artist: metadata.artist,
+               album: metadata.album,
+               duration: safeDuration,
+               playbackRate: safeRate,
+               queueIndex: validQueue?.index,
+               queueCount: validQueue?.count
+           ) {
+            let tolerance = safeRate > 0 ? Self.playingElapsedDriftTolerance : Self.pausedElapsedDriftTolerance
+            if abs(safeElapsed - last.expectedElapsed(at: now)) < tolerance {
+                return
+            }
+        }
         var info: [String: Any] = [MPMediaItemPropertyTitle: metadata.title,
             MPMediaItemPropertyArtist: metadata.artist, MPMediaItemPropertyAlbumTitle: metadata.album,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed.isFinite ? elapsed : 0,
-            MPMediaItemPropertyPlaybackDuration: duration.isFinite ? duration : 0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: safeElapsed,
+            MPMediaItemPropertyPlaybackDuration: safeDuration,
             MPNowPlayingInfoPropertyPlaybackRate: safeRate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue]
-        if let queueIndex = metadata.queueIndex, let queueCount = metadata.queueCount,
-           queueCount > 0, queueIndex >= 0, queueIndex < queueCount {
-            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = queueIndex
-            info[MPNowPlayingInfoPropertyPlaybackQueueCount] = queueCount
+        if !metadata.id.isEmpty {
+            info[MPNowPlayingInfoPropertyExternalContentIdentifier] = metadata.id
+        }
+        if let validQueue {
+            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = validQueue.index
+            info[MPNowPlayingInfoPropertyPlaybackQueueCount] = validQueue.count
         }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
-        let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = info
-        center.playbackState = safeRate > 0 ? .playing : .paused
+        let targetState: MPNowPlayingPlaybackState = safeRate > 0 ? .playing : .paused
+        if lastPublishedPlaybackState != targetState || center.playbackState != targetState {
+            center.playbackState = targetState
+            lastPublishedPlaybackState = targetState
+        }
+        lastPublished = PublishedSnapshot(
+            id: metadata.id,
+            title: metadata.title,
+            artist: metadata.artist,
+            album: metadata.album,
+            duration: safeDuration,
+            playbackRate: safeRate,
+            queueIndex: validQueue?.index,
+            queueCount: validQueue?.count,
+            anchorElapsed: safeElapsed,
+            anchorUptime: now
+        )
+        publishCount += 1
     }
     func shutdown() {
         setCanSkipForward(false)
@@ -161,5 +271,6 @@ import UIKit
         center.playbackState = .stopped
         artwork = nil; artworkDataCount = nil; artworkDataHash = nil
         lastCanSkipForward = nil; lastCanFavorite = nil; lastIsFavorite = nil
+        lastPublished = nil; lastPublishedPlaybackState = nil
     }
 }

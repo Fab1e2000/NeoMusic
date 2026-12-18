@@ -552,6 +552,9 @@ final class NowPlayingModel {
     var hasAudioEngine: Bool { audio != nil }
     @ObservationIgnored private var mediaSession: PlaybackMediaSession?
     @ObservationIgnored private var lastPublishedPlaybackRate: Double?
+    @ObservationIgnored private var lastPublishedEntryID: UUID?
+    @ObservationIgnored private var bufferingPublishTask: Task<Void, Never>?
+    @ObservationIgnored var bufferingPublishGracePeriod: Duration = .milliseconds(400)
     private var loadedEntry: UUID? { didSet { loadedResourceURL = nil } }
     @ObservationIgnored private var loadedResourceURL: URL?
     @ObservationIgnored private var preparedEntry: UUID? { didSet { preparedResourceMetadata = nil } }
@@ -1122,7 +1125,7 @@ final class NowPlayingModel {
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
         let rate = timelineAnchor.rate
         let rateChanged = lastPublishedPlaybackRate.map { last in
-            (rate == 0) != (last == 0) || abs(rate - last) > 0.05
+            (rate == 0) != (last == 0) || abs(rate - last) > 0.08
         } ?? true
         if publishNowPlaying || rateChanged { updateNowPlaying() }
     }
@@ -1482,6 +1485,8 @@ final class NowPlayingModel {
             if refreshed[song.id] == nil { refreshed[song.id] = song }
         }
 
+        let previousCurrent = hasCurrent ? occurrences[currentIndex].song : nil
+        let previousCurrentUnavailable = previousCurrent.map { unavailableIDs.contains($0.id) } ?? false
         var updated: [QueueOccurrence]?
         var ids = Set(refreshed.keys)
         ids.formUnion(offline.keys)
@@ -1507,12 +1512,13 @@ final class NowPlayingModel {
             }
         }
         let queueChanged = updated != nil
-        let changed = queueChanged || unavailable != unavailableIDs
         if let updated { occurrences = updated }
         if hasCurrent, unavailableIDs.contains(current.id), !unavailable.contains(current.id) { errorMessage = nil }
         if unavailable != unavailableIDs { unavailableIDs = unavailable }
+        var playbackInterrupted = false
         if hasCurrent && unavailableIDs.contains(current.id) {
             let interruptedPlayback = isPlaying || resolvingResource || retryingPlayback
+            playbackInterrupted = interruptedPlayback
             cancelPlaybackRetry()
             resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation()
             resourceTask = nil; resolvingResource = false
@@ -1524,7 +1530,20 @@ final class NowPlayingModel {
         if currentBecameAvailableOffline, loadedEntry == currentEntryID, audio?.isStreamingNetwork == true {
             resolveCurrent(at: elapsed, replacing: true, requiringDownloadedFile: true)
         }
-        if changed { updateNowPlaying() } else { refreshRemoteFavoriteState() }
+        let nextCurrent = hasCurrent ? occurrences[currentIndex].song : nil
+        let nextCurrentUnavailable = nextCurrent.map { unavailableIDs.contains($0.id) } ?? false
+        let currentChanged = playbackInterrupted
+            || (queueChanged && (
+                previousCurrent?.id != nextCurrent?.id
+                || previousCurrent?.title != nextCurrent?.title
+                || previousCurrent?.artist != nextCurrent?.artist
+                || previousCurrent?.album != nextCurrent?.album
+                || previousCurrent?.artworkURL != nextCurrent?.artworkURL
+                || previousCurrent?.artworkData != nextCurrent?.artworkData
+                || previousCurrent?.duration != nextCurrent?.duration
+            ))
+            || previousCurrentUnavailable != nextCurrentUnavailable
+        if currentChanged { updateNowPlaying() } else { refreshRemoteFavoriteState() }
         if resolveResource != nil { prepareNext() }
     }
 
@@ -1579,6 +1598,8 @@ final class NowPlayingModel {
         activeCollection = nil
         pendingPlay = nil
         queuePersistenceDebounceTask?.cancel(); queuePersistenceDebounceTask = nil
+        bufferingPublishTask?.cancel(); bufferingPublishTask = nil
+        lastPublishedPlaybackRate = nil; lastPublishedEntryID = nil
         resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation(); resourceTask = nil; resolvingResource = false
         audio?.onStateChange = nil; audio?.onTimeChange = nil; audio?.onAdvanced = nil; audio?.onFinished = nil
         audio?.shutdown(); audio = nil; mediaSession?.shutdown(); mediaSession = nil
@@ -1613,13 +1634,55 @@ final class NowPlayingModel {
         refreshRemoteFavoriteState()
     }
 
-    private func updateNowPlaying() {
+    var mediaSessionPublishCountForTesting: Int { mediaSession?.publishCount ?? 0 }
+
+    private func isTransientMidTrackBuffering(playbackRate: Double) -> Bool {
+        guard playbackRate == 0,
+              hasCurrent,
+              let entry = currentEntryID,
+              entry == lastPublishedEntryID,
+              (lastPublishedPlaybackRate ?? 0) > 0,
+              isPlaying,
+              !resolvingResource,
+              !retryingPlayback,
+              let audio,
+              audio.isPlaying,
+              audio.isLoading,
+              audio.error == nil else {
+            return false
+        }
+        return true
+    }
+
+    private func updateNowPlaying(allowBufferingGrace: Bool = true) {
         defer { onWidgetStateChange?() }
-        guard hasCurrent, let mediaSession else { return }
+        guard hasCurrent, let mediaSession else {
+            bufferingPublishTask?.cancel()
+            bufferingPublishTask = nil
+            return
+        }
         let playbackRate = timelineAnchor.rate
+        if allowBufferingGrace, isTransientMidTrackBuffering(playbackRate: playbackRate) {
+            if bufferingPublishTask == nil {
+                let entry = currentEntryID
+                let delay = bufferingPublishGracePeriod
+                bufferingPublishTask = Task { [weak self] in
+                    do { try await Task.sleep(for: delay) } catch { return }
+                    guard !Task.isCancelled, let self else { return }
+                    self.bufferingPublishTask = nil
+                    guard self.currentEntryID == entry else { return }
+                    self.updateNowPlaying(allowBufferingGrace: false)
+                }
+            }
+            refreshRemoteFavoriteState()
+            return
+        }
+        bufferingPublishTask?.cancel()
+        bufferingPublishTask = nil
         lastPublishedPlaybackRate = playbackRate
+        lastPublishedEntryID = currentEntryID
         mediaSession.update(
-            .init(title: current.title, artist: current.artist, album: current.album,
+            .init(id: current.id, title: current.title, artist: current.artist, album: current.album,
                   artwork: current.artworkData, artworkURL: current.artworkURL,
                   queueIndex: currentIndex, queueCount: occurrences.count),
             elapsed: liveElapsed,

@@ -897,6 +897,75 @@ final class PlaybackTests: XCTestCase {
         await model.flushQueuePersistence()
     }
 
+    func testMediaSessionDeduplicatesUnchangedPublishesAndSetsContentIdentifier() {
+        let session = PlaybackMediaSession(play: {}, pause: {}, next: {}, previous: {}, seek: { _ in })
+        defer { session.shutdown() }
+        let meta = PlaybackMediaSession.Metadata(
+            id: "track-1", title: "Song A", artist: "Artist A", album: "Album A",
+            queueIndex: 0, queueCount: 2
+        )
+
+        session.update(meta, elapsed: 10, duration: 180, playbackRate: 1)
+        XCTAssertEqual(session.publishCount, 1)
+        XCTAssertEqual(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String,
+            "track-1"
+        )
+
+        // Same track, rate, and elapsed within drift tolerance must not republish.
+        session.update(meta, elapsed: 10.1, duration: 180, playbackRate: 1)
+        XCTAssertEqual(session.publishCount, 1)
+
+        // Significant elapsed jump (seek) must republish.
+        session.update(meta, elapsed: 45, duration: 180, playbackRate: 1)
+        XCTAssertEqual(session.publishCount, 2)
+
+        // Rate change (pause) must republish, and repeated paused calls at same position must not.
+        session.update(meta, elapsed: 45, duration: 180, playbackRate: 0)
+        XCTAssertEqual(session.publishCount, 3)
+        session.update(meta, elapsed: 45.01, duration: 180, playbackRate: 0)
+        XCTAssertEqual(session.publishCount, 3)
+
+        // Track change must republish and update content identifier.
+        let nextMeta = PlaybackMediaSession.Metadata(
+            id: "track-2", title: "Song B", artist: "Artist B", album: "Album B",
+            queueIndex: 1, queueCount: 2
+        )
+        session.update(nextMeta, elapsed: 0, duration: 200, playbackRate: 1)
+        XCTAssertEqual(session.publishCount, 4)
+        XCTAssertEqual(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String,
+            "track-2"
+        )
+    }
+
+    func testReconcileAvailabilitySkipsNowPlayingRepublishForUnrelatedQueueSong() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let firstURL = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("first.wav"), seconds: 6)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = NowPlayingModel(queue: [song("first"), song("second")], currentIndex: 0, isPlaying: false)
+        model.configurePlayback(resolveURL: { _ in firstURL }, persistenceURL: root.appendingPathComponent("queue.json"))
+        defer { model.shutdownPlayback() }
+
+        model.togglePlayback()
+        for _ in 0..<100 where !(model.isPlaying && MPNowPlayingInfoCenter.default().playbackState == .playing) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let publishesBefore = model.mediaSessionPublishCountForTesting
+
+        let updatedOther = LibrarySongItem(id: "second", title: "Updated Second", artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing)
+        model.reconcileAvailability(songs: [song("first"), updatedOther])
+        XCTAssertEqual(model.mediaSessionPublishCountForTesting, publishesBefore,
+                       "Updating a non-current queue item must not republish MPNowPlayingInfoCenter")
+
+        let updatedCurrent = LibrarySongItem(id: "first", title: "Updated First", artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing)
+        model.reconcileAvailability(songs: [updatedCurrent, updatedOther])
+        XCTAssertEqual(model.mediaSessionPublishCountForTesting, publishesBefore + 1,
+                       "Updating the active track metadata must republish MPNowPlayingInfoCenter")
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Updated First")
+        await model.flushQueuePersistence()
+    }
+
     func testSkipBackwardWrapsInRepeatAllOnlyWhenEligible() {
         let model = NowPlayingModel(queue: [song("a"), song("b"), song("c")], currentIndex: 0, isPlaying: false, elapsed: 1)
         defer { model.shutdownPlayback() }
