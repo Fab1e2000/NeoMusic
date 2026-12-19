@@ -55,6 +55,7 @@ struct NeoMusicApp: App {
 
     private var libraryApp: some View {
         runtime.container.app
+            .overlay { LaunchReveal() }
             .environment(account)
             .environment(\.homeMusicIntegration, home)
             .environment(\.artistMusicIntegration, artists)

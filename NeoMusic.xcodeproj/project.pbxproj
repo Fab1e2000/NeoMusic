@@ -132,6 +132,7 @@
 		B25B519E46E28DB593D87035 /* NeoMusicWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D34DCCBA3C02ACA53BFDDE62 /* NeoMusicWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B487232EEA3CF95577552DA3 /* PlaybackCacheSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE860ED6F120D98F458443E2 /* PlaybackCacheSettingsPage.swift */; };
 		B505AAB34369D9B58866B6D5 /* NeteaseMusicStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D949EB41FFBC932FD4344430 /* NeteaseMusicStore.swift */; };
+		B726DF3CAADCF1691CF591BB /* LaunchReveal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67A7E4AF1531F340FDE87CC9 /* LaunchReveal.swift */; };
 		B8055DE66D0B8BCFB9A1D0A5 /* NeoMusicApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90266C9D5BDF2B03C7FB9E0 /* NeoMusicApp.swift */; };
 		B9671C7FEFD88500EA8E14C0 /* NeteaseDownloadedAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8668187F76F02EAC36270529 /* NeteaseDownloadedAudioTests.swift */; };
 		BA2DFD058B7C55EEA04CA9FB /* NeteaseAvatarSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = B736BBAB008478DE24EA9DA1 /* NeteaseAvatarSnapshot.swift */; };
@@ -292,6 +293,7 @@
 		650E5EF26207348DF6EF3E78 /* QueuePersistenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuePersistenceTests.swift; sourceTree = "<group>"; };
 		6598F7DBDFE4235D5A621F16 /* LibraryTabConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTabConfiguration.swift; sourceTree = "<group>"; };
 		67097BD656E2764D98E394B0 /* RadarPlaylistArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadarPlaylistArtwork.swift; sourceTree = "<group>"; };
+		67A7E4AF1531F340FDE87CC9 /* LaunchReveal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchReveal.swift; sourceTree = "<group>"; };
 		696093878832B3C67E23A099 /* AutoMixNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = AutoMixNotices.txt; sourceTree = "<group>"; };
 		7083C426A196A4BA9F3DAE76 /* NeteaseCredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseCredentialStoreTests.swift; sourceTree = "<group>"; };
 		713451666C0B853EC8B5E7DE /* OnlineMusicIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnlineMusicIntegration.swift; sourceTree = "<group>"; };
@@ -647,6 +649,7 @@
 				001E6D0C42EC062E85924B27 /* DownloadMusicIntegration.swift */,
 				57A38C53ADD221C1CACF3188 /* FeatureModules.swift */,
 				35AAC462C02C5ED3A7B1CAE3 /* HomeMusicIntegration.swift */,
+				67A7E4AF1531F340FDE87CC9 /* LaunchReveal.swift */,
 				ED74E7BDB9A57DCD0F5AF0F3 /* LibraryAppTabs.swift */,
 				5B1D22C0B178CE248000C7AA /* LibraryCatalogRoutes.swift */,
 				FD9F00DE2F596DA5711CC86D /* LibraryDetailNavigation.swift */,
@@ -1002,6 +1005,7 @@
 				3DD0F6B7AB929523A6815B76 /* FeatureModules.swift in Sources */,
 				467BFD07D62D13CBDC8613B4 /* FrontendFormsPreview.swift in Sources */,
 				ABE55AB9A45960612A1ED8CE /* HomeMusicIntegration.swift in Sources */,
+				B726DF3CAADCF1691CF591BB /* LaunchReveal.swift in Sources */,
 				C0B6C5DE51AAD85AFFD08034 /* LibraryAppTabs.swift in Sources */,
 				F105C7BC562315CC721A5CFB /* LibraryArtists.swift in Sources */,
 				31FC0DB6DB179F118904323E /* LibraryCatalogRoutes.swift in Sources */,
@@ -1274,7 +1278,6 @@
 				INFOPLIST_KEY_CFBundleDisplayName = NeoMusic;
 				INFOPLIST_KEY_NSCameraUsageDescription = "拍摄照片作为播放列表封面。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1355,7 +1358,6 @@
 				INFOPLIST_KEY_CFBundleDisplayName = NeoMusic;
 				INFOPLIST_KEY_NSCameraUsageDescription = "拍摄照片作为播放列表封面。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

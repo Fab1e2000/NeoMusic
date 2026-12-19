@@ -57,6 +57,10 @@ targets:
       path: NeoMusic/Info.plist
       properties:
         CADisableMinimumFrameDurationOnPhone: true
+        UILaunchScreen:
+          UIImageName: LaunchBars
+          UIColorName: LaunchBackground
+          UIImageRespectsSafeAreaInsets: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIBackgroundModes: [audio]
         NSBluetoothAlwaysUsageDescription: 读取当前耳机型号，以显示对应的音频设备图标。
@@ -72,7 +76,6 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: NeoMusic
         INFOPLIST_KEY_NSCameraUsageDescription: 拍摄照片作为播放列表封面。
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         MARKETING_VERSION: 0.3.0
         CURRENT_PROJECT_VERSION: 1
