@@ -4,9 +4,9 @@ cd "$(dirname "$0")/.."
 
 python3 scripts/check-module-boundaries.py
 python3 scripts/check-vendor-notices.py
-version=$(awk '$1 == "MARKETING_VERSION:" {print $2}' project.yml)
+version=$(awk '$1 == "MARKETING_VERSION:" {print $2}' project.yml | sort -u)
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "project.yml 的 MARKETING_VERSION 必须为 X.Y.Z" >&2
+  echo "主应用和小组件的 MARKETING_VERSION 必须一致且为 X.Y.Z" >&2
   exit 1
 fi
 tag="v$version"
@@ -34,6 +34,11 @@ app = Path(sys.argv[1])
 info = plistlib.loads((app / "Info.plist").read_bytes())
 assert info["CFBundleShortVersionString"] == sys.argv[2]
 assert info["CFBundleIdentifier"] == "com.elsterlee.NeoMusic"
+widget = app / "PlugIns/NeoMusicWidget.appex"
+widget_info = plistlib.loads((widget / "Info.plist").read_bytes())
+assert widget_info["CFBundleIdentifier"] == "com.elsterlee.NeoMusic.Widget"
+for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+    assert widget_info[key] == info[key], f"小组件与主应用的 {key} 不一致"
 assert info["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleIconName"] == "NeoMusicIcon"
 for name in ("AccountReference", "embedded.mobileprovision", "_CodeSignature"):
     assert not (app / name).exists(), f"公开未签名包不应包含 {name}"

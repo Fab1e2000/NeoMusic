@@ -76,6 +76,7 @@ def check_source(relative: Path, text: str) -> list[str]:
         } and module == "FrontAMCore"
         allowed |= relative == Path("NeoMusic/Core/Library/LibrarySongSource.swift") and module == "FrontAMPages"
         allowed |= relative == Path("NeoMusic/App/NowPlayingWidgetCoordinator.swift") and module == "WidgetKit"
+        allowed |= relative == Path("NeoMusic/App/RadarPlaylistArtwork.swift") and module == "Synchronization"
         if not allowed:
             errors.append(f"import {module} is outside this source's dependency boundary")
     type_text = re.sub(r'"[A-Za-z_][\w./-]*"', '""', text)
