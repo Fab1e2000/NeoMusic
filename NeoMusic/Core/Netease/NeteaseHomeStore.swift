@@ -13,9 +13,17 @@ import Observation
 
     private(set) var userID: Int64?
     private(set) var recommendations: [NeteaseMusicPlaylist] = []
-    private(set) var feed: NeteaseHomeFeed?
+    private(set) var feed: NeteaseHomeFeed? {
+        didSet {
+            cachedDisplayBlocks = nil
+            cachedPlaylistCategories = nil
+            cachedChartIDs = nil
+        }
+    }
     private(set) var feedError: String?
-    private(set) var charts: NeteaseHomeFeed.Block?
+    private(set) var charts: NeteaseHomeFeed.Block? {
+        didSet { cachedChartIDs = nil }
+    }
     private(set) var followedReleases: NeteaseHomeFeed.Block?
     private(set) var chartsError: String?
     private(set) var followedReleasesError: String?
@@ -28,7 +36,14 @@ import Observation
         feed?.heroCards ?? []
     }
 
+    @ObservationIgnored private var cachedChartIDs: Set<Int64>?
+    @ObservationIgnored private var cachedDisplayBlocks: [NeteaseHomeFeed.Block]?
+
     private var officialChartIDSet: Set<Int64> {
+        // Read observable inputs even on cache hits so SwiftUI tracks subsequent changes.
+        let charts = charts
+        _ = feed
+        if let cachedChartIDs { return cachedChartIDs }
         var ids = Set<Int64>()
         for resource in charts?.resources ?? [] {
             if let id = resource.numericID, id > 0 { ids.insert(id) }
@@ -36,6 +51,7 @@ import Observation
         for id in rankPlaylistIDs {
             ids.insert(id)
         }
+        cachedChartIDs = ids
         return ids
     }
 
@@ -91,6 +107,8 @@ import Observation
     }
 
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {
+        let feed = feed
+        if let cachedDisplayBlocks { return cachedDisplayBlocks }
         var working: [NeteaseHomeFeed.Block] = []
         var seenIdentities = Set<String>()
         for raw in feed?.blocks ?? [] {
@@ -128,6 +146,7 @@ import Observation
                 }
             }
         }
+        cachedDisplayBlocks = working
         return working
     }
 
@@ -284,6 +303,49 @@ import Observation
         return "\(year)-\(mPrefix)\(month)-\(dPrefix)\(day)"
     }
     private var scope: String { userID.map(String.init) ?? "public" }
+    private func setDetail(_ detail: NeteasePlaylistDetail, id: Int64) {
+        cache.details[id] = detail
+        // Chart covers come from the first song in the corresponding playlist.
+        if officialChartIDSet.contains(id) { cachedDisplayBlocks = nil }
+    }
+
+    private struct RestoredHome: Sendable {
+        let recommendations: [NeteaseMusicPlaylist]
+        let daily: NeteaseDailySnapshot?
+        let styleDaily: NeteaseStyleDailySnapshot?
+        let categories: [NeteaseStyleCategory]
+        let feed: NeteaseHomeFeed?
+        let charts: NeteaseHomeFeed.Block?
+        let followed: NeteaseHomeFeed.Block?
+        let newSongs: NeteaseHomeFeed.Block?
+        let roaming: RoamingCache?
+    }
+
+    @concurrent private static func restoreHome(from pages: NeteasePageCache, scope: String,
+                                                date: String, signedIn: Bool) async -> RestoredHome {
+        var keys = ["recommendations", "feed", "home-charts", "home-new-songs"]
+        if signedIn {
+            keys += ["daily:" + date, "style-daily:" + date, "style-categories", "home-followed", "home-roaming"]
+        }
+        let data = (try? await pages.loadRawBatch(scope: scope, keys: keys)) ?? [:]
+        let decoder = JSONDecoder()
+        func decode<T: Decodable>(_ key: String) -> T? {
+            guard !Task.isCancelled, let payload = data[key] else { return nil }
+            return try? decoder.decode(T.self, from: payload)
+        }
+        return RestoredHome(
+            recommendations: decode("recommendations") ?? [],
+            daily: decode("daily:" + date),
+            styleDaily: decode("style-daily:" + date),
+            categories: decode("style-categories") ?? [],
+            feed: decode("feed"),
+            charts: decode("home-charts"),
+            followed: decode("home-followed"),
+            newSongs: decode("home-new-songs"),
+            roaming: decode("home-roaming")
+        )
+    }
+
     func activate(_ session: NeteaseSavedSession?, refresh: Bool = true) async {
         guard !Task.isCancelled else { return }
         if !restored || userID != session?.profile.userID || credential != session?.credential {
@@ -306,45 +368,42 @@ import Observation
             guard revision == generation, !Task.isCancelled else { return }
             userID = session?.profile.userID; credential = session?.credential
             let owner = scope, date = Self.day(now()), signedIn = userID != nil
-            var batchKeys = ["recommendations", "feed", "home-charts", "home-new-songs"]
-            if signedIn {
-                batchKeys.append("daily:" + date)
-                batchKeys.append("style-daily:" + date)
-                batchKeys.append("style-categories")
-                batchKeys.append("home-followed")
-                batchKeys.append("home-roaming")
-            }
-            let rawBatch = (try? await pageCache.loadRawBatch(scope: owner, keys: batchKeys)) ?? [:]
+            let home = await Self.restoreHome(from: pageCache, scope: owner, date: date, signedIn: signedIn)
             guard revision == generation, !Task.isCancelled else { return }
-            let decoder = JSONDecoder()
-            let loadedRecommendations = rawBatch["recommendations"].flatMap { try? decoder.decode([NeteaseMusicPlaylist].self, from: $0) } ?? []
-            let today = signedIn ? rawBatch["daily:" + date].flatMap { try? decoder.decode(NeteaseDailySnapshot.self, from: $0) } : nil
-            let todayStyle = signedIn ? rawBatch["style-daily:" + date].flatMap { try? decoder.decode(NeteaseStyleDailySnapshot.self, from: $0) } : nil
-            let loadedStyleCategories = signedIn ? rawBatch["style-categories"].flatMap { try? decoder.decode([NeteaseStyleCategory].self, from: $0) } : nil
             var snapshots: [String: NeteaseDailySnapshot] = [:]
-            if signedIn, let today, Self.matches(today, key: date) {
+            if let today = home.daily, Self.matches(today, key: date) {
                 snapshots[date] = today
                 snapshots[today.id] = today
             }
-            cache = Cache(recommendations: loadedRecommendations, snapshots: snapshots)
-            feed = rawBatch["feed"].flatMap { try? decoder.decode(NeteaseHomeFeed.self, from: $0) }
-            charts = rawBatch["home-charts"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) }
-            followedReleases = signedIn ? rawBatch["home-followed"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) } : nil
-            newSongs = rawBatch["home-new-songs"].flatMap { try? decoder.decode(NeteaseHomeFeed.Block.self, from: $0) }
-            roamingCache = signedIn ? rawBatch["home-roaming"].flatMap { try? decoder.decode(RoamingCache.self, from: $0) } : nil
-            if signedIn, let todayStyle, todayStyle.date == date {
+            cache = Cache(recommendations: home.recommendations, snapshots: snapshots)
+            feed = home.feed
+            charts = home.charts
+            followedReleases = home.followed
+            newSongs = home.newSongs
+            roamingCache = home.roaming
+            if let todayStyle = home.styleDaily, todayStyle.date == date {
                 styleDaily = todayStyle
             }
-            styleCategories = loadedStyleCategories ?? []
+            styleCategories = home.categories
             rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
             let cachedRestoreIDs = Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 } + memoryPlaylistIDs + rankPlaylistIDs)
-            for id in cachedRestoreIDs {
-                _ = try? await restoreCachedDetail(id: id)
+            var details: [Int64: NeteasePlaylistDetail] = [:]
+            for id in cachedRestoreIDs where cache.details[id] == nil {
+                details[id] = try? await pageCache.load(NeteasePlaylistDetail.self, scope: owner, key: "playlist:\(id)")
                 guard revision == generation, !Task.isCancelled else { return }
             }
-            guard revision == generation, !Task.isCancelled else { return }
+            // A concurrent foreground request may already have installed fresher data.
+            var inserted: [Int64] = []
+            for (id, detail) in details where cache.details[id] == nil {
+                setDetail(detail, id: id)
+                inserted.append(id)
+            }
+            if !inserted.isEmpty {
+                rebuildSongCatalog()
+                for id in inserted { onDetailChange?(id) }
+            }
             restored = true
             onChange?()
             requestDisplayedArtwork()
@@ -494,17 +553,27 @@ import Observation
         }
     }
 
+    @ObservationIgnored private var cachedPlaylistCategories: [Int64: NeteaseHomeCategory]?
+
     func officialPlaylistCategory(id: Int64) -> NeteaseHomeCategory? {
-        if let blockCategory = feed?.blocks.first(where: { block in
-            (block.category == .radarPlaylists || block.kind == .officialPlaylists) &&
-                block.resources.contains { $0.numericID == id && ["list", "playlist"].contains($0.resourceType ?? "") }
-        })?.category {
-            return blockCategory
+        guard let feed else { return nil }
+        if let cachedPlaylistCategories { return cachedPlaylistCategories[id] }
+        var categories: [Int64: NeteaseHomeCategory] = [:]
+        // First matching block wins, then the first matching hero card.
+        for block in feed.blocks.reversed() {
+            let category = block.category
+            guard category == .radarPlaylists || block.kind == .officialPlaylists else { continue }
+            for resource in block.resources where ["list", "playlist"].contains(resource.resourceType ?? "") {
+                guard let number = resource.numericID else { continue }
+                categories[number] = category
+            }
         }
-        if let hero = feed?.heroCards?.first(where: { $0.kind == .playlist && Int64($0.resourceID) == id }) {
-            return hero.eyebrow.contains("雷达") ? .radarPlaylists : .scenePlaylists
+        for hero in feed.heroCards ?? [] where hero.kind == .playlist {
+            guard let number = Int64(hero.resourceID), categories[number] == nil else { continue }
+            categories[number] = hero.eyebrow.contains("雷达") ? .radarPlaylists : .scenePlaylists
         }
-        return nil
+        cachedPlaylistCategories = categories
+        return categories[id]
     }
 
     var hotChartID: Int64? { hotChart?.numericID }
@@ -1499,7 +1568,7 @@ import Observation
         guard revision == generation else { throw CancellationError() }
         if let cached = cache.details[id] { return cached }
         guard let detail else { return nil }
-        cache.details[id] = detail
+        setDetail(detail, id: id)
         rebuildSongCatalog()
         if publish { onDetailChange?(id) }
         return detail
@@ -1633,7 +1702,7 @@ import Observation
             }
             try Task.checkCancellation()
             guard generation == revision else { throw CancellationError() }
-            cache.details[id] = value
+            setDetail(value, id: id)
             if refresh { refreshedDetails[id] = Date() }
             rebuildSongCatalog()
             save(value, key: "playlist:\(id)")

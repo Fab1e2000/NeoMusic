@@ -142,7 +142,8 @@
     private func scheduleFrom(frame: AVAudioFramePosition, startPlaying: Bool, atHostTime hostTime: UInt64? = nil) {
         scheduleGeneration &+= 1
         let generation = scheduleGeneration
-        playerNode.stop()
+        // The initial schedule has no previous segments to flush.
+        if generation != 1 { playerNode.stop() }
         anchoredFrame = min(max(0, frame), totalFrames)
         lastRenderedFrame = anchoredFrame
         finished = false

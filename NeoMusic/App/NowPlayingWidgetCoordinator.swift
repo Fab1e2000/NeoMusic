@@ -28,7 +28,7 @@ final class NowPlayingWidgetCoordinator {
         }
     }
 
-    private struct TrackPublishRequest: Sendable {
+    struct TrackPublishRequest: Sendable {
         let id: String
         let title: String
         let artist: String
@@ -106,9 +106,7 @@ final class NowPlayingWidgetCoordinator {
 
         guard !Task.isCancelled, generation == expectedGeneration else { return }
 
-        let exported = await Task.detached(priority: .userInitiated) {
-            Self.exportSnapshot(sourceKind: sourceKind, current: currentRequest)
-        }.value
+        let exported = await Self.exportSnapshot(sourceKind: sourceKind, current: currentRequest)
 
         guard !Task.isCancelled, generation == expectedGeneration else { return }
 
@@ -236,18 +234,20 @@ final class NowPlayingWidgetCoordinator {
         }
     }
 
-    private nonisolated static func exportSnapshot(
+    @concurrent private static func exportSnapshot(
         sourceKind: NowPlayingWidgetSourceKind,
         current: TrackPublishRequest?
-    ) -> (snapshot: NowPlayingWidgetSnapshot, keepFiles: Set<String>) {
+    ) async -> (snapshot: NowPlayingWidgetSnapshot, keepFiles: Set<String>) {
         var keepFiles = Set<String>()
         let artworkDir = NowPlayingWidgetStore.artworkDirectoryURL()
         if let artworkDir {
             try? FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
         }
 
-        let builtCurrent = current.map {
-            buildTrack($0, artworkDir: artworkDir, keepFiles: &keepFiles)
+        var builtCurrent: NowPlayingWidgetTrack?
+        if let current, !Task.isCancelled {
+            builtCurrent = await buildTrack(current, artworkDir: artworkDir)
+            if let name = builtCurrent?.artworkFileName { keepFiles.insert(name) }
         }
 
         let snapshot = NowPlayingWidgetSnapshot(
@@ -259,31 +259,30 @@ final class NowPlayingWidgetCoordinator {
         return (snapshot, keepFiles)
     }
 
-    private nonisolated static func buildTrack(
+    @concurrent static func buildTrack(
         _ request: TrackPublishRequest,
         artworkDir: URL?,
-        keepFiles: inout Set<String>
-    ) -> NowPlayingWidgetTrack {
+        colors: AlbumArtworkBackdropPreparer = .shared
+    ) async -> NowPlayingWidgetTrack {
         var fileName: String?
         var backdrop = request.backdrop
 
-        if let artworkDir, let sourceData = loadSourceArtworkData(request) {
-            let hash = SHA256.hash(data: sourceData).prefix(12).map { String(format: "%02x", $0) }.joined()
-            let candidateName = "\(hash)-384.jpg"
+        if !Task.isCancelled, let artworkDir, let sourceData = loadSourceArtworkData(request) {
+            let hash = SHA256.hexDigest(of: sourceData)
+            let candidateName = "\(hash.prefix(24))-384.jpg"
             let destination = artworkDir.appending(path: candidateName, directoryHint: .notDirectory)
 
             if FileManager.default.fileExists(atPath: destination.path) {
                 fileName = candidateName
-                keepFiles.insert(candidateName)
             } else if let thumbnailData = makeThumbnailJPEG(from: sourceData, maxPixelSize: 384) {
                 do {
                     try thumbnailData.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                     fileName = candidateName
-                    keepFiles.insert(candidateName)
                 } catch {}
             }
 
-            if backdrop == nil, let extracted = AlbumArtworkBackdrop.extract(from: sourceData) {
+            if backdrop == nil, !Task.isCancelled,
+               let extracted = try? await colors.preparePrehashed(key: hash, data: sourceData) {
                 backdrop = NowPlayingWidgetBackdrop(red: extracted.red, green: extracted.green, blue: extracted.blue)
             }
         }

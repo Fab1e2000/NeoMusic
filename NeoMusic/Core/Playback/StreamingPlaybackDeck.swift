@@ -6,6 +6,7 @@ import Foundation
     var onChange: (() -> Void)?
     var onEnded: (() -> Void)?
     private(set) var itemID: UUID?
+    private(set) var seekCount = 0
     private(set) var isLoading = false
     private(set) var error: Error?
     private nonisolated let graph: SharedAudioGraph
@@ -293,6 +294,7 @@ import Foundation
 
     func seek(to seconds: Double) {
         guard itemID != nil else { return }
+        seekCount += 1
         operation = "seek"
         operationStarted = ProcessInfo.processInfo.systemUptime
         AppLogger.playback.notice("stream.seek.request target=\(seconds)")
@@ -415,6 +417,7 @@ import Foundation
         audio?.stop()
         audio = nil
         itemID = nil
+        seekCount = 0
         source = nil
         streamCacheConfig = nil
         initialPosition = nil

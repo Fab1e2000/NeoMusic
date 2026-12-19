@@ -1,4 +1,5 @@
 import XCTest
+import FrontAMCore
 import AVFoundation
 import MediaPlayer
 import UIKit
@@ -8,6 +9,62 @@ import UIKit
 final class PlaybackTests: XCTestCase {
     func song(_ id: String) -> LibrarySongItem {
         LibrarySongItem(id: id, title: id, artist: "", album: "", albumArtist: "", trackNumber: 0, artwork: .missing)
+    }
+
+    func testPlayerPresentationReusesProvidersAndForwardsCurrentArtworkAction() {
+        let popup = PlayerPresentationCache()
+        let full = PlayerPresentationCache()
+        let actions = PlayerTestFixtures.actions()
+        let library = PlayerTestFixtures.library()
+        var calls: [String] = []
+        let old = ArtworkLoadAction(handler: { _ in XCTFail("Stale action") })
+        let current = ArtworkLoadAction(handler: { calls.append($0) })
+        let mini = popup.popupArtwork(old)
+        let services = full.fullScreen(actions: actions, library: library, loadArtwork: old)
+        XCTAssertTrue(mini === popup.popupArtwork(current))
+        XCTAssertTrue(services === full.fullScreen(actions: actions, library: library, loadArtwork: current))
+        mini.prepare("mini")
+        services.artwork.prepare("full")
+        XCTAssertEqual(calls, ["mini", "full"])
+        let next = full.fullScreen(actions: actions, library: PlayerTestFixtures.library(), loadArtwork: current)
+        XCTAssertFalse(services === next)
+        XCTAssertFalse(next === full.fullScreen(actions: PlayerTestFixtures.actions(),
+                                                library: library, loadArtwork: current))
+    }
+
+    func testBackdropPreheatSharesWorkWithVisibleRequests() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try XCTUnwrap(PlayerTestFixtures.artwork().pngData()).write(to: url)
+        let color = AlbumArtworkBackdrop(red: 0.2, green: 0.4, blue: 0.6)
+        var decodes = 0
+        let provider = NeoMusicArtworkProvider { _ in
+            decodes += 1
+            await Task.yield()
+            return color
+        }
+        let image = await provider.load(url, pixels: 256)
+        XCTAssertNotNil(image)
+        async let first = provider.loadBackdrop(for: url)
+        async let second = provider.loadBackdrop(for: url)
+        let results = await [first, second]
+        XCTAssertEqual(results, [color, color])
+        XCTAssertEqual(provider.cachedBackdrop(for: .file(url)), color)
+        XCTAssertEqual(decodes, 1)
+    }
+
+    func testFailedBackdropCanRetry() async {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var attempts = 0
+        let provider = NeoMusicArtworkProvider { _ in
+            attempts += 1
+            return attempts == 1 ? nil : AlbumArtworkBackdrop(red: 0.2, green: 0.4, blue: 0.6)
+        }
+        let first = await provider.loadBackdrop(for: url)
+        let second = await provider.loadBackdrop(for: url)
+        XCTAssertNil(first)
+        XCTAssertNotNil(second)
+        XCTAssertEqual(attempts, 2)
     }
 
     func testMusicPickerRecentPlaysUseLatestConfirmedOccurrenceAndActiveAccount() async throws {

@@ -19,6 +19,27 @@ final class PlaylistLibraryTests: XCTestCase {
                         trackNumber: 1, artwork: .missing)
     }
 
+    func testLoadedCollectionMatchesSharedCoversInOrderAndReplacesOldIndex() throws {
+        let a = try XCTUnwrap(URL(string: "https://example.org/a"))
+        let b = try XCTUnwrap(URL(string: "https://example.org/b"))
+        let c = try XCTUnwrap(URL(string: "https://example.org/c"))
+        let item = LibraryPlaylistItem(id: "one", title: "One", artwork: .playlist)
+        func track(_ id: Int64, _ cover: URL?) -> NeteaseMusicSong {
+            NeteaseMusicSong(id: id, title: "Song", artist: "Artist", album: "Album", artworkURL: cover, duration: 120)
+        }
+        var collection = HomeMusicIntegration.LoadedCollection(
+            item: item, songs: [track(1, a), track(2, b), track(3, nil), track(1, a), track(4, a), track(5, c)])
+        var matches: [Int64] = []
+        collection.forEachSong(matching: [b, a]) { matches.append($0.id) }
+        XCTAssertEqual(matches, [1, 2, 1, 4])
+        collection = .init(item: item, songs: [track(6, c)])
+        matches.removeAll()
+        collection.forEachSong(matching: [a, b]) { matches.append($0.id) }
+        XCTAssertTrue(matches.isEmpty)
+        collection.forEachSong(matching: [c]) { matches.append($0.id) }
+        XCTAssertEqual(matches, [6])
+    }
+
     func testPlaylistLookupTracksReorderEditsAndDownloadedFallback() {
         let first = LibraryPlaylistItem(id: "same", title: "First", artwork: .playlist)
         let second = LibraryPlaylistItem(id: "same", title: "Second", artwork: .playlist)

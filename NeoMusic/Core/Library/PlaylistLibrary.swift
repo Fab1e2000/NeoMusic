@@ -104,7 +104,6 @@ final class PlaylistLibrary {
         }
         guard !songs.isEmpty else { return }
         let entries = indexedSongEntries()
-        var playlistsByID: [String: LibraryPlaylistItem]?
         var changedLocalContent = false
         for (songID, songReplacement) in songs {
             guard let targets = entries[songID], !targets.isEmpty else { continue }
@@ -119,14 +118,9 @@ final class PlaylistLibrary {
                     resolvedOffline = offline
                 }
             }
-            let byID = playlistsByID ?? {
-                let map = Dictionary(playlists.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                playlistsByID = map
-                return map
-            }()
             let replacement = resolvedOffline ?? songReplacement
             for (id, item) in targets {
-                let meta = byID[id]
+                let meta = indexOfPlaylist(id).map { playlists[$0] }
                 let isReadOnly = meta?.isReadOnly ?? false
                 guard !item.isOnline || offline != nil || isReadOnly || item.onlineOwnerID == restoredOnlineOwnerID else { continue }
                 if item.publishArtwork(from: replacement), meta?.isReadOnly == false, item.isOnline {

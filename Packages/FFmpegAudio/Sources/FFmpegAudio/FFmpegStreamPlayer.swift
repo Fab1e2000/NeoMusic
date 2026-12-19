@@ -272,7 +272,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             self?.runDecodeLoop(sessionID: sessionID, decoder: sendableDec.raw, source: source, initialPosition: startPos)
         }
         thread.name = "com.neomusic.ffmpeg.decode"
-        thread.qualityOfService = .userInitiated
+        // The buffered decoder waits on the control thread for seeks and space.
+        // Match its QoS without changing the audio render callback.
+        thread.qualityOfService = .default
         stateLock.withLock {
             if self._sessionID == sessionID {
                 self.decodeThread = thread

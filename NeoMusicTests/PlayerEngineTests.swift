@@ -103,6 +103,34 @@ import XCTest
         XCTAssertEqual(advances, 0)
     }
 
+    func testReplacingPreloadDuringFadeStartsNewTrackAtZero() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 8)
+        let second = try PlayerTestFixtures.silentAudio(seconds: 6)
+        let third = try PlayerTestFixtures.silentAudio(seconds: 10)
+        defer {
+            for url in [first, second, third] { try? FileManager.default.removeItem(at: url) }
+        }
+        let engine = LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.crossfadeEnabled = true
+        engine.load(url: first, nextURL: second, position: 5.5, autoplay: true)
+        try await waitUntil { engine.isCrossfading }
+        engine.pause()
+        let previous = await engine.debugBackendState(prepared: true)
+        engine.prepareNext(url: third)
+        try await waitUntil { await engine.debugBackendState(prepared: true).isReady }
+        let replacement = await engine.debugBackendState(prepared: true)
+        XCTAssertNotEqual(replacement.itemID, previous.itemID)
+        XCTAssertFalse(engine.isCrossfading)
+        XCTAssertTrue(engine.advancePrepared())
+        try await waitUntil { !engine.isLoading }
+        let current = await engine.debugBackendState()
+        XCTAssertEqual(current.itemID, replacement.itemID)
+        XCTAssertEqual(current.currentPlaybackTime ?? -1, 0, accuracy: 0.002)
+        XCTAssertEqual(current.rate, 0)
+        XCTAssertEqual(engine.duration, 10, accuracy: 0.1)
+    }
+
     func testPreparedNextAdvancesWithoutCrossfade() async throws {
         let first = try PlayerTestFixtures.silentAudio(), second = try PlayerTestFixtures.silentAudio(seconds: 4)
         defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
@@ -445,6 +473,7 @@ import XCTest
         try await waitUntil({ !engine.isLoading })
         XCTAssertNil(engine.error)
         let soughtState = await engine.debugBackendState()
+        XCTAssertEqual(soughtState.seekCount, 1)
         XCTAssertEqual((soughtState.currentPlaybackTime ?? 0), 3.125, accuracy: 0.002)
         XCTAssertEqual(engine.elapsed, 3.125, accuracy: 0.002)
 
@@ -457,6 +486,26 @@ import XCTest
         XCTAssertEqual((replacedState.currentPlaybackTime ?? 0), 5.25, accuracy: 0.002)
         XCTAssertEqual(engine.elapsed, 5.25, accuracy: 0.002)
         XCTAssertEqual(engine.duration, 16, accuracy: 0.1)
+    }
+
+    func testPauseSeparatesConsecutiveSeekBursts() async throws {
+        let url = try PlayerTestFixtures.silentAudio(seconds: 10)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let engine = LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.load(url: url)
+        try await waitUntil { !engine.isLoading }
+        engine.seek(to: 1)
+        engine.seek(to: 2)
+        engine.pause()
+        engine.seek(to: 3)
+        engine.seek(to: 4)
+        XCTAssertEqual(engine.elapsed, 4, accuracy: 0.001)
+        let state = await engine.debugBackendState()
+        XCTAssertEqual(state.seekCount, 2)
+        XCTAssertEqual(state.currentPlaybackTime ?? -1, 4, accuracy: 0.002)
+        XCTAssertEqual(state.rate, 0)
+        try await waitUntil { !engine.isLoading }
     }
 
     func testResourceReplacementCapturesNativePositionAndAcceptsLaterSeek() async throws {

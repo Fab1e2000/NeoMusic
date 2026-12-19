@@ -1,8 +1,32 @@
 import XCTest
+import CryptoKit
+import FrontAMCore
+import Synchronization
 @testable import NeoMusic
 
 @MainActor
 final class NowPlayingWidgetTests: XCTestCase {
+    func testWidgetReusesArtworkColorAndOriginalThumbnailName() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let data = try XCTUnwrap(PlayerTestFixtures.artwork().pngData())
+        let count = Mutex(0)
+        let colors = AlbumArtworkBackdropPreparer { _ in
+            count.withLock { $0 += 1 }
+            return AlbumArtworkBackdrop(red: 0.2, green: 0.4, blue: 0.6)
+        }
+        let request = NowPlayingWidgetCoordinator.TrackPublishRequest(
+            id: "song", title: "Song", artist: "Artist", artworkFileURL: nil, artworkData: data, backdrop: nil)
+        let first = await NowPlayingWidgetCoordinator.buildTrack(request, artworkDir: directory, colors: colors)
+        let second = await NowPlayingWidgetCoordinator.buildTrack(request, artworkDir: directory, colors: colors)
+        let prefix = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(first.artworkFileName, prefix + "-384.jpg")
+        XCTAssertEqual(first.backdrop, NowPlayingWidgetBackdrop(red: 0.2, green: 0.4, blue: 0.6))
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(count.withLock { $0 }, 1)
+    }
+
     func testSnapshotStoreRoundTripAndArtworkPruning() throws {
         let tempBase = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempBase) }

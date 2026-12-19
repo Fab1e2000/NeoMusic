@@ -59,6 +59,20 @@ struct PlaybackResource: Sendable {
     }
 
     @ObservationIgnored private let backend: PlaybackAudioBackend
+    // Only adjacent seeks may share a queue slot. Other commands seal the
+    // preceding slot so a later drag cannot move ahead of a pause or handoff.
+    @MainActor private final class PendingSeek {
+        let generation: Int
+        var target: Double
+        var sequence: UInt64
+
+        init(generation: Int, target: Double, sequence: UInt64) {
+            self.generation = generation
+            self.target = target
+            self.sequence = sequence
+        }
+    }
+    @ObservationIgnored private var pendingSeek: PendingSeek?
     @ObservationIgnored private var backendReadyTask: Task<Void, Never>?
     @ObservationIgnored private var notifications: [NSObjectProtocol] = []
     @ObservationIgnored private let activateSession: @Sendable () async throws -> Bool
@@ -131,6 +145,7 @@ struct PlaybackResource: Sendable {
     }
 
     private func enqueueBackend(_ operation: @escaping @PlaybackAudioActor @Sendable (PlaybackAudioBackend) -> Void) {
+        pendingSeek = nil
         let previous = backendReadyTask
         let backend = self.backend
         backendReadyTask = Task { @PlaybackAudioActor in
@@ -350,10 +365,21 @@ struct PlaybackResource: Sendable {
         autoMixHandoff = nil
         isLoading = true
         updateAnchor(baseElapsed: target, rate: 0, duration: duration)
-        let gen = generation
         let seq = nextSequence()
-        enqueueBackend { backend in
-            backend.seek(to: target, generation: gen, sequence: seq)
+        if let pendingSeek, pendingSeek.generation == generation {
+            pendingSeek.target = target
+            pendingSeek.sequence = seq
+        } else {
+            let seek = PendingSeek(generation: generation, target: target, sequence: seq)
+            pendingSeek = seek
+            let previous = backendReadyTask
+            let backend = self.backend
+            backendReadyTask = Task { @MainActor [weak self] in
+                await previous?.value
+                guard !Task.isCancelled else { return }
+                if self?.pendingSeek === seek { self?.pendingSeek = nil }
+                await backend.seek(to: seek.target, generation: seek.generation, sequence: seek.sequence)
+            }
         }
         onStateChange?()
     }
@@ -370,6 +396,7 @@ struct PlaybackResource: Sendable {
         let nextGen = generation + 1
         let fallbackElapsed = elapsed
         let seq = nextSequence()
+        pendingSeek = nil
         let previous = backendReadyTask
         let backend = self.backend
 
@@ -548,6 +575,7 @@ struct PlaybackResource: Sendable {
     }
 
     func stop() {
+        if pendingSeek != nil { backendReadyTask?.cancel() }
         generation += 1
         autoMixHandoff = nil
         interrupted = false

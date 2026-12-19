@@ -6,6 +6,7 @@ struct PlaybackDeckState: Sendable {
     let currentPlaybackTime: Double?
     let rate: Float
     let isReady: Bool
+    let seekCount: Int
 }
 
 struct AutoMixHandoff: Equatable, Sendable {
@@ -199,11 +200,15 @@ final class PlaybackAudioBackend {
     }
 
     private func prepareNextInternal(_ resource: PlaybackResource?) {
-        cancelFade()
-        cancelGapless()
+        // The old deck is being discarded. Rewinding it would schedule
+        // another segment immediately before tearing down the node.
+        incoming.volume = 0
+        player.volume = 1
+        fadeStart = nil
+        isCrossfading = false
+        gaplessStart = nil
         discardAutoMix()
         preparedResource = resource
-        incoming.clear()
         if let url = resource?.url, !url.isFileURL || FileManager.default.fileExists(atPath: url.path) {
             incoming.onChange = { [weak self] in
                 guard let self, self.incoming.error != nil else { return }
@@ -215,7 +220,10 @@ final class PlaybackAudioBackend {
                 self.discardAutoMix()
                 self.emitSnapshot(force: true)
             }
+            // load clears the previous deck before starting preparation.
             incoming.load(url: url, streamCache: resource?.streamCache)
+        } else {
+            incoming.clear()
         }
         prepareAutoMix()
     }
@@ -292,16 +300,16 @@ final class PlaybackAudioBackend {
         stopMonitor()
         discardAutoMix()
         currentResource = nil
-        cancelGapless()
-        player.pause()
-        incoming.pause()
+        gaplessStart = nil
+        // clear stops the nodes. Pausing first would publish an intermediate
+        // position from the outgoing item under the new generation.
+        let hadItem = player.itemID != nil || incoming.itemID != nil
         player.clear()
         incoming.clear()
-        graph.stop()
+        if hadItem || graph.engine.isRunning { graph.stop() }
         preparedResource = nil
         fadeStart = nil
         isCrossfading = false
-        gaplessStart = nil
     }
 
     func shutdown() {
@@ -831,6 +839,6 @@ final class PlaybackAudioBackend {
     func debugState(prepared: Bool = false) -> PlaybackDeckState {
         let deck = prepared ? incoming! : player!
         return PlaybackDeckState(deckID: ObjectIdentifier(deck), itemID: deck.itemID, currentPlaybackTime: deck.currentPlaybackTime,
-                                 rate: deck.rate, isReady: deck.isReadyForHandoff())
+                                 rate: deck.rate, isReady: deck.isReadyForHandoff(), seekCount: deck.seekCount)
     }
 }

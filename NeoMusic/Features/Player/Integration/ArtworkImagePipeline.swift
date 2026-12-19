@@ -33,16 +33,9 @@ import UIKit
     }
 
     nonisolated static func prefetch(_ requests: [PlayerArtworkRequest], usesTargetBounds: Bool = false) async {
-        struct DedupKey: Hashable {
-            let url: URL
-            let width: Int
-            let height: Int
-            let fits: Bool
-        }
-        var seen = Set<DedupKey>()
-        let unique = requests.filter {
-            seen.insert(DedupKey(url: $0.url, width: $0.pixelWidth, height: $0.pixelHeight, fits: $0.fits)).inserted
-        }
+        guard !Task.isCancelled else { return }
+        var seen = Set<PlayerArtworkRequest>()
+        let unique = requests.filter { seen.insert($0).inserted }
         guard !unique.isEmpty else { return }
         let maxConcurrency = 6
         await withTaskGroup(of: Void.self) { group in
@@ -50,13 +43,13 @@ import UIKit
             for _ in 0..<min(maxConcurrency, unique.count) {
                 let request = unique[nextIndex]
                 nextIndex += 1
-                group.addTask { _ = try? await load(request, usesTargetBounds: usesTargetBounds) }
+                _ = group.addTaskUnlessCancelled { _ = try? await load(request, usesTargetBounds: usesTargetBounds) }
             }
-            while await group.next() != nil {
+            while !Task.isCancelled, await group.next() != nil {
                 if nextIndex < unique.count {
                     let request = unique[nextIndex]
                     nextIndex += 1
-                    group.addTask { _ = try? await load(request, usesTargetBounds: usesTargetBounds) }
+                    _ = group.addTaskUnlessCancelled { _ = try? await load(request, usesTargetBounds: usesTargetBounds) }
                 }
             }
         }

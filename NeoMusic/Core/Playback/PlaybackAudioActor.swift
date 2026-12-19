@@ -12,14 +12,17 @@ actor PlaybackAudioActor {
 }
 
 private final class PlaybackAudioSerialExecutor: SerialExecutor, @unchecked Sendable {
+    // AVAudioPlayerNode.stop waits synchronously on a default-QoS worker.
+    // Keep control jobs at that QoS, independent of the caller. Audio rendering
+    // runs on the engine's separate real-time thread.
     private let queue = DispatchSerialQueue(
         label: "com.neomusic.playback.audio",
-        qos: .userInitiated
+        qos: .default
     )
 
     func enqueue(_ job: consuming ExecutorJob) {
         let unowned = UnownedJob(job)
-        queue.async {
+        queue.async(qos: .default, flags: .enforceQoS) {
             unowned.runSynchronously(on: self.asUnownedSerialExecutor())
         }
     }

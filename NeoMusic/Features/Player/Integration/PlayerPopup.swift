@@ -11,6 +11,7 @@ struct PlayerPopup: ViewModifier {
     var toasts: LibraryToastCenter? = nil
     var openToastRoute: (LibraryRoute) -> Void = { _ in }
     var onPresentationColorSchemeChange: ((ColorScheme) -> Void)? = nil
+    @State private var cache = PlayerPresentationCache()
     @Environment(\.artworkLoadAction) private var loadArtwork
     @Environment(\.immersiveCollectionDetailEnabled) private var immersiveModeEnabled
     @Environment(\.scenePhase) private var scenePhase
@@ -28,7 +29,7 @@ struct PlayerPopup: ViewModifier {
             .modifier(FrontAMPlayerPopup(
                 isPresented: $isPresented,
                 isSuppressed: isSuppressed,
-                artwork: NeoMusicPlayerServices.artwork(usesTargetBounds: true, prepare: { loadArtwork($0) }),
+                artwork: cache.popupArtwork(loadArtwork),
                 barColorScheme: barColorScheme,
                 onClose: onClose,
                 onContentActivityChange: { active, track in

@@ -1494,7 +1494,34 @@ private struct NeoMusicHomeCoverCard: View {
     private(set) var pending: Pending?
     private var playbackTask: Task<Void, Never>?
     private var playbackRevision = UUID()
-    private var loaded: [String: (LibraryPlaylistItem, [NeteaseMusicSong])] = [:]
+    struct LoadedCollection {
+        var item: LibraryPlaylistItem
+        let songs: [NeteaseMusicSong]
+        private let artworkIndices: [URL: [Int]]
+
+        init(item: LibraryPlaylistItem, songs: [NeteaseMusicSong]) {
+            self.item = item
+            self.songs = songs
+            var indices: [URL: [Int]] = [:]
+            for (index, song) in songs.enumerated() {
+                if let url = song.artworkURL { indices[url, default: []].append(index) }
+            }
+            artworkIndices = indices
+        }
+
+        func forEachSong(matching urls: Set<URL>, _ visit: (NeteaseMusicSong) -> Void) {
+            guard !artworkIndices.isEmpty, !urls.isEmpty else { return }
+            if urls.count >= songs.count {
+                for song in songs where song.artworkURL.map(urls.contains) == true { visit(song) }
+                return
+            }
+            // Preserve playlist order when multiple occurrences share a song ID.
+            let matches = urls.flatMap { artworkIndices[$0] ?? [] }
+            for index in matches.sorted() { visit(songs[index]) }
+        }
+    }
+
+    private var loaded: [String: LoadedCollection] = [:]
     @ObservationIgnored private var favoriteOwner: String?
     @ObservationIgnored private var publishedLikedIDs: Set<Int64> = []
     @ObservationIgnored private var publishedLikedAt: [Int64: Date] = [:]
@@ -1716,8 +1743,8 @@ private struct NeoMusicHomeCoverCard: View {
             Set(publishedLikedAt.keys).union(times.keys).filter { publishedLikedAt[$0] != times[$0] })
         let ownerChanged = favoriteOwner != owner
         favoriteOwner = owner; publishedLikedIDs = liked; publishedLikedAt = times
-        for (id, value) in loaded where ownerChanged || value.1.contains(where: { changed.contains($0.id) }) {
-            updateDetail(id, item: value.0, songs: value.1)
+        for (id, value) in loaded where ownerChanged || value.songs.contains(where: { changed.contains($0.id) }) {
+            updateDetail(id, item: value.item, songs: value.songs)
         }
     }
     private func observeCurrentSong() {
@@ -1884,7 +1911,7 @@ private struct NeoMusicHomeCoverCard: View {
         if container.playbackAccountID != currentOwner { container.playbackAccountID = currentOwner }
         resumePendingActions()
         if model.isGuest != (currentOwner == nil) { model.isGuest = currentOwner == nil }
-        for (id, value) in loaded { updateDetail(id, item: value.0, songs: value.1) }
+        for (id, value) in loaded { updateDetail(id, item: value.item, songs: value.songs) }
         retainReferencedSongs()
         let values = account.home?.userID == effectiveOwnerID ? account.home?.cachedSongs ?? [] : []
         let allowAsync = hasConnectedPublish && account.home?.userID != nil
@@ -2132,14 +2159,14 @@ private struct NeoMusicHomeCoverCard: View {
                RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil,
                let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: home.isChartPlaylist(id: number, playlist: detail.playlist)), urls.contains(remote) {
                 let cover = artwork(remote)
-                if value.0.artwork != cover { loaded[id]?.0.artwork = cover; covers[id] = cover }
+                if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
             }
-            if id.hasPrefix("home:daily:") || id.hasPrefix("home:style-daily:"), let remote = value.1.first?.artworkURL, urls.contains(remote) {
+            if id.hasPrefix("home:daily:") || id.hasPrefix("home:style-daily:"), let remote = value.songs.first?.artworkURL, urls.contains(remote) {
                 let cover = artwork(remote)
-                if value.0.artwork != cover { loaded[id]?.0.artwork = cover; covers[id] = cover }
+                if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
             }
-            for value in value.1 where value.artworkURL.map(urls.contains) == true {
-                let item = makeSong(value)
+            value.forEachSong(matching: urls) { song in
+                let item = makeSong(song)
                 songs[item.id] = item
             }
         }
@@ -3473,7 +3500,7 @@ private struct NeoMusicHomeCoverCard: View {
         item.sourceOwnerID = owner
         item.isReadOnlyContent = true
         detailLibrary.setExternalCollection(item: item, songs: detailLibrary.songs(in: id), error: detailLibrary.onlineErrors[id])
-        if loaded[id] != nil { loaded[id]?.0 = item }
+        if loaded[id] != nil { loaded[id]?.item = item }
     }
 
     private func beginRoamingContinuation(_ continuation: PlaybackQueueContinuation) {
@@ -3606,9 +3633,9 @@ private struct NeoMusicHomeCoverCard: View {
     }
     private func syncOpenCollectionStates() {
         for (id, value) in loaded {
-            let updated = syncedPlaylistMetadata(for: id, item: value.0)
-            guard updated != value.0 else { continue }
-            loaded[id]?.0 = updated
+            let updated = syncedPlaylistMetadata(for: id, item: value.item)
+            guard updated != value.item else { continue }
+            loaded[id]?.item = updated
             detailLibrary.setExternalCollection(item: updated, songs: detailLibrary.songs(in: id), error: detailLibrary.onlineErrors[id])
         }
     }
@@ -3644,7 +3671,7 @@ private struct NeoMusicHomeCoverCard: View {
         item.description = NeteaseBrandText.display(detail.playlist.description ?? "")
         item.updatedAt = detail.playlist.updateTime
         item.isReadOnlyContent = true
-        loaded[id] = (item, detail.songs)
+        loaded[id] = LoadedCollection(item: item, songs: detail.songs)
         detailLibrary.setPlaylistDetailReceived(detail.hasInitialPage, for: id)
         detailLibrary.setOnlineHasMore(id, !detail.isComplete, totalCount: detail.orderedTrackIDs.count)
         updateDetail(id, item: item, songs: detail.songs, clearError: clearError)
@@ -3656,7 +3683,7 @@ private struct NeoMusicHomeCoverCard: View {
         var item = LibraryPlaylistItem(id: id, title: "风格推荐", artwork: cover, sourceOwnerID: owner, subtitle: subtitle)
         item.isReadOnlyContent = true
         detailLibrary.setPlaylistDetailReceived(true, for: id)
-        loaded[id] = (item, snapshot.songs)
+        loaded[id] = LoadedCollection(item: item, songs: snapshot.songs)
         updateDetail(id, item: item, songs: snapshot.songs, clearError: true)
     }
 
@@ -3717,7 +3744,7 @@ private struct NeoMusicHomeCoverCard: View {
                 var item = LibraryPlaylistItem(id: id, title: "每日推荐", artwork: cover, sourceOwnerID: owner, subtitle: snapshot.date)
                 item.isReadOnlyContent = true
                 detailLibrary.setPlaylistDetailReceived(true, for: id)
-                loaded[id] = (item, snapshot.songs)
+                loaded[id] = LoadedCollection(item: item, songs: snapshot.songs)
                 updateDetail(id, item: item, songs: snapshot.songs, clearError: true)
             case .styleDaily(let styleOwner) where styleOwner == owner:
                 let snapshot = try await home.loadStyleDailySnapshot(force: force)
@@ -4015,8 +4042,8 @@ private struct NeoMusicHomeCoverCard: View {
                 }
                 if let retained = container.playlistLibrary.playlist(stableID) {
                     if var value = self.loaded[id] {
-                        value.0.isFavorite = retained.isFavorite; value.0.isPinned = retained.isPinned
-                        self.loaded[id] = value; self.updateDetail(id, item: value.0, songs: value.1)
+                        value.item.isFavorite = retained.isFavorite; value.item.isPinned = retained.isPinned
+                        self.loaded[id] = value; self.updateDetail(id, item: value.item, songs: value.songs)
                     }
                     switch action {
                     case .favorite:

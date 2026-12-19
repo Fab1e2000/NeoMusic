@@ -4,8 +4,14 @@ import UIKit
 @MainActor final class NeoMusicArtworkProvider: FrontAMArtworkProvider {
     static let shared = NeoMusicArtworkProvider()
     private let memory = FrontAMLocalArtworkProvider.shared
-    private let backdropDecoder = NeoMusicArtworkBackdropDecoder()
-    private var warmingBackdrops: Set<URL> = []
+    private let decodeBackdrop: @MainActor (URL) async -> AlbumArtworkBackdrop?
+    private var backdrops: [URL: Task<AlbumArtworkBackdrop?, Never>] = [:]
+
+    init(decodeBackdrop: @escaping @MainActor (URL) async -> AlbumArtworkBackdrop? = {
+        await NeoMusicArtworkBackdropDecoder.load($0)
+    }) {
+        self.decodeBackdrop = decodeBackdrop
+    }
 
     func cached(_ url: URL, pixels: Int) -> UIImage? { memory.cached(url, pixels: pixels) }
     func load(_ url: URL, pixels: Int) async -> UIImage? {
@@ -19,22 +25,31 @@ import UIKit
     func registerResolvedArtwork(_ id: String, url: URL) { memory.registerResolvedArtwork(id, url: url) }
     func cachedBackdrop(for artwork: Artwork) -> AlbumArtworkBackdrop? { memory.cachedBackdrop(for: artwork) }
     func loadBackdrop(for url: URL) async -> AlbumArtworkBackdrop? {
-        await memory.loadBackdrop(for: url) { url in await self.backdropDecoder.load(url) }
+        guard !Task.isCancelled else { return nil }
+        if let cached = cachedBackdrop(for: .file(url)) { return cached }
+        let result = await backdropTask(for: url, priority: nil).value
+        return Task.isCancelled ? nil : result
     }
 
-    func warmBackdropIfNeeded(for url: URL) {
-        guard url.isFileURL,
-              memory.cachedBackdrop(for: .file(url)) == nil,
-              warmingBackdrops.insert(url).inserted else { return }
-        Task(priority: .utility) { [weak self] in
-            defer { self?.warmingBackdrops.remove(url) }
-            _ = await self?.loadBackdrop(for: url)
+    private func warmBackdropIfNeeded(for url: URL) {
+        guard !Task.isCancelled, url.isFileURL, cachedBackdrop(for: .file(url)) == nil else { return }
+        _ = backdropTask(for: url, priority: .utility)
+    }
+
+    // A visible request can join an existing preheat, even if the initiating view disappears.
+    private func backdropTask(for url: URL, priority: TaskPriority?) -> Task<AlbumArtworkBackdrop?, Never> {
+        if let pending = backdrops[url] { return pending }
+        let task = Task(priority: priority) {
+            defer { backdrops[url] = nil }
+            return await memory.loadBackdrop(for: url, prepare: decodeBackdrop)
         }
+        backdrops[url] = task
+        return task
     }
 }
 
-private struct NeoMusicArtworkBackdropDecoder: Sendable {
-    nonisolated func load(_ url: URL) async -> AlbumArtworkBackdrop? {
+private enum NeoMusicArtworkBackdropDecoder {
+    @concurrent static func load(_ url: URL) async -> AlbumArtworkBackdrop? {
         guard !Task.isCancelled else { return nil }
         if url.isFileURL, url.pathExtension == "image" {
             let stem = url.deletingPathExtension().lastPathComponent
@@ -127,13 +142,13 @@ private struct NeoMusicArtworkBackdropDecoder: Sendable {
             for _ in 0..<min(maxConcurrency, items.count) {
                 let (source, size) = items[nextIndex]
                 nextIndex += 1
-                group.addTask { await prepare(source, pixels: size, resolveCached: resolveCached) }
+                _ = group.addTaskUnlessCancelled { await prepare(source, pixels: size, resolveCached: resolveCached) }
             }
-            while await group.next() != nil {
+            while !Task.isCancelled, await group.next() != nil {
                 if nextIndex < items.count {
                     let (source, size) = items[nextIndex]
                     nextIndex += 1
-                    group.addTask { await prepare(source, pixels: size, resolveCached: resolveCached) }
+                    _ = group.addTaskUnlessCancelled { await prepare(source, pixels: size, resolveCached: resolveCached) }
                 }
             }
         }
@@ -151,8 +166,5 @@ private struct NeoMusicArtworkBackdropDecoder: Sendable {
             url = file
         }
         _ = await load(url, pixels: pixels)
-        if pixels >= 256 {
-            provider.warmBackdropIfNeeded(for: url)
-        }
     }
 }

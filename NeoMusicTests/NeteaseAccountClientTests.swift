@@ -672,6 +672,52 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertTrue(newSongPlayback.givesFeedback)
     }
 
+    func testHomeRestoresChartsTogetherAndUpdatesCoverAfterLateDetail() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pages = NeteasePageCache(directory: directory)
+        let session = NeteaseSavedSession(
+            profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+            credential: try NeteaseCredential(musicU: "fixture-session")
+        )
+        let ids: [Int64] = [101, 102, 103]
+        let charts = makeBlock(code: "PAGE_RECOMMEND_RANK", title: "排行榜", creatives: [
+            .init(creativeId: "rank", creativeType: nil, uiElement: nil, resources: ids.map {
+                makeResource(type: "list", id: $0, title: "榜单 \($0)")
+            })
+        ])
+        try await pages.save(NeteaseHomeFeed(blocks: [charts], hasMore: false, cursor: nil),
+                             scope: "7", key: "feed")
+        func saveDetail(_ id: Int64, cover: URL? = nil) async throws {
+            let playlist = NeteaseMusicPlaylist(id: id, title: "榜单", creator: "Creator", creatorID: 1,
+                                                artworkURL: nil, trackCount: 1, isFavorites: false)
+            let song = NeteaseMusicSong(id: id, title: "Song", artist: "Artist", album: "Album",
+                                       artworkURL: cover, duration: 180)
+            try await pages.save(NeteasePlaylistDetail(playlist: playlist, songs: [song], addedTimes: [:]),
+                                 scope: "7", key: "playlist:\(id)")
+        }
+        try await saveDetail(101)
+        try await saveDetail(102)
+        let store = NeteaseHomeStore(directory: directory)
+        var published: [Int64] = []
+        store.onDetailChange = { published.append($0) }
+        await store.activate(session, refresh: false)
+        XCTAssertEqual(published.sorted(), [101, 102])
+        XCTAssertEqual(store.cachedSongs.map(\.id), [101, 102])
+        XCTAssertEqual(store.songCatalogRevision, 1)
+        XCTAssertTrue(store.isChartPlaylist(id: 103))
+        XCTAssertNil(store.displayFeedBlocks.first?.resources.last?.artworkURL)
+
+        let cover = try XCTUnwrap(URL(string: "https://example.org/cover.jpg"))
+        try await saveDetail(103, cover: cover)
+        _ = try await store.restoreCachedDetail(id: 103)
+        XCTAssertEqual(store.displayFeedBlocks.first?.resources.last?.artworkURL, cover)
+        await store.activate(nil, refresh: false)
+        XCTAssertFalse(store.isChartPlaylist(id: 103))
+        XCTAssertTrue(store.displayFeedBlocks.isEmpty)
+    }
+
     func testDisplayFeedBlocksPreservesNativeFeedWithoutInsertingSupplementals() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -734,6 +780,10 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         )
         XCTAssertEqual(sparseStore.heroReleaseCandidates.map(\.resource.numericID), [601])
         XCTAssertEqual(sparseStore.hotChartID, 801)
+        XCTAssertEqual(sparseStore.officialPlaylistCategory(id: 12), .radarPlaylists)
+        XCTAssertNil(sparseStore.officialPlaylistCategory(id: 13))
+        await sparseStore.activate(nil, refresh: false)
+        XCTAssertNil(sparseStore.officialPlaylistCategory(id: 12))
 
         let richNativeFeed = NeteaseHomeFeed(
             blocks: [
