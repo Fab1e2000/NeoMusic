@@ -1,34 +1,124 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/icon-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/icon-light.png">
+  <img src="docs/screenshots/icon-light.png" width="128" height="128" alt="NeoMusic 图标">
+</picture>
+
 # NeoMusic
 
-NeoMusic 是面向 iPhone 的网易云音乐第三方客户端，采用 SwiftUI 和 UIKit，也支持本地音乐。
+**为 iPhone 打造的第三方云音乐客户端**
 
-- 将音频文件放入应用的 `Documents/音乐` 目录，即可在资料库按歌曲、专辑或艺人浏览，也可整理到本地歌单。本地播放无需登录。
-- 登录网易云后可浏览首页个性化推荐（每日推荐、私人雷达、相似艺人/歌曲漫游、风格与回忆歌单等）、搜索音乐、管理喜爱歌曲和自建歌单，并支持在线边播边缓、蜂窝省流设置及离线下载。自建网易云歌单也可在本机编入本地曲目，本地曲目的位置随账号保存在设备上。
-- 迷你播放器和全屏播放器共用播放队列。全屏页支持横屏布局、沉浸模式、歌词与播放历史，锁屏界面可控制播放与收藏红心。开启 AutoMix 后，具备分析数据的曲目可按节拍衔接。
-- 主屏幕支持小号（2×2）「正在播放」纯封面桌面小组件，随切歌实时同步专辑封面，无播放队列时自动按每日推荐、喜爱歌曲或本地曲库补位，适配浅色、深色及透明/染色桌面模式，轻点即可打开应用。
+Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组件
 
-## 环境要求
+[![Release](https://img.shields.io/github/v/release/Fab1e2000/NeoMusic?style=flat-square&color=E53757&label=release)](https://github.com/Fab1e2000/NeoMusic/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Fab1e2000/NeoMusic/total?style=flat-square&color=E53757)](https://github.com/Fab1e2000/NeoMusic/releases)
+[![iOS 27+](https://img.shields.io/badge/iOS-27%2B-111111?style=flat-square&logo=apple&logoColor=white)](#安装)
+[![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org)
+[![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?style=flat-square)](https://developer.apple.com/xcode/swiftui/)
+[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-8A8F98?style=flat-square)](LICENSE)
 
-- iOS 27.0+ iPhone
-- Xcode 27.1+、Swift 6、[XcodeGen](https://github.com/yonaskolb/XcodeGen)
+[下载](#安装) · [功能](#功能亮点) · [快速上手](#快速上手) · [从源码构建](#从源码构建) · [更新记录](https://github.com/Fab1e2000/NeoMusic/releases)
+
+</div>
+
+<br>
+
+## 应用截图
+
+<table>
+  <tr>
+    <td align="center" width="25%"><a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" width="200" alt="首页：每日推荐、相似歌曲与悬浮迷你播放器"></a><br><b>首页</b></td>
+    <td align="center" width="25%"><a href="docs/screenshots/artist.jpg"><img src="docs/screenshots/artist.jpg" width="200" alt="艺人主页：全幅封面、最新发行与歌曲排行"></a><br><b>艺人</b></td>
+    <td align="center" width="25%"><a href="docs/screenshots/player.jpg"><img src="docs/screenshots/player.jpg" width="200" alt="播放器：专辑封面、无损标识与播放控制"></a><br><b>播放</b></td>
+    <td align="center" width="25%"><a href="docs/screenshots/synced-lyrics.jpg"><img src="docs/screenshots/synced-lyrics.jpg" width="200" alt="逐行高亮歌词"></a><br><b>歌词</b></td>
+  </tr>
+</table>
+
+> [!IMPORTANT]
+> NeoMusic 是个人开发的非官方第三方客户端，与网易云音乐及 Apple 无任何隶属或授权关系，仅供个人学习与交流，免费且不得用于商业用途。使用前请阅读 [免责声明与许可](#免责声明与许可)。
+
+## 功能亮点
+
+### 发现与推荐
+
+- **个性化首页**：集中呈现每日推荐、私人雷达、相似歌曲与艺人漫游、风格与回忆歌单；私人雷达配有动态波纹封面，切回前台时连贯续播
+- **曲风与漫游**：进入风格推荐后可直接在详情页切换曲风，听到喜欢的歌也能顺着相似歌曲继续探索；轻点正在播放的推荐卡片可直接回到播放页
+- **艺人主页与搜索**：全幅封面、最新发行与歌曲排行一屏呈现，支持在线搜索与快速收藏
+
+### 本地与在线融合
+
+- **零门槛本地曲库**：无需登录，将音频放入「文件 → 我的 iPhone → NeoMusic → 音乐」即可自动扫描，按歌曲、专辑与艺人浏览，也可整理为本地歌单；支持 MP3、AAC、M4A、ALAC、FLAC、WAV 与 AIFF
+- **混合歌单**：把本地歌曲直接加入自己创建的云音乐歌单，与在线曲目一起连播（本地歌曲在歌单中的位置按账号保存在本机，换设备不会自动同步）
+- **在线缓存与省流**：支持边播边缓、蜂窝省流设置与离线下载
+
+### 沉浸式播放与歌词
+
+- **原生播放体验**：底部悬浮迷你播放器与全屏播放器共用播放队列，支持逐行高亮歌词、播放历史，以及锁屏与灵动岛控制播放与收藏红心
+- **横屏双栏歌词**：轻点迷你播放器打开歌词，再横置手机，专辑封面与逐行高亮歌词会自动左右分栏呈现
+- **沉浸模式与 AutoMix**：在账户页开启「沉浸模式」（默认关闭）后，专辑、歌单与播放器封面将铺满顶部；开启 AutoMix 后，具备分析数据的曲目可按节拍自然衔接
+
+<p align="center">
+  <a href="docs/screenshots/lyrics.jpg"><img src="docs/screenshots/lyrics.jpg" width="88%" alt="横屏歌词：左侧为专辑封面，右侧逐行高亮当前歌词"></a><br>
+  <b>横屏双栏歌词</b>
+</p>
+
+### 主屏幕与系统外观
+
+- **桌面「正在播放」小组件**：支持小号（2×2）纯封面桌面小组件，随切歌实时同步专辑封面，轻点即可打开应用；无播放队列时自动按每日推荐、喜爱歌曲或本地曲库补位
+- **适配系统外观**：黑白斜条图标与桌面小组件均已适配浅色、深色、透明与染色主屏幕模式
+
+## 运行环境
+
+- iOS 27.0 或更高版本的 iPhone（暂不支持 iPad）
+- 安装到真机：可用于签名的 Apple ID 或开发者账号
+- 从源码构建：Xcode 27.1 或更高版本、Swift 6、[XcodeGen](https://github.com/yonaskolb/XcodeGen)
+
+## 安装
+
+NeoMusic 以未签名的 IPA 形式发布，需使用常用 iOS 签名工具（如 SideStore、AltStore、Sideloadly 或个人开发者证书）签名后安装。
+
+1. 打开 [最新发布页](https://github.com/Fab1e2000/NeoMusic/releases/latest)，在 **Assets** 中下载以 `-unsigned.ipa` 结尾的安装包。
+2. 使用 iOS 签名工具为 IPA 签名并安装到 iPhone。若需使用桌面小组件，请确认签名工具保留了小组件扩展，并为主应用和扩展配置了同一个 App Group。
+
+<details>
+<summary>在 Mac 上校验安装包完整性</summary>
+
+将同一版本的 `SHA256SUMS.txt` 与 IPA 放在同一目录，运行以下命令：
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+</details>
+
+## 快速上手
+
+- **导入本地歌曲**：无需登录。先打开一次 NeoMusic，在系统「文件」进入「我的 iPhone → NeoMusic → 音乐」并拷入音频，返回应用等待扫描完成即可在「资料库」浏览。
+- **发现在线音乐**：在账户页登录云音乐，按提示完成后轻点右上角「完成」，回到首页即可浏览「每日推荐」与「私人雷达」。可播放内容取决于账号与曲目权限。
+- **创建混合歌单**：打开自己创建的云音乐歌单并添加本地曲目，即可把本地收藏与在线音乐放进同一张歌单播放。
 
 ## 从源码构建
 
-开发工作区从相邻的 `../FrontAM` 加载界面包。NeoMusic 0.2.1 对应 FrontAM 0.3.1。准备好配套源码后，在 NeoMusic 根目录运行下列命令。只构建本仓库时可改用 `NeoMusic.xcodeproj`，它按锁文件从远程获取界面包。
+独立工程 `NeoMusic.xcodeproj` 按 `Package.resolved` 中的提交获取界面包 [FrontAM](https://github.com/Fab1e2000/FrontAM)。若要同时修改界面包，请将 FrontAM 放在相邻的 `../FrontAM` 目录，再打开开发工作区。下列命令在 NeoMusic 根目录执行：
 
 ```sh
 brew install xcodegen
 xcodegen generate
-open NeoMusic-Development.xcworkspace
+open NeoMusic.xcodeproj
+# 同时开发 FrontAM 时改用 open NeoMusic-Development.xcworkspace
 ```
 
-`project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行。真机 Debug 使用本机开发团队。在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 并运行。Git 会忽略该本机配置。主应用与小组件扩展（`NeoMusicWidget`）通过 App Group（`group.com.elsterlee.NeoMusic`）共享当前曲目与封面，真机签名需保证两者使用同一开发团队并启用该共享组；若运行环境不支持共享组，主应用仍可正常运行，小组件将显示占位状态。
+`project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行。真机 Debug 使用本机开发团队：在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 运行（Git 会忽略该本机配置）。
+
+主应用与小组件扩展（`NeoMusicWidget`）通过 App Group（`group.com.elsterlee.NeoMusic`）共享当前曲目与封面，真机签名需保证两者使用同一开发团队并启用该共享组；若运行环境不支持共享组，主应用仍可正常运行，小组件将显示占位状态。
 
 ## 本机验证
 
 使用开发工作区构建受影响的 target。若问题只在独立工程中出现，用 `NeoMusic.xcodeproj` 复验并记录锁定的 FrontAM 版本。仅修改文档时核对内容和链接即可。
 
-界面改动按用户提供的 Apple Music 参照，复现相同的起始状态和手势，检查操作过程与结束状态。例如从浅色主页打开深色歌单再返回，观察底栏图标与播放键是否同步变色。可参照[底栏配色记录](docs/Uneed2no.md)选取录屏中的对照帧。交付时注明实际观察到的效果和仍需用户体验确认的部分。
+界面改动按用户提供的 Apple Music 参照，复现相同的起始状态和手势，检查操作过程与结束状态。例如从浅色主页打开深色歌单再返回，观察底栏图标与播放键是否同步变色。可参照 [底栏配色记录](docs/Uneed2no.md) 选取录屏中的对照帧。交付时注明实际观察到的效果和仍需用户体验确认的部分。
 
 核心逻辑改动可在 Xcode Test Navigator 运行对应的 `NeoMusicTests` 测试类，或指定模拟器进行定向测试，例如：
 
@@ -49,16 +139,25 @@ python3 scripts/check-vendor-notices.py
 
 ## 文档
 
-- [歌单封面缩放时的底栏配色记录](docs/Uneed2no.md)
-- [项目规范](AGENTS.md)
+| 文档 | 内容 |
+| --- | --- |
+| [底栏配色记录](docs/Uneed2no.md) | 歌单封面缩放时的底栏配色与对照帧记录 |
+| [项目规范](AGENTS.md) | 交互准则、构建约定与协作说明 |
 
 ## 免责声明与许可
 
-- NeoMusic 为个人开发的非官方第三方客户端，与网易云音乐及 Apple 无隶属或授权关系。
-- 本项目不托管或分发音乐内容，不运行服务端，不收集用户数据。
-- 代码采用 [GNU GPL v3.0](LICENSE) 授权；第三方依赖与来源声明见：
-  - [播放器来源声明](NeoMusic/Features/Player/Resources/PlayerSourceNotices.txt)、[导入清单](NeoMusic/Features/Player/Resources/PlayerSourceManifest.json)与[流媒体解码来源声明](NeoMusic/Features/Player/Resources/FFmpegAudioNotices.txt)
-  - [网易云协议来源声明](NeoMusic/Resources/NeteaseSourceNotices.txt)与[下载音频处理来源声明](NeoMusic/Resources/DownloadSourceNotices.txt)
-  - [第三方许可](NeoMusic/Features/Player/ThirdPartyLicenses.txt)、[GPL-3.0](NeoMusic/Features/Player/Resources/GPL-3.0.txt)、[Nuke 许可](NeoMusic/Features/Player/Resources/Nuke-LICENSE.txt)、[AudioTags 许可](NeoMusic/Resources/AudioTagsLicenses.txt)
-  - [FFmpegAudio 声明](Packages/FFmpegAudio/NOTICE.md)、[AudioTags 来源](Packages/AudioTags/PROVENANCE.md)
-  - [FrontAM 独立仓库与许可声明](https://github.com/Fab1e2000/FrontAM)（含 `THIRD_PARTY_NOTICES.md` 及 vendored `LNPopupUI` / `LNPopupController` 修改说明）
+- NeoMusic 是个人独立开发的**非官方**第三方客户端，与网易云音乐及 Apple 没有任何隶属、合作或授权关系。
+- 本项目**不托管、不转载、不分发**任何音乐内容，**不运行服务端**，不收集用户数据。
+- 仅供个人学习与交流，免费提供，**不得用于商业用途**。
+- 本项目源代码采用 [GNU GPL v3.0](LICENSE) 许可发布；第三方依赖与来源声明如下：
+
+<details>
+<summary>第三方许可与来源声明</summary>
+
+- [播放器来源声明](NeoMusic/Features/Player/Resources/PlayerSourceNotices.txt)、[导入清单](NeoMusic/Features/Player/Resources/PlayerSourceManifest.json)与[流媒体解码来源声明](NeoMusic/Features/Player/Resources/FFmpegAudioNotices.txt)
+- [云音乐协议来源声明](NeoMusic/Resources/NeteaseSourceNotices.txt)与[下载音频处理来源声明](NeoMusic/Resources/DownloadSourceNotices.txt)
+- [第三方许可](NeoMusic/Features/Player/ThirdPartyLicenses.txt)、[GPL-3.0](NeoMusic/Features/Player/Resources/GPL-3.0.txt)、[Nuke 许可](NeoMusic/Features/Player/Resources/Nuke-LICENSE.txt)、[AudioTags 许可](NeoMusic/Resources/AudioTagsLicenses.txt)
+- [FFmpegAudio 声明](Packages/FFmpegAudio/NOTICE.md)、[AudioTags 来源](Packages/AudioTags/PROVENANCE.md)
+- [FrontAM 独立仓库与许可声明](https://github.com/Fab1e2000/FrontAM)（含 `THIRD_PARTY_NOTICES.md` 及 vendored `LNPopupUI` / `LNPopupController` 修改说明）
+
+</details>
