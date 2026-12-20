@@ -1269,7 +1269,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic.Widget;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -1285,7 +1285,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusicTests;
 				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NeoMusic.app/NeoMusic";
 			};
 			name = Debug;
@@ -1366,7 +1366,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusicTests;
 				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NeoMusic.app/NeoMusic";
 			};
 			name = Release;
@@ -1388,7 +1388,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic.Widget;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -1412,7 +1412,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "NeoMusic/NeoMusic-Bridging-Header.h";
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -1493,7 +1493,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "NeoMusic/NeoMusic-Bridging-Header.h";
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};

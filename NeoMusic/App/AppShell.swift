@@ -137,6 +137,16 @@ struct AppShell<Library: View>: View {
             .onChange(of: nowPlaying?.errorMessage != nil, initial: true) { _, showsPlaybackError in
                 if showsPlaybackError { LibraryHaptics.error() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .neoMusicSelectTab)) { note in
+                if let tab = note.object as? AppTab {
+                    isPlayerPresented = false
+                    selection = tab
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .neoMusicToggleNowPlaying)) { _ in
+                guard nowPlaying?.hasCurrent == true else { return }
+                isPlayerPresented.toggle()
+            }
             .nativeAlert("无法播放", message: nowPlaying?.errorMessage, isPresented: Binding(
                 get: { nowPlaying?.errorMessage != nil },
                 set: { if !$0 { nowPlaying?.errorMessage = nil } }

@@ -44,6 +44,71 @@ struct NeoMusicApp: App {
             libraryApp
             #endif
         }
+        .commands {
+            CommandMenu("控制") {
+                let player = runtime.container.player
+                Button(player.isPlaying ? "暂停" : "播放") {
+                    player.togglePlayback()
+                }
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(!player.hasCurrent)
+
+                Button("下一首") {
+                    player.skipForward()
+                }
+                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .disabled(!player.canSkipForward)
+
+                Button("上一首") {
+                    player.skipBackward()
+                }
+                .keyboardShortcut(.leftArrow, modifiers: .command)
+                .disabled(!player.hasCurrent)
+
+                Divider()
+
+                Button(player.isShuffled ? "关闭随机播放" : "随机播放") {
+                    player.isShuffled.toggle()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+                .disabled(!player.hasCurrent)
+
+                Button("切换循环模式") {
+                    player.cycleRepeat()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+                .disabled(!player.hasCurrent)
+
+                Divider()
+
+                Button("显示或隐藏正在播放") {
+                    NotificationCenter.default.post(name: .neoMusicToggleNowPlaying, object: nil)
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!player.hasCurrent)
+            }
+            CommandGroup(after: .sidebar) {
+                Button("主页") {
+                    NotificationCenter.default.post(name: .neoMusicSelectTab, object: AppTab.home)
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("资料库") {
+                    NotificationCenter.default.post(name: .neoMusicSelectTab, object: AppTab.library)
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Button("喜爱歌曲") {
+                    NotificationCenter.default.post(name: .neoMusicSelectTab, object: AppTab.favorites)
+                }
+                .keyboardShortcut("3", modifiers: .command)
+
+                Button("搜索") {
+                    NotificationCenter.default.post(name: .neoMusicSelectTab, object: AppTab.search)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+            }
+        }
         .onChange(of: account.restoredPlaybackIdentity) { _, _ in runtime.completeRestoredPlayback() }
         .onChange(of: account.profile?.userID) { _, _ in
             if runtime.startupTask != nil { runtime.downloads.scheduleMetadataPublication() }
@@ -62,4 +127,9 @@ struct NeoMusicApp: App {
             .environment(\.searchMusicIntegration, search)
             .environment(\.artworkLoadAction, runtime.artworkLoadAction)
     }
+}
+
+extension Notification.Name {
+    static let neoMusicSelectTab = Notification.Name("NeoMusic.SelectTab")
+    static let neoMusicToggleNowPlaying = Notification.Name("NeoMusic.ToggleNowPlaying")
 }

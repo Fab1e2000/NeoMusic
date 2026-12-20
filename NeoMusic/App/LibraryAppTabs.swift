@@ -30,13 +30,53 @@ struct LibraryAppTabs<Library: View>: View {
             : tabOrder
         let playlistTitles = Dictionary(playlistTabs.lazy.filter { !$0.id.isEmpty && !$0.id.contains(",") }
             .map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
-        FrontAMTabs(selection: $selection, colorScheme: colorScheme, order: { order }, retainsHiddenTab: {
+        let sidebarGroups = sidebarTabGroups(excluding: Set(order))
+        let allTabIDs = order + sidebarGroups.flatMap(\.children)
+        FrontAMTabs(selection: $selection, colorScheme: colorScheme,
+                    customizationIdentifier: "com.neomusic.tabs",
+                    order: { order },
+                    sidebarGroups: { sidebarGroups },
+                    retainsHiddenTab: {
             if case .playlist(let id) = $0 { return playlistTitles[id] != nil }
             return true
         }) { environment in
             fallbackNavigations.prunePlaylists(keeping: Set(playlistTitles.keys))
-            return items(for: order, playlistTitles: playlistTitles, environment: environment)
+            return items(for: allTabIDs, playlistTitles: playlistTitles, environment: environment)
         }
+    }
+
+    private func sidebarTabGroups(excluding topLevel: Set<AppTab>) -> [FrontAMTabGroup<AppTab>] {
+        var groups: [FrontAMTabGroup<AppTab>] = []
+        let playlistChildren = playlistTabs
+            .filter { !$0.id.isEmpty && !$0.id.contains(",") }
+            .map { AppTab.playlist($0.id) }
+            .filter { !topLevel.contains($0) }
+        let hasSeparatePlaylistsGroup = !playlistChildren.isEmpty && !topLevel.contains(.playlists)
+
+        let baseLibraryChildren: [AppTab] = hasSeparatePlaylistsGroup
+            ? [.library, .favorites, .albums, .artists, .songs, .downloaded]
+            : [.library, .favorites, .playlists, .albums, .artists, .songs, .downloaded]
+        let libraryChildren = baseLibraryChildren.filter { $0 == .library || !topLevel.contains($0) }
+        if !libraryChildren.isEmpty {
+            groups.append(FrontAMTabGroup(
+                identifier: "sidebar.library",
+                title: "资料库",
+                image: UIImage(systemName: "music.note.square.stack.fill"),
+                replacesTopTab: topLevel.contains(.library) ? .library : nil,
+                children: libraryChildren,
+                sidebarOnly: !topLevel.contains(.library)
+            ))
+        }
+        if hasSeparatePlaylistsGroup {
+            groups.append(FrontAMTabGroup(
+                identifier: "sidebar.playlists",
+                title: "播放列表",
+                image: UIImage(systemName: "music.note.list"),
+                children: [.playlists] + playlistChildren,
+                sidebarOnly: true
+            ))
+        }
+        return groups
     }
 
     func items(for order: [AppTab], playlistTitles: [String: String],

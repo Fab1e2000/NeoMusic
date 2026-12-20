@@ -2,7 +2,7 @@ import FrontAMNavigation
 import SwiftUI
 
 enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
-    case home, library, favorites, playlists, albums, artists, songs, search
+    case home, library, favorites, playlists, albums, artists, songs, downloaded, search
     case playlist(String)
 
     var id: String { rawValue }
@@ -15,6 +15,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .albums: "albums"
         case .artists: "artists"
         case .songs: "songs"
+        case .downloaded: "downloaded"
         case .search: "search"
         case .playlist(let id): "playlist:\(id)"
         }
@@ -28,6 +29,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case "albums": self = .albums
         case "artists": self = .artists
         case "songs": self = .songs
+        case "downloaded": self = .downloaded
         case "search": self = .search
         default:
             guard rawValue.hasPrefix("playlist:") else { return nil }
@@ -45,6 +47,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .albums: "专辑"
         case .artists: "艺人"
         case .songs: "歌曲"
+        case .downloaded: "已下载"
         case .search: "搜索"
         case .playlist: "播放列表"
         }
@@ -58,6 +61,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .albums: "square.stack"
         case .artists: "music.microphone"
         case .songs: "music.note"
+        case .downloaded: "arrow.down.circle"
         case .search: "magnifyingglass"
         }
     }
@@ -68,12 +72,13 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .albums: .category(.albums)
         case .artists: .category(.artists)
         case .songs: .category(.songs)
+        case .downloaded: .category(.downloaded)
         case .playlist(let id): .playlist(id)
         case .home, .library, .search: nil
         }
     }
     static let defaultOrder: [AppTab] = [.home, .library, .search]
-    static let reorderable: [AppTab] = [.home, .library, .favorites, .playlists, .albums, .artists, .songs]
+    static let reorderable: [AppTab] = [.home, .library, .favorites, .playlists, .albums, .artists, .songs, .downloaded]
 }
 
 @MainActor
@@ -111,7 +116,7 @@ enum AppTabOrder {
     static let storageKey = AppDefaultsKey.appTabOrder
     static let hiddenKey = AppDefaultsKey.appTabHidden
     static let maxVisible = 4
-    static let defaultHidden: Set<AppTab> = [.favorites, .playlists, .albums, .artists, .songs]
+    static let defaultHidden: Set<AppTab> = [.favorites, .playlists, .albums, .artists, .songs, .downloaded]
     static var defaultRaw: String { raw([.home, .library]) }
 
     private static let policy = FrontAMTabOrder(fixed: [.search], reorderable: AppTab.reorderable,
