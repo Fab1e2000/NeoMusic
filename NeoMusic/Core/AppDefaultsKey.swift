@@ -21,6 +21,7 @@ enum AppDefaultsKey {
     static let onlineAudioCacheLimitMB = "playback.onlineCache.limitMB"
     static let onlineAudioCacheCellular = "playback.onlineCache.cellular"
     static let immersiveModeEnabled = "appearance.immersiveModeEnabled"
+    static let cachedDeveloperMessage = "account.developerMessage.cache.v1"
 
     static func onlineSearchHistory(owner: String) -> String {
         "search.history.\(owner).online"

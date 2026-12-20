@@ -82,9 +82,14 @@ def check_source(relative: Path, text: str) -> list[str]:
     type_text = re.sub(r'"[A-Za-z_][\w./-]*"', '""', text)
     if not (netease or account_ui or app) and re.search(r"\bNetease\w*\b", type_text):
         errors.append("NetEase types belong in Core/Netease, Features/Account or App assembly")
-    if not netease and re.search(r"\b(?:URLSession|NSURLSession|HTTPCookieStorage|SecItem\w+|CommonCrypto)\b", text):
+    if not netease and re.search(r"\b(?:HTTPCookieStorage|SecItem\w+|CommonCrypto)\b", text):
         errors.append("account transport and credentials belong in Core/Netease")
-    if not (netease or account_ui) and re.search(r"\b(?:URLRequest|HTTPCookie|WKWebView|WKWebsiteDataStore|WebPage)\b", text):
+    release_service = relative == Path("NeoMusic/Core/AppReleaseService.swift")
+    if not (netease or release_service) and re.search(r"\b(?:URLSession|NSURLSession)\b", text):
+        errors.append("account transport and credentials belong in Core/Netease")
+    if not (netease or account_ui or release_service) and re.search(r"\b(?:URLRequest|HTTPCookie|WKWebView|WKWebsiteDataStore|WebPage)\b", text):
+        errors.append("account requests and website authentication are outside the account boundary")
+    if release_service and re.search(r"\b(?:HTTPCookie|WKWebView|WKWebsiteDataStore|WebPage)\b", text):
         errors.append("account requests and website authentication are outside the account boundary")
     if not (netease or account_ui) and re.search(r"(?:music\.163\.com|netease\.session)", text):
         errors.append("NetEase endpoints and credential keys belong in the account boundary")

@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum AccountRoute: Hashable {
-    case settings, login, quality, cache, tabs
+    case settings, login, quality, cache, tabs, developerMessage, checkUpdates
 }
 
 struct AccountPage: View {
@@ -67,6 +67,20 @@ struct AccountPage: View {
                 } footer: {
                     Text("开启后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面（默认关闭）。")
                 }
+                Section {
+                    NavigationLink("开发者留言板", value: AccountRoute.developerMessage)
+                        .accessibilityIdentifier("account.developerMessage")
+                    NavigationLink(value: AccountRoute.checkUpdates) {
+                        HStack {
+                            Text("检查更新")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("v\(Bundle.main.neoMusicShortVersion)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("account.checkUpdates")
+                }
                 #if DEBUG
                 Section {
                     AccountDiagnosticsExportRow()
@@ -102,6 +116,10 @@ struct AccountPage: View {
                     AccountSettingsPage(account: account, authenticationEnabled: authenticationEnabled)
                 case .tabs:
                     TabOrderPage(defaults: tabOrderDefaults)
+                case .developerMessage:
+                    DeveloperMessagePage()
+                case .checkUpdates:
+                    AppUpdatePage()
                 case .login:
                     if authenticationEnabled {
                         NeteaseLoginPage(
