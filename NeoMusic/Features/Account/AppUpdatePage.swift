@@ -159,11 +159,10 @@ struct AppUpdatePage: View {
     private func headerSection(title: String, subtitle: String, badgeColor: Color) -> some View {
         Section {
             HStack(spacing: 14) {
-                Image("AccountBrandIcon")
+                Image("NeoMusicAppIcon")
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 56, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .frame(width: 60, height: 60)
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 4) {
