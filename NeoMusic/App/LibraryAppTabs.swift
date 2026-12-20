@@ -108,7 +108,8 @@ struct LibraryAppTabs<Library: View>: View {
             case .search:
                 let searchNavigation = self.searchNavigation ?? sectionNavigation?(.search)
                 searchNavigation?.configure(environment: environment, destination: searchDestination ?? destination)
-                return FrontAMTabItem(id: id, identifier: id.rawValue, title: id.title, isSearch: true, makeController: {
+                return FrontAMTabItem(id: id, identifier: id.rawValue, title: id.title,
+                                      image: UIImage(systemName: id.systemImage), isSearch: true, makeController: {
                     if let searchNavigation, let searchContent {
                         return searchNavigation.makeNavigationController(root: searchContent, rootTitle: id.title)
                     }
