@@ -1,0 +1,43 @@
+{
+  "name": "NeoMusic",
+  "identifier": "com.elsterlee.NeoMusic.source",
+  "sourceURL": "https://n015.top/neomusic/apps.json",
+  "apps": [
+    {
+      "name": "NeoMusic",
+      "bundleIdentifier": "com.elsterlee.NeoMusic",
+      "developerName": "Elster Lee",
+      "subtitle": "第三方云音乐客户端",
+      "version": "0.3.1",
+      "versionDate": "2026-12-20T19:07:36Z",
+      "versionDescription": "这次更新带来了完整的 iPad 原生适配、设置页开发者留言板与检查更新，并大幅提升了封面加载速度与在线流媒体播放稳定性。\n\n## iPad 原生适配\n\n- 支持 iPadOS 全方向旋转、可折叠侧边栏与顶部悬浮标签栏，并加入外接键盘快捷键。\n- 歌单、专辑、每日推荐与搜索页采用宽屏分栏布局，搭配三段式悬浮迷你播放器与横竖屏分栏全屏播放器。\n- 修复了 iPad 侧边栏登录弹窗、艺人头图、页面遮挡与歌词边缘切边等体验细节。\n\n## 设置与外观\n\n- 在设置页新增手动触发的「开发者留言板」与「检查更新」，支持对接 SideStore 源一键跳转更新或前往发布页。\n- 更新五斜条新版品牌与应用图标，完整适配浅色与深色模式。\n- 取消热启动自动刷新首页，并加入明暗自适应的冷启动音柱动效。\n\n## 播放与封面加载\n\n- 大幅加速艺人头像与专辑封面加载（解耦查询、缩略图分级加载与缓存扩容），修复播放器偶发卡在占位封面的问题，并支持回前台自动重试。\n- 修复在线流媒体预加载、拖动进度、切歌与 AutoMix 衔接时的回调并发竞态崩溃问题，提升后台与连续播放稳定性。",
+      "downloadURL": "https://n015.top/neomusic/NeoMusic-v0.3.1-unsigned.ipa",
+      "localizedDescription": "为 iPhone 与 iPad 打造的第三方云音乐客户端，采用 Apple 原生交互，支持本地与在线混合歌单、逐行歌词与桌面小组件。",
+      "iconURL": "https://n015.top/neomusic/icon.png",
+      "tintColor": "E53757",
+      "size": 41216009,
+      "screenshotURLs": [],
+      "permissions": [
+        {
+          "type": "background-audio",
+          "usageDescription": "在后台和锁屏时继续播放音乐。"
+        },
+        {
+          "type": "bluetooth",
+          "usageDescription": "读取当前耳机型号，以显示对应的音频设备图标。"
+        }
+      ],
+      "versions": [
+        {
+          "version": "0.3.1",
+          "date": "2026-12-20T19:07:36Z",
+          "localizedDescription": "这次更新带来了完整的 iPad 原生适配、设置页开发者留言板与检查更新，并大幅提升了封面加载速度与在线流媒体播放稳定性。\n\n## iPad 原生适配\n\n- 支持 iPadOS 全方向旋转、可折叠侧边栏与顶部悬浮标签栏，并加入外接键盘快捷键。\n- 歌单、专辑、每日推荐与搜索页采用宽屏分栏布局，搭配三段式悬浮迷你播放器与横竖屏分栏全屏播放器。\n- 修复了 iPad 侧边栏登录弹窗、艺人头图、页面遮挡与歌词边缘切边等体验细节。\n\n## 设置与外观\n\n- 在设置页新增手动触发的「开发者留言板」与「检查更新」，支持对接 SideStore 源一键跳转更新或前往发布页。\n- 更新五斜条新版品牌与应用图标，完整适配浅色与深色模式。\n- 取消热启动自动刷新首页，并加入明暗自适应的冷启动音柱动效。\n\n## 播放与封面加载\n\n- 大幅加速艺人头像与专辑封面加载（解耦查询、缩略图分级加载与缓存扩容），修复播放器偶发卡在占位封面的问题，并支持回前台自动重试。\n- 修复在线流媒体预加载、拖动进度、切歌与 AutoMix 衔接时的回调并发竞态崩溃问题，提升后台与连续播放稳定性。",
+          "downloadURL": "https://n015.top/neomusic/NeoMusic-v0.3.1-unsigned.ipa",
+          "size": 41216009,
+          "minOSVersion": "27.0",
+          "sha256": "bfd3c5ede4ee31241b159016e0f9e00036fca85a48df8742078b17b638a71d7d"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+# 公开的 Release 写回 SideStore / AltStore 软件源。
+# 草稿附件不能公开下载，所以创建草稿时不更新 sidestore/apps.json。
+# release 事件只读取默认分支上的工作流；这份文件需要在 main 上才会运行。
+name: SideStore source
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已公开的版本标签，例如 v0.3.1
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sidestore-source
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Write the source for the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a release tag in vX.Y.Z format"
+            exit 1
+          fi
+          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          python3 scripts/sidestore_source.py --from-github --tag "$TAG"
+
+      - name: Publish the package on n015.top
+        env:
+          DEPLOY_KEY: ${{ secrets.NEOMUSIC_BLOG_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -z "$DEPLOY_KEY" ]]; then
+            echo "::error::缺少 Actions secret NEOMUSIC_BLOG_KEY"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/neomusic
+          chmod 600 ~/.ssh/neomusic
+          printf '%s\n' 'n015.top ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBhZA+79dAGqkvQjrVjdZI//7h83DsTUjd89Bi+xVQjP' >> ~/.ssh/known_hosts
+          ipa=$(mktemp)
+          gh release download "$TAG" --pattern 'NeoMusic-*-unsigned.ipa' --output "$ipa" --clobber
+          upload() {
+            local payload
+            payload=$(mktemp)
+            cat > "$payload"
+            local attempt
+            for attempt in 1 2 3; do
+              if timeout 600 ssh -i ~/.ssh/neomusic \
+                -o IdentitiesOnly=yes \
+                -o ConnectTimeout=30 \
+                -o ServerAliveInterval=15 \
+                -o ServerAliveCountMax=4 \
+                ubuntu@n015.top "$@" < "$payload"; then
+                rm -f "$payload"
+                return 0
+              fi
+              echo "::warning::上传失败（第 ${attempt} 次）：$*"
+              if [[ "$attempt" -lt 3 ]]; then
+                sleep 10
+              fi
+            done
+            rm -f "$payload"
+            return 1
+          }
+          upload put-ipa "$TAG" < "$ipa"
+          upload put-icon < NeoMusic/Resources/AccountAssets.xcassets/NeoMusicAppIcon.imageset/icon-light.png
+          upload put-json < sidestore/apps.json
+
+      - name: Commit the source on main
+        run: |
+          git add sidestore/apps.json
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "更新 SideStore 软件源到 ${TAG}。"
+            git push origin HEAD:main
+          else
+            echo "main 上的软件源已是 ${TAG}"
+          fi
