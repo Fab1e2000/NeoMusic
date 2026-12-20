@@ -18,6 +18,9 @@ final class OnlineLibraryIntegration {
     }
     private var published: Content?
     private var artworkIndex = ArtworkReverseIndex<Int64, NeteaseMusicSong>()
+    private var knownSessionRevisions: Set<String> = []
+    private var knownRemoteToFile: [URL: URL] = [:]
+    private var knownFileToRemote: [URL: URL] = [:]
     private let projectionCache = OnlineSongProjectionCache()
     private var publishTask: Task<Void, Never>?
     private let artworkBatcher = ArtworkUpdateBatcher()
@@ -91,6 +94,9 @@ final class OnlineLibraryIntegration {
             self?.artworkBatcher.cancel()
             self?.published = nil
             self?.artworkIndex.removeAll()
+            self?.knownSessionRevisions.removeAll()
+            self?.knownRemoteToFile.removeAll()
+            self?.knownFileToRemote.removeAll()
             self?.projectionCache.removeAll()
             self?.defaultDraft = AccountPlaylistDraft()
             container.player.invalidateOnlinePlayback(ownerID: nil)
@@ -203,8 +209,9 @@ final class OnlineLibraryIntegration {
     func restoreReferencedMetadata(player: NowPlayingModel, playlistLibrary: PlaylistLibrary) async {
         guard let music = account.music, let owner = music.userID, account.profile?.userID == owner,
               !Task.isCancelled else { return }
-        let home = account.home, artists = account.artists
-        guard home == nil || home?.userID == owner, artists == nil || artists?.userID == owner else { return }
+        knownSessionRevisions.insert(music.sessionRevision.uuidString)
+        let activeHome = account.home?.userID == owner ? account.home : nil
+        let activeArtists = account.artists?.userID == owner ? account.artists : nil
         let referenced = ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
         var ids = Set<Int64>()
         var fileChecks: [(songID: Int64, path: String)] = []
@@ -213,8 +220,16 @@ final class OnlineLibraryIntegration {
             if item.unavailabilityReason != nil {
                 ids.insert(identity.song)
             } else if item.artworkData == nil {
-                if let url = item.artworkURL {
-                    fileChecks.append((identity.song, url.path))
+                let coverURL: URL?
+                if let url = item.artworkURL { coverURL = url }
+                else if case .file(let url) = item.artwork { coverURL = url }
+                else { coverURL = nil }
+                if let coverURL {
+                    if coverURL.isFileURL {
+                        fileChecks.append((identity.song, coverURL.path))
+                    } else {
+                        ids.insert(identity.song)
+                    }
                 } else {
                     ids.insert(identity.song)
                 }
@@ -226,17 +241,21 @@ final class OnlineLibraryIntegration {
             ids.formUnion(missingFiles)
         }
         guard !ids.isEmpty else { return }
-        let musicRevision = music.sessionRevision, homeRevision = home?.sessionRevision, artistRevision = artists?.sessionRevision
+        let musicRevision = music.sessionRevision
+        let homeRevision = activeHome?.sessionRevision
+        let artistRevision = activeArtists?.sessionRevision
         async let librarySongs = music.restoreCachedSongs(ids: ids)
-        async let homeSongs = home?.restoreCachedSongs(ids: ids)
-        async let artistSongs = artists?.restoreCachedSongs(ids: ids)
+        async let homeSongs = activeHome?.restoreCachedSongs(ids: ids)
+        async let artistSongs = activeArtists?.restoreCachedSongs(ids: ids)
         let recovered = await (librarySongs, homeSongs, artistSongs)
-        guard musicRevision == music.sessionRevision, homeRevision == home?.sessionRevision,
-              artistRevision == artists?.sessionRevision, music.userID == owner,
-              home == nil || home?.userID == owner, artists == nil || artists?.userID == owner,
+        guard musicRevision == music.sessionRevision, music.userID == owner,
               account.profile?.userID == owner, !Task.isCancelled else { return }
+        let validHomeSongs = (activeHome != nil && homeRevision == activeHome?.sessionRevision && activeHome?.userID == owner)
+            ? (recovered.1 ?? []) : []
+        let validArtistSongs = (activeArtists != nil && artistRevision == activeArtists?.sessionRevision && activeArtists?.userID == owner)
+            ? (recovered.2 ?? []) : []
         var recoveredByID: [Int64: NeteaseMusicSong] = [:]
-        for value in recovered.0 + (recovered.1 ?? []) + (recovered.2 ?? []) where !value.unavailable {
+        for value in recovered.0 + validHomeSongs + validArtistSongs where !value.unavailable {
             if recoveredByID[value.id] == nil || recoveredByID[value.id]?.artworkURL == nil {
                 recoveredByID[value.id] = value
             }
@@ -244,8 +263,7 @@ final class OnlineLibraryIntegration {
         let unresolved = ids.filter { recoveredByID[$0]?.artworkURL == nil }
         if !unresolved.isEmpty {
             let resolved = await music.resolveReferencedSongs(ids: unresolved)
-            guard musicRevision == music.sessionRevision, homeRevision == home?.sessionRevision,
-                  artistRevision == artists?.sessionRevision, music.userID == owner,
+            guard musicRevision == music.sessionRevision, music.userID == owner,
                   account.profile?.userID == owner, !Task.isCancelled else { return }
             for value in resolved { recoveredByID[value.id] = value }
         }
@@ -253,6 +271,7 @@ final class OnlineLibraryIntegration {
         let currentReferences = ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
         let currentIDs = Set(currentReferences.filter { $0.onlineOwnerID == String(owner) }.compactMap(\.onlineSongID))
         let values = recoveredByID.values.filter { currentIDs.contains($0.id) }
+        guard !values.isEmpty else { return }
         artworkIndex.merge(values, retaining: currentIDs.union(music.songs.keys), id: \.id, url: \.artworkURL)
         var merged = Dictionary((container.allSongs + currentReferences).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for value in values {
@@ -263,8 +282,13 @@ final class OnlineLibraryIntegration {
         player.reconcileAvailability(songs: songs)
         playlistLibrary.reconcileOnlineSongs(songs)
         player.saveQueue()
-        let adjacent = Set([player.current.onlineSongID, player.previous?.onlineSongID, player.next?.onlineSongID].compactMap { $0 })
-        music.requestArtwork(values.filter { adjacent.contains($0.id) }.compactMap(\.artworkURL))
+        if player.hasCurrent {
+            let adjacent = Set([player.current.onlineSongID, player.previous?.onlineSongID, player.next?.onlineSongID].compactMap { $0 })
+            let adjacentURLs = values.filter { adjacent.contains($0.id) }.compactMap(\.artworkURL)
+            if !adjacentURLs.isEmpty {
+                music.requestArtwork(adjacentURLs)
+            }
+        }
     }
 
     func connectLyrics() async {
@@ -477,6 +501,9 @@ final class OnlineLibraryIntegration {
         if published != nil || projectionCache.count > 0 { notifiedChange = true }
         published = nil
         artworkIndex.removeAll()
+        knownSessionRevisions.removeAll()
+        knownRemoteToFile.removeAll()
+        knownFileToRemote.removeAll()
         projectionCache.removeAll()
         container.songLibrary.replaceOnline([])
         container.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
@@ -551,8 +578,12 @@ final class OnlineLibraryIntegration {
         case .full(let content, let order, let nextArtworkIndex, let ownerChanged, let removedProjectedIDs, let uniqueArtworkURLs):
             if ownerChanged {
                 artworkIndex.removeAll()
+                knownSessionRevisions.removeAll()
+                knownRemoteToFile.removeAll()
+                knownFileToRemote.removeAll()
                 projectionCache.removeAll()
             }
+            knownSessionRevisions.insert(music.sessionRevision.uuidString)
             published = content
             notifiedChange = true
             artworkIndex = nextArtworkIndex
@@ -672,16 +703,37 @@ final class OnlineLibraryIntegration {
         )
     }
 
+    private func recordKnownArtworkFile(remote: URL, file: URL) {
+        let standardized = file.standardizedFileURL
+        knownRemoteToFile[remote] = standardized
+        knownFileToRemote[standardized] = remote
+    }
+
+    private func isSameOwnerMusicArtworkKey(_ id: String, music: NeteaseMusicStore, owner: Int64) -> Bool {
+        guard let key = DeferredArtworkKey(rawValue: id), key.domain == .music else { return false }
+        if key.session == music.sessionRevision.uuidString { return true }
+        if knownSessionRevisions.contains(key.session) { return true }
+        let ownerID = String(owner)
+        return container.player.occurrences.contains {
+            ($0.song.onlineOwnerID == ownerID || $0.song.onlineOwnerID == nil) && $0.song.artwork.loadID == id
+        }
+    }
+
     private func artwork(_ remote: URL?, music: NeteaseMusicStore, placeholder: ArtworkPlaceholder,
                          cachedCovers: [URL: URL]? = nil) -> Artwork {
         guard let remote else { return placeholder == .playlist ? .playlist : .missing }
-        if let file = cachedCovers?[remote] ?? music.cachedArtworkURL(remote) { return .file(file) }
+        knownSessionRevisions.insert(music.sessionRevision.uuidString)
+        if let file = cachedCovers?[remote] ?? music.cachedArtworkURL(remote) {
+            recordKnownArtworkFile(remote: remote, file: file)
+            return .file(file)
+        }
         return .deferred(id: DeferredArtworkKey(domain: .music, session: music.sessionRevision, url: remote).rawValue, placeholder: placeholder)
     }
 
     func requestArtwork(for id: String) {
-        guard let music = account.music, let owner = music.userID, owner == account.profile?.userID,
-              let url = DeferredArtworkRoute.remote(id, session: music.sessionRevision, domain: .music) else { return }
+        guard let music = account.music, let owner = music.userID, owner == account.profile?.userID else { return }
+        let allowStale = isSameOwnerMusicArtworkKey(id, music: music, owner: owner)
+        guard let url = DeferredArtworkRoute.remote(id, session: music.sessionRevision, domain: .music, allowStaleSession: allowStale) else { return }
         music.requestArtwork([url])
     }
 
@@ -704,11 +756,46 @@ final class OnlineLibraryIntegration {
     func cachedArtworkFile(for id: String) async -> URL? {
         guard let music = account.music, let owner = music.userID else { return nil }
         let revision = music.sessionRevision
+        let allowStale = isSameOwnerMusicArtworkKey(id, music: music, owner: owner)
         return await DeferredArtworkRoute.cachedFile(id, session: revision, domain: .music,
+            allowStaleSession: allowStale,
             isCurrent: { revision == music.sessionRevision && music.userID == owner && account.profile?.userID == owner }) { key in
                 guard let url = key.remoteURL else { return nil }
                 return await music.cachedArtworkFile(url)
             }
+    }
+
+    @discardableResult
+    func handleMissingQueueArtworkFile(_ url: URL) -> Bool {
+        guard let music = account.music, let owner = music.userID, owner == account.profile?.userID else { return false }
+        let ownerID = String(owner)
+        let standardized = url.standardizedFileURL
+        var replacements: [String: LibrarySongItem] = [:]
+        var remotesToRequest: [URL] = []
+        for entry in container.player.occurrences {
+            let queued = entry.song
+            guard queued.onlineOwnerID == ownerID || queued.onlineOwnerID == nil else { continue }
+            let fileURL: URL?
+            if let existing = queued.artworkURL { fileURL = existing }
+            else if case .file(let existing) = queued.artwork { fileURL = existing }
+            else { fileURL = nil }
+            guard fileURL?.standardizedFileURL == standardized else { continue }
+            let remote = knownFileToRemote[standardized]
+                ?? queued.onlineSongID.flatMap { artworkIndex[$0]?.artworkURL ?? music.songs[$0]?.artworkURL }
+            guard let remote else { continue }
+            var updated = queued
+            updated.artwork = .deferred(id: DeferredArtworkKey(domain: .music, session: music.sessionRevision, url: remote).rawValue, placeholder: .missing)
+            updated.artworkURL = nil
+            replacements[queued.id] = updated
+            remotesToRequest.append(remote)
+        }
+        guard !replacements.isEmpty else { return false }
+        if let remote = knownFileToRemote.removeValue(forKey: standardized) {
+            knownRemoteToFile.removeValue(forKey: remote)
+        }
+        container.player.updateArtwork(replacements)
+        music.requestArtwork(remotesToRequest)
+        return true
     }
 
     private func scheduleArtworkPublish(_ urls: Set<URL>) {
@@ -721,35 +808,85 @@ final class OnlineLibraryIntegration {
 
     private func publishArtwork(_ urls: Set<URL>) {
         guard container.runtime.isInitialLibraryReady, let music = account.music, let owner = music.userID,
-              owner == account.profile?.userID, published?.owner == owner else { return }
+              owner == account.profile?.userID else { return }
+        let ownerID = String(owner)
+        knownSessionRevisions.insert(music.sessionRevision.uuidString)
         var songs: [String: LibrarySongItem] = [:]
-        for value in artworkIndex.values(matching: urls) {
-            let updated = makeSong(value, owner: owner, music: music)
-            songs[updated.id] = updated
-            if let previous = projectionCache[value.id] {
-                projectionCache[value.id] = OnlineSongProjectionCache.Entry(
-                    owner: String(owner),
-                    revision: music.sessionRevision,
-                    source: value,
-                    isFavorite: previous.isFavorite,
-                    favoriteAddedAt: previous.favoriteAddedAt,
-                    cachedArtworkURL: updated.artworkURL,
-                    item: updated
-                )
+        if published?.owner == owner {
+            for value in artworkIndex.values(matching: urls) {
+                let updated = makeSong(value, owner: owner, music: music)
+                songs[updated.id] = updated
+                if let previous = projectionCache[value.id] {
+                    projectionCache[value.id] = OnlineSongProjectionCache.Entry(
+                        owner: ownerID,
+                        revision: music.sessionRevision,
+                        source: value,
+                        isFavorite: previous.isFavorite,
+                        favoriteAddedAt: previous.favoriteAddedAt,
+                        cachedArtworkURL: updated.artworkURL,
+                        item: updated
+                    )
+                }
+            }
+        }
+        for entry in container.player.occurrences {
+            let queued = entry.song
+            guard songs[queued.id] == nil,
+                  queued.onlineOwnerID == ownerID || queued.onlineOwnerID == nil else { continue }
+            if let loadID = queued.artwork.loadID,
+               let key = DeferredArtworkKey(rawValue: loadID),
+               key.domain == .music,
+               let remote = key.remoteURL,
+               urls.contains(remote),
+               let file = music.cachedArtworkURL(remote) {
+                var replacement = queued
+                replacement.artwork = .file(file)
+                replacement.artworkURL = file
+                songs[queued.id] = replacement
+                recordKnownArtworkFile(remote: remote, file: file)
+            } else if let songID = queued.onlineSongID,
+                      let source = artworkIndex[songID] ?? music.songs[songID],
+                      let remote = source.artworkURL,
+                      urls.contains(remote) {
+                songs[queued.id] = makeSong(source, owner: owner, music: music)
+            } else {
+                let fileURL: URL?
+                if let existing = queued.artworkURL { fileURL = existing }
+                else if case .file(let existing) = queued.artwork { fileURL = existing }
+                else { fileURL = nil }
+                if let fileURL, fileURL.isFileURL {
+                    let standardized = fileURL.standardizedFileURL
+                    if let remote = urls.first(where: { knownRemoteToFile[$0] == standardized }),
+                       music.cachedArtworkURL(remote) == nil {
+                        var replacement = queued
+                        replacement.artwork = artwork(remote, music: music, placeholder: .missing)
+                        replacement.artworkURL = nil
+                        songs[queued.id] = replacement
+                    }
+                }
+            }
+        }
+        for remote in urls {
+            if let file = music.cachedArtworkURL(remote) {
+                recordKnownArtworkFile(remote: remote, file: file)
+            } else if let evictedFile = knownRemoteToFile.removeValue(forKey: remote) {
+                knownFileToRemote.removeValue(forKey: evictedFile)
             }
         }
         var covers: [String: Artwork] = [:]
-        for item in music.playlists {
-            let isOwnPlaylist = item.creatorID == owner
-            let isRadar = !isOwnPlaylist &&
-                RadarPlaylistTheme.match(title: item.title, creator: item.creator, category: account.home?.officialPlaylistCategory(id: item.id)) != nil
-            guard !isRadar else { continue }
-            let isChart = !isOwnPlaylist && (account.home?.isChartPlaylist(id: item.id, playlist: item) == true || item.isOfficialChart)
-            let remote = isChart
-                ? (music.loadedPlaylistCover(id: item.id) ?? account.home?.chartFirstSongArtworkURL(id: item.id))
-                : item.artworkURL
-            if let remote, urls.contains(remote) {
-                covers[PlaylistRouteIdentity.accountID(owner: owner, playlistID: item.id)] = artwork(remote, music: music, placeholder: .playlist)
+        if published?.owner == owner {
+            for item in music.playlists {
+                let isOwnPlaylist = item.creatorID == owner
+                let isRadar = !isOwnPlaylist &&
+                    RadarPlaylistTheme.match(title: item.title, creator: item.creator, category: account.home?.officialPlaylistCategory(id: item.id)) != nil
+                guard !isRadar else { continue }
+                let isChart = !isOwnPlaylist && (account.home?.isChartPlaylist(id: item.id, playlist: item) == true || item.isOfficialChart)
+                let remote = isChart
+                    ? (music.loadedPlaylistCover(id: item.id) ?? account.home?.chartFirstSongArtworkURL(id: item.id))
+                    : item.artworkURL
+                if let remote, urls.contains(remote) {
+                    covers[PlaylistRouteIdentity.accountID(owner: owner, playlistID: item.id)] = artwork(remote, music: music, placeholder: .playlist)
+                }
             }
         }
         container.player.updateArtwork(songs)

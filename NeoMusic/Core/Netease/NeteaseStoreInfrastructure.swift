@@ -155,9 +155,24 @@ final class KeyedPageCacheWriter {
 
 @MainActor
 final class ScopedArtworkLoader {
+    private struct PendingRequest {
+        var demand: NeteaseArtworkCache.Demand
+        var notifyCached: Bool
+    }
+
+    private struct ActiveTask {
+        let id: UUID
+        let demand: NeteaseArtworkCache.Demand
+        let task: Task<Void, Never>
+    }
+
     let cache: NeteaseArtworkCache
     private let session: NeteaseSessionScope
-    private var tasks: [URL: Task<Void, Never>] = [:]
+    private var tasks: [URL: ActiveTask] = [:]
+    private var supersededTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingRequests: [URL: PendingRequest] = [:]
+    private var pendingRevision: UUID?
+    private var readinessWatcher: Task<Void, Never>?
     private var observer: (any NSObjectProtocol)?
     var scope: (() -> String?)?
     var isReady: (() -> Bool)?
@@ -178,6 +193,7 @@ final class ScopedArtworkLoader {
     }
 
     isolated deinit {
+        readinessWatcher?.cancel()
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -194,19 +210,114 @@ final class ScopedArtworkLoader {
         return file
     }
 
-    func request(_ urls: [URL], notifyCached: Bool = true) {
-        guard isReady?() == true, let owner = scope?(), !Task.isCancelled else { return }
+    func request(_ urls: [URL], notifyCached: Bool = true, demand: NeteaseArtworkCache.Demand = .standard) {
+        guard !Task.isCancelled else { return }
+        guard isReady?() == true, scope?() != nil else {
+            enqueuePending(urls, notifyCached: notifyCached, demand: demand)
+            return
+        }
+        if !pendingRequests.isEmpty { flushPending() }
+        startRequests(urls, notifyCached: notifyCached, demand: demand)
+    }
+
+    func flushPending() {
+        guard isReady?() == true, scope?() != nil, !Task.isCancelled else { return }
+        readinessWatcher?.cancel()
+        readinessWatcher = nil
+        guard !pendingRequests.isEmpty else { return }
+        let revision = session.revision
+        guard pendingRevision == nil || pendingRevision == revision else {
+            pendingRequests.removeAll()
+            pendingRevision = nil
+            return
+        }
+        let queued = pendingRequests
+        pendingRequests.removeAll()
+        pendingRevision = nil
+        var grouped: [(demand: NeteaseArtworkCache.Demand, notifyCached: Bool, urls: [URL])] = []
+        for (url, entry) in queued {
+            if let index = grouped.firstIndex(where: { $0.demand == entry.demand && $0.notifyCached == entry.notifyCached }) {
+                grouped[index].urls.append(url)
+            } else {
+                grouped.append((entry.demand, entry.notifyCached, [url]))
+            }
+        }
+        grouped.sort { $0.demand.rank > $1.demand.rank }
+        for batch in grouped {
+            startRequests(batch.urls, notifyCached: batch.notifyCached, demand: batch.demand)
+        }
+    }
+
+    private func enqueuePending(_ urls: [URL], notifyCached: Bool, demand: NeteaseArtworkCache.Demand) {
+        let revision = session.revision
+        if pendingRevision != revision {
+            pendingRequests.removeAll()
+            pendingRevision = revision
+        }
+        var added = false
+        for remote in urls where remote.scheme == "https" {
+            if var existing = pendingRequests[remote] {
+                if demand.rank > existing.demand.rank { existing.demand = demand }
+                existing.notifyCached = existing.notifyCached || notifyCached
+                pendingRequests[remote] = existing
+            } else {
+                pendingRequests[remote] = PendingRequest(demand: demand, notifyCached: notifyCached)
+            }
+            added = true
+        }
+        if added { ensureReadinessWatcher(for: revision) }
+    }
+
+    private func ensureReadinessWatcher(for revision: UUID) {
+        guard readinessWatcher == nil, !pendingRequests.isEmpty else { return }
+        readinessWatcher = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.session.revision == revision {
+                    self.readinessWatcher = nil
+                }
+            }
+            var intervalMs = 25
+            for _ in 0..<240 {
+                guard let self, !Task.isCancelled, self.session.revision == revision, !self.pendingRequests.isEmpty else {
+                    return
+                }
+                if self.isReady?() == true, self.scope?() != nil {
+                    self.flushPending()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(intervalMs))
+                intervalMs = min(intervalMs * 2, 200)
+            }
+        }
+    }
+
+    private func startRequests(_ urls: [URL], notifyCached: Bool, demand: NeteaseArtworkCache.Demand) {
+        guard isReady?() == true, let owner = scope?(), !Task.isCancelled else {
+            enqueuePending(urls, notifyCached: notifyCached, demand: demand)
+            return
+        }
         let revision = session.revision
         var seen = Set<URL>()
         var cached = Set<URL>()
         for remote in urls where seen.insert(remote).inserted {
             if cachedURL(remote) != nil { cached.insert(remote); continue }
-            guard remote.scheme == "https", tasks[remote] == nil else { continue }
-            tasks[remote] = Task { [weak self] in
-                guard let self else { return }
-                defer { if session.revision == revision { tasks[remote] = nil } }
-                await load(remote, owner: owner, revision: revision, demand: .standard)
+            guard remote.scheme == "https" else { continue }
+            if let existing = tasks[remote] {
+                guard demand.rank > existing.demand.rank else { continue }
+                supersededTasks[existing.id] = existing.task
             }
+            let taskID = UUID()
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.session.revision == revision {
+                        if self.tasks[remote]?.id == taskID { self.tasks[remote] = nil }
+                        self.supersededTasks[taskID] = nil
+                    }
+                }
+                await self.load(remote, owner: owner, revision: revision, demand: demand)
+            }
+            tasks[remote] = ActiveTask(id: taskID, demand: demand, task: task)
         }
         if notifyCached, !cached.isEmpty { onChange?(cached) }
     }
@@ -224,10 +335,16 @@ final class ScopedArtworkLoader {
         }
     }
 
-    func task(for remote: URL) -> Task<Void, Never>? { tasks[remote] }
+    func task(for remote: URL) -> Task<Void, Never>? { tasks[remote]?.task }
 
     func takePending(into bag: inout SessionTaskBag) {
-        bag.insert(contentsOf: tasks.values)
+        readinessWatcher?.cancel()
+        readinessWatcher = nil
+        pendingRequests.removeAll()
+        pendingRevision = nil
+        bag.insert(contentsOf: tasks.values.map(\.task))
+        bag.insert(contentsOf: supersededTasks.values)
         tasks.removeAll()
+        supersededTasks.removeAll()
     }
 }

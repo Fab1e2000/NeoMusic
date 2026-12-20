@@ -5,6 +5,8 @@ import Nuke
 import UIKit
 
 @MainActor enum ArtworkImagePipeline {
+    static var onMissingLocalFile: (@MainActor (URL) -> Void)?
+
     static func cached(_ request: PlayerArtworkRequest, usesTargetBounds: Bool = false) -> UIImage? {
         if request.url.isFileURL {
             return LocalArtworkImages.cached(request.url, size: localSize(for: request, usesTargetBounds: usesTargetBounds))
@@ -27,6 +29,11 @@ import UIKit
                 return image
             }
             try Task.checkCancellation()
+            if !FileManager.default.fileExists(atPath: request.url.path) {
+                let missingURL = request.url
+                Task { @MainActor in onMissingLocalFile?(missingURL) }
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: request.url])
+            }
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSURLErrorKey: request.url])
         }
         return try await ImagePipeline.shared.image(for: remoteRequest(request))

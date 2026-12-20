@@ -4,6 +4,8 @@ import Nuke
 
 enum NeteaseArtworkURL {
     static let pixelSize = 1_024
+    static let avatarPixelSize = 400
+    static let supportedPixelSizes: Set<Int> = [pixelSize, avatarPixelSize]
     static let legacyUnversionedPixelSize = 1_024
     private static let nonSquareAvatar = "5639395138885805.jpg"
     private static let squareAvatar = "https://p1.music.126.net/VnZiScyynLG7atLIZ2YPkw==/18686200114669622.jpg"
@@ -18,7 +20,7 @@ enum NeteaseArtworkURL {
         url.lastPathComponent == nonSquareAvatar || url.lastPathComponent == URL(string: squareAvatar)?.lastPathComponent
     }
 
-    static func downloadURL(for canonical: URL) -> URL {
+    static func downloadURL(for canonical: URL, pixelSize: Int = pixelSize) -> URL {
         guard storesSizedVariant(canonical),
               var components = URLComponents(url: canonical, resolvingAgainstBaseURL: false) else { return canonical }
         components.query = nil
@@ -37,6 +39,8 @@ enum NeteaseArtworkPrefetch {
     static let detailSongs = 12
     static let artistSongs = 5
     static let shelfCards = 4
+    static let similarArtists = 6
+    static let searchResults = 8
 }
 
 @MainActor
@@ -49,6 +53,14 @@ final class NeteaseArtworkCache {
             case .standard: .normal
             case .prefetch: .low
             case .foreground: .high
+            }
+        }
+
+        var rank: Int {
+            switch self {
+            case .prefetch: 0
+            case .standard: 1
+            case .foreground: 2
             }
         }
     }
@@ -82,6 +94,8 @@ final class NeteaseArtworkCache {
     private var index = FileIndex()
     private var resources: [String: Resource] = [:]
     private var restored = false
+    private var restoreTasks: [String: Task<Void, Never>] = [:]
+    private var activeRestoreTask: Task<Void, Never>?
     private var loading: [String: LoadingScope] = [:]
     private var prefetches: [String: Int] = [:]
 
@@ -91,6 +105,7 @@ final class NeteaseArtworkCache {
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
+        configuration.httpMaximumConnectionsPerHost = max(configuration.httpMaximumConnectionsPerHost, 8)
         dataLoader = DataLoader(configuration: configuration, validate: { response in
             guard let response = response as? HTTPURLResponse,
                   (200..<300).contains(response.statusCode) else { return URLError(.badServerResponse) }
@@ -101,15 +116,30 @@ final class NeteaseArtworkCache {
 
     func restore(scope: String) async {
         guard !restored, !Task.isCancelled else { return }
-        guard let snapshot = try? await storage.snapshot(), !Task.isCancelled else { return }
-        apply(snapshot)
-        restored = true
+        let task: Task<Void, Never>
+        if let existing = restoreTasks[scope] ?? activeRestoreTask {
+            task = existing
+        } else {
+            let work = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.restoreTasks[scope] = nil
+                    if self.activeRestoreTask != nil { self.activeRestoreTask = nil }
+                }
+                guard let snapshot = try? await self.storage.snapshot() else { return }
+                self.apply(snapshot)
+                self.restored = true
+            }
+            restoreTasks[scope] = work
+            activeRestoreTask = work
+            task = work
+        }
+        await task.value
     }
 
-    func cachedURL(for remote: URL, scope: String) -> URL? {
+    func cachedURL(for remote: URL, scope: String, maxPixelSize: Int? = nil) -> URL? {
         guard !index.files.isEmpty else { return nil }
-        let key = key(remote, scope: scope)
-        for candidate in compatibleKeys(for: key) {
+        for candidate in compatibleKeys(for: remote, scope: scope, maxPixelSize: maxPixelSize) {
             guard let file = index.files[candidate] else { continue }
             resources[candidate] = Resource(scope: scope, remote: remote)
             return file
@@ -117,26 +147,27 @@ final class NeteaseArtworkCache {
         return nil
     }
 
-    func cachedFileURL(for remote: URL, scope: String) async -> URL? {
+    func cachedFileURL(for remote: URL, scope: String, maxPixelSize: Int? = nil) async -> URL? {
         guard !Task.isCancelled, remote.scheme == "https" else { return nil }
-        if let file = cachedURL(for: remote, scope: scope) { return file }
+        if let file = cachedURL(for: remote, scope: scope, maxPixelSize: maxPixelSize) { return file }
         guard !restored else { return nil }
-        for key in compatibleKeys(for: key(remote, scope: scope)) {
+        for key in compatibleKeys(for: remote, scope: scope, maxPixelSize: maxPixelSize) {
             if let snapshot = try? await storage.cachedFile(key: key), !Task.isCancelled { apply(snapshot) }
             guard !Task.isCancelled else { return nil }
-            if let url = cachedURL(for: remote, scope: scope) { return url }
+            if let url = cachedURL(for: remote, scope: scope, maxPixelSize: maxPixelSize) { return url }
         }
         return nil
     }
 
-    func imageURL(for remote: URL, scope: String, demand: Demand = .standard) async throws -> URL {
+    func imageURL(for remote: URL, scope: String, demand: Demand = .standard, maxPixelSize: Int? = nil) async throws -> URL {
         try Task.checkCancellation()
         guard remote.scheme == "https" else { throw URLError(.unsupportedURL) }
         await restore(scope: scope)
         try Task.checkCancellation()
-        if let cached = cachedURL(for: remote, scope: scope) { return cached }
+        if let cached = cachedURL(for: remote, scope: scope, maxPixelSize: maxPixelSize) { return cached }
 
-        let key = key(remote, scope: scope)
+        let targetSize = resolvedPixelSize(maxPixelSize)
+        let key = key(remote, scope: scope, pixelSize: targetSize)
         let joinedPrefetch = demand == .foreground && prefetches[key] != nil
         if demand == .prefetch { prefetches[key, default: 0] += 1 }
         let pipeline: ImagePipeline
@@ -147,6 +178,7 @@ final class NeteaseArtworkCache {
             settings.imageCache = nil
             settings.dataCache = nil
             settings.isResumableDataEnabled = false
+            settings.dataLoadingQueue.maxConcurrentOperationCount = 10
             pipeline = ImagePipeline(configuration: settings)
             loading[scope] = LoadingScope(pipeline: pipeline, consumers: 1)
         }
@@ -158,12 +190,12 @@ final class NeteaseArtworkCache {
 
         let data: Data
         do {
-            data = try await Self.downloadArtwork(remote, pipeline: pipeline, priority: demand.priority)
+            data = try await Self.downloadArtwork(remote, pixelSize: targetSize, pipeline: pipeline, priority: demand.priority)
         } catch {
             try Task.checkCancellation()
             guard joinedPrefetch, !(error is CancellationError) else { throw error }
-            if let cached = cachedURL(for: remote, scope: scope) { return cached }
-            data = try await Self.downloadArtwork(remote, pipeline: pipeline, priority: demand.priority)
+            if let cached = cachedURL(for: remote, scope: scope, maxPixelSize: maxPixelSize) { return cached }
+            data = try await Self.downloadArtwork(remote, pixelSize: targetSize, pipeline: pipeline, priority: demand.priority)
         }
         try Task.checkCancellation()
         let snapshot = try await storage.store(data, key: key)
@@ -226,9 +258,9 @@ final class NeteaseArtworkCache {
         }
     }
 
-    private static func downloadArtwork(_ remote: URL, pipeline: ImagePipeline,
+    private static func downloadArtwork(_ remote: URL, pixelSize: Int, pipeline: ImagePipeline,
                                         priority: ImageRequest.Priority) async throws -> Data {
-        let download = NeteaseArtworkURL.downloadURL(for: remote)
+        let download = NeteaseArtworkURL.downloadURL(for: remote, pixelSize: pixelSize)
         do {
             return try await loadArtworkData(from: download, pipeline: pipeline, priority: priority)
         } catch {
@@ -265,17 +297,32 @@ final class NeteaseArtworkCache {
         ImageRequest.ThumbnailOptions(maxPixelSize: 64).makeThumbnail(with: data) != nil
     }
 
-    private func compatibleKeys(for key: String) -> [String] {
+    private func resolvedPixelSize(_ maxPixelSize: Int?) -> Int {
+        guard let maxPixelSize, maxPixelSize > 0 else { return NeteaseArtworkURL.pixelSize }
+        return min(maxPixelSize, NeteaseArtworkURL.pixelSize)
+    }
+
+    private func compatibleKeys(for remote: URL, scope: String, maxPixelSize: Int?) -> [String] {
+        let target = resolvedPixelSize(maxPixelSize)
+        let primary = key(remote, scope: scope, pixelSize: target)
+        guard NeteaseArtworkURL.storesSizedVariant(remote) else { return [primary] }
+        var candidates = [primary]
+        let fullKey = key(remote, scope: scope, pixelSize: NeteaseArtworkURL.pixelSize)
+        if target < NeteaseArtworkURL.pixelSize, fullKey != primary {
+            candidates.append(fullKey)
+        }
         let suffix = ".v\(NeteaseArtworkURL.legacyUnversionedPixelSize).image"
-        guard NeteaseArtworkURL.pixelSize == NeteaseArtworkURL.legacyUnversionedPixelSize,
-              key.hasSuffix(suffix) else { return [key] }
-        return [key, String(key.dropLast(suffix.count)) + ".image"]
+        if NeteaseArtworkURL.pixelSize == NeteaseArtworkURL.legacyUnversionedPixelSize,
+           fullKey.hasSuffix(suffix) {
+            candidates.append(String(fullKey.dropLast(suffix.count)) + ".image")
+        }
+        return candidates
     }
 
     private var scopeDigests: [String: String] = [:]
 
-    private func key(_ remote: URL, scope: String) -> String {
-        let variant = NeteaseArtworkURL.storesSizedVariant(remote) ? ":\(NeteaseArtworkURL.pixelSize)" : ""
+    private func key(_ remote: URL, scope: String, pixelSize: Int = NeteaseArtworkURL.pixelSize) -> String {
+        let variant = NeteaseArtworkURL.storesSizedVariant(remote) ? ":\(pixelSize)" : ""
         let identity = "\(scope):\(remote.absoluteString)\(variant)" as NSString
         if let cached = keys.object(forKey: identity) { return cached as String }
         let scopeDigest: String
@@ -286,7 +333,7 @@ final class NeteaseArtworkCache {
             scopeDigests[scope] = computed
             scopeDigest = computed
         }
-        let suffix = variant.isEmpty ? ".image" : ".v\(NeteaseArtworkURL.pixelSize).image"
+        let suffix = variant.isEmpty ? ".image" : ".v\(pixelSize).image"
         let filename = scopeDigest + "-"
             + SHA256.hexDigest(of: Data(remote.absoluteString.utf8)) + suffix
         keys.setObject(filename as NSString, forKey: identity)
@@ -390,7 +437,7 @@ actor NeteaseArtworkFiles {
                 let attributes = try url.resourceValues(forKeys: properties)
                 guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
                       let bytes = attributes.fileSize, bytes > 0 else { continue }
-                if let version = identity.version, version != NeteaseArtworkURL.pixelSize {
+                if let version = identity.version, !NeteaseArtworkURL.supportedPixelSizes.contains(version) {
                     if version < NeteaseArtworkURL.pixelSize { obsolete.append(url) }
                     continue
                 }

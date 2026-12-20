@@ -75,6 +75,7 @@ final class NeteaseSearchStore {
                     sessionTask = nil
                     isLoading = false; isLoadingMore = false; isLoadingCategories = false
                     isLoadingCategory = false; isLoadingMoreCategory = false
+                    artworkLoader.flushPending()
                 }
             }
             await previousSession?.value
@@ -109,7 +110,22 @@ final class NeteaseSearchStore {
     }
     func cachedArtwork(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
-    func requestArtwork(_ remote: URL) { artworkLoader.request([remote]) }
+    func requestArtwork(_ remote: URL) { artworkLoader.request([remote], demand: .foreground) }
+    private func prefetchArtwork(in page: NeteaseSearchPage) {
+        var urls: [URL] = []
+        urls.reserveCapacity(NeteaseArtworkPrefetch.searchResults)
+        for group in page.groups {
+            for item in group.items {
+                if let url = item.artworkURL {
+                    urls.append(url)
+                    if urls.count >= NeteaseArtworkPrefetch.searchResults { break }
+                }
+            }
+            if urls.count >= NeteaseArtworkPrefetch.searchResults { break }
+        }
+        guard !urls.isEmpty else { return }
+        artworkLoader.request(urls, notifyCached: false, demand: .prefetch)
+    }
     func recent() -> [String] {
         guard sessionTask == nil else { return [] }
         return defaults.stringArray(forKey: historyKey) ?? []
@@ -169,7 +185,7 @@ final class NeteaseSearchStore {
         }
         if category != name { categoryPage = nil }
         category = name; categoryError = nil; categoryMoreError = nil; isLoadingMoreCategory = false
-        if !force, let cached = categoryCache[name] { categoryPage = cached; isLoadingCategory = false; return }
+        if !force, let cached = categoryCache[name] { categoryPage = cached; isLoadingCategory = false; prefetchArtwork(in: cached); return }
         let generation = generation, credential = credential
         isLoadingCategory = true
         let work = sessionScope.task { [self] in
@@ -178,6 +194,7 @@ final class NeteaseSearchStore {
                 let result = try await client.playlists(category: name, credential: credential)
                 guard !Task.isCancelled, self.generation == generation, categoryID == id else { return }
                 categoryPage = result; categoryCache[name] = result
+                prefetchArtwork(in: result)
             } catch is CancellationError { }
             catch {
                 guard !Task.isCancelled, self.generation == generation, categoryID == id else { return }
@@ -203,6 +220,7 @@ final class NeteaseSearchStore {
                 guard !Task.isCancelled, self.generation == generation, categoryID == id else { return }
                 let result = Self.merging(old, incoming)
                 categoryPage = result; categoryCache[category] = result
+                prefetchArtwork(in: incoming)
             } catch is CancellationError { }
             catch {
                 guard !Task.isCancelled, self.generation == generation, categoryID == id else { return }
@@ -260,7 +278,7 @@ final class NeteaseSearchStore {
         if request?.query != next.query { cache = [:] }
         request = next; error = nil; moreError = nil; isLoadingMore = false
         guard !next.query.isEmpty else { page = nil; isLoading = false; return }
-        if !force, let cached = cache[next] { page = cached; isLoading = false; return }
+        if !force, let cached = cache[next] { page = cached; isLoading = false; prefetchArtwork(in: cached); return }
         if changed { page = nil }
         isLoading = true
         let generation = generation, credential = credential
@@ -271,6 +289,7 @@ final class NeteaseSearchStore {
                     onAuthenticationRequired: sessionScope.authenticationHandler(signedIn: credential != nil))
                 guard !Task.isCancelled, self.generation == generation, searchID == id else { return }
                 page = result; cache[next] = result
+                prefetchArtwork(in: result)
             } catch is CancellationError { }
             catch {
                 guard !Task.isCancelled, self.generation == generation, searchID == id else { return }
@@ -297,6 +316,7 @@ final class NeteaseSearchStore {
                 guard !Task.isCancelled, self.generation == generation, searchID == id else { return }
                 let combined = Self.merging(old, incoming)
                 page = combined; cache[request] = combined
+                prefetchArtwork(in: incoming)
             } catch is CancellationError { }
             catch {
                 guard !Task.isCancelled, self.generation == generation, searchID == id else { return }

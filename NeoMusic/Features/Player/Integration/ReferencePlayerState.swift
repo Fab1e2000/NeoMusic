@@ -68,10 +68,10 @@ import FrontAMPlayer
         let prevIdx = previousIndex
         let nextIdx = currentQueueIndex + 1 < count ? currentQueueIndex + 1 : (repeatMode == .all && !model.queueContinues ? 0 : -1)
         var result: [URL] = []
-        if model.occurrences.indices.contains(prevIdx), let url = model.occurrences[prevIdx].song.artworkURL {
+        if model.occurrences.indices.contains(prevIdx), let url = Self.coverURL(for: model.occurrences[prevIdx].song) {
             result.append(url)
         }
-        if model.occurrences.indices.contains(nextIdx), let url = model.occurrences[nextIdx].song.artworkURL,
+        if model.occurrences.indices.contains(nextIdx), let url = Self.coverURL(for: model.occurrences[nextIdx].song),
            result.first != url {
             result.append(url)
         }
@@ -168,9 +168,14 @@ import FrontAMPlayer
     func removeFromQueue(at index: Int) {
         model.removeQueueEntry(at: index)
     }
+    private static func coverURL(for song: LibrarySongItem) -> URL? {
+        if let url = song.artworkURL { return url }
+        if case .file(let url) = song.artwork { return url }
+        return nil
+    }
     private static func convert(_ song: LibrarySongItem) -> PlayerTrack {
         .init(id: song.id, title: song.title, artists: song.artist, albumTitle: song.album,
-              coverURL: song.artworkURL, duration: Double(song.duration), artworkLoadID: song.artwork.loadID)
+              coverURL: coverURL(for: song), duration: Double(song.duration), artworkLoadID: song.artwork.loadID)
     }
 }
 

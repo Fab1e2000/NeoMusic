@@ -160,8 +160,13 @@ final class SearchMusicIntegration {
                 let categorySongs = model.categoryItems.compactMap(\.song)
                 let categoryResourceIDs = Set(model.categoryItems.map(\.id))
                 let ids = Set(referenced.map(\.id)).union(categorySongs.map(\.id))
-                let owner = store.sessionOwnerID ?? "search-guest"
-                let onlineIDs = Set((referenced + categorySongs).filter { $0.onlineOwnerID == owner }.compactMap(\.onlineSongID))
+                let owner = store.sessionOwnerID
+                let onlineIDs = Set((referenced + categorySongs).compactMap { item -> Int64? in
+                    if let owner {
+                        return item.onlineOwnerID == owner ? item.onlineSongID : nil
+                    }
+                    return DownloadMusicIntegration.guestDownloadSongID(item.id)
+                })
                 publishedSongs = publishedSongs.filter { ids.contains($0.key) }
                 resourceIndex.filter { rid, res in
                     categoryResourceIDs.contains(rid) || res.song.map { onlineIDs.contains($0.id) } == true
@@ -289,12 +294,14 @@ final class SearchMusicIntegration {
                let local = container.songLibrary.song(id: record.relativePath) {
                 song = favorite.applying(to: local)
             } else {
-                let id = OnlineSongIdentity.format(ownerID: store?.sessionOwnerID ?? "search-guest", song: value.id)
+                let id = OnlineSongIdentity.format(ownerID: store?.sessionOwnerID, guestPrefix: "search-guest", song: value.id)
+                let coverFileURL: URL? = if case .file(let url) = cover { url } else { nil }
+                let resolvedArtworkURL = value.artworkURL.flatMap { store?.cachedArtwork($0) } ?? coverFileURL
                 var projected = OnlineSongProjector.makeSong(
                     value,
                     id: id,
                     artwork: cover,
-                    artworkURL: value.artworkURL.flatMap { store?.cachedArtwork($0) },
+                    artworkURL: resolvedArtworkURL,
                     favorite: favorite
                 )
                 if retainingPreviousArtwork {
@@ -433,6 +440,7 @@ final class SearchMusicIntegration {
     }
 
     private func requiresLogin(for song: LibrarySongItem) -> Bool {
+        if DownloadMusicIntegration.guestDownloadSongID(song.id) != nil { return true }
         guard let owner = song.onlineOwnerID else { return false }
         return account.restoredPlaybackIdentity != .signedIn(owner)
     }

@@ -114,7 +114,8 @@ extension NowPlayingModel {
                     if !hasResolvedOnlineIdentity, snapshots[id]?.onlineOwnerID != nil {
                         pendingRestoredSongs[id] = snapshots[id]
                     }
-                    return mergingFavorite(into: offline, from: snapshots[id]?.song)
+                    let snapshotSong = snapshots[id]?.song
+                    return mergingFavorite(into: offline.retainingArtwork(from: snapshotSong), from: snapshotSong)
                 }
                 let metadata = songForID(id).map { mergingFavorite(into: $0, from: snapshots[id]?.song) } ?? snapshots[id]?.song
                 guard let owner = metadata?.onlineOwnerID ?? snapshots[id]?.onlineOwnerID else {
@@ -286,7 +287,12 @@ extension NowPlayingModel {
             let song = occurrences[index].song
             let next: LibrarySongItem
             if let downloaded = offline[song.id] {
-                next = mergingFavorite(into: downloaded, from: song)
+                var merged = downloaded.retainingArtwork(from: song)
+                if merged.artworkURL == nil, merged.artworkData == nil, merged.artwork == .missing,
+                   song.artwork.loadID != nil {
+                    merged.artwork = song.artwork
+                }
+                next = mergingFavorite(into: merged, from: song)
             } else if let owner = song.onlineOwnerID, !hasResolvedOnlineIdentity || owner != resolvedOnlineOwnerID {
                 next = Self.unavailableOnlineSong(song.id)
             } else {

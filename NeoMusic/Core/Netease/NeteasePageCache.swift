@@ -11,9 +11,10 @@ actor NeteasePageCache {
     private let decoder = JSONDecoder()
     private var rowCount: Int?
 
-    init(directory: URL, capacity: Int = 256, legacyDirectoryToDiscard: URL? = nil) {
+    init(directory: URL, capacity: Int = 256, maxCapacity: Int = 256, legacyDirectoryToDiscard: URL? = nil) {
         self.directory = directory
-        self.capacity = min(max(capacity, 1), 256)
+        let upperBound = max(maxCapacity, 1)
+        self.capacity = min(max(capacity, 1), upperBound)
         self.legacyDirectoryToDiscard = legacyDirectoryToDiscard
     }
 

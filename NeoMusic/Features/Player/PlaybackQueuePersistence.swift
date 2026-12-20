@@ -47,7 +47,7 @@ struct PlaybackSongSnapshot: Codable, Sendable {
     let favoriteAddedAt: Date?
     let isPinned: Bool
     let unavailabilityReason: String?
-    let artworkURL: URL?
+    var artworkURL: URL?
     let artworkBackdrop: AlbumArtworkBackdrop?
     let onlineAlbumID: Int64?
     let artistReferences: [Artist]
@@ -113,6 +113,18 @@ actor PlaybackQueuePersistence {
 
     nonisolated static func load(from url: URL) throws -> NowPlayingModel.SavedQueue? {
         guard var state = try AtomicJSONStore.read(NowPlayingModel.SavedQueue.self, from: url) else { return nil }
+        if var songs = state.songs {
+            let manager = FileManager.default
+            var sanitized = false
+            for index in songs.indices {
+                if let cover = songs[index].artworkURL,
+                   !cover.isFileURL || !manager.fileExists(atPath: cover.path) {
+                    songs[index].artworkURL = nil
+                    sanitized = true
+                }
+            }
+            if sanitized { state.songs = songs }
+        }
         if let id = state.snapshotID, let entries = state.entryIDs,
            let progress = try? AtomicJSONStore.read(Progress.self, from: url.appendingPathExtension("progress")),
            progress.snapshotID == id, entries.indices.contains(progress.index),

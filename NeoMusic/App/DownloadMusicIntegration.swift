@@ -435,10 +435,36 @@ final class DownloadMusicIntegration {
         let value = record.song
         let hasFile = isAvailable ?? (availablePaths[value.id] == record.relativePath)
         let owner = OnlineSongIdentity.parseOwnerAndSong(id).map { Int64($0.ownerID) } ?? account.profile?.userID
-        return OnlineSongProjector.makeSong(value, id: id, artwork: local?.artwork ?? .missing,
-            artworkURL: local?.artworkURL, favorite: account.songFavorite(value.id, owner: owner) ?? .unliked,
+        let localHasArtwork = local.map {
+            $0.artwork != .missing || $0.artworkURL != nil || $0.artworkData != nil
+        } ?? false
+        let artwork: Artwork
+        let artworkURL: URL?
+        if localHasArtwork {
+            artwork = local?.artwork ?? .missing
+            artworkURL = local?.artworkURL
+        } else {
+            let fallback = fallbackOnlineArtwork(for: value.artworkURL, owner: owner)
+            artwork = fallback.artwork
+            artworkURL = fallback.url
+        }
+        return OnlineSongProjector.makeSong(value, id: id, artwork: artwork,
+            artworkURL: artworkURL, favorite: account.songFavorite(value.id, owner: owner) ?? .unliked,
             downloaded: .init(record: record, localSong: local,
                 unavailabilityReason: !hasFile && account.music?.userID == nil ? "请登录网易云账号后重试" : nil))
+    }
+
+    private func fallbackOnlineArtwork(for remote: URL?, owner: Int64?) -> (artwork: Artwork, url: URL?) {
+        guard let remote else { return (.missing, nil) }
+        if let music = account.music, let musicOwner = music.userID, owner == nil || musicOwner == owner {
+            if let file = music.cachedArtworkURL(remote) { return (.file(file), file) }
+            return (.deferred(id: DeferredArtworkKey(domain: .music, session: music.sessionRevision, url: remote).rawValue, placeholder: .missing), nil)
+        }
+        if let home = account.home, let homeOwner = home.userID, owner == nil || homeOwner == owner {
+            if let file = home.cachedArtworkURL(remote: remote) { return (.file(file), file) }
+            return (.deferred(id: DeferredArtworkKey(domain: .home, session: home.sessionRevision, url: remote).rawValue, placeholder: .missing), nil)
+        }
+        return (.missing, nil)
     }
 
     private func makeDownloadedAlbums(albumGroups: [(albumID: Int64, firstRecord: NeteaseDownloadRecord)],
@@ -462,7 +488,8 @@ final class DownloadMusicIntegration {
 
     static func guestDownloadSongID(_ id: String) -> Int64? {
         let parts = id.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 2, parts[0] == "catalog-guest" || parts[0] == "home-guest",
+        guard parts.count == 2,
+              parts[0] == "catalog-guest" || parts[0] == "home-guest" || parts[0] == "search-guest",
               let songID = Int64(parts[1]), songID > 0 else { return nil }
         return songID
     }

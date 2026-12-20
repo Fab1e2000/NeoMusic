@@ -17,6 +17,7 @@ final class AppRuntime {
     private var needsForegroundRefresh = false
     private var foregroundResumeTask: Task<Void, Never>?
     private var observingAccountSession = false
+    private var recoveringMissingArtworkFiles: Set<URL> = []
 
     init(account: NeteaseAccount? = nil, container: AppContainer = .shared) {
         let account = account ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
@@ -90,6 +91,9 @@ final class AppRuntime {
             search.connect()
             home.connect()
             artists.connect()
+            ArtworkImagePipeline.onMissingLocalFile = { [weak self] url in
+                self?.handleMissingLocalArtworkFile(url)
+            }
             async let lyricsReady: Void = onlineLibrary.connectLyrics()
             async let online: Void = restoreInitialOnlineContent()
             await container.runtime.restoreCachedState()
@@ -189,6 +193,7 @@ final class AppRuntime {
         }
         if phase == .active, needsForegroundRefresh, container.runtime.isInitialPresentationReady {
             needsForegroundRefresh = false
+            retryCurrentPlaybackArtwork()
             foregroundResumeTask?.cancel()
             foregroundResumeTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
@@ -203,6 +208,9 @@ final class AppRuntime {
                 }
                 await self.container.runtime.refresh()
                 await revalidation.value
+                guard !Task.isCancelled else { return }
+                await self.onlineLibrary.restoreReferencedMetadata()
+                self.retryCurrentPlaybackArtwork()
             }
         }
     }
@@ -248,15 +256,45 @@ final class AppRuntime {
         }
     }
 
+    private func retryCurrentPlaybackArtwork() {
+        home.retryPlaybackArtworkIfNeeded()
+        let player = container.player
+        guard player.hasCurrent else { return }
+        let indices = [player.currentIndex] + [player.nextPlaybackIndex].compactMap { $0 }
+        var seen = Set<String>()
+        for index in indices where player.occurrences.indices.contains(index) {
+            let song = player.occurrences[index].song
+            guard let id = song.artwork.loadID, seen.insert(id).inserted else { continue }
+            if DeferredArtworkKey(rawValue: id)?.domain != .home {
+                requestArtwork(for: id)
+            }
+        }
+    }
+
+    private func handleMissingLocalArtworkFile(_ url: URL) {
+        let standardized = url.standardizedFileURL
+        guard recoveringMissingArtworkFiles.insert(standardized).inserted else { return }
+        Task { @MainActor [weak self] in
+            defer { self?.recoveringMissingArtworkFiles.remove(standardized) }
+            guard let self else { return }
+            if self.home.handleMissingQueueArtworkFile(standardized) { return }
+            if self.onlineLibrary.handleMissingQueueArtworkFile(standardized) { return }
+            await self.onlineLibrary.restoreReferencedMetadata()
+        }
+    }
+
     private func restoreRemainingOnlineContent() async {
         async let homeCache: Void = account.restoreHomeCachedContent()
         async let resumedDownloads: Void = account.resumeRestoredDownloads()
-        async let referenced: Void = onlineLibrary.restoreReferencedMetadata()
         await homeCache
+        if !Task.isCancelled {
+            await onlineLibrary.restoreReferencedMetadata()
+        }
         await resumedDownloads
-        await referenced
         guard !Task.isCancelled else { return }
         await account.revalidate()
+        guard !Task.isCancelled else { return }
+        retryCurrentPlaybackArtwork()
     }
 
 }

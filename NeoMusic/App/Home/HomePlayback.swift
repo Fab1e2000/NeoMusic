@@ -158,9 +158,11 @@ extension HomeMusicIntegration {
             openNowPlaying()
             return true
         }
-        guard let saved = heroStationSessions[key], !saved.songs.isEmpty else {
+        guard var saved = heroStationSessions[key], !saved.songs.isEmpty else {
             return false
         }
+        saved.songs = refreshedHeroStationSongs(saved.songs, home: account.home)
+        heroStationSessions[key] = saved
         let resumeIndex = min(max(saved.currentIndex, 0), saved.songs.count - 1)
         let continuation = saved.continuation
         let shouldStartRoaming = isRoamingContinuation(continuation)

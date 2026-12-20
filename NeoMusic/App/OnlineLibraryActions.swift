@@ -96,20 +96,25 @@ enum OnlineFavoriteAction {
 
 @MainActor
 enum DeferredArtworkRoute {
-    static func key(_ id: String, session: UUID, domain: DeferredArtworkKey.Domain? = nil) -> DeferredArtworkKey? {
-        guard let key = DeferredArtworkKey(rawValue: id), key.session == session.uuidString,
+    static func key(_ id: String, session: UUID, domain: DeferredArtworkKey.Domain? = nil,
+                    allowStaleSession: Bool = false) -> DeferredArtworkKey? {
+        guard let key = DeferredArtworkKey(rawValue: id),
+              allowStaleSession || key.session == session.uuidString,
               domain == nil || key.domain == domain else { return nil }
         return key
     }
 
-    static func remote(_ id: String, session: UUID, domain: DeferredArtworkKey.Domain) -> URL? {
-        key(id, session: session, domain: domain)?.remoteURL
+    static func remote(_ id: String, session: UUID, domain: DeferredArtworkKey.Domain,
+                       allowStaleSession: Bool = false) -> URL? {
+        key(id, session: session, domain: domain, allowStaleSession: allowStaleSession)?.remoteURL
     }
 
     static func cachedFile(_ id: String, session: UUID, domain: DeferredArtworkKey.Domain? = nil,
+                           allowStaleSession: Bool = false,
                            isCurrent: () -> Bool,
                            load: (DeferredArtworkKey) async -> URL?) async -> URL? {
-        guard !Task.isCancelled, isCurrent(), let key = key(id, session: session, domain: domain) else { return nil }
+        guard !Task.isCancelled, isCurrent(),
+              let key = key(id, session: session, domain: domain, allowStaleSession: allowStaleSession) else { return nil }
         let file = await load(key)
         guard !Task.isCancelled, isCurrent() else { return nil }
         return file

@@ -58,11 +58,20 @@ final class NeteaseArtistStore {
         didSet { portraitArtistIDsByURL = nil }
     }
     private var portraitFiles: [Int64: URL] = [:]
+    private struct PortraitDownloadTask {
+        let id: UUID
+        let demand: NeteaseArtworkCache.Demand
+        let task: Task<Void, Never>
+    }
+    private static let maxConcurrentPortraitMetadataTasks = 4
+    private static let portraitMetadataBackoffSchedule: [TimeInterval] = [5, 15, 30, 60]
     @ObservationIgnored private var portraitWaiters: [Int64: [UUID: CheckedContinuation<Void, Never>]] = [:]
     @ObservationIgnored private var portraitQueue: [Int64] = []
     @ObservationIgnored private var portraitTasks: [Int64: Task<Void, Never>] = [:]
+    @ObservationIgnored private var portraitDownloadTasks: [URL: PortraitDownloadTask] = [:]
     @ObservationIgnored private var portraitRetryAfter: [Int64: Date] = [:]
     @ObservationIgnored private var portraitMetadataRetryAfter: Date?
+    @ObservationIgnored private var portraitMetadataBackoffStep = 0
     @ObservationIgnored private var restoringPages: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var restoredPages: Set<String> = []
     func cachedSong(_ id: Int64) -> NeteaseMusicSong? { resolvedSongs[id] }
@@ -108,7 +117,8 @@ final class NeteaseArtistStore {
         let directory = directory ?? AppStoragePaths.neteaseArtistsCache
         self.directory = directory
         pageCache = NeteasePageCache(directory: directory.appendingPathComponent("Pages"))
-        portraitCache = NeteasePageCache(directory: directory.appendingPathComponent("Portraits"))
+        portraitCache = NeteasePageCache(directory: directory.appendingPathComponent("Portraits"),
+                                         capacity: 4_096, maxCapacity: 4_096)
         let artwork = artworkSession.map { NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: $0) } ?? .shared
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pageCache, session: sessionScope)
@@ -135,10 +145,12 @@ final class NeteaseArtistStore {
                 }
             }
             isReady = true
+            artworkLoader.flushPending()
+            recordKnownPortraits(subscribedArtists, token: token)
             publish(.reset)
         }
         if refresh {
-            requestArtwork(subscribedArtists.prefix(6).compactMap(\.artworkURL) + subscribedAlbums.prefix(6).compactMap(\.artworkURL))
+            requestArtwork(subscribedArtists.prefix(6).compactMap(\.artworkURL) + subscribedAlbums.prefix(6).compactMap(\.artworkURL), demand: .prefetch)
             await self.refresh()
         }
     }
@@ -152,8 +164,10 @@ final class NeteaseArtistStore {
         cacheWriter.takePending(into: &pending)
         let consumers = portraitWaiters
         portraitWaiters.removeAll(); portraitQueue.removeAll(); portraitTasks.removeAll()
+        portraitDownloadTasks.removeAll()
         portraitMetadata.removeAll(); portraitFiles.removeAll(); portraitRetryAfter.removeAll()
         portraitMetadataRetryAfter = nil
+        portraitMetadataBackoffStep = 0
         for waiters in consumers.values { for waiter in waiters.values { waiter.resume() } }
         tasks.removeAll(); restoringPages.removeAll(); restoredPages.removeAll()
         resolvedSongs = [:]; songSources = [:]; songOwners = [:]; biographies = [:]; refreshedAt = [:]
@@ -224,6 +238,7 @@ final class NeteaseArtistStore {
             let ids = Self.changedArtistIDs(subscribedArtists, value)
             let changed = subscribedArtists != value
             if changed { subscribedArtists = value }
+            recordKnownPortraits(value, token: token)
             cacheArtwork(value.prefix(6).compactMap(\.artworkURL), token: token)
             return changed ? .subscribedArtists(ids) : nil
         }
@@ -262,11 +277,16 @@ final class NeteaseArtistStore {
             biographies[id] = page.biography
             refreshedAt.merge(page.refreshedAt) { _, new in new }
             if let detail = page.detail { mergeSongs(detail.songs, source: key) }
+            var knownArtists: [NeteaseArtistReference] = []
+            if let artist = page.detail?.artist { knownArtists.append(artist) }
+            if let related = page.similar { knownArtists.append(contentsOf: related) }
+            recordKnownPortraits(knownArtists, token: token)
             publish(.artist(id))
             let urls = [page.detail?.artist.artworkURL].compactMap { $0 }
                 + (page.detail?.songs.prefix(NeteaseArtworkPrefetch.artistSongs).compactMap(\.artworkURL) ?? [])
                 + (page.releases?.prefix(NeteaseArtworkPrefetch.shelfCards).compactMap(\.artworkURL) ?? [])
-            requestArtwork(urls)
+                + (page.similar?.prefix(NeteaseArtworkPrefetch.similarArtists).compactMap(\.artworkURL) ?? [])
+            requestArtwork(urls, demand: .prefetch)
         }
         restoringPages[key] = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
@@ -289,7 +309,7 @@ final class NeteaseArtistStore {
             refreshedAt[key] = page.detail.songs.contains { $0.trackNumber == nil || $0.discNumber == nil } ? nil : page.refreshedAt
             mergeSongs(page.detail.songs, source: key)
             publish(.album(id))
-            requestArtwork([page.detail.album.artworkURL].compactMap { $0 } + page.detail.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL))
+            requestArtwork([page.detail.album.artworkURL].compactMap { $0 } + page.detail.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), demand: .prefetch)
         }
         restoringPages[key] = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
@@ -321,6 +341,7 @@ final class NeteaseArtistStore {
             let previous = details[id]
             let changed = previous?.artist != detail.artist || previous?.biography != detail.biography || previous?.songs != detail.songs
             if changed { details[id] = detail; mergeSongs(detail.songs, source: "artist:\(id)") }
+            recordKnownPortraits([detail.artist], token: token)
             cacheArtwork([detail.artist.artworkURL].compactMap { $0 } + detail.songs.prefix(NeteaseArtworkPrefetch.artistSongs).compactMap(\.artworkURL), token: token)
             return changed ? .artist(id) : nil
         }
@@ -378,6 +399,8 @@ final class NeteaseArtistStore {
             try check(token)
             let changed = similar[id] != value
             if changed { similar[id] = value }
+            recordKnownPortraits(value, token: token)
+            cacheArtwork(value.prefix(NeteaseArtworkPrefetch.similarArtists).compactMap(\.artworkURL), token: token, demand: .prefetch)
             return changed ? .artist(id) : nil
         }
     }
@@ -442,6 +465,7 @@ final class NeteaseArtistStore {
                 subscriptionWriteVersion += 1
                 confirmedArtistWrites[id] = subscriptionWriteVersion
                 subscribedArtists = value
+                recordKnownPortraits(value, token: token)
                 return .subscribedArtists(ids)
             }
             let fetched = try await client.subscribedAlbums(credential: credential)
@@ -464,10 +488,78 @@ final class NeteaseArtistStore {
     }
     func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
-    func requestArtwork(_ urls: [URL]) { artworkLoader.request(urls) }
-    private func cacheArtwork(_ urls: [URL], token: UUID) {
+    func requestArtwork(_ urls: [URL], demand: NeteaseArtworkCache.Demand = .standard) {
+        artworkLoader.request(urls, demand: demand)
+    }
+    private func cacheArtwork(_ urls: [URL], token: UUID, demand: NeteaseArtworkCache.Demand = .prefetch) {
         guard sessionScope.isCurrent(token) else { return }
-        artworkLoader.request(urls, notifyCached: false)
+        artworkLoader.request(urls, notifyCached: false, demand: demand)
+    }
+    private func cachedPortraitURL(_ remote: URL) -> URL? {
+        artworkCache.cachedURL(for: remote, scope: scope, maxPixelSize: NeteaseArtworkURL.avatarPixelSize)
+    }
+    private func cachedPortraitFile(_ remote: URL) async -> URL? {
+        guard isReady, !Task.isCancelled else { return nil }
+        let token = revision, owner = scope
+        let file = await artworkCache.cachedFileURL(for: remote, scope: owner, maxPixelSize: NeteaseArtworkURL.avatarPixelSize)
+        guard isReady, sessionScope.isCurrent(token), owner == scope else { return nil }
+        return file
+    }
+    private func recordKnownPortraits(_ artists: [NeteaseArtistReference], token: UUID) {
+        guard token == revision, isReady else { return }
+        let now = Date()
+        let owner = scope
+        var toPersist: [(Int64, PortraitMetadata)] = []
+        for artist in artists {
+            guard artist.id > 0, let url = artist.artworkURL, Self.isArtistPortrait(url) else { continue }
+            if portraitMetadata[artist.id]?.url != url {
+                let metadata = PortraitMetadata(url: url, checkedAt: now)
+                portraitMetadata[artist.id] = metadata
+                portraitFiles[artist.id] = cachedPortraitURL(url)
+                toPersist.append((artist.id, metadata))
+            } else if portraitFiles[artist.id] == nil, let file = cachedPortraitURL(url) {
+                portraitFiles[artist.id] = file
+            }
+        }
+        guard !toPersist.isEmpty else { return }
+        _ = sessionScope.task { [portraitCache] in
+            for (id, metadata) in toPersist {
+                guard !Task.isCancelled else { return }
+                try? await portraitCache.save(metadata, scope: owner, key: String(id))
+            }
+        }
+    }
+    private func startPortraitImageDownload(_ remote: URL, owner: String, token: UUID,
+                                            demand: NeteaseArtworkCache.Demand) {
+        guard sessionScope.isCurrent(token), owner == scope, remote.scheme == "https" else { return }
+        if cachedPortraitURL(remote) != nil {
+            notifyArtworkChange([remote])
+            return
+        }
+        if let existing = portraitDownloadTasks[remote], demand.rank <= existing.demand.rank {
+            return
+        }
+        let taskID = UUID()
+        let task = sessionScope.task { [self] in
+            defer {
+                if token == revision, portraitDownloadTasks[remote]?.id == taskID {
+                    portraitDownloadTasks[remote] = nil
+                }
+            }
+            do {
+                _ = try await artworkCache.imageURL(
+                    for: remote,
+                    scope: owner,
+                    demand: demand,
+                    maxPixelSize: NeteaseArtworkURL.avatarPixelSize
+                )
+                guard token == revision, owner == scope else { return }
+                notifyArtworkChange([remote])
+            } catch {
+                guard token == revision, owner == scope, !Task.isCancelled else { return }
+            }
+        }
+        portraitDownloadTasks[remote] = PortraitDownloadTask(id: taskID, demand: demand, task: task)
     }
     private struct PortraitMetadata: Codable, Sendable {
         let url: URL?
@@ -512,16 +604,37 @@ final class NeteaseArtistStore {
 
     func prepareLibraryPortrait(_ id: Int64) async {
         guard id > 0, isReady, !Task.isCancelled, libraryPortraitFile(id) == nil else { return }
-        if let remote = knownPortraitURL(id), let file = cachedArtworkURL(remote) {
-            portraitMetadata[id] = .init(url: remote, checkedAt: Date())
-            portraitFiles[id] = file
+        let known = knownPortraitURL(id)
+        if let remote = known ?? portraitMetadata[id]?.url {
+            if let file = cachedPortraitURL(remote) {
+                if portraitMetadata[id]?.url != remote {
+                    portraitMetadata[id] = .init(url: remote, checkedAt: Date())
+                }
+                portraitFiles[id] = file
+                return
+            }
+            if known != nil, portraitMetadata[id]?.url != remote {
+                let metadata = PortraitMetadata(url: remote, checkedAt: Date())
+                portraitFiles[id] = nil
+                portraitMetadata[id] = metadata
+                let owner = scope, key = String(id)
+                _ = sessionScope.task { [portraitCache] in
+                    try? await portraitCache.save(metadata, scope: owner, key: key)
+                }
+            }
+            startPortraitImageDownload(remote, owner: scope, token: revision, demand: .foreground)
             return
         }
         let token = revision, consumer = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard token == revision, !Task.isCancelled else { continuation.resume(); return }
-                if portraitWaiters[id] == nil && portraitTasks[id] == nil { portraitQueue.append(id) }
+                if portraitTasks[id] == nil {
+                    if let existingIndex = portraitQueue.firstIndex(of: id) {
+                        portraitQueue.remove(at: existingIndex)
+                    }
+                    portraitQueue.append(id)
+                }
                 portraitWaiters[id, default: [:]][consumer] = continuation
                 startPortraitRequests()
             }
@@ -539,8 +652,8 @@ final class NeteaseArtistStore {
     }
 
     private func startPortraitRequests() {
-        while portraitTasks.count < 2 && !portraitQueue.isEmpty {
-            let id = portraitQueue.removeFirst(), token = revision
+        while portraitTasks.count < Self.maxConcurrentPortraitMetadataTasks && !portraitQueue.isEmpty {
+            let id = portraitQueue.removeLast(), token = revision
             portraitTasks[id] = sessionScope.task { [self] in
                 while true {
                     let previousURL = knownPortraitURL(id)
@@ -579,7 +692,7 @@ final class NeteaseArtistStore {
         if let known { metadata = .init(url: known, checkedAt: Date()) }
         else { metadata = try? await savedPortraitMetadata(id, token: token) }
         guard let metadata, let remote = metadata.url, sessionScope.isCurrent(token),
-              let file = await cachedArtworkFile(remote), sessionScope.isCurrent(token),
+              let file = await cachedPortraitFile(remote), sessionScope.isCurrent(token),
               knownPortraitURL(id) == known else { return nil }
         portraitMetadata[id] = metadata
         portraitFiles[id] = file
@@ -593,46 +706,72 @@ final class NeteaseArtistStore {
             let known = knownPortraitURL(id)
             if let retry = portraitRetryAfter[id], retry > Date(), known == nil || known == portraitMetadata[id]?.url { return }
             let metadata: PortraitMetadata
+            let shouldPersist: Bool
             if let url = known {
                 metadata = .init(url: url, checkedAt: Date())
+                shouldPersist = portraitMetadata[id]?.url != url
             } else {
                 let saved = try await savedPortraitMetadata(id, token: token)
                 let cached: URL?
                 if let remote = saved?.url {
-                    cached = await cachedArtworkFile(remote)
+                    cached = await cachedPortraitFile(remote)
                     try check(token)
                 } else { cached = nil }
                 if let saved, cached != nil || Date().timeIntervalSince(saved.checkedAt) < 86_400 {
                     metadata = saved
+                    shouldPersist = false
+                } else if let retry = portraitMetadataRetryAfter, retry > Date() {
+                    if let saved, saved.url != nil {
+                        metadata = saved
+                        shouldPersist = false
+                    } else {
+                        return
+                    }
                 } else {
-                    if let retry = portraitMetadataRetryAfter, retry > Date() { return }
                     let url: URL?
                     do {
                         url = try await client.artistPortraitURL(id: id, credential: credential)
                     } catch let error as NeteaseAccountError
                             where error == .server(-460) || error == .server(429) || error == .http(429) {
                         try check(token)
-                        portraitMetadataRetryAfter = Date().addingTimeInterval(300)
+                        let step = min(portraitMetadataBackoffStep, Self.portraitMetadataBackoffSchedule.count - 1)
+                        let delay = Self.portraitMetadataBackoffSchedule[step]
+                        portraitMetadataBackoffStep = min(portraitMetadataBackoffStep + 1, Self.portraitMetadataBackoffSchedule.count - 1)
+                        portraitMetadataRetryAfter = Date().addingTimeInterval(delay)
                         throw error
                     }
                     try check(token)
+                    portraitMetadataBackoffStep = 0
+                    portraitMetadataRetryAfter = nil
                     metadata = .init(url: url.flatMap { Self.isArtistPortrait($0) ? $0 : nil }, checkedAt: Date())
+                    shouldPersist = true
                 }
             }
             if portraitMetadata[id]?.url != metadata.url { portraitFiles[id] = nil }
             portraitMetadata[id] = metadata
-            try? await portraitCache.save(metadata, scope: owner, key: key)
-            try check(token)
-            if let remote = metadata.url {
-                if let existing = artworkLoader.task(for: remote) { await existing.value; try check(token) }
-                _ = try await artworkCache.imageURL(for: remote, scope: owner, demand: .foreground)
+            if shouldPersist {
+                try? await portraitCache.save(metadata, scope: owner, key: key)
                 try check(token)
-                notifyArtworkChange([remote])
+            }
+            if let remote = metadata.url {
+                if let file = cachedPortraitURL(remote) {
+                    if portraitFiles[id] != file { portraitFiles[id] = file }
+                } else {
+                    startPortraitImageDownload(remote, owner: owner, token: token, demand: .foreground)
+                }
             }
         } catch {
             guard token == revision, !Task.isCancelled else { return }
             sessionScope.report(error, revision: token, signedIn: credential != nil)
-            portraitRetryAfter[id] = Date().addingTimeInterval(60)
+            let isRateLimited: Bool
+            if let accountError = error as? NeteaseAccountError {
+                isRateLimited = accountError == .server(-460) || accountError == .server(429) || accountError == .http(429)
+            } else {
+                isRateLimited = false
+            }
+            if !isRateLimited {
+                portraitRetryAfter[id] = Date().addingTimeInterval(15)
+            }
         }
     }
 
@@ -649,7 +788,7 @@ final class NeteaseArtistStore {
         if let reverse = portraitArtistIDsByURL {
             for remote in urls {
                 guard let ids = reverse[remote] else { continue }
-                let file = cachedArtworkURL(remote)
+                let file = cachedPortraitURL(remote)
                 for id in ids {
                     if portraitFiles[id] != file { portraitFiles[id] = file }
                 }

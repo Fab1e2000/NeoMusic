@@ -349,7 +349,7 @@ import Observation
     func requestArtwork(for id: String) {
         guard let store, store.userID == owner,
               let url = DeferredArtworkRoute.remote(id, session: store.sessionRevision, domain: .artists) else { return }
-        store.requestArtwork([url])
+        store.requestArtwork([url], demand: .foreground)
     }
 
     func cachedArtworkFile(for id: String) async -> URL? {
