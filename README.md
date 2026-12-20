@@ -8,13 +8,13 @@
 
 # NeoMusic
 
-**为 iPhone 打造的第三方云音乐客户端**
+**为 iPhone 与 iPad 打造的第三方云音乐客户端**
 
 Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组件
 
 [![Release](https://img.shields.io/github/v/release/Fab1e2000/NeoMusic?style=flat-square&color=E53757&label=release)](https://github.com/Fab1e2000/NeoMusic/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Fab1e2000/NeoMusic/total?style=flat-square&color=E53757)](https://github.com/Fab1e2000/NeoMusic/releases)
-[![iOS 27+](https://img.shields.io/badge/iOS-27%2B-111111?style=flat-square&logo=apple&logoColor=white)](#安装)
+[![iOS / iPadOS 27+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-27%2B-111111?style=flat-square&logo=apple&logoColor=white)](#安装)
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org)
 [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?style=flat-square)](https://developer.apple.com/xcode/swiftui/)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-8A8F98?style=flat-square)](LICENSE)
@@ -49,7 +49,7 @@ Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组
 
 ### 本地与在线融合
 
-- **零门槛本地曲库**：无需登录，将音频放入「文件 → 我的 iPhone → NeoMusic → 音乐」即可自动扫描，按歌曲、专辑与艺人浏览，也可整理为本地歌单；支持 MP3、AAC、M4A、ALAC、FLAC、WAV 与 AIFF
+- **零门槛本地曲库**：无需登录，将音频放入「文件 → 我的 iPhone / 我的 iPad → NeoMusic → 音乐」即可自动扫描，按歌曲、专辑与艺人浏览，也可整理为本地歌单；支持 MP3、AAC、M4A、ALAC、FLAC、WAV 与 AIFF
 - **混合歌单**：把本地歌曲直接加入自己创建的云音乐歌单，与在线曲目一起连播（本地歌曲在歌单中的位置按账号保存在本机，换设备不会自动同步）
 - **在线缓存与省流**：支持边播边缓、蜂窝省流设置与离线下载
 
@@ -68,10 +68,11 @@ Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组
 
 - **桌面「正在播放」小组件**：支持小号（2×2）纯封面桌面小组件，随切歌实时同步专辑封面，轻点即可打开应用；无播放队列时自动按每日推荐、喜爱歌曲或本地曲库补位
 - **适配系统外观**：黑白斜条图标与桌面小组件均已适配浅色、深色、透明与染色主屏幕模式
+- **iPad 原生适配**：支持全方向旋转、可折叠侧边栏与顶部悬浮标签栏、宽屏分栏歌单/专辑/每日推荐详情页、三段式悬浮迷你播放器以及横竖屏分栏全屏播放器
 
 ## 运行环境
 
-- iOS 27.0 或更高版本的 iPhone（暂不支持 iPad）
+- iOS 27.0 或更高版本的 iPhone，以及 iPadOS 27.0 或更高版本的 iPad
 - 安装到真机：可用于签名的 Apple ID 或开发者账号
 - 从源码构建：Xcode 27.1 或更高版本、Swift 6、[XcodeGen](https://github.com/yonaskolb/XcodeGen)
 
@@ -80,7 +81,7 @@ Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组
 NeoMusic 以未签名的 IPA 形式发布，需使用常用 iOS 签名工具（如 SideStore、AltStore、Sideloadly 或个人开发者证书）签名后安装。
 
 1. 打开 [最新发布页](https://github.com/Fab1e2000/NeoMusic/releases/latest)，在 **Assets** 中下载以 `-unsigned.ipa` 结尾的安装包。
-2. 使用 iOS 签名工具为 IPA 签名并安装到 iPhone。若需使用桌面小组件，请确认签名工具保留了小组件扩展，并为主应用和扩展配置了同一个 App Group。
+2. 使用 iOS 签名工具为 IPA 签名并安装到 iPhone 或 iPad。若需使用桌面小组件，请确认签名工具保留了小组件扩展，并为主应用和扩展配置了同一个 App Group。
 
 <details>
 <summary>在 Mac 上校验安装包完整性</summary>
@@ -95,7 +96,7 @@ shasum -a 256 -c SHA256SUMS.txt
 
 ## 快速上手
 
-- **导入本地歌曲**：无需登录。先打开一次 NeoMusic，在系统「文件」进入「我的 iPhone → NeoMusic → 音乐」并拷入音频，返回应用等待扫描完成即可在「资料库」浏览。
+- **导入本地歌曲**：无需登录。先打开一次 NeoMusic，在系统「文件」进入「我的 iPhone / 我的 iPad → NeoMusic → 音乐」并拷入音频，返回应用等待扫描完成即可在「资料库」浏览。
 - **发现在线音乐**：在账户页登录云音乐，按提示完成后轻点右上角「完成」，回到首页即可浏览「每日推荐」与「私人雷达」。可播放内容取决于账号与曲目权限。
 - **创建混合歌单**：打开自己创建的云音乐歌单并添加本地曲目，即可把本地收藏与在线音乐放进同一张歌单播放。
 
@@ -110,7 +111,7 @@ open NeoMusic.xcodeproj
 # 同时开发 FrontAM 时改用 open NeoMusic-Development.xcworkspace
 ```
 
-`project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 模拟器即可构建运行。真机 Debug 使用本机开发团队：在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 运行（Git 会忽略该本机配置）。
+`project.yml` 为工程配置唯一来源。选择 `NeoMusic` scheme 与 iPhone 或 iPad 模拟器即可构建运行。真机 Debug 使用本机开发团队：在 `Config/Signing.local.xcconfig` 中填写 `DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID`，然后在 Xcode 选择已配对的 iPhone 或 iPad 运行（Git 会忽略该本机配置）。
 
 主应用与小组件扩展（`NeoMusicWidget`）通过 App Group（`group.com.elsterlee.NeoMusic`）共享当前曲目与封面，真机签名需保证两者使用同一开发团队并启用该共享组；若运行环境不支持共享组，主应用仍可正常运行，小组件将显示占位状态。
 
