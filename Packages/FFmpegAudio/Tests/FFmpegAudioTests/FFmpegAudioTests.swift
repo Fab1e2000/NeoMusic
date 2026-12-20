@@ -191,7 +191,74 @@ final class FFmpegAudioTests: XCTestCase {
         XCTAssertEqual(player.state, .playing)
         XCTAssertEqual(player.progress, replayTarget, accuracy: 0.2)
     }
+
+    func testConcurrentCallbackMutationDuringDecodeAndReentrantClear() throws {
+        let fileURL = Self.fixturesDir.appendingPathComponent("cbr.mp3")
+        let data = try Data(contentsOf: fileURL)
+        let server = try LocalRangeHTTPServer(data: data)
+        defer { server.stop() }
+
+        let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+        defer { player.stop() }
+
+        // 1. Reentrancy: mutating callbacks and calling pause() synchronously inside onBufferedDurationChanged must not deadlock.
+        let reentrantCleared = expectation(description: "reentrant callback clear completed without deadlock")
+        let stateBox = TestStateBox()
+        let lock = NSLock()
+        player.onBufferedDurationChanged = { [weak player] duration in
+            guard duration > 0 else { return }
+            let shouldFire = lock.withLock { () -> Bool in
+                guard !stateBox.fulfilledInitial else { return false }
+                stateBox.fulfilledInitial = true
+                return true
+            }
+            guard shouldFire else { return }
+            player?.onBufferedDurationChanged = nil
+            player?.pause()
+            reentrantCleared.fulfill()
+        }
+        player.play(url: server.url, initialPosition: 0, startPlaying: false)
+        wait(for: [reentrantCleared], timeout: 4.0)
+        XCTAssertNil(player.onBufferedDurationChanged)
+
+        // 2. Concurrent reads/writes of all four callbacks from multiple threads while decoding and stopping.
+        player.play(url: server.url, initialPosition: 0, startPlaying: true)
+        let group = DispatchGroup()
+        let writerQueues = (0..<4).map { DispatchQueue(label: "test.callback.writer.\($0)") }
+        for queue in writerQueues {
+            group.enter()
+            queue.async {
+                for i in 0..<250 {
+                    let token = SendableHeapToken()
+                    if i.isMultiple(of: 2) {
+                        player.onStateChanged = { _ in _ = token }
+                        player.onFinished = { _ in _ = token }
+                        player.onError = { _ in _ = token }
+                        player.onBufferedDurationChanged = { _ in _ = token }
+                    } else {
+                        player.onStateChanged = nil
+                        player.onFinished = nil
+                        player.onError = nil
+                        player.onBufferedDurationChanged = nil
+                    }
+                    _ = player.onStateChanged
+                    _ = player.onFinished
+                    _ = player.onError
+                    _ = player.onBufferedDurationChanged
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success, "Concurrent callback mutations timed out")
+        player.onStateChanged = nil
+        player.onFinished = nil
+        player.onError = nil
+        player.onBufferedDurationChanged = nil
+        player.stop()
+    }
 }
+
+private final class SendableHeapToken: Sendable {}
 
 private final class TestStateBox: @unchecked Sendable {
     private let lock = NSLock()

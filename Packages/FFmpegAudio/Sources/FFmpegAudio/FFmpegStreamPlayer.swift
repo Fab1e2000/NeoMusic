@@ -143,11 +143,6 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     private let startupBufferFrames: Int
     private let seekReadyFrames: Int = 1024
 
-    public var onStateChanged: (@Sendable (FFmpegPlayerState) -> Void)?
-    public var onFinished: (@Sendable (Double) -> Void)?
-    public var onError: (@Sendable (Error) -> Void)?
-    public var onBufferedDurationChanged: (@Sendable (TimeInterval) -> Void)?
-
     private let ringBuffer: PCMRingBuffer
     private let renderControl: OpaquePointer
     private let stateLock = NSLock()
@@ -155,6 +150,10 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
     // Control-plane state protected by `stateLock` (NEVER acquired on the CoreAudio real-time thread).
     // Real-time-visible flags, state, volume, and progress are mirrored lock-free in `renderControl`.
+    private var _onStateChanged: (@Sendable (FFmpegPlayerState) -> Void)?
+    private var _onFinished: (@Sendable (Double) -> Void)?
+    private var _onError: (@Sendable (Error) -> Void)?
+    private var _onBufferedDurationChanged: (@Sendable (TimeInterval) -> Void)?
     private var _isOpened: Bool = false
     private var _duration: Double = 0
     private var _pendingSeekTarget: Double?
@@ -164,6 +163,55 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     private var decoder: OpaquePointer?
     private var mediaSource: ChunkedHTTPMediaSource?
     private var decodeThread: Thread?
+
+    public var onStateChanged: (@Sendable (FFmpegPlayerState) -> Void)? {
+        get { stateLock.withLock { _onStateChanged } }
+        set {
+            // Release any previous closure outside `stateLock` to prevent reentrant deadlocks from deinit.
+            let previous = stateLock.withLock {
+                let old = _onStateChanged
+                _onStateChanged = newValue
+                return old
+            }
+            _ = previous
+        }
+    }
+
+    public var onFinished: (@Sendable (Double) -> Void)? {
+        get { stateLock.withLock { _onFinished } }
+        set {
+            let previous = stateLock.withLock {
+                let old = _onFinished
+                _onFinished = newValue
+                return old
+            }
+            _ = previous
+        }
+    }
+
+    public var onError: (@Sendable (Error) -> Void)? {
+        get { stateLock.withLock { _onError } }
+        set {
+            let previous = stateLock.withLock {
+                let old = _onError
+                _onError = newValue
+                return old
+            }
+            _ = previous
+        }
+    }
+
+    public var onBufferedDurationChanged: (@Sendable (TimeInterval) -> Void)? {
+        get { stateLock.withLock { _onBufferedDurationChanged } }
+        set {
+            let previous = stateLock.withLock {
+                let old = _onBufferedDurationChanged
+                _onBufferedDurationChanged = newValue
+                return old
+            }
+            _ = previous
+        }
+    }
 
     public init(bufferSizeInSeconds: Double = 8.0, startupBufferSeconds: Double = 0.15) {
         self.renderAudioFormat = AVAudioFormat(
@@ -470,8 +518,10 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
         if (events & FF_RENDER_EVENT_FINISHED) != 0 {
             notifyState(.stopped)
-            let cb = onFinished
-            DispatchQueue.main.async { cb?(finishedPTS) }
+            let cb = stateLock.withLock { _onFinished }
+            if let cb {
+                DispatchQueue.main.async { cb(finishedPTS) }
+            }
         }
     }
 
@@ -612,7 +662,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                     notifyState(eofTransition)
                 }
                 let buffered = bufferedDuration
-                onBufferedDurationChanged?(buffered)
+                notifyBufferedDuration(buffered)
                 // Stay alive until stopped or user seeks back from EOF, draining RT finish events within ~15ms.
                 decodeCondition.lock()
                 while isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
@@ -652,7 +702,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 if !isSessionActive(sessionID) || hasPendingSeek(sessionID: sessionID) { continue }
 
                 let buffered = bufferedDuration
-                onBufferedDurationChanged?(buffered)
+                notifyBufferedDuration(buffered)
 
                 // Transition out of `.buffering` as soon as enough PCM frames are ready,
                 // without depending solely on Core Audio render callbacks to wake state transitions.
@@ -718,9 +768,16 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         decodeCondition.unlock()
     }
 
+    private func notifyBufferedDuration(_ duration: TimeInterval) {
+        let cb = stateLock.withLock { _onBufferedDurationChanged }
+        cb?(duration)
+    }
+
     private func notifyState(_ newState: FFmpegPlayerState) {
-        let cb = onStateChanged
-        DispatchQueue.main.async { cb?(newState) }
+        let cb = stateLock.withLock { _onStateChanged }
+        if let cb {
+            DispatchQueue.main.async { cb(newState) }
+        }
     }
 
     private func reportError(_ error: Error, sessionID: UInt64? = nil) {
@@ -735,8 +792,10 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
         guard shouldReport else { return }
         notifyState(.error)
-        let cb = onError
-        DispatchQueue.main.async { cb?(error) }
+        let cb = stateLock.withLock { _onError }
+        if let cb {
+            DispatchQueue.main.async { cb(error) }
+        }
     }
 }
 
