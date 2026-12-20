@@ -2,27 +2,75 @@ import CryptoKit
 import Foundation
 import FrontAMCore
 import ImageIO
+import Observation
 import UIKit
 import UniformTypeIdentifiers
 import WidgetKit
+
+/// Serializes all widget cover writes, snapshot writes, and stale-cover pruning in monotonic
+/// generation order so an async cleanup task can never delete a freshly written cover image.
+actor NowPlayingWidgetDiskCommitter {
+    struct PreparedCover: Sendable {
+        let fileName: String
+        let jpegData: Data?
+    }
+
+    private var latestCommittedGeneration: UInt64 = 0
+
+    func commit(
+        generation: UInt64,
+        snapshot: NowPlayingWidgetSnapshot,
+        cover: PreparedCover?,
+        keepFiles: Set<String>,
+        baseURL: URL?
+    ) -> Bool {
+        guard generation >= latestCommittedGeneration else { return false }
+        latestCommittedGeneration = generation
+
+        if let cover, let artworkDir = NowPlayingWidgetStore.artworkDirectoryURL(baseURL: baseURL) {
+            try? FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
+            let destination = artworkDir.appending(path: cover.fileName, directoryHint: .notDirectory)
+            if !FileManager.default.fileExists(atPath: destination.path), let jpegData = cover.jpegData {
+                try? jpegData.write(
+                    to: destination,
+                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                )
+            }
+        }
+
+        guard NowPlayingWidgetStore.writeSnapshot(snapshot, baseURL: baseURL) else {
+            return false
+        }
+        NowPlayingWidgetStore.pruneArtwork(keeping: keepFiles, baseURL: baseURL)
+        return true
+    }
+}
 
 @MainActor
 final class NowPlayingWidgetCoordinator {
     static let shared = NowPlayingWidgetCoordinator()
 
     private weak var runtime: AppRuntime?
+    private let baseURLOverride: URL?
+    private let reloadTimelines: @MainActor @Sendable () -> Void
+    private let diskCommitter = NowPlayingWidgetDiskCommitter()
     private var debounceTask: Task<Void, Never>?
     private var publishTask: Task<Void, Never>?
     private var artworkFetchTasks: [String: Task<Void, Never>] = [:]
     private var lastPublishedFingerprint: VisualFingerprint?
     private var generation: UInt64 = 0
-    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var observedAccountOwnerID: String?
+    private var forceNextCommit = false
 
     private struct VisualFingerprint: Equatable {
+        let sourceKind: NowPlayingWidgetSourceKind
+        let trackID: String?
         let artworkFileName: String?
         let backdrop: NowPlayingWidgetBackdrop?
 
         init(_ snapshot: NowPlayingWidgetSnapshot) {
+            sourceKind = snapshot.sourceKind
+            trackID = snapshot.current?.id
             artworkFileName = snapshot.current?.artworkFileName
             backdrop = snapshot.current?.backdrop
         }
@@ -37,16 +85,64 @@ final class NowPlayingWidgetCoordinator {
         let backdrop: NowPlayingWidgetBackdrop?
     }
 
+    init(
+        baseURL: URL? = nil,
+        reloadTimelines: @escaping @MainActor @Sendable () -> Void = {
+            WidgetCenter.shared.reloadTimelines(ofKind: NowPlayingWidgetConstants.widgetKind)
+        }
+    ) {
+        self.baseURLOverride = baseURL
+        self.reloadTimelines = reloadTimelines
+    }
+
+    private var resolvedBaseURL: URL? {
+        baseURLOverride ?? NowPlayingWidgetStore.sharedContainerURL()
+    }
+
     func attach(runtime: AppRuntime) {
         guard self.runtime !== runtime else { return }
         self.runtime = runtime
+        observedAccountOwnerID = runtime.resolvedPlaybackAccountID
         runtime.container.player.onWidgetStateChange = { [weak self] in
             self?.scheduleRefresh(immediate: false)
         }
         runtime.home.onWidgetContentChange = { [weak self] in
             self?.scheduleRefresh(immediate: false)
         }
+        observeAccountSession()
         scheduleRefresh(immediate: false)
+    }
+
+    private func observeAccountSession() {
+        guard let runtime else { return }
+        let account = runtime.account
+        withObservationTracking {
+            _ = account.profile?.userID
+            _ = account.hasRestored
+            _ = account.isLoggingOut
+            _ = account.validationState
+            _ = account.music?.userID
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeAccountSession() }
+        }
+        let nextOwner = runtime.resolvedPlaybackAccountID
+        let loggedOut = observedAccountOwnerID != nil && nextOwner == nil
+        observedAccountOwnerID = nextOwner
+        if loggedOut {
+            handleAccountLoggedOut()
+        }
+    }
+
+    func handleAccountLoggedOut() {
+        for task in artworkFetchTasks.values { task.cancel() }
+        artworkFetchTasks.removeAll()
+        forceNextCommit = true
+        scheduleRefresh(immediate: true)
+    }
+
+    func waitForPendingPublish() async {
+        if let debounceTask { await debounceTask.value }
+        if let publishTask { await publishTask.value }
     }
 
     func scheduleRefresh(immediate: Bool = false) {
@@ -70,26 +166,42 @@ final class NowPlayingWidgetCoordinator {
         publishTask?.cancel()
         generation &+= 1
         let expectedGeneration = generation
+        let forced = forceNextCommit
+        forceNextCommit = false
         publishTask = Task { [weak self] in
-            await self?.publishSnapshot(expectedGeneration: expectedGeneration)
+            await self?.publishSnapshot(expectedGeneration: expectedGeneration, forceCommit: forced)
         }
     }
 
-    private func publishSnapshot(expectedGeneration: UInt64) async {
+    private func publishSnapshot(expectedGeneration: UInt64, forceCommit: Bool) async {
         guard let runtime else { return }
-        guard NowPlayingWidgetStore.sharedContainerURL() != nil else { return }
+        guard let baseURL = resolvedBaseURL else { return }
 
-        beginBackgroundTask()
-        defer { endBackgroundTask() }
+        let backgroundTask = BackgroundTaskBox()
+        defer { backgroundTask.endIfNeeded() }
 
+        let activeOwner = runtime.resolvedPlaybackAccountID
         let player = runtime.container.player
         let sourceKind: NowPlayingWidgetSourceKind
         let currentSong: LibrarySongItem?
 
-        if player.hasCurrent {
+        if activeOwner == nil && forceCommit {
+            // Immediately clear account-scoped widget snapshot & cover upon logout;
+            // only eligible local tracks may remain if no online session is active.
+            if player.hasCurrent, isEligibleForWidget(player.current, activeOwner: nil, player: player) {
+                sourceKind = .queue
+                currentSong = player.current
+            } else if let fallback = resolveFallbackSong(runtime: runtime, activeOwner: nil) {
+                sourceKind = fallback.kind
+                currentSong = fallback.song
+            } else {
+                sourceKind = .empty
+                currentSong = nil
+            }
+        } else if player.hasCurrent, isEligibleForWidget(player.current, activeOwner: activeOwner, player: player) {
             sourceKind = .queue
             currentSong = player.current
-        } else if let fallback = resolveFallbackSong(runtime: runtime) {
+        } else if let fallback = resolveFallbackSong(runtime: runtime, activeOwner: activeOwner) {
             sourceKind = fallback.kind
             currentSong = fallback.song
         } else {
@@ -106,48 +218,77 @@ final class NowPlayingWidgetCoordinator {
 
         guard !Task.isCancelled, generation == expectedGeneration else { return }
 
-        let exported = await Self.exportSnapshot(sourceKind: sourceKind, current: currentRequest)
+        let existingArtworkDir = NowPlayingWidgetStore.artworkDirectoryURL(baseURL: baseURL)
+        let prepared = await Self.prepareSnapshot(
+            sourceKind: sourceKind,
+            current: currentRequest,
+            existingArtworkDir: existingArtworkDir
+        )
 
         guard !Task.isCancelled, generation == expectedGeneration else { return }
 
-        let built = exported.snapshot
+        let built = prepared.snapshot
         let fingerprint = VisualFingerprint(built)
-        guard fingerprint != lastPublishedFingerprint else { return }
-        lastPublishedFingerprint = fingerprint
+        if !forceCommit, fingerprint == lastPublishedFingerprint { return }
 
-        if NowPlayingWidgetStore.writeSnapshot(built) {
-            WidgetCenter.shared.reloadTimelines(ofKind: NowPlayingWidgetConstants.widgetKind)
-            let keepFiles = exported.keepFiles
-            Task.detached(priority: .utility) {
-                NowPlayingWidgetStore.pruneArtwork(keeping: keepFiles)
+        let committed = await diskCommitter.commit(
+            generation: expectedGeneration,
+            snapshot: built,
+            cover: prepared.cover,
+            keepFiles: prepared.keepFiles,
+            baseURL: baseURL
+        )
+        guard committed else { return }
+        if generation == expectedGeneration {
+            lastPublishedFingerprint = fingerprint
+        }
+        reloadTimelines()
+    }
+
+    private func isEligibleForWidget(_ song: LibrarySongItem, activeOwner: String?, player: NowPlayingModel) -> Bool {
+        guard song.unavailabilityReason == nil else { return false }
+        guard let owner = song.onlineOwnerID else { return true }
+        if let activeOwner, owner == activeOwner { return true }
+        return activeOwner != nil && player.canPlayOffline(song)
+    }
+
+    @MainActor
+    private final class BackgroundTaskBox {
+        private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+        init() {
+            identifier = UIApplication.shared.beginBackgroundTask(withName: "NowPlayingWidgetSync") { [weak self] in
+                Task { @MainActor in self?.endIfNeeded() }
             }
+        }
+
+        func endIfNeeded() {
+            guard identifier != .invalid else { return }
+            let id = identifier
+            identifier = .invalid
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 
-    private func beginBackgroundTask() {
-        endBackgroundTask()
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NowPlayingWidgetSync") { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.endBackgroundTask()
-            }
-        }
-    }
-
-    private func endBackgroundTask() {
-        guard backgroundTaskID != .invalid else { return }
-        let id = backgroundTaskID
-        backgroundTaskID = .invalid
-        UIApplication.shared.endBackgroundTask(id)
-    }
-
-    private func resolveFallbackSong(runtime: AppRuntime) -> (kind: NowPlayingWidgetSourceKind, song: LibrarySongItem)? {
-        if let first = runtime.home.cachedDailySongsForWidget.first {
+    private func resolveFallbackSong(
+        runtime: AppRuntime,
+        activeOwner: String?
+    ) -> (kind: NowPlayingWidgetSourceKind, song: LibrarySongItem)? {
+        let player = runtime.container.player
+        if activeOwner != nil,
+           let first = runtime.home.cachedDailySongsForWidget.first(where: {
+               isEligibleForWidget($0, activeOwner: activeOwner, player: player)
+           }) {
             return (.dailyFallback, first)
         }
-        if let first = runtime.container.favorites.first(where: { $0.unavailabilityReason == nil }) {
+        if let first = runtime.container.favorites.first(where: {
+            isEligibleForWidget($0, activeOwner: activeOwner, player: player)
+        }) {
             return (.favoritesFallback, first)
         }
-        if let first = runtime.container.allSongs.first(where: { $0.unavailabilityReason == nil }) {
+        if let first = runtime.container.allSongs.first(where: {
+            isEligibleForWidget($0, activeOwner: activeOwner, player: player)
+        }) {
             return (.localFallback, first)
         }
         return nil
@@ -234,20 +375,25 @@ final class NowPlayingWidgetCoordinator {
         }
     }
 
-    @concurrent private static func exportSnapshot(
+    @concurrent private static func prepareSnapshot(
         sourceKind: NowPlayingWidgetSourceKind,
-        current: TrackPublishRequest?
-    ) async -> (snapshot: NowPlayingWidgetSnapshot, keepFiles: Set<String>) {
+        current: TrackPublishRequest?,
+        existingArtworkDir: URL?,
+        colors: AlbumArtworkBackdropPreparer = .shared
+    ) async -> (
+        snapshot: NowPlayingWidgetSnapshot,
+        cover: NowPlayingWidgetDiskCommitter.PreparedCover?,
+        keepFiles: Set<String>
+    ) {
         var keepFiles = Set<String>()
-        let artworkDir = NowPlayingWidgetStore.artworkDirectoryURL()
-        if let artworkDir {
-            try? FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
-        }
-
         var builtCurrent: NowPlayingWidgetTrack?
+        var preparedCover: NowPlayingWidgetDiskCommitter.PreparedCover?
+
         if let current, !Task.isCancelled {
-            builtCurrent = await buildTrack(current, artworkDir: artworkDir)
-            if let name = builtCurrent?.artworkFileName { keepFiles.insert(name) }
+            let prepared = await prepareTrackPayload(current, existingArtworkDir: existingArtworkDir, colors: colors)
+            builtCurrent = prepared.track
+            preparedCover = prepared.cover
+            if let name = prepared.track.artworkFileName { keepFiles.insert(name) }
         }
 
         let snapshot = NowPlayingWidgetSnapshot(
@@ -256,29 +402,29 @@ final class NowPlayingWidgetCoordinator {
             sourceKind: sourceKind,
             current: builtCurrent
         )
-        return (snapshot, keepFiles)
+        return (snapshot, preparedCover, keepFiles)
     }
 
-    @concurrent static func buildTrack(
+    @concurrent private static func prepareTrackPayload(
         _ request: TrackPublishRequest,
-        artworkDir: URL?,
-        colors: AlbumArtworkBackdropPreparer = .shared
-    ) async -> NowPlayingWidgetTrack {
+        existingArtworkDir: URL?,
+        colors: AlbumArtworkBackdropPreparer
+    ) async -> (track: NowPlayingWidgetTrack, cover: NowPlayingWidgetDiskCommitter.PreparedCover?) {
         var fileName: String?
         var backdrop = request.backdrop
+        var preparedCover: NowPlayingWidgetDiskCommitter.PreparedCover?
 
-        if !Task.isCancelled, let artworkDir, let sourceData = loadSourceArtworkData(request) {
+        if !Task.isCancelled, existingArtworkDir != nil, let sourceData = loadSourceArtworkData(request) {
             let hash = SHA256.hexDigest(of: sourceData)
             let candidateName = "\(hash.prefix(24))-384.jpg"
-            let destination = artworkDir.appending(path: candidateName, directoryHint: .notDirectory)
+            let existingURL = existingArtworkDir?.appending(path: candidateName, directoryHint: .notDirectory)
 
-            if FileManager.default.fileExists(atPath: destination.path) {
+            if let existingURL, FileManager.default.fileExists(atPath: existingURL.path) {
                 fileName = candidateName
+                preparedCover = .init(fileName: candidateName, jpegData: nil)
             } else if let thumbnailData = makeThumbnailJPEG(from: sourceData, maxPixelSize: 384) {
-                do {
-                    try thumbnailData.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                    fileName = candidateName
-                } catch {}
+                fileName = candidateName
+                preparedCover = .init(fileName: candidateName, jpegData: thumbnailData)
             }
 
             if backdrop == nil, !Task.isCancelled,
@@ -287,13 +433,39 @@ final class NowPlayingWidgetCoordinator {
             }
         }
 
-        return NowPlayingWidgetTrack(
+        let track = NowPlayingWidgetTrack(
             id: request.id,
             title: request.title,
             artist: request.artist,
             artworkFileName: fileName,
             backdrop: backdrop
         )
+        return (track, preparedCover)
+    }
+
+    @concurrent static func buildTrack(
+        _ request: TrackPublishRequest,
+        artworkDir: URL?,
+        colors: AlbumArtworkBackdropPreparer = .shared
+    ) async -> NowPlayingWidgetTrack {
+        let prepared = await prepareTrackPayload(request, existingArtworkDir: artworkDir, colors: colors)
+        if let artworkDir, let cover = prepared.cover, let jpegData = cover.jpegData {
+            let destination = artworkDir.appending(path: cover.fileName, directoryHint: .notDirectory)
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                do {
+                    try jpegData.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch {
+                    return NowPlayingWidgetTrack(
+                        id: prepared.track.id,
+                        title: prepared.track.title,
+                        artist: prepared.track.artist,
+                        artworkFileName: nil,
+                        backdrop: prepared.track.backdrop
+                    )
+                }
+            }
+        }
+        return prepared.track
     }
 
     private nonisolated static func loadSourceArtworkData(_ request: TrackPublishRequest) -> Data? {

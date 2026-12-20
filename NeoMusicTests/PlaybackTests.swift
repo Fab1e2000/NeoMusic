@@ -427,6 +427,7 @@ final class PlaybackTests: XCTestCase {
         let state = root.appendingPathComponent("queue.json")
         let track = song("tone.wav")
         let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in url }, persistenceURL: state)
         model.play([track], from: "test", shuffled: false)
         for _ in 0..<50 where model.elapsed < 0.5 { try await Task.sleep(for: .milliseconds(100)) }
@@ -439,6 +440,7 @@ final class PlaybackTests: XCTestCase {
         let savedElapsed = model.elapsed
         await model.flushQueuePersistence()
         let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { restored.shutdownPlayback() }
         restored.configurePlayback(resolveURL: { _ in url }, persistenceURL: state)
         restored.restoreQueue(songs: [track])
         XCTAssertEqual(restored.current.id, track.id)

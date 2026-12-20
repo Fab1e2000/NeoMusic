@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 @MainActor
@@ -15,6 +16,7 @@ final class AppRuntime {
     private(set) var startupTask: Task<Void, Never>?
     private var needsForegroundRefresh = false
     private var foregroundResumeTask: Task<Void, Never>?
+    private var observingAccountSession = false
 
     init(account: NeteaseAccount? = nil, container: AppContainer = .shared) {
         let account = account ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
@@ -27,10 +29,48 @@ final class AppRuntime {
         search = SearchMusicIntegration(account: account, container: container)
         let downloads = DownloadMusicIntegration(account: account, container: container)
         self.downloads = downloads
+        observeAccountSessionIfNeeded()
+    }
+
+    var resolvedPlaybackAccountID: String? {
+        guard !account.isLoggingOut else { return nil }
+        if let owner = account.sessionOwnerID { return String(owner) }
+        return account.profile.map { String($0.userID) }
+    }
+
+    func syncPlaybackAccountID() {
+        let currentOwner = resolvedPlaybackAccountID
+        if container.playbackAccountID != currentOwner {
+            container.playbackAccountID = currentOwner
+        }
+    }
+
+    private func observeAccountSessionIfNeeded() {
+        guard !observingAccountSession else {
+            syncPlaybackAccountID()
+            return
+        }
+        observingAccountSession = true
+        observeAccountSession()
+    }
+
+    private func observeAccountSession() {
+        withObservationTracking {
+            _ = account.profile?.userID
+            _ = account.hasRestored
+            _ = account.isLoggingOut
+            _ = account.isAuthenticating
+            _ = account.validationState
+            _ = account.music?.userID
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeAccountSession() }
+        }
+        syncPlaybackAccountID()
     }
 
     func start() {
         guard startupTask == nil else { return }
+        observeAccountSessionIfNeeded()
         NowPlayingWidgetCoordinator.shared.attach(runtime: self)
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }
@@ -43,11 +83,13 @@ final class AppRuntime {
             }
             search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
             search.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
-            downloads.connect()
+            var bridge = OnlineBridge()
+            downloads.connect(into: &bridge)
+            onlineLibrary.connect(into: &bridge)
+            container.installOnlineBridge(bridge)
             search.connect()
             home.connect()
             artists.connect()
-            onlineLibrary.connect()
             async let lyricsReady: Void = onlineLibrary.connectLyrics()
             async let online: Void = restoreInitialOnlineContent()
             await container.runtime.restoreCachedState()
@@ -86,6 +128,10 @@ final class AppRuntime {
     var artworkLoadAction: ArtworkLoadAction { cachedArtworkLoadAction }
 
     func requestArtwork(for id: String) {
+        if let radarTheme = RadarPlaylistArtworkStore.theme(forDeferredArtworkID: id) {
+            RadarPlaylistArtworkStore.prewarmCardFile(for: radarTheme)
+            return
+        }
         switch DeferredArtworkKey(rawValue: id)?.domain {
         case .music:
             onlineLibrary.requestArtwork(for: id)
@@ -101,6 +147,10 @@ final class AppRuntime {
     }
 
     func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
+        if let radarTheme = RadarPlaylistArtworkStore.theme(forDeferredArtworkID: id) {
+            if cachedOnly { return RadarPlaylistArtworkStore.existingCardFileURL(for: radarTheme) }
+            return await RadarPlaylistArtworkStore.ensureCardFile(for: radarTheme)
+        }
         switch DeferredArtworkKey(rawValue: id)?.domain {
         case .music:
             return await onlineLibrary.cachedArtworkFile(for: id)

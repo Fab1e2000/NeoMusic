@@ -69,7 +69,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let store = store(root)
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account(downloads: store, read: { nil }), container: app)
-        integration.connect()
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
         await store.restore()
         for route in [LibraryRoute.album("catalog:album:3"), .playlist("home:playlist:3")] {
             let summary = try XCTUnwrap(app.downloads.collectionState(of: route))
@@ -126,7 +128,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
 
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
-        integration.connect()
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
         withExtendedLifetime(integration) {
             XCTAssertEqual(app.catalog.downloadedOnlineSongID?(path), expected)
             XCTAssertEqual(app.catalog.downloadedOnlineSongID?("netease:1:13"), 13)
@@ -185,7 +189,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let account = account(downloads: store) { try self.saved() }
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        integration.connect()
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
         await account.restoreCachedContent()
         await integration.restore()
 
@@ -633,8 +639,13 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let unrelated = file.deletingLastPathComponent().appending(path: "imported.mp3")
         try Data("user-owned".utf8).write(to: unrelated)
         try await store.remove(songIDs: [12])
-        XCTAssertNotNil(store.records[12]); XCTAssertNil(store.resource(songID: 12))
-        XCTAssertEqual(store.recordedSongID(at: path), 12)
+        XCTAssertNil(store.records[12]); XCTAssertNil(store.resource(songID: 12))
+        XCTAssertNil(store.recordedSongID(at: path))
+        let reopened = self.store(root)
+        await reopened.restore()
+        XCTAssertNil(reopened.records[12])
+        XCTAssertNil(reopened.recordedSongID(at: path))
+        XCTAssertEqual(reopened.collections[collection.key], collection)
         XCTAssertEqual(store.collections[collection.key], collection)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path)); XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
     }
@@ -724,7 +735,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
         await runtime.restoreCachedState()
         XCTAssertEqual(Set(app.songLibrary.localSongs.map(\.id)), [missing, unrelated])
-        integration.connect()
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
         integration.scheduleMetadataPublication(removeMissingFiles: true)
         integration.scheduleMetadataPublication(revalidateFiles: true)
         await integration.restore()
@@ -810,7 +823,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let account = account(downloads: store) { nil }
         let app = AppContainer()
         let downloads = DownloadMusicIntegration(account: account, container: app)
-        downloads.connect()
+        var bridge = OnlineBridge()
+        downloads.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
         defer { withExtendedLifetime(downloads) {} }
         let home = HomeMusicIntegration(account: account, container: app)
         let artist = ArtistMusicIntegration(account: account, container: app)

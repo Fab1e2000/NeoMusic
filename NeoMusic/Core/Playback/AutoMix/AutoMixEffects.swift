@@ -38,6 +38,14 @@ import AVFoundation
         updateOutputVolume()
     }
 
+    func teardown(from engine: AVAudioEngine) {
+        silence()
+        for node in [output, eq, pitch] where node.engine === engine {
+            engine.disconnectNodeOutput(node)
+            engine.detach(node)
+        }
+    }
+
     private func updateOutputVolume() {
         output.outputVolume = deckVolume * overlapGain
     }

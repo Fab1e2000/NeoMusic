@@ -82,14 +82,7 @@ actor AlbumArtworkBackdropPreparer {
     }
 
     func prepare(_ artworkByID: [String: Data]) async throws -> [String: AlbumArtworkBackdrop] {
-        let results = try await prepareArtwork(artworkByID)
-        let replacement = Dictionary(results.values.map { ($0.key, $0.color) }, uniquingKeysWith: { first, _ in first })
-        if replacement != colors {
-            colors = replacement
-            insertionOrder = replacement.keys.sorted()
-            pendingChanges += 1
-            trim()
-        }
+        let results = try await prepareAdditionalContent(artworkByID, flushWhenReady: false)
         flush()
         return results.compactMapValues(\.color)
     }

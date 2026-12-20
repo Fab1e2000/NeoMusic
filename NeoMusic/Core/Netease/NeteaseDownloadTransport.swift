@@ -119,7 +119,7 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
                   (200..<300).contains(response.statusCode) else { throw NeteaseDownloadError.invalidFile }
             try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
             let file = spool.appendingPathComponent(NeteaseDownloadStore.transferFilename(id))
-            if !NeteaseDownloadStore.isRegularFile(file) { try FileManager.default.moveItem(at: location, to: file) }
+            _ = try FileManager.default.replaceItemAt(file, withItemAt: location)
             DispatchQueue.main.async { [weak self] in self?.deliver(.completed(id, file)) }
         } catch {
             let message = error.localizedDescription

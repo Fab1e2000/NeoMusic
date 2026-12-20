@@ -9,6 +9,16 @@ import XCTest
 @testable import NeoMusic
 
 final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
+    func testSharedAESRoundTripsECBAndCBCAndRejectsInvalidCiphertext() throws {
+        let key = Data("0123456789abcdef".utf8)
+        let plaintext = Data("Netease shared AES fixture".utf8)
+        for iv in [nil, Data("0102030405060708".utf8)] {
+            let encrypted = try XCTUnwrap(NeteaseAES.crypt(plaintext, key: key, iv: iv, operation: CCOperation(kCCEncrypt)))
+            XCTAssertEqual(NeteaseAES.crypt(encrypted, key: key, iv: iv, operation: CCOperation(kCCDecrypt)), plaintext)
+            XCTAssertNil(NeteaseAES.crypt(Data([0]), key: key, iv: iv, operation: CCOperation(kCCDecrypt)))
+        }
+    }
+
     func testAuthenticatedRedirectsRequireSameOriginWithOrWithoutAuxiliaryCookie() throws {
         let origin = URL(string: "https://music.163.com")!
         let jar = try XCTUnwrap(URLSessionConfiguration.ephemeral.httpCookieStorage)

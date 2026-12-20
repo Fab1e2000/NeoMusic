@@ -1,7 +1,6 @@
 import AVFoundation
 import CFFmpegAudio
 import Foundation
-import os
 
 public enum FFmpegPlayerState: Equatable, Sendable {
     case idle
@@ -10,6 +9,28 @@ public enum FFmpegPlayerState: Equatable, Sendable {
     case paused
     case stopped
     case error
+
+    fileprivate var rawRenderState: Int32 {
+        switch self {
+        case .idle: FF_RENDER_STATE_IDLE
+        case .buffering: FF_RENDER_STATE_BUFFERING
+        case .playing: FF_RENDER_STATE_PLAYING
+        case .paused: FF_RENDER_STATE_PAUSED
+        case .stopped: FF_RENDER_STATE_STOPPED
+        case .error: FF_RENDER_STATE_ERROR
+        }
+    }
+
+    fileprivate init(rawRenderState: Int32) {
+        switch rawRenderState {
+        case FF_RENDER_STATE_BUFFERING: self = .buffering
+        case FF_RENDER_STATE_PLAYING: self = .playing
+        case FF_RENDER_STATE_PAUSED: self = .paused
+        case FF_RENDER_STATE_STOPPED: self = .stopped
+        case FF_RENDER_STATE_ERROR: self = .error
+        default: self = .idle
+        }
+    }
 }
 
 public enum FFmpegAudioError: LocalizedError, Sendable {
@@ -26,121 +47,90 @@ public enum FFmpegAudioError: LocalizedError, Sendable {
     }
 }
 
+/// Lock-free C11 atomic render gate usable inside CoreAudio real-time callbacks without locks.
+public final class FFAtomicRenderGate: @unchecked Sendable {
+    private let raw: OpaquePointer
+
+    public init() {
+        guard let ptr = ff_atomic_gate_create() else {
+            fatalError("Failed to allocate FFAtomicGateControl")
+        }
+        self.raw = ptr
+    }
+
+    deinit {
+        ff_atomic_gate_destroy(raw)
+    }
+
+    public func activate(startHostTime: UInt64) {
+        ff_atomic_gate_activate(raw, startHostTime)
+    }
+
+    public func deactivate() {
+        ff_atomic_gate_deactivate(raw)
+    }
+
+    public func load() -> (isActive: Bool, startHostTime: UInt64) {
+        var hostTime: UInt64 = 0
+        let active = ff_atomic_gate_load(raw, &hostTime)
+        return (active, hostTime)
+    }
+
+    public func clearStartHostTime(matching expected: UInt64) {
+        ff_atomic_gate_clear_start_time(raw, expected)
+    }
+}
+
 private struct SendableDecoderPointer: @unchecked Sendable {
     let raw: OpaquePointer
 }
 
-/// Real-time safe PCM ring buffer for interleaved Float32 stereo frames.
+/// Real-time lock-free SPSC PCM ring buffer backed by C11 `<stdatomic.h>`.
 private final class PCMRingBuffer: @unchecked Sendable {
-    private var lock = os_unfair_lock_s()
-    private let capacityFrames: Int
-    private let channels: Int
-    private let storage: UnsafeMutablePointer<Float>
-    private var readIndex: Int = 0
-    private var writeIndex: Int = 0
-    private var countFrames: Int = 0
-    private var headPTSSeconds: Double = 0
-    private var sampleRate: Double
-    private var activeSessionID: UInt64 = 0
+    private let raw: OpaquePointer
 
     init(capacityFrames: Int, channels: Int, sampleRate: Double) {
-        self.capacityFrames = capacityFrames
-        self.channels = channels
-        self.sampleRate = sampleRate
-        self.storage = .allocate(capacity: capacityFrames * channels)
-        self.storage.initialize(repeating: 0, count: capacityFrames * channels)
+        guard let ptr = ff_pcm_ring_create(Int32(capacityFrames), Int32(channels), sampleRate) else {
+            fatalError("Failed to allocate FFPCMRingBuffer")
+        }
+        self.raw = ptr
     }
 
     deinit {
-        storage.deinitialize(count: capacityFrames * channels)
-        storage.deallocate()
+        ff_pcm_ring_destroy(raw)
     }
 
     var usedFrames: Int {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return countFrames
+        Int(ff_pcm_ring_used_frames(raw))
     }
 
     var freeFrames: Int {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return capacityFrames - countFrames
+        Int(ff_pcm_ring_free_frames(raw))
     }
 
     var currentPTS: Double {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return headPTSSeconds
+        ff_pcm_ring_current_pts(raw)
     }
 
     func reset(ptsSeconds: Double, sessionID: UInt64? = nil, matchingSessionID: UInt64? = nil) {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        if let matchingSessionID, activeSessionID != matchingSessionID {
-            return
-        }
-        if let sessionID {
-            activeSessionID = sessionID
-        }
-        readIndex = 0
-        writeIndex = 0
-        countFrames = 0
-        headPTSSeconds = ptsSeconds
+        ff_pcm_ring_reset(
+            raw,
+            ptsSeconds,
+            sessionID ?? 0,
+            sessionID != nil,
+            matchingSessionID ?? 0,
+            matchingSessionID != nil
+        )
     }
 
     func write(frames: UnsafePointer<Float>, count: Int, ptsSeconds: Double, sessionID: UInt64) -> Int {
         guard count > 0 else { return 0 }
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        guard activeSessionID == sessionID else { return 0 }
-
-        let available = capacityFrames - countFrames
-        let toWrite = min(count, available)
-        guard toWrite > 0 else { return 0 }
-
-        if countFrames == 0 {
-            headPTSSeconds = ptsSeconds
-        }
-
-        let firstPart = min(toWrite, capacityFrames - writeIndex)
-        let firstSamples = firstPart * channels
-        memcpy(storage + writeIndex * channels, frames, firstSamples * MemoryLayout<Float>.size)
-
-        let secondPart = toWrite - firstPart
-        if secondPart > 0 {
-            memcpy(storage, frames + firstSamples, secondPart * channels * MemoryLayout<Float>.size)
-        }
-
-        writeIndex = (writeIndex + toWrite) % capacityFrames
-        countFrames += toWrite
-        return toWrite
+        return Int(ff_pcm_ring_write(raw, frames, Int32(count), ptsSeconds, sessionID))
     }
 
-    /// Non-blocking read for the real-time audio render thread.
-    /// Returns `(framesRead, newHeadPTS, remainingFrames)` or `nil` if lock is contended.
-    func tryRead(into destination: UnsafeMutablePointer<Float>, count: Int) -> (Int, Double, Int)? {
-        guard os_unfair_lock_trylock(&lock) else { return nil }
-        defer { os_unfair_lock_unlock(&lock) }
-
-        let toRead = min(count, countFrames)
-        if toRead == 0 {
-            return (0, headPTSSeconds, 0)
-        }
-
-        let firstPart = min(toRead, capacityFrames - readIndex)
-        let firstSamples = firstPart * channels
-        memcpy(destination, storage + readIndex * channels, firstSamples * MemoryLayout<Float>.size)
-
-        let secondPart = toRead - firstPart
-        if secondPart > 0 {
-            memcpy(destination + firstSamples, storage, secondPart * channels * MemoryLayout<Float>.size)
-        }
-
-        readIndex = (readIndex + toRead) % capacityFrames
-        countFrames -= toRead
-        headPTSSeconds += Double(toRead) / sampleRate
-        return (toRead, headPTSSeconds, countFrames)
+    /// Wait-free read for the CoreAudio real-time render thread.
+    func read(into destination: UnsafeMutablePointer<Float>, count: Int, newPTS: inout Double, remaining: inout Int32) -> Int {
+        Int(ff_pcm_ring_read(raw, destination, Int32(count), &newPTS, &remaining))
     }
 }
 
@@ -159,24 +149,17 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public var onBufferedDurationChanged: (@Sendable (TimeInterval) -> Void)?
 
     private let ringBuffer: PCMRingBuffer
+    private let renderControl: OpaquePointer
     private let stateLock = NSLock()
     private let decodeCondition = NSCondition()
 
-    // Protected by `stateLock`
-    private var _state: FFmpegPlayerState = .idle
+    // Control-plane state protected by `stateLock` (NEVER acquired on the CoreAudio real-time thread).
+    // Real-time-visible flags, state, volume, and progress are mirrored lock-free in `renderControl`.
     private var _isOpened: Bool = false
     private var _duration: Double = 0
-    private var _progress: Double = 0
-    private var _isSeeking: Bool = false
-    private var _wantsPlaying: Bool = false
-    private var _reachedEOF: Bool = false
-    private var _eofNotified: Bool = false
-    private var _waitingAfterSeek: Bool = false
     private var _pendingSeekTarget: Double?
     private var _seekEpoch: UInt64 = 0
     private var _sessionID: UInt64 = 0
-    private var _stopRequested: Bool = false
-    private var _volume: Float = 1
 
     private var decoder: OpaquePointer?
     private var mediaSource: ChunkedHTTPMediaSource?
@@ -192,14 +175,19 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         let capFrames = max(8192, Int(44_100 * bufferSizeInSeconds))
         self.startupBufferFrames = max(1024, Int(44_100 * startupBufferSeconds))
         self.ringBuffer = PCMRingBuffer(capacityFrames: capFrames, channels: 2, sampleRate: 44_100)
+        guard let ctrl = ff_render_control_create() else {
+            fatalError("Failed to allocate FFStreamRenderControl")
+        }
+        self.renderControl = ctrl
     }
 
     deinit {
         stop()
+        ff_render_control_destroy(renderControl)
     }
 
     public var state: FFmpegPlayerState {
-        stateLock.withLock { _state }
+        FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
     }
 
     public var duration: Double {
@@ -207,11 +195,12 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     }
 
     public var progress: Double {
-        stateLock.withLock { _pendingSeekTarget ?? _progress }
+        stateLock.withLock { _pendingSeekTarget ?? ff_render_control_get_progress(renderControl) }
     }
 
     public var isSeeking: Bool {
-        stateLock.withLock { _isSeeking || _pendingSeekTarget != nil }
+        let flags = ff_render_control_get_flags(renderControl)
+        return (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) != 0
     }
 
     public var bufferedDuration: TimeInterval {
@@ -219,13 +208,17 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     }
 
     public var volume: Float {
-        get { stateLock.withLock { _volume } }
-        set { stateLock.withLock { _volume = min(1, max(0, newValue)) } }
+        get { ff_render_control_get_volume(renderControl) }
+        set { ff_render_control_set_volume(renderControl, min(1, max(0, newValue))) }
     }
 
     public var resumeAfterSeek: Bool {
-        get { stateLock.withLock { _wantsPlaying } }
-        set { stateLock.withLock { _wantsPlaying = newValue } }
+        get { (ff_render_control_get_flags(renderControl) & FF_RENDER_FLAG_WANTS_PLAYING) != 0 }
+        set {
+            stateLock.withLock {
+                ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING, newValue)
+            }
+        }
     }
 
     public func play(
@@ -250,18 +243,20 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             let currentSessionID = self._sessionID
             self.mediaSource = source
             self.decoder = dec
-            self._stopRequested = false
             self._isOpened = false
             self._duration = 0
-            self._progress = startPos
-            self._isSeeking = startPos > 0
-            self._waitingAfterSeek = false
             self._pendingSeekTarget = startPos > 0 ? startPos : nil
             self._seekEpoch &+= 1
-            self._wantsPlaying = startPlaying
-            self._reachedEOF = false
-            self._eofNotified = false
-            self._state = .buffering
+
+            var initialFlags: UInt32 = 0
+            if startPlaying { initialFlags |= FF_RENDER_FLAG_WANTS_PLAYING }
+            if startPos > 0 {
+                initialFlags |= FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK
+            }
+            ff_render_control_clear_events(renderControl)
+            ff_render_control_replace_flags(renderControl, initialFlags)
+            ff_render_control_set_progress(renderControl, startPos)
+            ff_render_control_set_state(renderControl, FF_RENDER_STATE_BUFFERING)
             ringBuffer.reset(ptsSeconds: startPos, sessionID: currentSessionID)
             return currentSessionID
         }
@@ -286,9 +281,10 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public func pause() {
         var shouldNotify = false
         stateLock.withLock {
-            _wantsPlaying = false
-            if _state == .playing || _state == .buffering {
-                _state = .paused
+            ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING, false)
+            let cur = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
+            if cur == .playing || cur == .buffering {
+                ff_render_control_set_state(renderControl, FF_RENDER_STATE_PAUSED)
                 shouldNotify = true
             }
         }
@@ -298,14 +294,19 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public func resume() {
         var nextState: FFmpegPlayerState?
         stateLock.withLock {
-            guard _state != .stopped, _state != .error, _state != .idle else { return }
-            _wantsPlaying = true
-            let hasFrames = ringBuffer.usedFrames >= (_waitingAfterSeek ? seekReadyFrames : startupBufferFrames) || _reachedEOF
-            if !_isSeeking, _pendingSeekTarget == nil, hasFrames {
-                _state = .playing
+            let cur = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
+            guard cur != .stopped, cur != .error, cur != .idle else { return }
+            ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING, true)
+            let flags = ff_render_control_get_flags(renderControl)
+            let waitingSeek = (flags & FF_RENDER_FLAG_WAITING_AFTER_SEEK) != 0
+            let reachedEOF = (flags & FF_RENDER_FLAG_REACHED_EOF) != 0
+            let isSeekingNow = (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) != 0
+            let hasFrames = ringBuffer.usedFrames >= (waitingSeek ? seekReadyFrames : startupBufferFrames) || reachedEOF
+            if !isSeekingNow, _pendingSeekTarget == nil, hasFrames {
+                ff_render_control_set_state(renderControl, FF_RENDER_STATE_PLAYING)
                 nextState = .playing
-            } else if _state == .paused {
-                _state = .buffering
+            } else if cur == .paused {
+                ff_render_control_set_state(renderControl, FF_RENDER_STATE_BUFFERING)
                 nextState = .buffering
             }
         }
@@ -316,19 +317,22 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public func seek(to seconds: Double, resumeAfterSeek: Bool = true) {
         let target = seconds.isFinite ? max(0, seconds) : 0
         let (src, canInterrupt, epoch) = stateLock.withLock { () -> (ChunkedHTTPMediaSource?, Bool, UInt64) in
-            guard !_stopRequested, let dec = decoder else { return (nil, false, 0) }
+            let flags = ff_render_control_get_flags(renderControl)
+            guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, let dec = decoder else { return (nil, false, 0) }
             _seekEpoch &+= 1
             let currentEpoch = _seekEpoch
-            _wantsPlaying = resumeAfterSeek
             _pendingSeekTarget = target
-            _isSeeking = true
-            _waitingAfterSeek = true
-            _reachedEOF = false
-            _eofNotified = false
-            _progress = target
-            _state = .buffering
-            // Reset ringBuffer and signal decoder interrupt atomically BEFORE releasing stateLock,
-            // so the decode thread can never consume `_pendingSeekTarget` and then get wiped/interrupted late.
+
+            var nextFlags: UInt32 = FF_RENDER_FLAG_IS_SEEKING
+                | FF_RENDER_FLAG_HAS_PENDING_SEEK
+                | FF_RENDER_FLAG_WAITING_AFTER_SEEK
+            if resumeAfterSeek { nextFlags |= FF_RENDER_FLAG_WANTS_PLAYING }
+
+            // Atomically gate rendering before flushing ringBuffer so RT callback immediately outputs silence.
+            ff_render_control_clear_events(renderControl)
+            ff_render_control_replace_flags(renderControl, nextFlags)
+            ff_render_control_set_state(renderControl, FF_RENDER_STATE_BUFFERING)
+            ff_render_control_set_progress(renderControl, target)
             ringBuffer.reset(ptsSeconds: target)
             if _isOpened {
                 ff_audio_interrupt(dec)
@@ -346,13 +350,11 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public func stop() {
         let src = stateLock.withLock { () -> ChunkedHTTPMediaSource? in
             _sessionID &+= 1
-            _stopRequested = true
             _isOpened = false
-            _wantsPlaying = false
-            _isSeeking = false
-            _waitingAfterSeek = false
             _pendingSeekTarget = nil
-            _state = .stopped
+            ff_render_control_clear_events(renderControl)
+            ff_render_control_replace_flags(renderControl, FF_RENDER_FLAG_STOP_REQUESTED)
+            ff_render_control_set_state(renderControl, FF_RENDER_STATE_STOPPED)
             if let dec = decoder {
                 // Interrupt under stateLock so `runDecodeLoop` cannot destroy `dec` before this atomic store completes.
                 ff_audio_interrupt(dec)
@@ -367,7 +369,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         signalDecodeThread()
     }
 
-    // MARK: - Real-Time Audio Render (called on Core Audio I/O thread)
+    // MARK: - Real-Time Audio Render (called on Core Audio I/O thread — ZERO locks, ZERO heap allocs, ZERO dispatches)
 
     public func renderExternal(inNumberFrames: UInt32, ioData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
         let bufferList = UnsafeMutableAudioBufferListPointer(ioData)
@@ -376,42 +378,41 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         let requested = Int(inNumberFrames)
         let totalSamples = requested * channels
 
-        let (canRender, vol, eofReached, waitingSeek, wantsPlay) = stateLock.withLock {
-            (_state == .playing || (_state == .buffering && _wantsPlaying && !_isSeeking && _pendingSeekTarget == nil),
-             _volume, _reachedEOF, _waitingAfterSeek, _wantsPlaying)
-        }
+        let rawState = ff_render_control_get_state(renderControl)
+        let flags = ff_render_control_get_flags(renderControl)
+        let stopRequested = (flags & FF_RENDER_FLAG_STOP_REQUESTED) != 0
+        let wantsPlay = (flags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
+        let isSeekingNow = (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) != 0
 
+        let canRender = !stopRequested && (
+            rawState == FF_RENDER_STATE_PLAYING
+            || (rawState == FF_RENDER_STATE_BUFFERING && wantsPlay && !isSeekingNow)
+        )
         guard canRender else {
             memset(outFloats, 0, totalSamples * MemoryLayout<Float>.size)
             return noErr
         }
 
-        let used = ringBuffer.usedFrames
-        let threshold = waitingSeek ? seekReadyFrames : startupBufferFrames
-        let currentState = stateLock.withLock { _state }
-        if currentState == .buffering {
+        if rawState == FF_RENDER_STATE_BUFFERING {
+            let used = ringBuffer.usedFrames
+            let waitingSeek = (flags & FF_RENDER_FLAG_WAITING_AFTER_SEEK) != 0
+            let eofReached = (flags & FF_RENDER_FLAG_REACHED_EOF) != 0
+            let threshold = waitingSeek ? seekReadyFrames : startupBufferFrames
             guard used >= threshold || (eofReached && used > 0) else {
                 memset(outFloats, 0, totalSamples * MemoryLayout<Float>.size)
                 return noErr
             }
-            let transitioned = stateLock.withLock { () -> Bool in
-                if _state == .buffering && _wantsPlaying && !_isSeeking && _pendingSeekTarget == nil {
-                    _waitingAfterSeek = false
-                    _state = .playing
-                    return true
-                }
-                return false
-            }
-            if transitioned {
-                notifyState(.playing)
+            if ff_render_control_cas_state(renderControl, FF_RENDER_STATE_BUFFERING, FF_RENDER_STATE_PLAYING) {
+                ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WAITING_AFTER_SEEK, false)
+                ff_render_control_post_events(renderControl, FF_RENDER_EVENT_PLAYING, 0)
             }
         }
 
-        guard let (framesRead, newPTS, remaining) = ringBuffer.tryRead(into: outFloats, count: requested) else {
-            memset(outFloats, 0, totalSamples * MemoryLayout<Float>.size)
-            return noErr
-        }
+        var newPTS: Double = 0
+        var remaining: Int32 = 0
+        let framesRead = ringBuffer.read(into: outFloats, count: requested, newPTS: &newPTS, remaining: &remaining)
 
+        let vol = ff_render_control_get_volume(renderControl)
         if vol < 0.999, framesRead > 0 {
             let sampleCount = framesRead * channels
             for i in 0..<sampleCount {
@@ -426,35 +427,28 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
 
         if framesRead > 0 {
-            stateLock.withLock {
-                if _pendingSeekTarget == nil && !_isSeeking {
-                    _progress = newPTS
-                }
+            let postFlags = ff_render_control_get_flags(renderControl)
+            if (postFlags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK | FF_RENDER_FLAG_STOP_REQUESTED)) == 0 {
+                ff_render_control_set_progress(renderControl, newPTS)
             }
-            signalDecodeThread()
         }
 
         if remaining == 0 {
-            if eofReached {
-                let finishPos: Double? = stateLock.withLock {
-                    guard !_eofNotified, !_stopRequested else { return nil }
-                    _eofNotified = true
-                    _wantsPlaying = false
-                    _state = .stopped
-                    return _progress
+            let postFlags = ff_render_control_get_flags(renderControl)
+            let postStop = (postFlags & FF_RENDER_FLAG_STOP_REQUESTED) != 0
+            let postEOF = (postFlags & FF_RENDER_FLAG_REACHED_EOF) != 0
+            if !postStop && postEOF {
+                if ff_render_control_test_and_set_flag(renderControl, FF_RENDER_FLAG_EOF_NOTIFIED) {
+                    ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING, false)
+                    ff_render_control_set_state(renderControl, FF_RENDER_STATE_STOPPED)
+                    let finishPos = ff_render_control_get_progress(renderControl)
+                    ff_render_control_post_events(renderControl, FF_RENDER_EVENT_FINISHED, finishPos)
                 }
-                if let finishPos {
-                    notifyState(.stopped)
-                    let cb = onFinished
-                    DispatchQueue.main.async { cb?(finishPos) }
+            } else if !postStop && wantsPlay && framesRead == 0
+                        && (postFlags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) == 0 {
+                if ff_render_control_cas_state(renderControl, FF_RENDER_STATE_PLAYING, FF_RENDER_STATE_BUFFERING) {
+                    ff_render_control_post_events(renderControl, FF_RENDER_EVENT_BUFFERING, 0)
                 }
-            } else if wantsPlay && framesRead == 0 {
-                let changed = stateLock.withLock { () -> Bool in
-                    guard _state == .playing else { return false }
-                    _state = .buffering
-                    return true
-                }
-                if changed { notifyState(.buffering) }
             }
         }
 
@@ -463,9 +457,28 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
     // MARK: - Background Decode Loop
 
+    private func drainRenderEvents(sessionID: UInt64) {
+        guard isSessionActive(sessionID) else { return }
+        var finishedPTS: Double = 0
+        let events = ff_render_control_take_events(renderControl, &finishedPTS)
+        guard events != 0 else { return }
+        if (events & FF_RENDER_EVENT_PLAYING) != 0 {
+            notifyState(.playing)
+        }
+        if (events & FF_RENDER_EVENT_BUFFERING) != 0 {
+            notifyState(.buffering)
+        }
+        if (events & FF_RENDER_EVENT_FINISHED) != 0 {
+            notifyState(.stopped)
+            let cb = onFinished
+            DispatchQueue.main.async { cb?(finishedPTS) }
+        }
+    }
+
     private func runDecodeLoop(sessionID: UInt64, decoder: OpaquePointer, source: ChunkedHTTPMediaSource, initialPosition: Double) {
         let opaque = Unmanaged.passRetained(source).toOpaque()
         defer {
+            drainRenderEvents(sessionID: sessionID)
             stateLock.withLock {
                 if self.decoder == decoder {
                     self.decoder = nil
@@ -501,7 +514,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
 
         let stillActive = stateLock.withLock { () -> Bool in
-            guard !_stopRequested, _sessionID == sessionID else { return false }
+            let flags = ff_render_control_get_flags(renderControl)
+            guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, _sessionID == sessionID else { return false }
             _isOpened = true
             _duration = durationSeconds
             return true
@@ -513,6 +527,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         defer { pcmBuffer.deallocate() }
 
         while isSessionActive(sessionID) {
+            drainRenderEvents(sessionID: sessionID)
+
             // 1. Process any pending seek request immediately.
             if let (seekTarget, epoch) = takePendingSeek(sessionID: sessionID) {
                 ff_audio_clear_interrupt(decoder)
@@ -532,18 +548,22 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 }
 
                 stateLock.withLock {
-                    if !_stopRequested, _sessionID == sessionID, _pendingSeekTarget == nil {
-                        _isSeeking = false
-                        _progress = seekTarget
+                    let flags = ff_render_control_get_flags(renderControl)
+                    if (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, _sessionID == sessionID, _pendingSeekTarget == nil {
+                        ff_render_control_set_progress(renderControl, seekTarget)
+                        ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_IS_SEEKING, false)
                     }
                 }
             }
 
-            // 2. Wait for space in PCM ring buffer (or wake immediately on seek/stop).
+            // 2. Wait for space in PCM ring buffer (or wake immediately on seek/stop), draining RT events promptly.
             if ringBuffer.freeFrames < decodeChunkFrames {
                 decodeCondition.lock()
                 while ringBuffer.freeFrames < decodeChunkFrames && isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
-                    decodeCondition.wait(until: Date().addingTimeInterval(0.05))
+                    decodeCondition.wait(until: Date().addingTimeInterval(0.015))
+                    decodeCondition.unlock()
+                    drainRenderEvents(sessionID: sessionID)
+                    decodeCondition.lock()
                 }
                 decodeCondition.unlock()
                 continue
@@ -569,16 +589,19 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             if readStatus == FF_AUDIO_EOF {
                 var eofTransition: FFmpegPlayerState?
                 let accepted = stateLock.withLock { () -> Bool in
-                    guard !_stopRequested, _sessionID == sessionID else { return false }
-                    _reachedEOF = true
-                    _isSeeking = false
-                    if _state == .buffering, _pendingSeekTarget == nil {
-                        _waitingAfterSeek = false
-                        if _wantsPlaying {
-                            _state = .playing
+                    let flags = ff_render_control_get_flags(renderControl)
+                    guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, _sessionID == sessionID else { return false }
+                    ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_IS_SEEKING, false)
+                    ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_REACHED_EOF, true)
+                    let cur = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
+                    if cur == .buffering, _pendingSeekTarget == nil {
+                        ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WAITING_AFTER_SEEK, false)
+                        let wantsPlay = (ff_render_control_get_flags(renderControl) & FF_RENDER_FLAG_WANTS_PLAYING) != 0
+                        if wantsPlay {
+                            ff_render_control_set_state(renderControl, FF_RENDER_STATE_PLAYING)
                             eofTransition = .playing
                         } else {
-                            _state = .paused
+                            ff_render_control_set_state(renderControl, FF_RENDER_STATE_PAUSED)
                             eofTransition = .paused
                         }
                     }
@@ -590,10 +613,13 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 }
                 let buffered = bufferedDuration
                 onBufferedDurationChanged?(buffered)
-                // Stay alive until stopped or user seeks back from EOF.
+                // Stay alive until stopped or user seeks back from EOF, draining RT finish events within ~15ms.
                 decodeCondition.lock()
                 while isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
-                    decodeCondition.wait(until: Date().addingTimeInterval(0.1))
+                    decodeCondition.wait(until: Date().addingTimeInterval(0.015))
+                    decodeCondition.unlock()
+                    drainRenderEvents(sessionID: sessionID)
+                    decodeCondition.lock()
                 }
                 decodeCondition.unlock()
                 continue
@@ -616,8 +642,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                     if written > 0 {
                         offsetFrames += written
                     } else {
+                        drainRenderEvents(sessionID: sessionID)
                         decodeCondition.lock()
-                        decodeCondition.wait(until: Date().addingTimeInterval(0.02))
+                        decodeCondition.wait(until: Date().addingTimeInterval(0.015))
                         decodeCondition.unlock()
                     }
                 }
@@ -631,19 +658,27 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 // without depending solely on Core Audio render callbacks to wake state transitions.
                 var transitionedState: FFmpegPlayerState?
                 stateLock.withLock {
-                    guard !_stopRequested, _sessionID == sessionID,
-                          _state == .buffering, !_isSeeking, _pendingSeekTarget == nil else { return }
-                    let threshold = _waitingAfterSeek ? seekReadyFrames : startupBufferFrames
-                    if _wantsPlaying {
+                    let flags = ff_render_control_get_flags(renderControl)
+                    guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, _sessionID == sessionID,
+                          (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) == 0,
+                          _pendingSeekTarget == nil else { return }
+                    let cur = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
+                    guard cur == .buffering else { return }
+                    let waitingSeek = (flags & FF_RENDER_FLAG_WAITING_AFTER_SEEK) != 0
+                    let wantsPlay = (flags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
+                    let threshold = waitingSeek ? seekReadyFrames : startupBufferFrames
+                    if wantsPlay {
                         if ringBuffer.usedFrames >= threshold {
-                            _waitingAfterSeek = false
-                            _state = .playing
-                            transitionedState = .playing
+                            if ff_render_control_cas_state(renderControl, FF_RENDER_STATE_BUFFERING, FF_RENDER_STATE_PLAYING) {
+                                ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WAITING_AFTER_SEEK, false)
+                                transitionedState = .playing
+                            }
                         }
                     } else if ringBuffer.usedFrames >= seekReadyFrames {
-                        _waitingAfterSeek = false
-                        _state = .paused
-                        transitionedState = .paused
+                        if ff_render_control_cas_state(renderControl, FF_RENDER_STATE_BUFFERING, FF_RENDER_STATE_PAUSED) {
+                            ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WAITING_AFTER_SEEK, false)
+                            transitionedState = .paused
+                        }
                     }
                 }
                 if let transitionedState {
@@ -654,17 +689,25 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     }
 
     private func isSessionActive(_ sessionID: UInt64) -> Bool {
-        stateLock.withLock { !_stopRequested && _sessionID == sessionID }
+        stateLock.withLock {
+            let flags = ff_render_control_get_flags(renderControl)
+            return (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0 && _sessionID == sessionID
+        }
     }
 
     private func hasPendingSeek(sessionID: UInt64) -> Bool {
-        stateLock.withLock { !_stopRequested && _sessionID == sessionID && _pendingSeekTarget != nil }
+        stateLock.withLock {
+            let flags = ff_render_control_get_flags(renderControl)
+            return (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0 && _sessionID == sessionID && _pendingSeekTarget != nil
+        }
     }
 
     private func takePendingSeek(sessionID: UInt64) -> (Double, UInt64)? {
         stateLock.withLock {
-            guard !_stopRequested, _sessionID == sessionID, let target = _pendingSeekTarget else { return nil }
+            let flags = ff_render_control_get_flags(renderControl)
+            guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, _sessionID == sessionID, let target = _pendingSeekTarget else { return nil }
             _pendingSeekTarget = nil
+            ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_HAS_PENDING_SEEK, false)
             return (target, _seekEpoch)
         }
     }
@@ -682,12 +725,12 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
     private func reportError(_ error: Error, sessionID: UInt64? = nil) {
         let shouldReport = stateLock.withLock { () -> Bool in
-            if let sessionID, _stopRequested || _sessionID != sessionID {
+            let flags = ff_render_control_get_flags(renderControl)
+            if let sessionID, (flags & FF_RENDER_FLAG_STOP_REQUESTED) != 0 || _sessionID != sessionID {
                 return false
             }
-            _state = .error
-            _wantsPlaying = false
-            _isSeeking = false
+            ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING | FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK, false)
+            ff_render_control_set_state(renderControl, FF_RENDER_STATE_ERROR)
             return true
         }
         guard shouldReport else { return }

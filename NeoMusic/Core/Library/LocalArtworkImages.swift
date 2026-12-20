@@ -49,17 +49,38 @@ import UIKit
 }
 
 private enum NeoMusicArtworkBackdropDecoder {
+    nonisolated static func prehashedArtworkKey(for url: URL) -> String? {
+        guard url.isFileURL, url.pathExtension == "image" else { return nil }
+        var stem = url.deletingPathExtension().lastPathComponent
+        if let dot = stem.lastIndex(of: ".") {
+            let suffix = stem[stem.index(after: dot)...]
+            if suffix.first == "v", suffix.count > 1, suffix.dropFirst().allSatisfy(\.isNumber) {
+                stem = String(stem[..<dot])
+            }
+        }
+        func isHex64(_ value: Substring) -> Bool {
+            value.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+        }
+        if isHex64(stem[...]) {
+            return stem
+        }
+        if stem.count == 129, let dash = stem.firstIndex(of: "-"), isHex64(stem[..<dash]) {
+            let digest = stem[stem.index(after: dash)...]
+            if isHex64(digest) {
+                return String(digest)
+            }
+        }
+        return nil
+    }
+
     @concurrent static func load(_ url: URL) async -> AlbumArtworkBackdrop? {
         guard !Task.isCancelled else { return nil }
-        if url.isFileURL, url.pathExtension == "image" {
-            let stem = url.deletingPathExtension().lastPathComponent
-            if stem.count == 64, stem.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) {
-                if let cached = try? await AlbumArtworkBackdropPreparer.shared.cachedColor(forKey: stem), cached.found {
-                    return cached.color
-                }
-                guard !Task.isCancelled, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-                return try? await AlbumArtworkBackdropPreparer.shared.preparePrehashed(key: stem, data: data)
+        if let prehashed = prehashedArtworkKey(for: url) {
+            if let cached = try? await AlbumArtworkBackdropPreparer.shared.cachedColor(forKey: prehashed), cached.found {
+                return cached.color
             }
+            guard !Task.isCancelled, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+            return try? await AlbumArtworkBackdropPreparer.shared.preparePrehashed(key: prehashed, data: data)
         }
         guard !Task.isCancelled, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         let key = url.absoluteString

@@ -1,0 +1,225 @@
+import Foundation
+
+extension NeteaseMusicStore {
+    func stream(songID: Int64) async throws -> NeteaseMusicStream {
+        let quality = playbackQuality
+        return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }
+    }
+
+    func cachedStreamURL(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> URL? {
+        streamCache.cachedFileURL(owner: owner, songID: songID, stream: stream)
+    }
+
+    func streamCacheConfiguration(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> OnlineStreamCachePlan {
+        streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isCellular)
+    }
+
+    func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {
+        guard NeteaseAutoMixFiles.supports(stream) else { return nil }
+        let revision = generation
+        let access = autoMixFiles.sessionAccess
+        return AutoMixRemoteSource(version: stream.contentVersion) { [weak self] gate in
+            guard let self else { throw CancellationError() }
+            return try await self.acquireAutoMixFile(owner: owner, songID: songID, stream: stream,
+                                                     revision: revision, access: access, gate: gate)
+        }
+    }
+
+    private func acquireAutoMixFile(owner: Int64, songID: Int64, stream: NeteaseMusicStream, revision: UUID,
+                                    access: AutoMixFileAccess, gate: AutoMixTransferGate) async throws -> AutoMixFileLease {
+        guard userID == owner, sessionScope.isCurrent(revision) else { throw CancellationError() }
+        return try await run { [self] credential in
+            do {
+                return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: stream,
+                                                      access: access, gate: gate)
+            } catch let error where Self.isExpiredAutoMixURL(error) {
+                guard let version = stream.contentVersion, await gate.isAllowed,
+                      sessionScope.isCurrent(revision), !Task.isCancelled else { throw error }
+                let renewed = try await client.stream(id: songID, quality: stream.quality, credential: credential)
+                guard renewed.contentVersion == version, sessionScope.isCurrent(revision) else { throw error }
+                return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: renewed,
+                                                      access: access, gate: gate)
+            }
+        }
+    }
+
+    private static func isExpiredAutoMixURL(_ error: any Error) -> Bool {
+        guard let failure = error as? NeteaseAutoMixFileError else { return false }
+        return failure == .expired
+    }
+
+    func lyrics(songID: Int64) async throws -> NeteaseMusicLyrics {
+        try Task.checkCancellation()
+        guard let userID else { throw NeteaseAccountError.authenticationRequired }
+        if let cached = lyricCache[songID] { return cached }
+        let scope = String(userID), key = "lyrics:\(songID)"
+        let (lyrics, needsSave) = try await run { [pages, client] credential in
+            if let cached = try? await pages.load(NeteaseMusicLyrics.self, scope: scope, key: key) {
+                try Task.checkCancellation()
+                return (cached, false)
+            }
+            try Task.checkCancellation()
+            return (try await client.lyrics(id: songID, credential: credential), true)
+        }
+        lyricCache[songID] = lyrics
+        if needsSave { save(lyrics, key: key) }
+        return lyrics
+    }
+
+    func requestArtwork(_ urls: [URL]) { artworkLoader.request(urls) }
+    func cachedArtworkURL(for remote: URL) -> URL? { cachedArtworkURL(remote) }
+    func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
+    func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
+
+    func artwork(_ remote: URL) async throws -> URL {
+        if let cached = cachedArtworkURL(remote) { return cached }
+        guard remote.scheme == "https", let userID else { throw NeteaseAccountError.authenticationRequired }
+        let revision = generation
+        let file = try await run { [artworkCache] _ in
+            try await artworkCache.imageURL(for: remote, scope: String(userID))
+        }
+        try Task.checkCancellation()
+        guard revision == generation else { throw CancellationError() }
+        PerformanceDiagnostics.event("ArtworkReady"); onArtworkChange?([remote])
+        return file
+    }
+
+    func prepareEditingTracks(_ id: Int64) async throws {
+        try await restorePlaylist(id: id)
+        if details[id]?.trackIDs == nil {
+            guard await load(id: id, mode: .refresh), details[id]?.trackIDs != nil else {
+                throw PlaylistWriteFailure.message("请联网载入一次歌单后再编辑。")
+            }
+        }
+    }
+
+    func confirmedEditingOrder(_ id: Int64) async throws -> [Int64] {
+        guard let owner = userID else { throw NeteaseAccountError.authenticationRequired }
+        let revision = generation
+        let existing = details[id]
+        let detail = try await run { [client] credential in
+            try await client.detail(id: id, credential: credential,
+                trackLimit: max(existing?.nextOffset ?? 0, NeteasePlaylistDetail.initialPageSize),
+                prefetched: existing?.songs ?? [])
+        }
+        guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+        guard detail.playlist.id == id, detail.playlist.isManageable(by: owner),
+              let ids = detail.trackIDs, ids.count == detail.playlist.trackCount else {
+            throw PlaylistWriteFailure.message("无法确认歌单的编辑权限或完整曲序，请刷新后再试。")
+        }
+        apply(detail)
+        onChange?()
+        return ids
+    }
+
+    func fullTrackIDs(_ id: Int64) -> [Int64]? { details[id]?.trackIDs }
+
+    func createAccountPlaylist(name: String, isPublic: Bool, creatorName: String) async throws -> Int64 {
+        guard let owner = userID else { throw NeteaseAccountError.authenticationRequired }
+        guard !isOffline else { throw PlaylistWriteFailure.message("新建网易云歌单需要联网。") }
+        let revision = generation
+        let id: Int64
+        do {
+            id = try await run { [client] in try await client.createPlaylist(name: name, isPublic: isPublic, credential: $0) }
+        } catch {
+            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+            switch error {
+            case NeteaseAccountError.http(500...599), NeteaseAccountError.http(408),
+                 NeteaseAccountError.network, NeteaseAccountError.invalidResponse, is URLError, is DecodingError:
+                _ = await refreshPlaylists(userID: owner, revision: revision)
+                guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+                throw PlaylistWriteFailure.creationUnconfirmed
+            default: throw error
+            }
+        }
+        guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+        let item = NeteaseMusicPlaylist(id: id, title: name, creator: creatorName, creatorID: owner,
+            artworkURL: nil, trackCount: 0, isFavorites: false, createTime: Date(),
+            privacy: isPublic ? 0 : 10, specialType: 0)
+        listWriteRevision = UUID()
+        playlists.removeAll { $0.id == id }
+        playlists.insert(item, at: 0)
+        apply(.init(playlist: item, songs: [], addedTimes: [:], trackIDs: [], loadedTrackCount: 0))
+        saveSummary()
+        onChange?()
+        return id
+    }
+
+    func changeAccountPlaylist(_ id: Int64, change: NeteasePlaylistChange) async throws {
+        guard let owner = userID, playlists.contains(where: { $0.id == id && $0.isManageable(by: owner) }) else {
+            throw NeteaseAccountError.authenticationRequired
+        }
+        guard !isOffline else { throw PlaylistWriteFailure.message("这项歌单修改需要联网。") }
+        let revision = generation
+        guard writingPlaylistIDs.insert(id).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
+        defer { if revision == generation { writingPlaylistIDs.remove(id) } }
+        if let pending = detailTasks[id] { _ = await pending.value }
+        guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+        do {
+            let detail = try await run { [client] in try await client.write(change, id: id, owner: owner, credential: $0) }
+            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+            if let detail {
+                if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = detail.playlist }
+                apply(detail)
+                detailDates[id] = Date()
+            } else {
+                let readVersion = listWriteRevision
+                let lists = try await run { [client] in try await client.playlists(userID: owner, credential: $0) }
+                guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+                guard !lists.contains(where: { $0.id == id }) else { throw PlaylistWriteFailure.message("网易云尚未确认删除。") }
+                if listWriteRevision == readVersion { playlists = lists }
+                else { playlists.removeAll { $0.id == id } }
+                details[id] = nil
+                playlistTracks[id] = nil
+                morePlaylistIDs.remove(id)
+            }
+            listWriteRevision = UUID()
+            saveSummary()
+            onChange?()
+        } catch {
+            guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+            if let fresh = try? await run({ [client] in try await client.detail(id: id, credential: $0, trackLimit: 100) }),
+               generation == revision {
+                apply(fresh)
+                if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = fresh.playlist }
+                listWriteRevision = UUID()
+                saveSummary()
+                onChange?()
+            }
+            throw error
+        }
+    }
+
+    func recordPlaybackStart(ownerID: String, songID: Int64, sourceID: Int64?) {
+        guard !isOffline, songID > 0, let userID, String(userID) == ownerID, let credential else { return }
+        enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
+            try await client.reportPlaybackStart(songID: songID, sourceID: sourceID, credential: activeCredential)
+        }
+    }
+
+    func recordPlaybackDuration(ownerID: String, songID: Int64, sourceID: Int64?, seconds: Int) {
+        guard !isOffline, songID > 0, seconds > 0, let userID, String(userID) == ownerID, let credential else { return }
+        let overWiFi = !isCellular
+        enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
+            try await client.reportPlaybackDuration(songID: songID, sourceID: sourceID, seconds: seconds, wifi: overWiFi, credential: activeCredential)
+        }
+    }
+
+    private func enqueuePlaybackReport(ownerID: String,
+                                       credential: NeteaseCredential,
+                                       operation: @escaping @Sendable (NeteaseCredential) async throws -> Void) {
+        let revision = generation
+        let previous = playbackReportChain
+        let task = sessionScope.task { [self] in
+            await previous?.value
+            guard !Task.isCancelled, generation == revision, !isOffline,
+                  userID.map(String.init) == ownerID, self.credential == credential else { return }
+            do {
+                try await operation(credential)
+            } catch {
+                AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
+            }
+        }
+        playbackReportChain = task
+    }
+}

@@ -341,43 +341,47 @@ struct LyricsDocument: Equatable, Sendable {
     }
 
     private static func attachTranslations(_ baseLines: [LyricsLine], from translatedLines: [LyricsLine]) -> [LyricsLine] {
-        var exactByMS: [Int: [String]] = [:]
         let nonEmptyTranslated = timedText(translatedLines)
-        for line in nonEmptyTranslated {
-            exactByMS[line.ms, default: []].append(line.text)
-        }
+        let eligibleBase = timedText(baseLines)
+        var matchedByBaseIndex: [String] = Array(repeating: "", count: baseLines.count)
 
-        var matchedByBaseIndex: [[String]] = Array(repeating: [], count: baseLines.count)
-        var matchedMS = Set<Int>()
-        for (index, line) in baseLines.enumerated() {
-            guard let ms = milliseconds(line.time) else { continue }
-            let exact = exactByMS[ms, default: []].filter { !$0.isEmpty && $0 != line.text }
-            if !exact.isEmpty {
-                matchedByBaseIndex[index] = deduplicated(exact)
-                matchedMS.insert(ms)
+        if !nonEmptyTranslated.isEmpty, !eligibleBase.isEmpty {
+            struct CandidatePair {
+                let baseIndex: Int
+                let transPosition: Int
+                let distance: Int
+                let text: String
             }
-        }
 
-        let unmatchedTranslated = nonEmptyTranslated.filter { !matchedMS.contains($0.ms) }
-        if !unmatchedTranslated.isEmpty {
-            let eligibleBase = timedText(baseLines).filter { matchedByBaseIndex[$0.index].isEmpty }
-            for item in unmatchedTranslated {
-                var bestIndex: Int?
-                var bestDistance = translationMatchToleranceMS + 1
-                var ambiguous = false
+            var candidates: [CandidatePair] = []
+            candidates.reserveCapacity(nonEmptyTranslated.count * 2)
+            for (transPos, item) in nonEmptyTranslated.enumerated() {
                 for candidate in nearbyText(in: eligibleBase, at: item.ms) where candidate.text != item.text {
                     let distance = abs(candidate.ms - item.ms)
-                    if distance < bestDistance {
-                        bestDistance = distance
-                        bestIndex = candidate.index
-                        ambiguous = false
-                    } else if distance == bestDistance {
-                        ambiguous = true
+                    if distance <= translationMatchToleranceMS {
+                        candidates.append(CandidatePair(
+                            baseIndex: candidate.index,
+                            transPosition: transPos,
+                            distance: distance,
+                            text: item.text
+                        ))
                     }
                 }
-                if let bestIndex, !ambiguous, !matchedByBaseIndex[bestIndex].contains(item.text) {
-                    matchedByBaseIndex[bestIndex].append(item.text)
-                }
+            }
+
+            candidates.sort { lhs, rhs in
+                if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
+                if lhs.baseIndex != rhs.baseIndex { return lhs.baseIndex < rhs.baseIndex }
+                return lhs.transPosition < rhs.transPosition
+            }
+
+            var usedBase = Set<Int>()
+            var usedTrans = Set<Int>()
+            for pair in candidates {
+                guard !usedBase.contains(pair.baseIndex), !usedTrans.contains(pair.transPosition) else { continue }
+                usedBase.insert(pair.baseIndex)
+                usedTrans.insert(pair.transPosition)
+                matchedByBaseIndex[pair.baseIndex] = pair.text
             }
         }
 
@@ -386,7 +390,7 @@ struct LyricsDocument: Equatable, Sendable {
                 id: line.id,
                 time: line.time,
                 text: line.text,
-                translation: matchedByBaseIndex[index].joined(separator: "\n")
+                translation: matchedByBaseIndex[index]
             )
         }
     }

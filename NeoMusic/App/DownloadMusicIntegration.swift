@@ -21,6 +21,7 @@ final class DownloadMusicIntegration {
     private var needsAvailabilityRefresh = true
     private var removesMissingFiles = false
     private var availablePaths: [Int64: String] = [:]
+    private var importingPaths: Set<String> = []
     private var stateAliases: [Int64: Set<String>] = [:]
     private var progressAliases: [Int64: Set<String>] = [:]
     private var progressIndex = ProgressIndex()
@@ -40,14 +41,20 @@ final class DownloadMusicIntegration {
         }
     }
 
-    func connect() {
+    func connect(into bridge: inout OnlineBridge) {
         guard let store = account.downloads else { return }
         let container = container, runtime = runtime
         observeLocalPlaylists()
         store.onProgressChanged = { [weak self] in self?.publishProgress($0) }
         store.onFileCommitted = { [weak self] path in
-            self?.scheduleMetadataPublication(revalidateFiles: true)
-            Task { await runtime.importFile(path) }
+            guard let self else { return }
+            self.importingPaths.insert(path)
+            Task { @MainActor [weak self] in
+                await runtime.importFile(path)
+                guard let self else { return }
+                self.importingPaths.remove(path)
+                self.scheduleMetadataPublication(revalidateFiles: true)
+            }
         }
         store.onChange = { [weak self, weak store] in
             guard let self, let store else { return }
@@ -110,7 +117,7 @@ final class DownloadMusicIntegration {
                 isCurrent: { self.account.restoredPlaybackIdentity == .signedIn(String(owner)) })
             return true
         }
-        container.resolveQueueDownload = { [weak self] song in
+        bridge.resolveQueueDownload = { [weak self] song in
             guard let self else { return nil }
             guard let number = self.songID(song.id) ?? Self.guestDownloadSongID(song.id),
                   let record = store.records[number] else {
@@ -125,7 +132,7 @@ final class DownloadMusicIntegration {
             }
             return nil
         }
-        container.prepareSongForLibraryAction = { [weak self] song in
+        bridge.prepareSongForLibraryAction = { [weak self] song in
             guard let self else { return song }
             guard let id = self.songID(song.id) ?? Self.guestDownloadSongID(song.id),
                   let record = store.records[id] else {
@@ -136,7 +143,7 @@ final class DownloadMusicIntegration {
             }
             return song.id == record.relativePath ? nil : song
         }
-        container.collectionDownloads = CollectionDownloadHandling(
+        bridge.collectionDownloads = CollectionDownloadHandling(
             download: { [weak self] route in self?.download(route) ?? false },
             remove: { [weak self, downloads = container.downloads] route in
                 guard let self, let ids = self.removalIDs(route) else { return false }
@@ -251,9 +258,10 @@ final class DownloadMusicIntegration {
             guard !Task.isCancelled, metadataGeneration == generation else { return }
             metadataPlan = plan
             needsAvailabilityRefresh = false
-            store.reconcileFileAvailability(plan.availableSongIDs)
+            store.reconcileFileAvailability(readyAvailableSongIDs(in: plan, store: store))
         }
         guard let plan = metadataPlan else { return }
+        store.reconcileFileAvailability(readyAvailableSongIDs(in: plan, store: store))
         let shouldRemoveMissingFiles = removesMissingFiles
         removesMissingFiles = false
         applyMetadataPlan(plan, store: store)
@@ -321,13 +329,22 @@ final class DownloadMusicIntegration {
         )
     }
 
+    private func readyAvailableSongIDs(in plan: MetadataPlan, store: NeteaseDownloadStore) -> Set<Int64> {
+        guard !importingPaths.isEmpty else { return plan.availableSongIDs }
+        return plan.availableSongIDs.filter { id in
+            guard let path = store.records[id]?.relativePath, importingPaths.contains(path) else { return true }
+            return container.songLibrary.song(id: path) != nil
+        }
+    }
+
     private func applyMetadataPlan(_ plan: MetadataPlan, store: NeteaseDownloadStore) {
         guard !publishing else { return }
         publishing = true
         defer { publishing = false }
+        let readySongIDs = readyAvailableSongIDs(in: plan, store: store)
         byPath = plan.byPath
         let previousPaths = availablePaths
-        availablePaths = Dictionary(uniqueKeysWithValues: plan.availableSongIDs.compactMap { id in
+        availablePaths = Dictionary(uniqueKeysWithValues: readySongIDs.compactMap { id in
             store.records[id].map { (id, $0.relativePath) }
         })
         remapLocalReferences(ids: plan.unavailableRecordIDs)
@@ -336,8 +353,8 @@ final class DownloadMusicIntegration {
             if let id = songID(item.id) { stateAliases[id, default: []].insert(item.id) }
         }
         var local: [String: LibrarySongItem] = [:]
-        local.reserveCapacity(plan.availableSongIDs.count)
-        for songID in plan.availableSongIDs {
+        local.reserveCapacity(readySongIDs.count)
+        for songID in readySongIDs {
             guard let record = store.records[songID] else { continue }
             local[record.relativePath] = song(record, id: record.relativePath, isAvailable: true)
         }
@@ -375,7 +392,7 @@ final class DownloadMusicIntegration {
             let collection = entry.collection
             let id = entry.id
             let songs = collection.orderedSongIDs.map { value -> LibrarySongItem in
-                let owner = account.music?.userID ?? collection.ownerID
+                let owner = collection.ownerID
                 let identity = "netease:\(owner):\(value)"
                 stateAliases[value, default: []].insert(identity)
                 guard let record = store.records[value] else { return .unavailable(identity) }

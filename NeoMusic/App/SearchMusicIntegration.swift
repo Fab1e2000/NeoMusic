@@ -15,8 +15,7 @@ final class SearchMusicIntegration {
     @ObservationIgnored private var queryID = UUID()
     @ObservationIgnored private var sessionID: UUID?
     @ObservationIgnored private var sessionOwner: String?
-    @ObservationIgnored private var resources: [String: NeteaseSearchResource] = [:]
-    @ObservationIgnored private var resourceIDsByArtworkURL: [URL: Set<String>] = [:]
+    @ObservationIgnored private var resourceIndex = ArtworkReverseIndex<String, NeteaseSearchResource>()
     @ObservationIgnored private var artworkURLs: [String: URL] = [:]
     @ObservationIgnored private var artworkBatcher = ArtworkUpdateBatcher()
     @ObservationIgnored private var publishedSongs: [String: LibrarySongItem] = [:]
@@ -95,7 +94,7 @@ final class SearchMusicIntegration {
             sessionOwner = owner
             queryTask?.cancel(); queryID = UUID()
             if changedOwner { clearSearchSelection() }
-            resources = [:]; resourceIDsByArtworkURL = [:]; artworkURLs = [:]; publishedSongs = [:]
+            resourceIndex.removeAll(); artworkURLs = [:]; publishedSongs = [:]
             artworkBatcher.cancel()
             lastPublished = [:]
             container.songLibrary.replaceExternalSongs([], source: "search")
@@ -141,7 +140,7 @@ final class SearchMusicIntegration {
             _ = account.profile; _ = account.music?.userID; _ = account.isLoggingOut
             _ = account.music?.likedIDs; _ = account.music?.likedAt
         } onChange: { [weak self] in Task { @MainActor in self?.observeSongState() } }
-        guard !resources.isEmpty || !publishedSongs.isEmpty || !model.groups.isEmpty
+        guard !resourceIndex.isEmpty || !publishedSongs.isEmpty || !model.groups.isEmpty
             || !model.suggestions.isEmpty || !model.categoryItems.isEmpty else { return }
         publish()
     }
@@ -156,19 +155,18 @@ final class SearchMusicIntegration {
         if displayedQuery != query {
             displayedQuery = query
             model.cachedGroups = [:]; model.groups = []
-            if !publishedSongs.isEmpty || !resources.isEmpty {
+            if !publishedSongs.isEmpty || !resourceIndex.isEmpty {
                 let referenced = ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
-                let ids = Set(referenced.map(\.id))
+                let categorySongs = model.categoryItems.compactMap(\.song)
+                let categoryResourceIDs = Set(model.categoryItems.map(\.id))
+                let ids = Set(referenced.map(\.id)).union(categorySongs.map(\.id))
                 let owner = store.sessionOwnerID ?? "search-guest"
-                let onlineIDs = Set(referenced.filter { $0.onlineOwnerID == owner }.compactMap(\.onlineSongID))
+                let onlineIDs = Set((referenced + categorySongs).filter { $0.onlineOwnerID == owner }.compactMap(\.onlineSongID))
                 publishedSongs = publishedSongs.filter { ids.contains($0.key) }
-                resources = resources.filter { $0.value.song.map { onlineIDs.contains($0.id) } == true }
-                var rebuilt: [URL: Set<String>] = [:]
-                for (rid, res) in resources {
-                    if let url = res.artworkURL { rebuilt[url, default: []].insert(rid) }
+                resourceIndex.filter { rid, res in
+                    categoryResourceIDs.contains(rid) || res.song.map { onlineIDs.contains($0.id) } == true
                 }
-                resourceIDsByArtworkURL = rebuilt
-                let liveResourceIDs = Set(resources.keys)
+                let liveResourceIDs = Set(resourceIndex.keys)
                 artworkURLs = artworkURLs.filter { DeferredArtworkKey(rawValue: $0.key).map { liveResourceIDs.contains($0.payload) } == true }
             }
         }
@@ -275,18 +273,14 @@ final class SearchMusicIntegration {
         mapItem(resource, retainingPreviousArtwork: true)
     }
     private func mapItem(_ resource: NeteaseSearchResource, retainingPreviousArtwork: Bool) -> MusicSearchItem {
-        if let previousURL = resources[resource.id]?.artworkURL, previousURL != resource.artworkURL {
-            resourceIDsByArtworkURL[previousURL]?.remove(resource.id)
-            if resourceIDsByArtworkURL[previousURL]?.isEmpty == true {
-                resourceIDsByArtworkURL.removeValue(forKey: previousURL)
-            }
-        }
-        resources[resource.id] = resource
-        if let url = resource.artworkURL {
-            resourceIDsByArtworkURL[url, default: []].insert(resource.id)
-        }
+        resourceIndex.upsert(resource, id: resource.id, url: resource.artworkURL)
         let kind = MusicSearchKind(rawValue: resource.kind.rawValue) ?? .song
-        let cover = artwork(resource.artworkURL, id: resource.id, placeholder: resource.kind == .playlist ? .playlist : .missing)
+        var cover = artwork(resource.artworkURL, id: resource.id, placeholder: resource.kind == .playlist ? .playlist : .missing)
+        if retainingPreviousArtwork, case .deferred = cover,
+           let existingCover = existingDisplayedArtwork(forResourceID: resource.id),
+           case .file = existingCover {
+            cover = existingCover
+        }
         var song: LibrarySongItem?
         if let value = resource.song {
             let favorite = account.songFavorite(value.id, owner: store?.sessionOwnerID.flatMap(Int64.init)) ?? .unliked
@@ -332,6 +326,15 @@ final class SearchMusicIntegration {
                      artwork: radarCover ?? song?.artwork ?? cover, song: song, route: route)
     }
 
+    private func existingDisplayedArtwork(forResourceID id: String) -> Artwork? {
+        if let item = model.categoryItems.first(where: { $0.id == id }) { return item.artwork }
+        if let item = model.suggestions.first(where: { $0.id == id }) { return item.artwork }
+        for group in model.groups {
+            if let item = group.items.first(where: { $0.id == id }) { return item.artwork }
+        }
+        return nil
+    }
+
     private func artwork(_ remote: URL?, id: String, placeholder: ArtworkPlaceholder = .missing) -> Artwork {
         guard let remote else { return placeholder == .playlist ? .playlist : .missing }
         let key = DeferredArtworkKey(domain: .search, session: sessionID?.uuidString ?? "guest", payload: id).rawValue
@@ -363,14 +366,7 @@ final class SearchMusicIntegration {
 
     private func publishArtwork(_ urls: Set<URL>) {
         guard isCurrentSession else { return }
-        var affected: [NeteaseSearchResource] = []
-        var seen = Set<String>()
-        for url in urls {
-            guard let ids = resourceIDsByArtworkURL[url] else { continue }
-            for rid in ids where seen.insert(rid).inserted {
-                if let resource = resources[rid] { affected.append(resource) }
-            }
-        }
+        let affected = resourceIndex.values(matching: urls)
         guard !affected.isEmpty else { return }
         let replacements = Dictionary(affected.map { ($0.id, mapItem($0, retainingPreviousArtwork: false)) },
                                       uniquingKeysWith: { _, latest in latest })
@@ -402,7 +398,27 @@ final class SearchMusicIntegration {
 
     func play(_ item: MusicSearchItem) {
         guard isCurrentSession, let target = item.song else { return }
-        let candidates = model.submitted ? model.groups.flatMap(\.items) : model.suggestions
+        let isCategorySelection = model.category != nil
+            && model.categoryItems.contains(where: { $0.id == item.id || $0.song?.id == target.id })
+        let primaryCandidates: [MusicSearchItem]
+        let sourceTitle: String
+        if isCategorySelection {
+            primaryCandidates = model.categoryItems
+            sourceTitle = model.category ?? model.query
+        } else if model.submitted {
+            primaryCandidates = model.groups.flatMap(\.items)
+            sourceTitle = model.query
+        } else if !model.suggestions.isEmpty {
+            primaryCandidates = model.suggestions
+            sourceTitle = model.query
+        } else if !model.categoryItems.isEmpty {
+            primaryCandidates = model.categoryItems
+            sourceTitle = model.category ?? model.query
+        } else {
+            primaryCandidates = [item]
+            sourceTitle = model.query
+        }
+        let candidates = primaryCandidates.contains(where: { $0.song?.id == target.id }) ? primaryCandidates : [item]
         let songs = candidates.compactMap(\.song).filter { candidate in
             candidate.id == target.id || !requiresLogin(for: candidate)
         }
@@ -413,7 +429,7 @@ final class SearchMusicIntegration {
             return
         }
         let sourceOwnerID = sessionOwner ?? (store == nil ? nil : NowPlayingModel.guestSourceOwnerID)
-        player.requestPlay(songs, startingAt: index, from: model.query, sourceOwnerID: sourceOwnerID, givesFeedback: false)
+        player.requestPlay(songs, startingAt: index, from: sourceTitle, sourceOwnerID: sourceOwnerID, givesFeedback: false)
     }
 
     private func requiresLogin(for song: LibrarySongItem) -> Bool {

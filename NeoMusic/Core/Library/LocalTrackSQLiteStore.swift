@@ -315,19 +315,20 @@ struct LocalTrackSQLiteStore {
             let version = Int(sqlite3_column_int64(statement, 10))
             let size = Int(sqlite3_column_int64(statement, 11))
             let modified = optionalDouble(statement, column: 12).map(Date.init(timeIntervalSinceReferenceDate:))
-            let covers: [String]
+            var validCovers: [String]? = []
             if let coversText = optionalText(statement, column: 13) {
                 if let cached = decodedCovers[coversText] {
-                    covers = cached
-                } else {
-                    let parsed = try decoder.decode([String].self, from: Data(coversText.utf8))
+                    validCovers = cached
+                } else if let parsed = try? decoder.decode([String].self, from: Data(coversText.utf8)) {
                     decodedCovers[coversText] = parsed
-                    covers = parsed
+                    validCovers = parsed
+                } else {
+                    validCovers = nil
                 }
-            } else {
-                covers = []
             }
-            fingerprint = LocalFileFingerprint(version: version, size: size, modified: modified, covers: covers)
+            fingerprint = validCovers.map {
+                LocalFileFingerprint(version: version, size: size, modified: modified, covers: $0)
+            }
         } else {
             fingerprint = nil
         }
@@ -337,8 +338,8 @@ struct LocalTrackSQLiteStore {
         if sqlite3_column_type(statement, 15) != SQLITE_NULL {
             if let artworkKey, let cached = decodedBackdrops[artworkKey] {
                 artworkBackdrop = cached
-            } else if let blob = optionalBlob(statement, column: 15) {
-                let decoded = try decoder.decode(AlbumArtworkBackdrop.self, from: blob)
+            } else if let blob = optionalBlob(statement, column: 15),
+                      let decoded = try? decoder.decode(AlbumArtworkBackdrop.self, from: blob) {
                 if let artworkKey { decodedBackdrops[artworkKey] = decoded }
                 artworkBackdrop = decoded
             } else {
@@ -385,8 +386,12 @@ struct LocalTrackSQLiteStore {
     }
 
     private func finish(_ statement: OpaquePointer, database db: OpaquePointer) throws {
-        let status = sqlite3_step(statement)
-        guard status == SQLITE_DONE || status == SQLITE_ROW else { throw failure(db, code: status) }
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_ROW { continue }
+            guard status == SQLITE_DONE else { throw failure(db, code: status) }
+            break
+        }
     }
 
     private func bindText(_ value: String, at index: Int32, to statement: OpaquePointer, database db: OpaquePointer) throws {

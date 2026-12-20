@@ -23,7 +23,14 @@ actor LyricsReader {
 
     func load(songID: String, audioURL: URL, root: URL) async throws -> LyricsDocument {
         try Task.checkCancellation()
-        if let imported = try loadImported(songID: songID) { return imported }
+        var importedFailure: Error?
+        do {
+            if let imported = try loadImported(songID: songID) { return imported }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            importedFailure = error
+        }
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let canonicalAudio = audioURL.resolvingSymlinksInPath().standardizedFileURL
         guard canonicalAudio.pathComponents.starts(with: canonicalRoot), canonicalAudio.pathComponents.count > canonicalRoot.count else { throw Failure.outsideLibrary }
@@ -56,7 +63,7 @@ actor LyricsReader {
         if let text = try? await asset.load(.lyrics), !text.isEmpty {
             var result = LyricsDocument.decodeStored(text)
             result.source = "内嵌歌词"
-            return result
+            if !result.isEmpty { return result }
         }
         for format in (try? await asset.load(.availableMetadataFormats)) ?? [] {
             for item in (try? await asset.loadMetadata(for: format)) ?? [] {
@@ -66,11 +73,18 @@ actor LyricsReader {
                 if let text = try? await item.load(.stringValue), !text.isEmpty {
                     var result = LyricsDocument.decodeStored(text)
                     result.source = "内嵌歌词"
-                    return result
+                    if !result.isEmpty { return result }
                 }
             }
         }
-        if let sidecarFailure { throw sidecarFailure }
+        if ["flac", "mp3"].contains(canonicalAudio.pathExtension.lowercased()),
+           let tags = try? await DownloadedAudioTags.read(canonicalAudio),
+           let text = tags.lyrics, !text.isEmpty {
+            var result = LyricsDocument.decodeStored(text)
+            result.source = "内嵌歌词"
+            if !result.isEmpty { return result }
+        }
+        if let failure = sidecarFailure ?? importedFailure { throw failure }
         return LyricsDocument()
     }
 

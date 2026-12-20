@@ -1,0 +1,237 @@
+@preconcurrency import AVFoundation
+
+extension PlaybackAudioBackend {
+    func setAutoMixThreshold(_ value: AutoMixThreshold) {
+        guard threshold != value else { return }
+        threshold = value
+        guard mixStartHostTime == nil, !isCrossfading, !isGaplessArmed else { return }
+        discardAutoMix()
+        prepareAutoMix()
+        emitSnapshot(force: true)
+    }
+
+    func discardAutoMix(keepIncomingFile: Bool = false) {
+        planning?.cancel()
+        planning = nil
+        transferGate?.finish()
+        transferGate = nil
+        planID = nil
+        planAccess.removeAll()
+        transition = nil
+        if mixStartHostTime != nil {
+            player?.effects?.reset()
+            incoming?.effects?.reset()
+        }
+        if !keepIncomingFile { incoming?.removeStagedAutoMixFile() }
+        mixStartHostTime = nil
+        mixHandoff = nil
+        mixRecovery = nil
+        autoMixStatus = nil
+    }
+
+    func prepareAutoMix() {
+        guard graph.autoMixEnabled, let outgoing = currentResource, let next = preparedResource,
+              let a = outgoing.songID, let b = next.songID else { return }
+        guard (outgoing.url.isFileURL || outgoing.autoMixSource != nil),
+              (next.url.isFileURL || next.autoMixSource != nil) else {
+            autoMixStatus = "当前音源不支持 AutoMix，使用常规衔接。"
+            return
+        }
+        let online = !outgoing.url.isFileURL || !next.url.isFileURL
+        autoMixStatus = online ? "正在准备在线歌曲的 AutoMix…" : "正在准备这两首歌的衔接…"
+        let id = UUID()
+        planID = id
+        let makePlan = self.makePlan
+        let threshold = self.threshold
+        let existing = player?.autoMixFile
+        let gate = AutoMixTransferGate(initial: transferAllowed(headroom: canPreloadNetwork))
+        if online { transferGate = gate }
+        planning = Task { [weak self] in
+            @PlaybackAudioActor func finishTransfers() {
+                gate.finish()
+                if self?.transferGate === gate { self?.transferGate = nil }
+            }
+            defer { finishTransfers() }
+            do {
+                let nextFile = try await next.autoMixSource?.acquire(gate)
+                try Task.checkCancellation()
+                let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire(gate) }
+                finishTransfers()
+                try Task.checkCancellation()
+                let plan = try await makePlan(
+                    AnalysisInput(id: a, url: currentFile?.url ?? outgoing.url, lease: currentFile),
+                    AnalysisInput(id: b, url: nextFile?.url ?? next.url, lease: nextFile), threshold)
+                guard !Task.isCancelled, let self, self.planID == id, !self.isCrossfading, !self.isGaplessArmed else { return }
+                if let elapsed = self.player.currentPlaybackTime, elapsed >= plan.outgoingStartTime {
+                    self.autoMixStatus = "准备完成时已过切入点，使用常规衔接。"
+                    self.emitSnapshot(force: true)
+                    return
+                }
+                let access = [currentFile?.access, nextFile?.access].compactMap { $0 }
+                guard access.allSatisfy(\.isValid),
+                      outgoing.autoMixSource?.version.map({ $0 == currentFile?.version }) ?? true,
+                      next.autoMixSource?.version.map({ $0 == nextFile?.version }) ?? true else { throw CancellationError() }
+                if let nextFile {
+                    try self.incoming.stageAutoMixFile(nextFile, at: plan.incomingStartTime)
+                }
+                self.planAccess = access
+                self.transition = plan
+                let seconds = plan.duration.formatted(.number.precision(.fractionLength(0...1)))
+                self.autoMixStatus = plan.kind == .smart ? "已准备好对拍，重叠 " + seconds + " 秒。" : "未找到合适的对拍点，将交叉淡化 " + seconds + " 秒。"
+                self.emitSnapshot(force: true)
+            } catch {
+                guard !Task.isCancelled, let self, self.planID == id else { return }
+                AppLogger.failure(AppLogger.playback, "automix.plan", error: error)
+                self.autoMixStatus = "本次规划不可用，使用常规衔接。"
+                self.emitSnapshot(force: true)
+            }
+        }
+    }
+
+    func transferAllowed(headroom: Bool) -> Bool {
+        headroom && !isCrossfading && !isGaplessArmed
+    }
+
+    func publishTransferPermission(headroom: Bool) {
+        transferGate?.setAllowed(transferAllowed(headroom: headroom))
+    }
+
+    func updateAutoMix(elapsed: Double?, duration: Double?) -> Bool {
+        guard isPlaying, let plan = transition, let elapsed else { return false }
+        guard planAccess.allSatisfy(\.isValid) else {
+            cancelFade()
+            discardAutoMix()
+            return false
+        }
+        if mixStartHostTime == nil {
+            let remaining = plan.outgoingStartTime - elapsed
+            if remaining > 0.7 { return true }
+            guard remaining > 0,
+                  let end = player.exactEndHostTime(), let duration,
+                  (incoming.autoMixDuration ?? 0) > 0 else {
+                discardAutoMix()
+                autoMixStatus = "已错过切入点，使用常规衔接。"
+                emitSnapshot(force: true)
+                return false
+            }
+            let offset = AVAudioTime.hostTime(forSeconds: max(0, duration - plan.outgoingStartTime))
+            guard end > offset, end - offset > mach_absolute_time() else {
+                discardAutoMix()
+                return false
+            }
+            guard player.effects != nil, let incomingEffects = incoming.effects else {
+                discardAutoMix()
+                autoMixStatus = "本次使用常规衔接。开启 AutoMix 后重新播放歌曲即可体验。"
+                emitSnapshot(force: true)
+                return false
+            }
+            let start = end - offset
+            guard start > mach_absolute_time() else { discardAutoMix(); return false }
+            mixStartHostTime = start
+            incomingEffects.apply(plan, deck: .incoming, progress: 0)
+            incoming.volume = 1
+            let started: Bool
+            if incoming.autoMixFile != nil {
+                started = incoming.scheduleStagedAutoMixFile(at: start)
+            } else {
+                incoming.seek(to: plan.incomingStartTime)
+                incoming.play(atHostTime: start)
+                started = incoming.localNode?.isPlaying == true
+            }
+            guard started else { cancelFade(); discardAutoMix(); return false }
+        }
+        guard let start = mixStartHostTime else { return false }
+        guard let now = graph.lastRenderHostTime else { return true }
+        let outgoingStalled = player.localNode == nil && (player.isLoading || player.rate == 0)
+        if !isCrossfading, outgoingStalled {
+            cancelFade()
+            discardAutoMix()
+            autoMixStatus = "当前在线音轨正在缓冲，使用常规衔接。"
+            emitSnapshot(force: true)
+            return false
+        }
+        if now < start { return true }
+        isCrossfading = true
+        let seconds = AVAudioTime.seconds(forHostTime: now - start)
+        var progress = min(1, seconds / plan.duration)
+        if outgoingStalled, mixRecovery == nil { mixRecovery = (now, progress) }
+        if let recovery = mixRecovery {
+            let recoveryFraction = min(1, AVAudioTime.seconds(forHostTime: now - recovery.hostTime) / 0.15)
+            progress = max(progress, recovery.progress + (1 - recovery.progress) * recoveryFraction)
+        }
+        if progress >= 1 {
+            finishAutomaticHandoff()
+        } else {
+            let outgoingEffects = player.effects
+            let incomingEffects = incoming.effects
+            outgoingEffects?.apply(plan, deck: .outgoing, progress: progress)
+            incomingEffects?.apply(plan, deck: .incoming, progress: progress)
+            if mixHandoff == nil, let outgoingEffects, let incomingEffects,
+               incomingEffects.output.outputVolume > outgoingEffects.output.outputVolume,
+               let handoff = captureAutoMixHandoff(at: ProcessInfo.processInfo.systemUptime) {
+                mixHandoff = handoff
+                emitSnapshot(force: true)
+            }
+        }
+        return true
+    }
+
+    func captureAutoMixHandoff(at uptime: TimeInterval) -> AutoMixHandoff? {
+        guard let duration = player.playbackDuration, duration.isFinite, duration > 0,
+              let incomingTimeline = incomingAutoMixTimeline(at: uptime) else { return nil }
+        let elapsed = player.currentPlaybackTime ?? lastAnchorElapsed
+        return AutoMixHandoff(startedAt: uptime, outgoingFraction: min(1, max(0, elapsed / duration)),
+                              incomingTimeline: incomingTimeline)
+    }
+
+    func incomingAutoMixTimeline(at uptime: TimeInterval) -> PlaybackTimelineAnchor? {
+        guard incoming.rate > 0, let elapsed = incoming.currentPlaybackTime,
+              let duration = incoming.playbackDuration, duration.isFinite, duration > 0 else { return nil }
+        return PlaybackTimelineAnchor(baseElapsed: elapsed, hostTimestamp: uptime,
+                                      rate: incoming.effects?.playbackRate ?? 1, duration: duration)
+    }
+
+    func updateGapless(elapsed: Double?, duration: Double?) {
+        if let gaplessStart, player.localNode?.effects != nil,
+           mach_absolute_time() >= gaplessStart, incoming.localNode?.isPlaying == true {
+            finishAutomaticHandoff()
+            return
+        }
+        guard !crossfadeEnabled, !isGaplessArmed, isPlaying, !player.isLoading,
+              let elapsed, let duration,
+              duration > 0, duration - elapsed <= 1.5,
+              preparedResource?.isValid == true, incoming.isReadyForHandoff(),
+              let endHostTime = player.exactEndHostTime() else { return }
+        gaplessStart = endHostTime
+        incoming.volume = 1
+        incoming.play(atHostTime: endHostTime)
+    }
+
+    func updateFade(elapsed: Double?, duration: Double?) {
+        guard crossfadeEnabled, isPlaying, !player.isLoading,
+              let elapsed, let duration,
+              duration > 3,
+              (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
+              let nextDuration = incoming.playbackDuration else { return }
+        let overlap = min(3, nextDuration / 2)
+        guard overlap > 0 else { return }
+        if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed,
+           incoming.isReadyForHandoff(bufferedFor: duration - elapsed) {
+            fadeStart = elapsed
+            isCrossfading = true
+            incoming.volume = 0
+            incoming.play()
+        }
+        guard let start = fadeStart else { return }
+        let fraction = Float(min(1, max(0, (elapsed - start) / max(0.01, duration - start))))
+        player.volume = 1 - fraction
+        incoming.volume = fraction
+    }
+
+    var canPreloadNetwork: Bool { isPlaying && player.hasPreloadHeadroom }
+
+    var effectivePlaybackRate: Double {
+        guard isPlaying, player.rate > 0 else { return 0 }
+        return player.effects?.playbackRate ?? 1
+    }
+}

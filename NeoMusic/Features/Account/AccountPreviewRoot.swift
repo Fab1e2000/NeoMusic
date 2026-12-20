@@ -26,7 +26,7 @@ struct AccountPreviewRoot: View {
             .sheet(isPresented: $isPresented) {
                 AccountPage(account: account, initialRoute: state == "settings" ? .settings : nil,
                             authenticationEnabled: false,
-                            tabOrderDefaults: UserDefaults(suiteName: "account-preview-tabs")!)
+                            tabOrderDefaults: UserDefaults(suiteName: "account-preview-tabs") ?? .standard)
             }
             .task {
                 await account.restore()

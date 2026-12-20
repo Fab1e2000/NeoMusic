@@ -91,12 +91,13 @@ import Foundation
     func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
         clear()
         source = url
-        streamCacheConfig = streamCache.map {
+        streamCacheConfig = streamCache.map { plan in
             StreamCacheConfiguration(
-                partialFileURL: $0.partialFileURL,
-                prefetchFullTrack: $0.prefetchFullTrack,
-                expectedByteCount: $0.expectedByteCount,
-                onComplete: $0.onComplete
+                partialFileURL: plan.makePartialFileURL == nil ? plan.partialFileURL : nil,
+                makePartialFileURL: plan.makePartialFileURL,
+                prefetchFullTrack: plan.prefetchFullTrack,
+                expectedByteCount: plan.expectedByteCount,
+                onComplete: plan.onComplete
             )
         }
         itemID = UUID()
@@ -269,10 +270,60 @@ import Foundation
     func recoverAfterConfigurationChange() {
         if let localNode {
             localNode.recoverAfterConfigurationChange()
+        } else if let sourceNode {
+            streamEffects = graph.currentEffects(for: sourceNode)
+            if streamEffects == nil { sourceNode.volume = volume }
+            if wantsPlayback, audio != nil {
+                renderGate?.deactivate()
+                if startGraph() { renderGate?.activate(startHostTime: 0) }
+            }
         } else if wantsPlayback, audio != nil {
             renderGate?.deactivate()
             if startGraph() { renderGate?.activate(startHostTime: 0) }
         }
+    }
+
+    func attachAutoMixIfNeeded() {
+        guard graph.autoMixEnabled else { return }
+        if let localNode {
+            localNode.attachAutoMixIfNeeded()
+            return
+        }
+        guard streamEffects == nil, let sourceNode, let audio else { return }
+        let renderFormat = audio.renderAudioFormat
+        let nodeFormat = AVAudioFormat(
+            standardFormatWithSampleRate: renderFormat.sampleRate,
+            channels: renderFormat.channelCount
+        ) ?? renderFormat
+        let shouldRender = wantsPlayback
+        renderGate?.deactivate()
+        do {
+            let attached = try graph.hotAttachAutoMix(sourceNode, format: nodeFormat, volume: volume)
+            streamEffects = attached
+            sourceNode.volume = 1
+        } catch {
+            AppLogger.failure(AppLogger.playback, "automix.hot_attach.stream", error: error)
+            sourceNode.volume = volume
+        }
+        if shouldRender, startGraph() {
+            renderGate?.activate(startHostTime: 0)
+        }
+    }
+
+    func matchesLocalFile(standardizedPaths: Set<String>) -> Bool {
+        if let source, source.isFileURL, standardizedPaths.contains(source.standardizedFileURL.path) {
+            return true
+        }
+        if let nodeURL = localNode?.fileURL, standardizedPaths.contains(nodeURL.standardizedFileURL.path) {
+            return true
+        }
+        if let stagedURL = stagedNode?.fileURL, standardizedPaths.contains(stagedURL.standardizedFileURL.path) {
+            return true
+        }
+        if let mixURL = autoMixFile?.url, standardizedPaths.contains(mixURL.standardizedFileURL.path) {
+            return true
+        }
+        return false
     }
 
     func pause() {
@@ -519,10 +570,8 @@ private final class StandbyBufferNotification: @unchecked Sendable {
 }
 
 final class StreamRenderGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var player: FFmpegStreamPlayer?
-    private var isActive = false
-    private var startHostTime: UInt64 = 0
+    private let gate = FFAtomicRenderGate()
+    private let player: FFmpegStreamPlayer
     private let sampleRate: Double
     private let bytesPerFrame: Int
     private let hostTicksPerSecond: Double
@@ -541,25 +590,15 @@ final class StreamRenderGate: @unchecked Sendable {
     }
 
     func activate(startHostTime: UInt64) {
-        lock.lock()
-        isActive = true
-        self.startHostTime = startHostTime
-        lock.unlock()
+        gate.activate(startHostTime: startHostTime)
     }
 
     func deactivate() {
-        lock.lock()
-        isActive = false
-        startHostTime = 0
-        lock.unlock()
+        gate.deactivate()
     }
 
     func detach() {
-        lock.lock()
-        isActive = false
-        startHostTime = 0
-        player = nil
-        lock.unlock()
+        gate.deactivate()
     }
 
     private static func zeroBuffers(_ outputData: UnsafeMutablePointer<AudioBufferList>) {
@@ -576,32 +615,28 @@ final class StreamRenderGate: @unchecked Sendable {
         frameCount: AVAudioFrameCount,
         outputData: UnsafeMutablePointer<AudioBufferList>
     ) -> OSStatus {
-        guard lock.try() else {
+        let (active, targetHostTime) = gate.load()
+        guard active else {
             Self.zeroBuffers(outputData)
             return noErr
         }
-        let activePlayer = player
-        let active = isActive
-        let targetHostTime = startHostTime
         var skipFrames: AVAudioFrameCount = 0
-        if active, targetHostTime > 0 {
-            let sliceStart = timestamp.pointee.mHostTime
-            let sliceDuration = UInt64((Double(frameCount) / sampleRate * hostTicksPerSecond).rounded())
-            if sliceStart &+ sliceDuration <= targetHostTime {
-                lock.unlock()
-                Self.zeroBuffers(outputData)
-                return noErr
+        if targetHostTime > 0 {
+            if timestamp.pointee.mFlags.contains(.hostTimeValid) {
+                let sliceStart = timestamp.pointee.mHostTime
+                let sliceDuration = UInt64((Double(frameCount) / sampleRate * hostTicksPerSecond).rounded())
+                if sliceStart &+ sliceDuration <= targetHostTime {
+                    Self.zeroBuffers(outputData)
+                    return noErr
+                }
+                gate.clearStartHostTime(matching: targetHostTime)
+                if sliceStart < targetHostTime {
+                    let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
+                    skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
+                }
+            } else {
+                gate.clearStartHostTime(matching: targetHostTime)
             }
-            startHostTime = 0
-            if sliceStart < targetHostTime {
-                let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
-                skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
-            }
-        }
-        lock.unlock()
-        guard active, let activePlayer else {
-            Self.zeroBuffers(outputData)
-            return noErr
         }
 
         let renderFrames = frameCount - skipFrames
@@ -611,13 +646,13 @@ final class StreamRenderGate: @unchecked Sendable {
         }
 
         if skipFrames == 0 {
-            let status = activePlayer.renderExternal(inNumberFrames: frameCount, ioData: outputData)
+            let status = player.renderExternal(inNumberFrames: frameCount, ioData: outputData)
             if status != noErr { Self.zeroBuffers(outputData) }
             return status
         }
         Self.zeroBuffers(outputData)
         return Self.renderDelayedSlice(into: outputData, frameCount: renderFrames, skipping: skipFrames,
-                                       bytesPerFrame: bytesPerFrame, render: activePlayer.renderExternal)
+                                       bytesPerFrame: bytesPerFrame, render: player.renderExternal)
     }
 
     static func renderDelayedSlice(into outputData: UnsafeMutablePointer<AudioBufferList>,

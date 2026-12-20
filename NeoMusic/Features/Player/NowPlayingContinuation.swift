@@ -44,7 +44,7 @@ extension NowPlayingModel {
 
     func replenish(_ token: PlaybackQueueContinuation, _ advance: Bool, _ ended: Bool) {
         guard token.kind == .recommendations else { replenishQueue?(token, advance, ended); return }
-        guard recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
+        guard hasCurrent, recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
         guard occurrences.count - currentIndex - 1 <= 1 else { return }
         if advance && next == nil {
             advanceAfterRecommendations = occurrences[currentIndex].id
@@ -54,7 +54,7 @@ extension NowPlayingModel {
     }
 
     private func requestRecommendations() {
-        guard let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
+        guard hasCurrent, let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
         let seed = current
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
@@ -69,7 +69,7 @@ extension NowPlayingModel {
             }
             guard let self, !Task.isCancelled, (pendingRecommendation ?? continuation) == token else { return }
             recommendationTask = nil
-            guard recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
+            guard self.hasCurrent, recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
             if batch == nil, hasRecommendationBatch {
                 let shouldNotify = advanceAfterRecommendations != nil && !wasCancelled
                 if endedWaitingForRecommendations { isPlaying = false }
@@ -99,7 +99,8 @@ extension NowPlayingModel {
                 occurrences.removeAll { parked.contains($0.id) }
             }
             hasRecommendationBatch = true
-            let advance = advanceAfterRecommendations == occurrences[currentIndex].id
+            let currentID = self.hasCurrent ? self.occurrences[self.currentIndex].id : nil
+            let advance = currentID != nil && advanceAfterRecommendations == currentID
             let resume = advance && endedWaitingForRecommendations
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false

@@ -78,7 +78,7 @@ import FrontAMPlayer
         return result
     }
     var upcoming: [PlayerAdjacentTrack] {
-        guard count > 0 else { return [] }
+        guard model.occurrences.indices.contains(currentQueueIndex) else { return [] }
         let indices = Array((currentQueueIndex + 1)..<count) + (repeatMode == .all && !model.queueContinues ? Array(0..<currentQueueIndex) : [])
         return indices.compactMap(item(at:))
     }
@@ -93,13 +93,18 @@ import FrontAMPlayer
         if let queuePresentation, queuePresentation.version == version {
             return queuePresentation.entries
         }
+        guard model.occurrences.indices.contains(currentQueueIndex) else {
+            queuePresentation = (version, [])
+            return []
+        }
         let interval = PerformanceDiagnostics.begin("QueueProjection")
         defer { PerformanceDiagnostics.end("QueueProjection", interval) }
         var indices = Array(model.occurrences.indices.dropFirst(currentQueueIndex + 1).prefix(20))
         if repeatMode == .all && !model.queueContinues {
             indices.append(contentsOf: model.occurrences.indices.prefix(currentQueueIndex).prefix(20 - indices.count))
         }
-        let entries = indices.map { index in
+        let entries = indices.compactMap { index -> PlayerQueueEntry? in
+            guard model.occurrences.indices.contains(index) else { return nil }
             let entry = model.occurrences[index]
             let song = entry.song
             return PlayerQueueEntry(id: entry.id, queueIndex: index, artworkIdentity: song.artworkIdentity) {

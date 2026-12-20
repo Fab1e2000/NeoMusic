@@ -56,6 +56,7 @@ final class NeteaseAccount {
     @ObservationIgnored private var session: NeteaseSavedSession?
     private(set) var hasRestored = false
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var credentialRevision = 0
     @ObservationIgnored private var validationID: UUID?
     @ObservationIgnored private var validationTask: Task<Void, Never>?
     @ObservationIgnored private var validationValidatesSession = false
@@ -314,6 +315,7 @@ final class NeteaseAccount {
                     guard validationID == id, generation == revision, !Task.isCancelled else { return }
                     endCookieSession()
                     session = nil
+                    profile = nil
                     validationState = .requiresLogin
                     self.setError(error)
                     let oldAvatar = avatarTask
@@ -327,6 +329,7 @@ final class NeteaseAccount {
                     avatarOwner = nil
                     startupAvatar = nil
                     clearAvatarCache()
+                    credentialRevision += 1
                     do { try await deleteSession() }
                     catch {
                         if validationID == id, generation == revision {
@@ -365,6 +368,10 @@ final class NeteaseAccount {
     private func transitionStores(to session: NeteaseSavedSession?, clearSignedOutMusic: Bool = true,
         whileCurrent: () -> Bool) async -> Bool {
         guard whileCurrent() else { return false }
+        if session == nil, clearSignedOutMusic {
+            await music?.activate(nil, refresh: false)
+            guard whileCurrent() else { return false }
+        }
         await home?.activate(session, refresh: false)
         guard whileCurrent() else { return false }
         await artists?.activate(session, refresh: false)
@@ -377,7 +384,6 @@ final class NeteaseAccount {
         guard whileCurrent() else { return false }
         await search?.activate(session)
         guard whileCurrent() else { return false }
-        if session == nil, clearSignedOutMusic { await music?.activate(nil, refresh: false) }
         return whileCurrent()
     }
 
@@ -490,6 +496,7 @@ final class NeteaseAccount {
         if let logoutTask { try await logoutTask.value; return }
         let id = UUID()
         logoutID = id
+        credentialRevision += 1
         generation += 1
         loginID = nil
         validationID = nil
@@ -560,7 +567,10 @@ final class NeteaseAccount {
 
     private func persist(_ proposed: NeteaseSavedSession, replacing previous: NeteaseSavedSession?,
                          isCurrent: @MainActor () -> Bool) async throws {
+        credentialRevision += 1
+        let revision = credentialRevision
         try await saveSession(proposed)
+        guard revision == credentialRevision else { throw CancellationError() }
         guard !Task.isCancelled, isCurrent() else {
             do {
                 if let previous { try await saveSession(previous) }

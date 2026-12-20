@@ -4,8 +4,9 @@ import UIKit
 final class BackgroundTaskPersistenceQueue {
     private var pending: Task<Void, Never>?
     private var revision = 0
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var isFlushingInBackground = false
+    private var activeBackgroundTasks: Set<UIBackgroundTaskIdentifier> = []
+
+    var activeBackgroundTaskCount: Int { activeBackgroundTasks.count }
 
     func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let previous = pending
@@ -27,26 +28,36 @@ final class BackgroundTaskPersistenceQueue {
         while let task = pending { await task.value }
     }
 
-    func saveInBackground(named name: String, schedule: () -> Void) {
-        if backgroundTask == .invalid {
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-                self?.endBackgroundTask()
+    func saveInBackground(
+        named name: String,
+        beginTask: (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier = { taskName, expiration in
+            UIApplication.shared.beginBackgroundTask(withName: taskName) {
+                MainActor.assumeIsolated { expiration() }
             }
+        },
+        endTask: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = { identifier in
+            UIApplication.shared.endBackgroundTask(identifier)
+        },
+        schedule: () -> Void
+    ) {
+        var localIdentifier: UIBackgroundTaskIdentifier = .invalid
+        let finishLocalTask: @MainActor () -> Void = { [weak self] in
+            guard localIdentifier != .invalid else { return }
+            let identifier = localIdentifier
+            localIdentifier = .invalid
+            self?.activeBackgroundTasks.remove(identifier)
+            endTask(identifier)
+        }
+        localIdentifier = beginTask(name) {
+            finishLocalTask()
+        }
+        if localIdentifier != .invalid {
+            activeBackgroundTasks.insert(localIdentifier)
         }
         schedule()
-        guard !isFlushingInBackground else { return }
-        isFlushingInBackground = true
-        Task {
+        Task { @MainActor in
             await flush()
-            endBackgroundTask()
-            isFlushingInBackground = false
+            finishLocalTask()
         }
-    }
-
-    private func endBackgroundTask() {
-        guard backgroundTask != .invalid else { return }
-        let identifier = backgroundTask
-        backgroundTask = .invalid
-        UIApplication.shared.endBackgroundTask(identifier)
     }
 }

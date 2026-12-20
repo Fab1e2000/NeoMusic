@@ -16,15 +16,21 @@ struct PlaylistLocalTrack: Codable, Equatable, Sendable {
 
     static func merged(_ remote: [String], local: [Self], complete: Bool = true) -> [String] {
         guard !local.isEmpty else { return remote }
+        _ = complete
         let buckets = Dictionary(grouping: local, by: \.before)
         var route: [String] = []
+        var placedLocal = Set<String>()
         for id in remote {
-            route.append(contentsOf: buckets[id, default: []].map(\.id))
+            for entry in buckets[id, default: []] {
+                route.append(entry.id)
+                placedLocal.insert(entry.id)
+            }
             route.append(id)
         }
-        if complete {
-            let known = Set(remote)
-            route.append(contentsOf: local.filter { $0.before.map { !known.contains($0) } ?? true }.map(\.id))
+        // Keep local tracks anchored before unfetched online pages or at the tail even when `complete == false`.
+        let known = Set(remote)
+        for entry in local where !placedLocal.contains(entry.id) && (entry.before.map { !known.contains($0) } ?? true) {
+            route.append(entry.id)
         }
         return route
     }

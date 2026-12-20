@@ -1,11 +1,16 @@
 import AVFoundation
 import Observation
 
+extension Notification.Name {
+    static let neomusicLocalAudioFilesInvalidated = Notification.Name("NeoMusic.localAudioFilesInvalidated")
+}
+
 struct PlaybackResource: Sendable {
     let url: URL
     var expiresAt: Date? = nil
     var quality: String? = nil
     var songID: String? = nil
+    var entryID: UUID? = nil
     var autoMixSource: AutoMixRemoteSource? = nil
     var streamCache: OnlineStreamCachePlan? = nil
 
@@ -89,6 +94,7 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored var onAdvanced: ((AutoMixHandoff?) -> Void)?
+    @ObservationIgnored var onAdvancedResource: ((PlaybackResource?, AutoMixHandoff?) -> Void)?
     @ObservationIgnored var onFinished: (() -> Void)?
     @ObservationIgnored var onStateChange: (() -> Void)?
     @ObservationIgnored var onTimeChange: (() -> Void)?
@@ -135,6 +141,12 @@ struct PlaybackResource: Sendable {
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             MainActor.assumeIsolated {
                 if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self?.pause() }
+            }
+        })
+        notifications.append(NotificationCenter.default.addObserver(forName: .neomusicLocalAudioFilesInvalidated, object: nil, queue: .main) { [weak self] note in
+            guard let urls = note.object as? [URL] else { return }
+            MainActor.assumeIsolated {
+                self?.invalidateLocalFiles(urls)
             }
         })
     }
@@ -245,8 +257,10 @@ struct PlaybackResource: Sendable {
         let resolvedElapsed = snapshot.elapsed ?? 0
         let rate = snapshot.sequence >= commandSequence && playRequested && isPlaying && !isLoading && error == nil ? snapshot.playbackRate : 0
         isPlaybackConfirmed = rate > 0
+        let handoff = rate > 0 && autoMixEnabled ? snapshot.autoMixHandoff : nil
         updateAnchor(baseElapsed: resolvedElapsed, rate: rate, duration: duration, hostTimestamp: snapshot.hostTimestamp)
-        onAdvanced?(rate > 0 && autoMixEnabled ? snapshot.autoMixHandoff : nil)
+        onAdvancedResource?(snapshot.advancedResource, handoff)
+        onAdvanced?(handoff)
         if snapshot.sequence < commandSequence {
             enqueueBackend { $0.publishTransportSnapshot(generation: nextGeneration) }
         }
@@ -280,9 +294,10 @@ struct PlaybackResource: Sendable {
         return backend.graph.spectrumLevels()
     }
 
-    func load(url: URL, nextURL: URL? = nil, songID: String? = nil, nextSongID: String? = nil, position: Double = 0, autoplay: Bool = false) {
-        load(resource: PlaybackResource(url: url, songID: songID),
-             next: nextURL.map { PlaybackResource(url: $0, songID: nextSongID) }, position: position, autoplay: autoplay)
+    func load(url: URL, nextURL: URL? = nil, songID: String? = nil, nextSongID: String? = nil,
+              entryID: UUID? = nil, nextEntryID: UUID? = nil, position: Double = 0, autoplay: Bool = false) {
+        load(resource: PlaybackResource(url: url, songID: songID, entryID: entryID),
+             next: nextURL.map { PlaybackResource(url: $0, songID: nextSongID, entryID: nextEntryID) }, position: position, autoplay: autoplay)
     }
 
     func load(resource: PlaybackResource, next: PlaybackResource? = nil, position: Double = 0, autoplay: Bool = false) {
@@ -307,8 +322,23 @@ struct PlaybackResource: Sendable {
         if autoplay { play() }
     }
 
-    func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil) {
-        prepareNext(resource: url.map { PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID) })
+    func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil, entryID: UUID? = nil) {
+        prepareNext(resource: url.map { PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID, entryID: entryID) })
+    }
+
+    func invalidateLocalFiles(_ urls: [URL]) {
+        let paths = Set(urls.filter(\.isFileURL).map { $0.standardizedFileURL.path })
+        guard !paths.isEmpty else { return }
+        if let prepared = preparedResource, prepared.url.isFileURL,
+           paths.contains(prepared.url.standardizedFileURL.path) {
+            preparedResource = nil
+            isCrossfading = false
+            autoMixHandoff = nil
+        }
+        let seq = nextSequence()
+        enqueueBackend { backend in
+            backend.invalidateLocalFiles(paths, sequence: seq)
+        }
     }
 
     func prepareNext(resource: PlaybackResource?) {
@@ -354,6 +384,7 @@ struct PlaybackResource: Sendable {
             isPlaying = false
             continuePlayback()
         }
+        onAdvancedResource?(resource, nil)
         onAdvanced?(nil)
         return true
     }

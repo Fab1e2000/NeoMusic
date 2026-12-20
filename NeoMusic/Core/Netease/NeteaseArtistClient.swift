@@ -83,7 +83,6 @@ extension NeteaseMusicClient {
     @concurrent func albumDetail(id: Int64, credential: NeteaseCredential?) async throws -> NeteaseArtistAlbumDetail {
         struct Response: Decodable { let album: AlbumDTO; let songs: [Song] }
         let response: Response = try await read("/api/v1/album/\(id)", [:], credential)
-        guard response.album.size.map({ $0 == response.songs.count }) ?? true else { throw NeteaseAccountError.invalidResponse }
         return .init(album: response.album.model, songs: response.songs.map(\.model))
     }
     @concurrent func subscribedArtists(credential: NeteaseCredential) async throws -> [NeteaseArtistReference] {

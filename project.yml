@@ -7,6 +7,7 @@ options:
   developmentLanguage: zh-Hans
 configFiles:
   Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
 settings:
   base:
     SWIFT_VERSION: "6.0"

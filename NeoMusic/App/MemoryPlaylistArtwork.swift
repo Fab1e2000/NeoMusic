@@ -97,12 +97,13 @@ private struct HomeMemoryPlaylistCard: View {
             openRoute(item.route, preview: preview, sourceProvider: { [sources, sourceID] in sources.view(for: sourceID) })
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                LibraryCardArtwork(
-                    content: AnyView(cardArtworkSurface),
+                HostedLibraryCardArtwork(
                     sources: sources,
                     sourceID: sourceID,
                     cornerRadius: DesignTokens.Radius.card
-                )
+                ) {
+                    cardArtworkSurface
+                }
                 .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
                 .clipShape(.rect(cornerRadius: DesignTokens.Radius.card))
                 .overlay {

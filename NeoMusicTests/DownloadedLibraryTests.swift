@@ -48,7 +48,9 @@ final class DownloadedLibraryTests: XCTestCase {
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
         integration.requestLogin = { XCTFail("Adding a downloaded file to a local playlist requires no account") }
-        integration.connect()
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
         await integration.restore()
         let album = try XCTUnwrap(app.catalog.downloadedAlbums.first)
         XCTAssertEqual(album.id, "catalog:album:3")
@@ -500,11 +502,13 @@ final class DownloadedLibraryTests: XCTestCase {
         app.downloads.setLocalSongs([first, second])
 
         var resolvedIDs: [String] = []
-        app.prepareSongForLibraryAction = { candidate in
+        var bridge = OnlineBridge()
+        bridge.prepareSongForLibraryAction = { candidate in
             resolvedIDs.append(candidate.id)
             if candidate.id == tracks[0].id { return nil }
             return candidate.id == tracks[1].id ? first : second
         }
+        app.installOnlineBridge(bridge)
 
         XCTAssertEqual(app.downloadedPlaylists.first { $0.id == playlist.id }?.artwork, first.artwork)
         XCTAssertEqual(resolvedIDs, tracks.prefix(2).map(\.id))

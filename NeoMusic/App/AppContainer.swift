@@ -1,6 +1,15 @@
 import FrontAMPlayer
 import SwiftUI
 
+/// Download and account actions are published together after both providers connect.
+@MainActor
+struct OnlineBridge {
+    var collectionDownloads = CollectionDownloadHandling()
+    var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? = { $0 }
+    var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)?
+    var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)?
+}
+
 @MainActor
 final class AppContainer {
     static let shared = AppContainer()
@@ -20,10 +29,16 @@ final class AppContainer {
     let favoriteArtists = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteArtists)
     let artistPreferences = LibraryArtistPreferences()
     let deletedAlbums: LibrarySelectionSet
-    var collectionDownloads = CollectionDownloadHandling()
-    var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? = { $0 }
-    var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)?
-    var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)?
+    private(set) var onlineBridge = OnlineBridge()
+
+    func installOnlineBridge(_ bridge: OnlineBridge) {
+        onlineBridge = bridge
+    }
+
+    var collectionDownloads: CollectionDownloadHandling { onlineBridge.collectionDownloads }
+    var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? { onlineBridge.resolveQueueDownload }
+    var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)? { onlineBridge.prepareSongForLibraryAction }
+    var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)? { onlineBridge.favoriteForAccountSong }
     var playbackAccountID: String?
 
     private let documentsDirectory: URL

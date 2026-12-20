@@ -36,7 +36,8 @@ actor NeteasePageCache {
             let value = try decoder.decode(type, from: data)
             try Task.checkCancellation()
             return value
-        } catch is DecodingError {
+        } catch {
+            if error is CancellationError { throw error }
             sqlite3_reset(query)
             sqlite3_clear_bindings(query)
             try remove(scope: scope, key: key)
@@ -79,23 +80,46 @@ actor NeteasePageCache {
         var committed = false
         defer { if !committed { try? execute("ROLLBACK", database: database) } }
 
-        let update = try conn.upsertStatement()
-        defer {
-            sqlite3_reset(update)
-            sqlite3_clear_bindings(update)
+        let now = Date().timeIntervalSince1970
+        let update = try conn.updateStatement()
+        var updatedExisting = false
+        do {
+            defer {
+                sqlite3_reset(update)
+                sqlite3_clear_bindings(update)
+            }
+            let blobStatus = data.withUnsafeBytes {
+                sqlite3_bind_blob(update, 1, $0.baseAddress, Int32($0.count), transient)
+            }
+            try check(blobStatus, database: database)
+            try check(sqlite3_bind_double(update, 2, now), database: database)
+            try bind(scope, at: 3, to: update, database: database)
+            try bind(key, at: 4, to: update, database: database)
+            try finish(update, database: database)
+            updatedExisting = sqlite3_changes(database) > 0
         }
-        try bind(scope, at: 1, to: update, database: database)
-        try bind(key, at: 2, to: update, database: database)
-        let blobStatus = data.withUnsafeBytes {
-            sqlite3_bind_blob(update, 3, $0.baseAddress, Int32($0.count), transient)
+
+        var insertedNew = false
+        if !updatedExisting {
+            let insert = try conn.insertStatement()
+            defer {
+                sqlite3_reset(insert)
+                sqlite3_clear_bindings(insert)
+            }
+            try bind(scope, at: 1, to: insert, database: database)
+            try bind(key, at: 2, to: insert, database: database)
+            let blobStatus = data.withUnsafeBytes {
+                sqlite3_bind_blob(insert, 3, $0.baseAddress, Int32($0.count), transient)
+            }
+            try check(blobStatus, database: database)
+            try check(sqlite3_bind_double(insert, 4, now), database: database)
+            try finish(insert, database: database)
+            insertedNew = sqlite3_changes(database) > 0
         }
-        try check(blobStatus, database: database)
-        try check(sqlite3_bind_double(update, 4, Date().timeIntervalSince1970), database: database)
-        try finish(update, database: database)
 
         let currentCount: Int
         if let known = rowCount {
-            currentCount = known + 1
+            currentCount = insertedNew ? (known + 1) : known
         } else {
             currentCount = try queryRowCount(database: database)
         }
@@ -107,7 +131,8 @@ actor NeteasePageCache {
             }
             try check(sqlite3_bind_int(trim, 1, Int32(capacity)), database: database)
             try finish(trim, database: database)
-            rowCount = min(currentCount, capacity)
+            let deleted = max(0, Int(sqlite3_changes(database)))
+            rowCount = max(0, currentCount - deleted)
         } else {
             rowCount = currentCount
         }
@@ -177,7 +202,8 @@ actor NeteasePageCache {
                 do {
                     let value = try decoder.decode(type, from: zeroCopyPayload(query, column: 1))
                     if !shouldContinue(&result, key, value) { break }
-                } catch is DecodingError {
+                } catch {
+                    if error is CancellationError { throw error }
                     invalidKeys.append(key)
                 }
             }
@@ -295,8 +321,12 @@ actor NeteasePageCache {
     }
 
     private func finish(_ statement: OpaquePointer, database: OpaquePointer) throws {
-        let status = sqlite3_step(statement)
-        guard status == SQLITE_DONE else { throw failure(database, code: status) }
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_ROW { continue }
+            guard status == SQLITE_DONE else { throw failure(database, code: status) }
+            break
+        }
     }
 
     private func execute(_ sql: String, database: OpaquePointer) throws {
@@ -322,7 +352,8 @@ actor NeteasePageCache {
     private final class Connection {
         let handle: OpaquePointer
         private var cachedLoad: OpaquePointer?
-        private var cachedUpsert: OpaquePointer?
+        private var cachedUpdate: OpaquePointer?
+        private var cachedInsert: OpaquePointer?
         private var cachedTrim: OpaquePointer?
         private var cachedRemove: OpaquePointer?
         private var cachedRemoveAll: OpaquePointer?
@@ -345,12 +376,18 @@ actor NeteasePageCache {
             try preparePersistent("SELECT payload FROM pageContent WHERE scope = ? AND cacheKey = ?", slot: &cachedLoad)
         }
 
-        func upsertStatement() throws -> OpaquePointer {
+        func updateStatement() throws -> OpaquePointer {
             try preparePersistent("""
-                INSERT INTO pageContent (scope, cacheKey, payload, updatedAt) VALUES (?, ?, ?, ?)
-                ON CONFLICT(scope, cacheKey) DO UPDATE SET
-                    payload = excluded.payload, updatedAt = excluded.updatedAt
-                """, slot: &cachedUpsert)
+                UPDATE pageContent SET payload = ?, updatedAt = ?
+                WHERE scope = ? AND cacheKey = ?
+                """, slot: &cachedUpdate)
+        }
+
+        func insertStatement() throws -> OpaquePointer {
+            try preparePersistent("""
+                INSERT OR IGNORE INTO pageContent (scope, cacheKey, payload, updatedAt)
+                VALUES (?, ?, ?, ?)
+                """, slot: &cachedInsert)
         }
 
         func trimStatement() throws -> OpaquePointer {
@@ -371,7 +408,8 @@ actor NeteasePageCache {
 
         deinit {
             if let s = cachedLoad { sqlite3_finalize(s) }
-            if let s = cachedUpsert { sqlite3_finalize(s) }
+            if let s = cachedUpdate { sqlite3_finalize(s) }
+            if let s = cachedInsert { sqlite3_finalize(s) }
             if let s = cachedTrim { sqlite3_finalize(s) }
             if let s = cachedRemove { sqlite3_finalize(s) }
             if let s = cachedRemoveAll { sqlite3_finalize(s) }

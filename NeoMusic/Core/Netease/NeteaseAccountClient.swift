@@ -88,7 +88,10 @@ final class NeteaseAccountClient: Sendable {
     private func prepareEAPIRequest(credential: NeteaseCredential?, path: String = "/api/w/nuser/account/get",
                                     fields: [String: any Sendable] = [:], profile: EAPIProfile = .account) throws -> PreparedRequest {
         let domain = profile == .clientLog ? "https://clientlog.music.163.com" : "https://interface.music.163.com"
-        let url = URL(string: domain + "/eapi/" + path.dropFirst(5))!
+        guard path.hasPrefix("/api/"), path.count > 5,
+              let url = URL(string: domain + "/eapi/" + path.dropFirst(5)) else {
+            throw NeteaseAccountError.requestEncoding
+        }
         let (storage, cookie) = sessionCookies.snapshot(for: credential, url: url)
         let timestamp = Date().timeIntervalSince1970
         let timestampMs = Int64(timestamp * 1000)
@@ -307,7 +310,7 @@ final class NeteaseAccountClient: Sendable {
     private static let webAlphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".utf8)
     private static let webAESFirstKey = Data("0CoJUm6Qyw8W8jud".utf8)
     private nonisolated(unsafe) static let rsaPublicKey: SecKey? = {
-        let spki = Data(base64Encoded: "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB")!
+        guard let spki = Data(base64Encoded: "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB") else { return nil }
         var error: Unmanaged<CFError>?
         return SecKeyCreateWithData(spki.dropFirst(22) as CFData, [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary, &error)
     }()
@@ -445,9 +448,12 @@ final class NeteaseAccountClient: Sendable {
         var error: Unmanaged<CFError>?
         let block = Data(repeating: 0, count: 112) + Data(secret.reversed())
         guard let encrypted = SecKeyCreateEncryptedData(key, .rsaEncryptionRaw, block as CFData, &error) as Data? else { throw NeteaseAccountError.requestEncoding }
-        let encoded = params.addingPercentEncoding(withAllowedCharacters: Self.cookieAllowedCharacters)!
+        guard let encoded = params.addingPercentEncoding(withAllowedCharacters: Self.cookieAllowedCharacters) else { throw NeteaseAccountError.requestEncoding }
         let rsa = Self.hexEncoded(encrypted, uppercase: false)
-        let url = URL(string: "https://music.163.com/weapi/" + path.dropFirst(5))!
+        guard path.hasPrefix("/api/"), path.count > 5,
+              let url = URL(string: "https://music.163.com/weapi/" + path.dropFirst(5)) else {
+            throw NeteaseAccountError.requestEncoding
+        }
         let (storage, cookie) = sessionCookies.snapshot(for: credential, url: url)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -524,59 +530,24 @@ final class NeteaseAccountClient: Sendable {
     }
 
     private static func encryptCBC(_ data: Data, key: Data) throws -> Data {
-        var output = Data(count: data.count + kCCBlockSizeAES128)
-        let capacity = output.count
-        var length = 0
-        let status = output.withUnsafeMutableBytes { destination in
-            data.withUnsafeBytes { source in
-                key.withUnsafeBytes { keyBytes in
-                    "0102030405060708".withCString { iv in
-                        CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding), keyBytes.baseAddress, key.count, iv, source.baseAddress, data.count, destination.baseAddress, capacity, &length)
-                    }
-                }
-            }
-        }
-        guard status == kCCSuccess else { throw NeteaseAccountError.requestEncoding }
-        output.count = length
-        return output
+        try crypt(data, key: key, iv: Data("0102030405060708".utf8), operation: CCOperation(kCCEncrypt))
     }
 
+    private static let eapiKey = Data("e82ckenh8dichen8".utf8)
+
     private static func encrypt(_ data: Data) throws -> Data {
-        let key = "e82ckenh8dichen8"
-        var output = Data(count: data.count + kCCBlockSizeAES128)
-        let capacity = output.count
-        var length = 0
-        let status = output.withUnsafeMutableBytes { destination in
-            data.withUnsafeBytes { source in
-                key.withCString { key in
-                    CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(kCCOptionPKCS7Padding | kCCOptionECBMode), key, kCCKeySizeAES128, nil,
-                            source.baseAddress, data.count, destination.baseAddress, capacity, &length)
-                }
-            }
-        }
-        guard status == kCCSuccess else { throw NeteaseAccountError.requestEncoding }
-        output.count = length
-        return output
+        try crypt(data, key: eapiKey, operation: CCOperation(kCCEncrypt))
     }
 
     static func decrypt(_ data: Data) throws -> Data {
         guard !data.isEmpty else { throw NeteaseAccountError.invalidResponse }
-        let key = "e82ckenh8dichen8"
-        var output = Data(count: data.count + kCCBlockSizeAES128)
-        let capacity = output.count
-        var length = 0
-        let status = output.withUnsafeMutableBytes { destination in
-            data.withUnsafeBytes { source in
-                key.withCString { key in
-                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(kCCOptionPKCS7Padding | kCCOptionECBMode), key, kCCKeySizeAES128, nil,
-                            source.baseAddress, data.count, destination.baseAddress, capacity, &length)
-                }
-            }
+        return try crypt(data, key: eapiKey, operation: CCOperation(kCCDecrypt))
+    }
+
+    private static func crypt(_ data: Data, key: Data, iv: Data? = nil, operation: CCOperation) throws -> Data {
+        guard let output = NeteaseAES.crypt(data, key: key, iv: iv, operation: operation) else {
+            throw operation == CCOperation(kCCDecrypt) ? NeteaseAccountError.invalidResponse : NeteaseAccountError.requestEncoding
         }
-        guard status == kCCSuccess else { throw NeteaseAccountError.invalidResponse }
-        output.count = length
         return output
     }
 
@@ -617,5 +588,33 @@ struct NeteaseWebResponseError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         if let message, !message.isEmpty { return "\(message)（\(code)）" }
         return "网易云音乐请求失败（\(code)），请稍后重试。"
+    }
+}
+
+// CommonCrypto primitive shared by account requests and downloaded NCM containers.
+nonisolated enum NeteaseAES {
+    static func crypt(_ data: Data, key: Data, iv: Data? = nil, operation: CCOperation) -> Data? {
+        guard iv == nil || iv?.count == kCCBlockSizeAES128 else { return nil }
+        if operation == CCOperation(kCCDecrypt) {
+            guard !data.isEmpty, data.count.isMultiple(of: kCCBlockSizeAES128) else { return nil }
+        }
+        let options = CCOptions(kCCOptionPKCS7Padding | (iv == nil ? kCCOptionECBMode : 0))
+        var output = Data(count: data.count + kCCBlockSizeAES128)
+        let capacity = output.count
+        var length = 0
+        let status = output.withUnsafeMutableBytes { destination in
+            data.withUnsafeBytes { source in
+                key.withUnsafeBytes { keyBytes in
+                    (iv ?? Data()).withUnsafeBytes { vector in
+                        CCCrypt(operation, CCAlgorithm(kCCAlgorithmAES), options, keyBytes.baseAddress, key.count,
+                                iv == nil ? nil : vector.baseAddress, source.baseAddress, data.count,
+                                destination.baseAddress, capacity, &length)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        output.count = length
+        return output
     }
 }

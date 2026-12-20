@@ -32,7 +32,7 @@ struct AccountPage: View {
                     NavigationLink(value: account.profile == nil ? AccountRoute.login : .settings) {
                         HStack(spacing: 8) {
                             AccountAvatar(account: account, size: 55).accessibilityHidden(true)
-                            Text(account.profile?.nickname ?? "登录网易云音乐")
+                            Text(account.profile?.nickname ?? (account.validationState == .requiresLogin ? "重新登录网易云音乐" : "登录网易云音乐"))
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(.primary)
                             Spacer(minLength: 0)
@@ -435,10 +435,15 @@ private struct TabOrderPage: View {
     }
 
     private func moveShown(from source: IndexSet, to destination: Int) {
-        var reordered = shown
+        let ids = playlistIDs
+        let currentOrder = AppTabOrder.resolve(storedOrder, playlists: ids)
+        let currentHidden = AppTabOrder.effectiveHidden(order: storedOrder, hidden: storedHidden, playlists: ids)
+        var reordered = AppTabOrder.visible(order: storedOrder, hidden: storedHidden, playlists: ids)
         reordered.move(fromOffsets: source, toOffset: destination)
         var iterator = reordered.makeIterator()
-        storedOrder = AppTabOrder.raw(order.map { hidden.contains($0) ? $0 : iterator.next()! })
+        storedOrder = AppTabOrder.raw(currentOrder.map { tab in
+            currentHidden.contains(tab) ? tab : (iterator.next() ?? tab)
+        })
     }
 
     private func setHidden(_ tab: AppTab, _ isHidden: Bool) {

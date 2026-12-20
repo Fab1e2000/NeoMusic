@@ -248,6 +248,7 @@ final class NeteaseAccountTests: XCTestCase {
         storage.validationError = NeteaseAccountError.authenticationRequired
         await account.recheckAuthentication()
         XCTAssertNil(storage.saved)
+        XCTAssertNil(account.profile)
         XCTAssertEqual(account.validationState, .requiresLogin)
         XCTAssertNotNil(account.error)
     }
@@ -860,7 +861,7 @@ final class NeteaseAccountTests: XCTestCase {
         var requests = 0
         let account = makeAccount(storage) { _ in requests += 1; throw NeteaseAccountError.authenticationRequired }
         await account.restore()
-        XCTAssertEqual(account.profile, first)
+        XCTAssertNil(account.profile)
         XCTAssertEqual(account.validationState, .requiresLogin)
         XCTAssertNotNil(account.error)
         XCTAssertNil(storage.saved)

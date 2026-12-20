@@ -1,0 +1,180 @@
+import Foundation
+
+extension NowPlayingModel {
+    private static let maxPlaybackRateAllowance: Double = 1.25
+    private static let continuousJitterAllowance: Double = 0.6
+
+    func noteReportingTrackLoad(
+        position: Double,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        reportingLoadPosition = max(0, position)
+        reportingLoadUptime = uptime
+    }
+
+    func recordReportingSeek(
+        to targetPosition: Double,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        let clampedTarget = targetPosition.isFinite ? max(0, targetPosition) : 0
+        guard var session = activeReportingSession,
+              session.generation == playbackGeneration,
+              session.entryID == currentEntryID else {
+            reportingLoadPosition = clampedTarget
+            reportingLoadUptime = uptime
+            return
+        }
+        if session.isSegmentActive {
+            accumulateContinuousDelta(
+                into: &session,
+                observedElapsed: max(0, liveElapsed),
+                uptime: uptime
+            )
+        }
+        session.lastObservedElapsed = clampedTarget
+        session.lastSampleUptime = uptime
+        session.awaitingSeekTarget = clampedTarget
+        activeReportingSession = session
+    }
+
+    func pauseReportingSegment(uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard var session = activeReportingSession,
+              session.generation == playbackGeneration,
+              session.entryID == currentEntryID else { return }
+        if session.isSegmentActive {
+            accumulateContinuousDelta(
+                into: &session,
+                observedElapsed: max(0, liveElapsed),
+                uptime: uptime
+            )
+            session.isSegmentActive = false
+        }
+        session.lastSampleUptime = uptime
+        activeReportingSession = session
+    }
+
+    func beginOrUpdateReportingSession(
+        entry: UUID,
+        currentElapsed: Double,
+        isActivelyPlaying: Bool = true,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        let observed = currentElapsed.isFinite ? max(0, currentElapsed) : 0
+        if activeReportingSession?.generation == playbackGeneration,
+           activeReportingSession?.entryID == entry {
+            sampleActiveReportingSession(
+                currentElapsed: observed,
+                isActivelyPlaying: isActivelyPlaying,
+                uptime: uptime
+            )
+            return
+        }
+        finishReportingSession(completed: false, uptime: uptime)
+        let reportedSong = historySong()
+        let baselineElapsed = reportingLoadPosition
+        let baselineUptime = min(reportingLoadUptime, uptime)
+        var session = ActiveReportingSession(
+            generation: playbackGeneration,
+            entryID: entry,
+            song: reportedSong,
+            collection: activeCollection,
+            accumulatedSeconds: 0,
+            lastObservedElapsed: baselineElapsed,
+            lastSampleUptime: baselineUptime,
+            isSegmentActive: isActivelyPlaying,
+            awaitingSeekTarget: nil
+        )
+        if isActivelyPlaying {
+            accumulateContinuousDelta(into: &session, observedElapsed: observed, uptime: uptime)
+        } else {
+            session.lastObservedElapsed = observed
+            session.lastSampleUptime = uptime
+        }
+        activeReportingSession = session
+        onPlaybackConfirmed?(reportedSong, activeCollection)
+    }
+
+    func sampleActiveReportingSession(
+        currentElapsed: Double,
+        isActivelyPlaying: Bool,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard var session = activeReportingSession,
+              session.generation == playbackGeneration,
+              session.entryID == currentEntryID else { return }
+        let observed = currentElapsed.isFinite ? max(0, currentElapsed) : 0
+
+        if let seekTarget = session.awaitingSeekTarget {
+            guard abs(observed - seekTarget) <= 2.0 else { return }
+            session.awaitingSeekTarget = nil
+            session.lastObservedElapsed = seekTarget
+            session.lastSampleUptime = min(session.lastSampleUptime, uptime)
+        }
+
+        if isActivelyPlaying {
+            if session.isSegmentActive {
+                accumulateContinuousDelta(into: &session, observedElapsed: observed, uptime: uptime)
+            } else {
+                session.isSegmentActive = true
+                session.lastObservedElapsed = observed
+                session.lastSampleUptime = uptime
+            }
+        } else {
+            if session.isSegmentActive {
+                accumulateContinuousDelta(into: &session, observedElapsed: observed, uptime: uptime)
+                session.isSegmentActive = false
+            }
+            session.lastObservedElapsed = observed
+            session.lastSampleUptime = uptime
+        }
+        activeReportingSession = session
+    }
+
+    func finishReportingSession(
+        completed: Bool,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard var session = activeReportingSession else { return }
+        activeReportingSession = nil
+        let matchesCurrent = session.generation == playbackGeneration && session.entryID == currentEntryID
+        if matchesCurrent, session.isSegmentActive, session.awaitingSeekTarget == nil {
+            accumulateContinuousDelta(
+                into: &session,
+                observedElapsed: max(0, liveElapsed),
+                uptime: uptime
+            )
+        }
+        let trackDuration = max(session.song.duration, matchesCurrent ? Int(duration.rounded()) : 0)
+        let accumulated = max(0, session.accumulatedSeconds)
+        let playedSeconds: Int
+        if completed {
+            let raw = max(1, Int(accumulated.rounded()))
+            playedSeconds = trackDuration > 0 ? min(raw, trackDuration) : raw
+        } else {
+            let raw = Int(accumulated.rounded(.towardZero))
+            playedSeconds = trackDuration > 0 ? min(raw, trackDuration) : raw
+        }
+        guard completed || playedSeconds >= 3 else { return }
+        onPlaybackFinished?(PlaybackReportingEvent(
+            song: session.song,
+            collection: session.collection,
+            playedSeconds: playedSeconds,
+            completed: completed
+        ))
+    }
+
+    private func accumulateContinuousDelta(
+        into session: inout ActiveReportingSession,
+        observedElapsed: Double,
+        uptime: TimeInterval
+    ) {
+        let trackDelta = observedElapsed - session.lastObservedElapsed
+        let wallDelta = max(0, uptime - session.lastSampleUptime)
+        let maxPlausibleAdvance = wallDelta * Self.maxPlaybackRateAllowance + Self.continuousJitterAllowance
+        if trackDelta > 0 && trackDelta <= maxPlausibleAdvance {
+            session.accumulatedSeconds += trackDelta
+        }
+        session.lastObservedElapsed = observedElapsed
+        session.lastSampleUptime = uptime
+    }
+}

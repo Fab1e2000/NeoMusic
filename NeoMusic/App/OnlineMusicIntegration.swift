@@ -4,8 +4,8 @@ typealias OnlineMusicIntegration = OnlineLibraryIntegration
 
 @MainActor
 final class OnlineLibraryIntegration {
-    private let account: NeteaseAccount
-    private let container: AppContainer
+    let account: NeteaseAccount
+    let container: AppContainer
     var onPublication: (() -> Void)?
     private struct Content: Equatable, Sendable {
         let owner: Int64
@@ -17,15 +17,36 @@ final class OnlineLibraryIntegration {
         let likedAt: [Int64: Date]
     }
     private var published: Content?
-    private var artworkSongs: [URL: [NeteaseMusicSong]] = [:]
-    private var retainedArtworkByID: [Int64: NeteaseMusicSong] = [:]
+    private var artworkIndex = ArtworkReverseIndex<Int64, NeteaseMusicSong>()
     private let projectionCache = OnlineSongProjectionCache()
     private var publishTask: Task<Void, Never>?
     private let artworkBatcher = ArtworkUpdateBatcher()
-    private var editingPlaylistRoutes: Set<String> = []
-    private var defaultDraft = AccountPlaylistDraft()
-    private let trackEditsByDraft = NSMapTable<AccountPlaylistDraft, TrackEditHistory>.weakToStrongObjects()
+    var editingPlaylistRoutes: Set<String> = []
+    var defaultDraft = AccountPlaylistDraft()
+    let trackEditsByDraft = NSMapTable<AccountPlaylistDraft, TrackEditHistory>.weakToStrongObjects()
     private var publishGeneration = 0
+
+    final class TrackEditHistory {
+        let revision: UUID
+        var edits: [String: UnfinishedTrackEdit] = [:]
+
+        init(revision: UUID) { self.revision = revision }
+    }
+
+    enum TrackEdit: Equatable {
+        case add([String]), remove(String), order(original: [String], desired: [String])
+    }
+
+    struct UnfinishedTrackEdit {
+        let request: TrackEdit
+        var remainingRemote: NeteasePartialTrackWrite? = nil
+        let remoteOrder: [Int64]
+        let previousLocal: [PlaylistLocalTrack]
+        let desiredLocal: [PlaylistLocalTrack]
+        let addedCount: Int
+        var conflicted = false
+    }
+
     convenience init(account: NeteaseAccount) {
         self.init(account: account, container: .shared)
     }
@@ -36,10 +57,10 @@ final class OnlineLibraryIntegration {
         container.playlistLibrary.accountWriter = self
     }
 
-    func connect() {
+    func connect(into bridge: inout OnlineBridge) {
         guard let music = account.music else { return }
         let container = container
-        container.favoriteForAccountSong = { [weak account, weak container] song in
+        bridge.favoriteForAccountSong = { [weak account, weak container] song in
             guard let account else { return nil }
             if let identity = OnlineSongIdentity.parseOwnerAndSong(song.id) {
                 return account.songFavorite(identity.songID, owner: Int64(identity.ownerID))
@@ -69,8 +90,7 @@ final class OnlineLibraryIntegration {
             self?.publishTask = nil
             self?.artworkBatcher.cancel()
             self?.published = nil
-            self?.artworkSongs = [:]
-            self?.retainedArtworkByID = [:]
+            self?.artworkIndex.removeAll()
             self?.projectionCache.removeAll()
             self?.defaultDraft = AccountPlaylistDraft()
             container.player.invalidateOnlinePlayback(ownerID: nil)
@@ -233,7 +253,7 @@ final class OnlineLibraryIntegration {
         let currentReferences = ReferencedLibrarySongs.collect(player: player, playlists: playlistLibrary)
         let currentIDs = Set(currentReferences.filter { $0.onlineOwnerID == String(owner) }.compactMap(\.onlineSongID))
         let values = recoveredByID.values.filter { currentIDs.contains($0.id) }
-        updateArtworkIndex(Array(values), retainingIDs: currentIDs.union(music.songs.keys))
+        artworkIndex.merge(values, retaining: currentIDs.union(music.songs.keys), id: \.id, url: \.artworkURL)
         var merged = Dictionary((container.allSongs + currentReferences).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for value in values {
             let id = OnlineSongIdentity.format(owner: owner, song: value.id)
@@ -245,25 +265,6 @@ final class OnlineLibraryIntegration {
         player.saveQueue()
         let adjacent = Set([player.current.onlineSongID, player.previous?.onlineSongID, player.next?.onlineSongID].compactMap { $0 })
         music.requestArtwork(values.filter { adjacent.contains($0.id) }.compactMap(\.artworkURL))
-    }
-
-    private func updateArtworkIndex(_ values: [NeteaseMusicSong], retainingIDs: Set<Int64>) {
-        let updated = Self.updatedArtworkIndex(existingByID: retainedArtworkByID, values: values, retainingIDs: retainingIDs)
-        retainedArtworkByID = updated.byID
-        artworkSongs = updated.byURL
-    }
-
-    nonisolated private static func updatedArtworkIndex(existingByID: [Int64: NeteaseMusicSong],
-                                                        values: [NeteaseMusicSong],
-                                                        retainingIDs: Set<Int64>) -> (byID: [Int64: NeteaseMusicSong], byURL: [URL: [NeteaseMusicSong]]) {
-        var byID: [Int64: NeteaseMusicSong] = [:]
-        byID.reserveCapacity(retainingIDs.count + values.count)
-        for (id, song) in existingByID where retainingIDs.contains(id) {
-            byID[id] = song
-        }
-        for value in values { byID[value.id] = value }
-        let byURL = Dictionary(grouping: byID.values.filter { $0.artworkURL != nil }, by: { $0.artworkURL! })
-        return (byID, byURL)
     }
 
     func connectLyrics() async {
@@ -367,7 +368,7 @@ final class OnlineLibraryIntegration {
         return (ownerID, songID, sourceID)
     }
 
-    private static func playlistID(_ id: String, music: NeteaseMusicStore) -> Int64? {
+    static func playlistID(_ id: String, music: NeteaseMusicStore) -> Int64? {
         switch PlaylistRouteIdentity(id) {
         case .favorites:
             return music.playlists.first(where: \.isFavorites)?.id
@@ -381,9 +382,8 @@ final class OnlineLibraryIntegration {
     private enum PublicationPlan: Sendable {
         case unchanged
         case favoriteDelta(content: Content, changedIDs: [Int64], favoriteOrder: [Int64], uniqueArtworkURLs: [URL])
-        case full(content: Content, order: [Int64], artworkSongs: [URL: [NeteaseMusicSong]],
-                  retainedArtworkByID: [Int64: NeteaseMusicSong], ownerChanged: Bool,
-                  removedProjectedIDs: [Int64], uniqueArtworkURLs: [URL])
+        case full(content: Content, order: [Int64], artworkIndex: ArtworkReverseIndex<Int64, NeteaseMusicSong>,
+                  ownerChanged: Bool, removedProjectedIDs: [Int64], uniqueArtworkURLs: [URL])
     }
 
     private func schedulePublish() {
@@ -429,11 +429,11 @@ final class OnlineLibraryIntegration {
         let previous = published
         let referenced = ReferencedLibrarySongs.collect(player: container.player, playlists: container.playlistLibrary)
         let referencedIDs = Set(referenced.filter { $0.onlineOwnerID == ownerID }.compactMap(\.onlineSongID))
-        let existingRetained = (previous?.owner == owner) ? retainedArtworkByID : [:]
+        let existingIndex = (previous?.owner == owner) ? artworkIndex : ArtworkReverseIndex<Int64, NeteaseMusicSong>()
         let existingProjectedKeys = (previous?.owner == owner) ? Set(projectionCache.keys) : []
         let plan = await Task.detached(priority: .userInitiated) {
             Self.preparePublicationPlan(previous: previous, content: content,
-                                        existingRetained: existingRetained,
+                                        existingIndex: existingIndex,
                                         referencedIDs: referencedIDs,
                                         existingProjectedKeys: existingProjectedKeys)
         }.value
@@ -444,7 +444,7 @@ final class OnlineLibraryIntegration {
         applyPublicationPlan(plan, owner: owner, music: currentMusic)
     }
 
-    private func publish() {
+    func publish() {
         publishTask?.cancel()
         publishTask = nil
         publishGeneration &+= 1
@@ -462,10 +462,10 @@ final class OnlineLibraryIntegration {
                               tracks: music.playlistTracks, liked: music.likedIDs, likedAt: music.likedAt)
         let referenced = ReferencedLibrarySongs.collect(player: container.player, playlists: container.playlistLibrary)
         let referencedIDs = Set(referenced.filter { $0.onlineOwnerID == ownerID }.compactMap(\.onlineSongID))
-        let existingRetained = (published?.owner == owner) ? retainedArtworkByID : [:]
+        let existingIndex = (published?.owner == owner) ? artworkIndex : ArtworkReverseIndex<Int64, NeteaseMusicSong>()
         let existingProjectedKeys = (published?.owner == owner) ? Set(projectionCache.keys) : []
         let plan = Self.preparePublicationPlan(previous: published, content: content,
-                                               existingRetained: existingRetained,
+                                               existingIndex: existingIndex,
                                                referencedIDs: referencedIDs,
                                                existingProjectedKeys: existingProjectedKeys)
         applyPublicationPlan(plan, owner: owner, music: music)
@@ -476,8 +476,7 @@ final class OnlineLibraryIntegration {
         defer { if notifiedChange { onPublication?() } }
         if published != nil || projectionCache.count > 0 { notifiedChange = true }
         published = nil
-        artworkSongs = [:]
-        retainedArtworkByID = [:]
+        artworkIndex.removeAll()
         projectionCache.removeAll()
         container.songLibrary.replaceOnline([])
         container.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
@@ -485,7 +484,7 @@ final class OnlineLibraryIntegration {
 
     nonisolated private static func preparePublicationPlan(previous: Content?,
                                                            content: Content,
-                                                           existingRetained: [Int64: NeteaseMusicSong],
+                                                           existingIndex: ArtworkReverseIndex<Int64, NeteaseMusicSong>,
                                                            referencedIDs: Set<Int64>,
                                                            existingProjectedKeys: Set<Int64>) -> PublicationPlan {
         if let previous, previous == content {
@@ -505,9 +504,8 @@ final class OnlineLibraryIntegration {
         }
         let ownerChanged = previous?.owner != content.owner
         let allValues = Array(content.songs.values)
-        let artworkIndex = Self.updatedArtworkIndex(existingByID: ownerChanged ? [:] : existingRetained,
-                                                    values: allValues,
-                                                    retainingIDs: referencedIDs)
+        var nextIndex = ownerChanged ? ArtworkReverseIndex<Int64, NeteaseMusicSong>() : existingIndex
+        nextIndex.merge(allValues, retaining: referencedIDs, id: \.id, url: \.artworkURL)
         let favoritesID = content.playlists.first(where: \.isFavorites)?.id
         let favoritesOrder = favoritesID.flatMap { content.tracks[$0] } ?? []
         var seen = Set<Int64>()
@@ -518,16 +516,12 @@ final class OnlineLibraryIntegration {
         for id in content.songs.keys.sorted() where seen.insert(id).inserted { order.append(id) }
 
         let removed = ownerChanged ? [] : Array(existingProjectedKeys.filter { content.songs[$0] == nil })
-        var urls = Set<URL>()
-        for song in allValues {
-            if let url = song.artworkURL { urls.insert(url) }
-        }
+        var urls = Set<URL>(nextIndex.uniqueURLs)
         for playlist in content.playlists {
             if let url = playlist.artworkURL { urls.insert(url) }
         }
-        return .full(content: content, order: order, artworkSongs: artworkIndex.byURL,
-                     retainedArtworkByID: artworkIndex.byID, ownerChanged: ownerChanged,
-                     removedProjectedIDs: removed, uniqueArtworkURLs: Array(urls))
+        return .full(content: content, order: order, artworkIndex: nextIndex,
+                     ownerChanged: ownerChanged, removedProjectedIDs: removed, uniqueArtworkURLs: Array(urls))
     }
 
     private func applyPublicationPlan(_ plan: PublicationPlan, owner: Int64, music: NeteaseMusicStore) {
@@ -554,16 +548,14 @@ final class OnlineLibraryIntegration {
             container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
             published = content
             notifiedChange = true
-        case .full(let content, let order, let newArtworkSongs, let newRetainedByID, let ownerChanged, let removedProjectedIDs, let uniqueArtworkURLs):
+        case .full(let content, let order, let nextArtworkIndex, let ownerChanged, let removedProjectedIDs, let uniqueArtworkURLs):
             if ownerChanged {
-                artworkSongs = [:]
-                retainedArtworkByID = [:]
+                artworkIndex.removeAll()
                 projectionCache.removeAll()
             }
             published = content
             notifiedChange = true
-            artworkSongs = newArtworkSongs
-            retainedArtworkByID = newRetainedByID
+            artworkIndex = nextArtworkIndex
             for key in removedProjectedIDs { projectionCache.removeValue(forKey: key) }
 
             let cachedCovers = Dictionary(uniqueArtworkURLs.compactMap { remote in
@@ -668,8 +660,8 @@ final class OnlineLibraryIntegration {
         return item.retainingArtwork(from: container.songLibrary.song(id: item.id))
     }
 
-    private func makeSong(_ value: NeteaseMusicSong, owner: Int64, music: NeteaseMusicStore,
-                          cachedCovers: [URL: URL]? = nil) -> LibrarySongItem {
+    func makeSong(_ value: NeteaseMusicSong, owner: Int64, music: NeteaseMusicStore,
+                  cachedCovers: [URL: URL]? = nil) -> LibrarySongItem {
         let artworkURL = value.artworkURL.flatMap { cachedCovers?[$0] ?? music.cachedArtworkURL($0) }
         return OnlineSongProjector.makeSong(
             value,
@@ -686,6 +678,7 @@ final class OnlineLibraryIntegration {
         if let file = cachedCovers?[remote] ?? music.cachedArtworkURL(remote) { return .file(file) }
         return .deferred(id: DeferredArtworkKey(domain: .music, session: music.sessionRevision, url: remote).rawValue, placeholder: placeholder)
     }
+
     func requestArtwork(for id: String) {
         guard let music = account.music, let owner = music.userID, owner == account.profile?.userID,
               let url = DeferredArtworkRoute.remote(id, session: music.sessionRevision, domain: .music) else { return }
@@ -730,21 +723,19 @@ final class OnlineLibraryIntegration {
         guard container.runtime.isInitialLibraryReady, let music = account.music, let owner = music.userID,
               owner == account.profile?.userID, published?.owner == owner else { return }
         var songs: [String: LibrarySongItem] = [:]
-        for url in urls {
-            for value in artworkSongs[url] ?? [] {
-                let updated = makeSong(value, owner: owner, music: music)
-                songs[updated.id] = updated
-                if let previous = projectionCache[value.id] {
-                    projectionCache[value.id] = OnlineSongProjectionCache.Entry(
-                        owner: String(owner),
-                        revision: music.sessionRevision,
-                        source: value,
-                        isFavorite: previous.isFavorite,
-                        favoriteAddedAt: previous.favoriteAddedAt,
-                        cachedArtworkURL: updated.artworkURL,
-                        item: updated
-                    )
-                }
+        for value in artworkIndex.values(matching: urls) {
+            let updated = makeSong(value, owner: owner, music: music)
+            songs[updated.id] = updated
+            if let previous = projectionCache[value.id] {
+                projectionCache[value.id] = OnlineSongProjectionCache.Entry(
+                    owner: String(owner),
+                    revision: music.sessionRevision,
+                    source: value,
+                    isFavorite: previous.isFavorite,
+                    favoriteAddedAt: previous.favoriteAddedAt,
+                    cachedArtworkURL: updated.artworkURL,
+                    item: updated
+                )
             }
         }
         var covers: [String: Artwork] = [:]
@@ -764,251 +755,6 @@ final class OnlineLibraryIntegration {
         container.player.updateArtwork(songs)
         container.songLibrary.updateOnlineArtwork(songs)
         container.playlistLibrary.updateArtwork(songs: songs, playlists: covers)
-    }
-}
-
-extension OnlineLibraryIntegration: AccountPlaylistWriting {
-    var accountDeletionMessage: String { String(localized: "删除后，这张歌单也会从网易云音乐账号中删除。") }
-
-    var isSignedInForPlaylists: Bool {
-        account.profile != nil && account.profile?.userID == account.music?.userID
-    }
-
-    func createAccountPlaylist(title: String, isPublic: Bool, folderID: String?) async throws -> String {
-        guard let music = account.music, let profile = account.profile, music.userID == profile.userID else {
-            throw NeteaseAccountError.authenticationRequired
-        }
-        let revision = music.sessionRevision
-        let number: Int64
-        do { number = try await music.createAccountPlaylist(name: title, isPublic: isPublic, creatorName: profile.nickname) }
-        catch PlaylistWriteFailure.creationUnconfirmed { throw UnconfirmedPlaylistCreation() }
-        guard revision == music.sessionRevision, account.profile?.userID == profile.userID else { throw CancellationError() }
-        publish()
-        let id = PlaylistRouteIdentity.accountID(owner: profile.userID, playlistID: number)
-        if let folderID, container.playlistLibrary.folder(folderID) != nil {
-            container.playlistLibrary.move(playlistID: id, to: folderID)
-        }
-        return id
-    }
-
-    private func editablePlaylist(_ route: String) throws -> (NeteaseMusicStore, Int64, Int64) {
-        guard case .account(let accountID, let id) = PlaylistRouteIdentity(route),
-              let owner = account.profile?.userID, String(owner) == accountID, let music = account.music,
-              music.userID == owner, music.playlists.contains(where: { $0.id == id && $0.isManageable(by: owner) }) else {
-            throw PlaylistWriteFailure.message("这张歌单不属于当前账号，或不支持编辑。")
-        }
-        return (music, id, owner)
-    }
-
-    func editingTracks(in route: String) async throws -> [LibrarySongItem] {
-        try await accountTracks(in: route, loadMetadata: true)
-    }
-
-    private func accountTracks(in route: String, loadMetadata: Bool) async throws -> [LibrarySongItem] {
-        let (music, id, owner) = try editablePlaylist(route)
-        let revision = music.sessionRevision
-        try await music.prepareEditingTracks(id)
-        if loadMetadata, !music.isOffline, music.hasMorePlaylist(id: id) { _ = await music.completePlaylist(id: id) }
-        guard music.sessionRevision == revision, account.profile?.userID == owner,
-              let ids = music.fullTrackIDs(id) else { throw CancellationError() }
-        if loadMetadata { publish() }
-        let library = container.playlistLibrary
-        let known = Dictionary((library.contents[route] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let remote = ids.map { number in
-            let key = OnlineSongIdentity.format(owner: owner, song: number)
-            if let entry = known[key] { return entry }
-            if let song = music.songs[number] { return makeSong(song, owner: owner, music: music) }
-            return LibrarySongItem(id: key, title: "暂不可用的歌曲", artist: "", album: "", albumArtist: "",
-                                   trackNumber: 0, artwork: .missing, unavailabilityReason: "歌曲资料暂不可用")
-        }
-        return library.mergedSongs(remote, local: library.onlinePreferences[route]?.localTracks ?? [], complete: true)
-    }
-
-    private enum TrackEdit: Equatable {
-        case add([String]), remove(String), order(original: [String], desired: [String])
-    }
-
-    private struct UnfinishedTrackEdit {
-        let request: TrackEdit
-        var remainingRemote: NeteasePartialTrackWrite? = nil
-        let remoteOrder: [Int64]
-        let previousLocal: [PlaylistLocalTrack]
-        let desiredLocal: [PlaylistLocalTrack]
-        let addedCount: Int
-        var conflicted = false
-    }
-
-    private final class TrackEditHistory {
-        let revision: UUID
-        var edits: [String: UnfinishedTrackEdit] = [:]
-
-        init(revision: UUID) { self.revision = revision }
-    }
-
-    @discardableResult
-    func apply(_ change: AccountPlaylistEdit, to route: String) async throws -> Int {
-        try await apply(change, to: route, draft: defaultDraft)
-    }
-
-    @discardableResult
-    func apply(_ change: AccountPlaylistEdit, to route: String, draft: AccountPlaylistDraft) async throws -> Int {
-        let (music, id, owner) = try editablePlaylist(route)
-        let revision = music.sessionRevision
-        guard editingPlaylistRoutes.insert(route).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
-        defer { editingPlaylistRoutes.remove(route) }
-        let library = container.playlistLibrary
-        func checkSession() throws {
-            guard revision == music.sessionRevision, account.profile?.userID == owner, !Task.isCancelled else { throw CancellationError() }
-        }
-        func write(_ change: NeteasePlaylistChange) async throws {
-            try checkSession()
-            do { try await music.changeAccountPlaylist(id, change: change) }
-            catch { try checkSession(); publish(); throw error }
-            try checkSession()
-            publish()
-        }
-        let request: TrackEdit
-        switch change {
-        case .confirmCreation(let isPublic):
-            try await write(.confirmCreation(isPublic: isPublic))
-            return 0
-        case .title(let value):
-            try await write(.name(value))
-            return 0
-        case .description(let value):
-            try await write(.description(value))
-            return 0
-        case .coverJPEG(let data):
-            try await write(.cover(data))
-            return 0
-        case .publish:
-            try await write(.publish)
-            return 0
-        case .delete:
-            try await write(.delete)
-            library.releaseRetainedOnlinePlaylist(route)
-            return 0
-        case .add(let songs): request = .add(songs.map(\.id))
-        case .remove(let song): request = .remove(song)
-        case let .order(original, tracks): request = .order(original: original, desired: tracks.map(\.id))
-        }
-
-        func checkLocalTrackBaseline() throws {
-            try checkSession()
-            guard library.onlineOwnerID == String(owner), library.canChangeOnlinePreferences else {
-                throw PlaylistWriteFailure.message("无法读取播放列表整理，请重新加载资料库后再试。")
-            }
-        }
-        try checkLocalTrackBaseline()
-        let conflict = PlaylistWriteFailure.message("歌单内容已变化，请重新打开编辑页后再排序。")
-        let history: TrackEditHistory
-        if let existing = trackEditsByDraft.object(forKey: draft) {
-            guard existing.revision == revision else { throw CancellationError() }
-            history = existing
-        } else {
-            history = TrackEditHistory(revision: revision)
-            trackEditsByDraft.setObject(history, forKey: draft)
-        }
-        if history.edits[route]?.conflicted == true { throw conflict }
-        if let edit = history.edits[route] {
-            guard edit.request == request else { throw conflict }
-            try checkSession()
-            let server = try await music.confirmedEditingOrder(id)
-            try checkLocalTrackBaseline()
-            guard (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else {
-                history.edits[route]?.conflicted = true
-                throw conflict
-            }
-            if server != edit.remoteOrder {
-                guard let pending = edit.remainingRemote, server == pending.intermediate else {
-                    history.edits[route]?.conflicted = true
-                    throw conflict
-                }
-                do { try await write(.tracks(.edit(original: server, desired: edit.remoteOrder))) }
-                catch let partial as NeteasePartialTrackWrite {
-                    history.edits[route]?.remainingRemote = partial
-                    throw partial.cause
-                }
-                history.edits[route]?.remainingRemote = nil
-                try checkLocalTrackBaseline()
-            }
-            if edit.previousLocal != edit.desiredLocal {
-                guard (library.onlinePreferences[route]?.localTracks ?? []) == edit.previousLocal else { throw conflict }
-                try await library.saveLocalTracks(edit.desiredLocal, in: route)
-            }
-            try checkSession()
-            history.edits.removeValue(forKey: route)
-            publish()
-            return edit.addedCount
-        }
-
-        let current = try await accountTracks(in: route, loadMetadata: false).map(\.id)
-        try checkLocalTrackBaseline()
-        func canonicalID(_ songID: String) throws -> String {
-            if let identity = OnlineSongIdentity.parse(songID) {
-                guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
-                return songID
-            }
-            if let number = container.catalog.downloadedOnlineSongID?(songID) {
-                return OnlineSongIdentity.format(owner: owner, song: number)
-            }
-            guard container.songLibrary.song(id: songID)?.isOnline == false || current.contains(songID) else {
-                throw PlaylistWriteFailure.message("所选歌曲当前不可用。")
-            }
-            return songID
-        }
-        let desired: [String]
-        var count = 0
-        var remoteChange: NeteaseTrackChange?
-        switch request {
-        case .add(let songs):
-            var known = Set(current)
-            let additions = try songs.map(canonicalID).filter { known.insert($0).inserted }
-            desired = additions + current
-            count = additions.count
-            let remote = additions.compactMap { OnlineSongIdentity.parse($0)?.song }
-            if !remote.isEmpty { remoteChange = .prepend(remote) }
-        case .remove(let song):
-            desired = current.filter { $0 != song }
-            if let identity = OnlineSongIdentity.parse(song) {
-                guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
-                remoteChange = .remove([identity.song])
-            }
-        case let .order(original, tracks):
-            var seen = Set<String>()
-            desired = try tracks.map(canonicalID).filter { seen.insert($0).inserted }
-            guard original == current || current == desired else { throw conflict }
-            let old = original.compactMap { OnlineSongIdentity.parse($0)?.song }
-            let new = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
-            if old != new { remoteChange = .edit(original: old, desired: new) }
-        }
-
-        let previous = library.onlinePreferences[route]?.localTracks ?? []
-        let localIDs = Set(desired.filter { OnlineSongIdentity.parse($0) == nil })
-        let anchors = PlaylistLocalTrack.capture(desired, localIDs: localIDs)
-        if let remoteChange {
-            let before = current.compactMap { OnlineSongIdentity.parse($0)?.song }
-            let after = desired.compactMap { OnlineSongIdentity.parse($0)?.song }
-            do {
-                try await write(.tracks(anchors == previous ? remoteChange : .edit(original: before, desired: after)))
-            } catch let partial as NeteasePartialTrackWrite {
-                history.edits[route] = UnfinishedTrackEdit(request: request, remainingRemote: partial,
-                    remoteOrder: partial.target, previousLocal: previous, desiredLocal: anchors, addedCount: count)
-                throw partial.cause
-            }
-            if anchors != previous {
-                history.edits[route] = UnfinishedTrackEdit(request: request,
-                    remoteOrder: after, previousLocal: previous, desiredLocal: anchors, addedCount: count)
-            }
-        }
-        if anchors != previous {
-            guard (library.onlinePreferences[route]?.localTracks ?? []) == previous else { throw conflict }
-            try await library.saveLocalTracks(anchors, in: route)
-            try checkSession()
-            publish()
-        }
-        history.edits.removeValue(forKey: route)
-        return count
     }
 }
 

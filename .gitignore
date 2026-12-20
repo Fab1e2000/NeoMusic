@@ -15,4 +15,6 @@ dist/
 *.p12
 *.mobileprovision
 AccountReference/
+/previews/
+.claude/
 .hermes/

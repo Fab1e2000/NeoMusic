@@ -4,23 +4,28 @@ import os
 
 public struct StreamCacheConfiguration: Sendable {
     /// Temporary file path where partial chunks are written while streaming.
-    /// If `nil`, chunks are kept only in a bounded in-memory buffer.
+    /// If `nil` (and `makePartialFileURL` is `nil`), chunks are kept only in a bounded in-memory buffer.
     public let partialFileURL: URL?
+    /// Allocates a fresh unique `.part` URL on every stream open so concurrent or re-opened streams
+    /// never truncate an existing `.part` file currently being hashed/committed.
+    public let makePartialFileURL: (@Sendable () -> URL)?
     /// Whether the single streaming connection should keep prefetching ahead
     /// of the playhead to cache the entire track on disk.
     public let prefetchFullTrack: Bool
     /// Optional expected total size in bytes (from API metadata).
     public let expectedByteCount: Int64?
-    /// Called once when all bytes `0..<totalLength` have been written to `partialFileURL`.
+    /// Called once when all bytes `0..<totalLength` have been written and `fsync`ed to the partial file.
     public let onComplete: (@Sendable (URL, Int64) -> Void)?
 
     public init(
         partialFileURL: URL? = nil,
+        makePartialFileURL: (@Sendable () -> URL)? = nil,
         prefetchFullTrack: Bool = false,
         expectedByteCount: Int64? = nil,
         onComplete: (@Sendable (URL, Int64) -> Void)? = nil
     ) {
         self.partialFileURL = partialFileURL
+        self.makePartialFileURL = makePartialFileURL
         self.prefetchFullTrack = prefetchFullTrack
         self.expectedByteCount = expectedByteCount
         self.onComplete = onComplete
@@ -30,6 +35,7 @@ public struct StreamCacheConfiguration: Sendable {
 /// Single-channel HTTP Range media source with sparse disk (or bounded memory) chunk caching
 /// designed for FFmpeg's custom `AVIOContext`.
 final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
+    static let defaultReadWaitTimeout: TimeInterval = 35
     private static let cellularChunkBytes: Int64 = 1536 * 1024       // 1.5 MB per bounded Range request
     private static let cellularPrefetchLowWater: Int64 = 1024 * 1024 // Trigger next chunk with >= 1 MB ahead
     private static let contiguousWaitWindow: Int64 = 256 * 1024
@@ -39,7 +45,9 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     private let url: URL
     private let headers: [String: String]
     private let cacheConfig: StreamCacheConfiguration
+    private let readWaitTimeout: TimeInterval
     private let condition = NSCondition()
+    private(set) var activePartialFileURL: URL?
 
     private var session: URLSession!
     private var delegateQueue: OperationQueue!
@@ -66,10 +74,16 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     private var isClosed = false
     private var completionNotified = false
 
-    init(url: URL, headers: [String: String] = [:], cacheConfig: StreamCacheConfiguration = .init()) {
+    init(
+        url: URL,
+        headers: [String: String] = [:],
+        cacheConfig: StreamCacheConfiguration = .init(),
+        readWaitTimeout: TimeInterval = ChunkedHTTPMediaSource.defaultReadWaitTimeout
+    ) {
         self.url = url
         self.headers = headers
         self.cacheConfig = cacheConfig
+        self.readWaitTimeout = max(0.05, readWaitTimeout)
         if let expected = cacheConfig.expectedByteCount, expected > 0 {
             self.totalLength = expected
         }
@@ -90,8 +104,8 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         config.timeoutIntervalForResource = 300
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: opQueue)
 
-        if let partialURL = cacheConfig.partialFileURL {
-            openDiskFile(at: partialURL)
+        if let preferredPartial = cacheConfig.makePartialFileURL?() ?? cacheConfig.partialFileURL {
+            openDiskFile(preferredURL: preferredPartial)
         }
     }
 
@@ -99,12 +113,23 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         close()
     }
 
-    private func openDiskFile(at fileURL: URL) {
-        let dir = fileURL.deletingLastPathComponent()
+    private func openDiskFile(preferredURL: URL) {
+        let dir = preferredURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let opened = Foundation.open(fileURL.path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
-        if opened >= 0 {
-            self.fd = opened
+        // Never use O_TRUNC: if `preferredURL` already exists (e.g., an in-flight `onComplete` MD5 check
+        // or another deck preloading the same track), allocate a fresh unique `<UUID>.part` file instead.
+        let initial = Foundation.open(preferredURL.path, O_RDWR | O_CREAT | O_EXCL, 0o644)
+        if initial >= 0 {
+            self.fd = initial
+            self.activePartialFileURL = preferredURL
+            return
+        }
+        guard errno == EEXIST else { return }
+        let uniqueURL = dir.appendingPathComponent(UUID().uuidString + ".part")
+        let fallback = Foundation.open(uniqueURL.path, O_RDWR | O_CREAT | O_EXCL, 0o644)
+        if fallback >= 0 {
+            self.fd = fallback
+            self.activePartialFileURL = uniqueURL
         }
     }
 
@@ -159,7 +184,7 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         if fileDescriptor >= 0 {
             Foundation.close(fileDescriptor)
         }
-        if shouldDeletePartial, let partial = cacheConfig.partialFileURL {
+        if shouldDeletePartial, let partial = activePartialFileURL {
             try? FileManager.default.removeItem(at: partial)
         }
     }
@@ -170,6 +195,10 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         guard maxBytes > 0 else { return 0 }
         condition.lock()
         defer { condition.unlock() }
+
+        var waitDeadline = Date().addingTimeInterval(readWaitTimeout)
+        var lastObservedOffset = activeTaskOffset
+        var lastObservedGeneration = activeGeneration
 
         while true {
             if isClosed || isInterrupted {
@@ -219,7 +248,26 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                 startTaskLocked(from: cursor, endOffset: nil)
             }
 
-            condition.wait()
+            if activeTaskOffset != lastObservedOffset || activeGeneration != lastObservedGeneration {
+                lastObservedOffset = activeTaskOffset
+                lastObservedGeneration = activeGeneration
+                waitDeadline = Date().addingTimeInterval(readWaitTimeout)
+            }
+
+            if !condition.wait(until: waitDeadline) {
+                if availableCachedBytes(from: cursor) == nil && !isClosed && !isInterrupted && terminalError == nil && !activeTaskEnded {
+                    let stalledTask = activeTask
+                    activeTask = nil
+                    activeGeneration &+= 1
+                    activeTaskEnded = true
+                    terminalError = URLError(.timedOut)
+                    condition.unlock()
+                    stalledTask?.cancel()
+                    condition.lock()
+                    return -1
+                }
+                waitDeadline = Date().addingTimeInterval(readWaitTimeout)
+            }
         }
     }
 
@@ -410,7 +458,7 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         guard !completionNotified,
               fd >= 0,
               totalLength > 0,
-              let partialURL = cacheConfig.partialFileURL,
+              let partialURL = activePartialFileURL,
               cachedRanges.count == 1,
               cachedRanges[0].lowerBound == 0,
               cachedRanges[0].upperBound >= totalLength else { return }
@@ -418,7 +466,15 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         let length = totalLength
         let callback = cacheConfig.onComplete
         if let callback {
+            let syncFD = Foundation.dup(fd)
+            if syncFD < 0 {
+                _ = Foundation.fsync(fd)
+            }
             DispatchQueue.global(qos: .utility).async {
+                if syncFD >= 0 {
+                    _ = Foundation.fsync(syncFD)
+                    _ = Foundation.close(syncFD)
+                }
                 callback(partialURL, length)
             }
         }

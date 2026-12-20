@@ -31,6 +31,7 @@
     }
 
     var isPlaying: Bool { isPlayingState }
+    var fileURL: URL { file.url }
 
     var duration: Double? {
         guard totalFrames > 0, sampleRate > 0 else { return nil }
@@ -117,8 +118,33 @@
     }
 
     func recoverAfterConfigurationChange() {
+        if ownsEffects {
+            effects = graph.currentEffects(for: playerNode)
+            if effects == nil { playerNode.volume = volume }
+        }
         let frame = AVAudioFramePosition(((currentTime ?? 0) * sampleRate).rounded())
         scheduleFrom(frame: frame, startPlaying: wantsPlayback)
+    }
+
+    func attachAutoMixIfNeeded() {
+        guard effects == nil, ownsEffects, graph.autoMixEnabled else { return }
+        let resumePosition = currentTime ?? 0
+        let shouldPlay = wantsPlayback
+        if isPlayingState {
+            playerNode.pause()
+            isPlayingState = false
+        }
+        do {
+            let attached = try graph.hotAttachAutoMix(playerNode, format: file.processingFormat, volume: volume)
+            effects = attached
+            playerNode.volume = 1
+        } catch {
+            AppLogger.failure(AppLogger.playback, "automix.hot_attach.local", error: error)
+            playerNode.volume = volume
+        }
+        let frame = AVAudioFramePosition((resumePosition * sampleRate).rounded())
+        pausedTime = shouldPlay ? nil : resumePosition
+        scheduleFrom(frame: frame, startPlaying: shouldPlay)
     }
 
     func takeOverAutoMixEffects(replacing source: AVAudioSourceNode) -> Bool {

@@ -65,6 +65,101 @@ int ff_audio_read_pcm(
 /// Returns total duration in seconds, or 0 if unknown.
 double ff_audio_duration(const FFAudioDecoder *decoder);
 
+// MARK: - Real-Time Lock-Free SPSC PCM Ring Buffer & Render Control
+
+typedef struct FFPCMRingBuffer FFPCMRingBuffer;
+
+FFPCMRingBuffer *ff_pcm_ring_create(int capacity_frames, int channels, double sample_rate);
+void ff_pcm_ring_destroy(FFPCMRingBuffer *ring);
+
+int ff_pcm_ring_used_frames(const FFPCMRingBuffer *ring);
+int ff_pcm_ring_free_frames(const FFPCMRingBuffer *ring);
+double ff_pcm_ring_current_pts(const FFPCMRingBuffer *ring);
+
+/// Flushes unread frames and updates PTS anchor. Must be called from control/decode thread (not RT thread).
+void ff_pcm_ring_reset(
+    FFPCMRingBuffer *ring,
+    double pts_seconds,
+    uint64_t session_id,
+    bool set_session,
+    uint64_t matching_session_id,
+    bool check_matching
+);
+
+/// Single-producer lock-free write (called on FFmpeg decode thread).
+int ff_pcm_ring_write(
+    FFPCMRingBuffer *ring,
+    const float *frames,
+    int count,
+    double pts_seconds,
+    uint64_t session_id
+);
+
+/// Single-consumer wait-free read (called on CoreAudio real-time I/O thread).
+int ff_pcm_ring_read(
+    FFPCMRingBuffer *ring,
+    float *destination,
+    int count,
+    double *out_new_pts,
+    int *out_remaining
+);
+
+typedef struct FFStreamRenderControl FFStreamRenderControl;
+
+// Player state codes stored in FFStreamRenderControl
+#define FF_RENDER_STATE_IDLE      0
+#define FF_RENDER_STATE_BUFFERING 1
+#define FF_RENDER_STATE_PLAYING   2
+#define FF_RENDER_STATE_PAUSED    3
+#define FF_RENDER_STATE_STOPPED   4
+#define FF_RENDER_STATE_ERROR     5
+
+// Atomic flag bits in FFStreamRenderControl
+#define FF_RENDER_FLAG_WANTS_PLAYING      (1u << 0)
+#define FF_RENDER_FLAG_IS_SEEKING         (1u << 1)
+#define FF_RENDER_FLAG_HAS_PENDING_SEEK   (1u << 2)
+#define FF_RENDER_FLAG_REACHED_EOF        (1u << 3)
+#define FF_RENDER_FLAG_EOF_NOTIFIED       (1u << 4)
+#define FF_RENDER_FLAG_WAITING_AFTER_SEEK (1u << 5)
+#define FF_RENDER_FLAG_STOP_REQUESTED     (1u << 6)
+
+// Atomic event bits emitted by RT thread and drained by decode thread
+#define FF_RENDER_EVENT_PLAYING   (1u << 0)
+#define FF_RENDER_EVENT_BUFFERING (1u << 1)
+#define FF_RENDER_EVENT_FINISHED  (1u << 2)
+
+FFStreamRenderControl *ff_render_control_create(void);
+void ff_render_control_destroy(FFStreamRenderControl *ctrl);
+
+int ff_render_control_get_state(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_state(FFStreamRenderControl *ctrl, int state);
+bool ff_render_control_cas_state(FFStreamRenderControl *ctrl, int expected, int desired);
+
+uint32_t ff_render_control_get_flags(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_flags(FFStreamRenderControl *ctrl, uint32_t mask, bool enabled);
+void ff_render_control_replace_flags(FFStreamRenderControl *ctrl, uint32_t flags);
+/// Atomically sets `bit` and returns true if it was previously unset.
+bool ff_render_control_test_and_set_flag(FFStreamRenderControl *ctrl, uint32_t bit);
+
+float ff_render_control_get_volume(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_volume(FFStreamRenderControl *ctrl, float volume);
+
+double ff_render_control_get_progress(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_progress(FFStreamRenderControl *ctrl, double seconds);
+
+void ff_render_control_post_events(FFStreamRenderControl *ctrl, uint32_t events, double finished_pts);
+uint32_t ff_render_control_take_events(FFStreamRenderControl *ctrl, double *out_finished_pts);
+void ff_render_control_clear_events(FFStreamRenderControl *ctrl);
+
+typedef struct FFAtomicGateControl FFAtomicGateControl;
+
+FFAtomicGateControl *ff_atomic_gate_create(void);
+void ff_atomic_gate_destroy(FFAtomicGateControl *gate);
+void ff_atomic_gate_activate(FFAtomicGateControl *gate, uint64_t start_host_time);
+void ff_atomic_gate_deactivate(FFAtomicGateControl *gate);
+bool ff_atomic_gate_load(const FFAtomicGateControl *gate, uint64_t *out_start_host_time);
+void ff_atomic_gate_clear_start_time(FFAtomicGateControl *gate, uint64_t expected_host_time);
+
 #ifdef __cplusplus
 }
 #endif

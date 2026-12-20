@@ -69,24 +69,13 @@ nonisolated enum NeteaseDownloadedAudio {
         let keyLength = try uint32()
         guard keyLength > 0, keyLength <= 4096, keyLength % 16 == 0 else { throw Failure.damagedContainer }
         let encrypted = try read(keyLength).map { $0 ^ 0x64 }
-        let coreKey = Array("hzHRAmso5kInbaxW".utf8)
-        var plain = [UInt8](repeating: 0, count: keyLength + kCCBlockSizeAES128)
-        var written = 0
-        let capacity = plain.count
-        let status = coreKey.withUnsafeBytes { key in
-            encrypted.withUnsafeBytes { bytes in
-                plain.withUnsafeMutableBytes { output in
-                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
-                            key.baseAddress, key.count, nil, bytes.baseAddress, bytes.count,
-                            output.baseAddress, capacity, &written)
-                }
-            }
+        let coreKey = Data("hzHRAmso5kInbaxW".utf8)
+        guard let plain = NeteaseAES.crypt(Data(encrypted), key: coreKey, operation: CCOperation(kCCDecrypt)) else {
+            throw Failure.damagedContainer
         }
-        let prefix = Array("neteasecloudmusic".utf8)
-        guard status == kCCSuccess, written > prefix.count,
-              Array(plain.prefix(prefix.count)) == prefix else { throw Failure.damagedContainer }
-        let key = Array(plain[prefix.count..<written])
+        let prefix = Data("neteasecloudmusic".utf8)
+        guard plain.count > prefix.count, plain.starts(with: prefix) else { throw Failure.damagedContainer }
+        let key = Array(plain.dropFirst(prefix.count))
         var box = Array(UInt8.min...UInt8.max)
         var previous = 0
         for index in 0..<256 {

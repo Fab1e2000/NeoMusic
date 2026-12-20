@@ -3,18 +3,25 @@ import Foundation
 import Observation
 
 struct OnlineStreamCachePlan: Sendable {
-    let partialFileURL: URL?
+    let makePartialFileURL: (@Sendable () -> URL)?
+    private let fixedPartialFileURL: URL?
     let prefetchFullTrack: Bool
     let expectedByteCount: Int64?
     let onComplete: (@Sendable (URL, Int64) -> Void)?
 
+    var partialFileURL: URL? {
+        makePartialFileURL?() ?? fixedPartialFileURL
+    }
+
     init(
         partialFileURL: URL? = nil,
+        makePartialFileURL: (@Sendable () -> URL)? = nil,
         prefetchFullTrack: Bool = false,
         expectedByteCount: Int64? = nil,
         onComplete: (@Sendable (URL, Int64) -> Void)? = nil
     ) {
-        self.partialFileURL = partialFileURL
+        self.fixedPartialFileURL = partialFileURL
+        self.makePartialFileURL = makePartialFileURL
         self.prefetchFullTrack = prefetchFullTrack
         self.expectedByteCount = expectedByteCount
         self.onComplete = onComplete
@@ -171,7 +178,9 @@ final class OnlineAudioCacheStore {
         let prefetch = !isCellular || allowsCellular
         let key = Self.cacheKey(songID: songID, quality: stream.quality, version: stream.contentVersion)
         let partialDir = accountDirectory(owner).appendingPathComponent("Partial", isDirectory: true)
-        let partialURL = partialDir.appendingPathComponent("\(UUID().uuidString).\(ext).part")
+        let makePartialURL: @Sendable () -> URL = {
+            partialDir.appendingPathComponent(UUID().uuidString + ".part")
+        }
         let audioDir = audioDirectory(owner)
         let destination = audioDir.appendingPathComponent(key).appendingPathExtension(ext)
         let expectedBytes = stream.byteCount
@@ -179,7 +188,7 @@ final class OnlineAudioCacheStore {
         let byteLimit = limit.byteLimit
 
         return OnlineStreamCachePlan(
-            partialFileURL: partialURL,
+            makePartialFileURL: makePartialURL,
             prefetchFullTrack: prefetch,
             expectedByteCount: expectedBytes,
             onComplete: { [weak self] completedPartialURL, size in
@@ -341,33 +350,35 @@ final class OnlineAudioCacheStore {
     ) async -> Int64? {
         let manager = FileManager.default
         guard manager.fileExists(atPath: partialURL.path) else { return nil }
+        defer { try? manager.removeItem(at: partialURL) }
         do {
             let values = try partialURL.resourceValues(forKeys: [.fileSizeKey])
             let actualSize = Int64(values.fileSize ?? 0)
             guard actualSize > 0, actualSize <= maxSingleFileBytes else {
-                try? manager.removeItem(at: partialURL)
                 return nil
             }
             if reportedSize > 0, actualSize != reportedSize {
                 return nil
             }
             if let expectedBytes, expectedBytes > 0, actualSize != expectedBytes {
-                try? manager.removeItem(at: partialURL)
                 return nil
             }
             if let expectedChecksum {
                 let digest = try md5Digest(of: partialURL)
                 guard digest == expectedChecksum else {
-                    try? manager.removeItem(at: partialURL)
                     return nil
                 }
             }
             try manager.createDirectory(at: audioDir, withIntermediateDirectories: true)
-            if manager.fileExists(atPath: destination.path) {
-                try? manager.removeItem(at: destination)
+            let stagedURL = audioDir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? manager.removeItem(at: stagedURL) }
+            do {
+                try manager.moveItem(at: partialURL, to: stagedURL)
+            } catch {
+                try manager.copyItem(at: partialURL, to: stagedURL)
             }
-            try manager.copyItem(at: partialURL, to: destination)
-            try? manager.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+            try? manager.setAttributes([.modificationDate: Date()], ofItemAtPath: stagedURL.path)
+            _ = try manager.replaceItemAt(destination, withItemAt: stagedURL)
             return await pruneDirectory(audioDir, byteLimit: byteLimit, preserving: destination)
         } catch {
             return nil
