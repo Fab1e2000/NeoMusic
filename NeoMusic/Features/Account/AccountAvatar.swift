@@ -1,3 +1,4 @@
+import FrontAMNavigation
 import SwiftUI
 
 struct AccountAvatar: View {
@@ -151,9 +152,48 @@ struct AccountButton: View {
     }
 }
 
+struct SidebarAccountFooter: View {
+    @Environment(NeteaseAccount.self) private var account
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isPresented = false
+
+    var body: some View {
+        Button { isPresented = true } label: {
+            HStack(spacing: 10) {
+                AccountAvatar(account: account, size: 30)
+                Text(account.profile?.nickname ?? "登录云音乐")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .background(.regularMaterial)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("账户")
+        .accessibilityIdentifier("sidebar.account.open")
+        .sheet(isPresented: $isPresented) {
+            AccountPage(account: account).preferredColorScheme(colorScheme)
+        }
+    }
+}
+
 struct AccountToolbar: ToolbarContent {
+    @Environment(\.frontAMSidebarVisible) private var sidebarVisible
+
     var body: some ToolbarContent {
-        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-        ToolbarItem(placement: .topBarTrailing) { AccountButton() }
+        if !sidebarVisible {
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            ToolbarItem(placement: .topBarTrailing) { AccountButton() }
+        }
     }
 }

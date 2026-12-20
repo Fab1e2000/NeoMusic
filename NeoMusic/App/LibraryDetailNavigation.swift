@@ -128,6 +128,7 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
             .environment(\.libraryDownloads, sourceEnvironment.libraryDownloads)
             .environment(\.artworkLoadAction, sourceEnvironment.artworkLoadAction)
             .environment(\.frontAMPageToolbarAccessory, .init { AccountButton() })
+            .environment(\.frontAMSidebarVisible, sourceEnvironment.frontAMSidebarVisible)
             .environment(\.frontAMLinkedPlaylistProvider, "网易云")
             .environment(\.frontAMPlaylistEditorInitialText, sourceEnvironment.frontAMPlaylistEditorInitialText)
             .environment(\.frontAMViewEvent, .init { event, page in

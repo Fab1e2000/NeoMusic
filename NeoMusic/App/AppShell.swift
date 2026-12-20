@@ -28,6 +28,7 @@ struct AppShell<Library: View>: View {
     var playlistEditorSongs: @MainActor () -> [LibrarySongItem] = { [] }
     @State private var showsAudioQualitySettings = false
     @State private var playerPresentationColorScheme: ColorScheme = .dark
+    @State private var isSidebarVisible = false
     @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
     @State private var emptyHeroDeck = HomeHeroDeckModel()
@@ -74,7 +75,9 @@ struct AppShell<Library: View>: View {
                 ),
                 homeDestination: { AnyView((artists?.destination($0) ?? home?.destination(for: $0) ?? detailDestination($0)).libraryToasts(toasts)) },
                 searchContent: effectiveSearchContent, searchDestination: searchDestination ?? searchDetail,
-                sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems)
+                sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems,
+                onSidebarVisibilityChange: { isSidebarVisible = $0 })
+            .environment(\.frontAMSidebarVisible, isSidebarVisible)
             .onChange(of: playlistTabItems.map(\.id)) { _, ids in
                 tabNavigations.prunePlaylists(keeping: Set(ids))
             }

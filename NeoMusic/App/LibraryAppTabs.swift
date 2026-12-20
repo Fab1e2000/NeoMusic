@@ -1,3 +1,4 @@
+import FrontAMCore
 import FrontAMNavigation
 import SwiftUI
 import UIKit
@@ -21,8 +22,12 @@ struct LibraryAppTabs<Library: View>: View {
     var searchDestination: ((LibraryRoute) -> AnyView)? = nil
     var sectionNavigation: ((AppTab) -> LibraryDetailNavigation)? = nil
     var playlistTabs: [AppTabPlaylist] = []
+    var onSidebarVisibilityChange: ((Bool) -> Void)? = nil
+    @Environment(NeteaseAccount.self) private var account
     @State private var fallbackNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
+
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     var body: some View {
         let order = storesOrder
@@ -39,7 +44,9 @@ struct LibraryAppTabs<Library: View>: View {
                     retainsHiddenTab: {
             if case .playlist(let id) = $0 { return playlistTitles[id] != nil }
             return true
-        }) { environment in
+        },
+                    sidebarBottomView: isPad ? { AnyView(SidebarAccountFooter().environment(account)) } : nil,
+                    onSidebarVisibilityChange: onSidebarVisibilityChange) { environment in
             fallbackNavigations.prunePlaylists(keeping: Set(playlistTitles.keys))
             return items(for: allTabIDs, playlistTitles: playlistTitles, environment: environment)
         }
@@ -51,12 +58,9 @@ struct LibraryAppTabs<Library: View>: View {
             .filter { !$0.id.isEmpty && !$0.id.contains(",") }
             .map { AppTab.playlist($0.id) }
             .filter { !topLevel.contains($0) }
-        let hasSeparatePlaylistsGroup = !playlistChildren.isEmpty && !topLevel.contains(.playlists)
 
-        let baseLibraryChildren: [AppTab] = hasSeparatePlaylistsGroup
-            ? [.library, .favorites, .albums, .artists, .songs, .downloaded]
-            : [.library, .favorites, .playlists, .albums, .artists, .songs, .downloaded]
-        let libraryChildren = baseLibraryChildren.filter { $0 == .library || !topLevel.contains($0) }
+        let libraryChildren: [AppTab] = [.library, .artists, .albums, .songs, .downloaded]
+            .filter { $0 == .library || !topLevel.contains($0) }
         if !libraryChildren.isEmpty {
             groups.append(FrontAMTabGroup(
                 identifier: "sidebar.library",
@@ -67,12 +71,15 @@ struct LibraryAppTabs<Library: View>: View {
                 sidebarOnly: !topLevel.contains(.library)
             ))
         }
-        if hasSeparatePlaylistsGroup {
+
+        let playlistsGroupChildren = ([.playlists, .favorites] + playlistChildren)
+            .filter { !topLevel.contains($0) }
+        if !playlistsGroupChildren.isEmpty {
             groups.append(FrontAMTabGroup(
                 identifier: "sidebar.playlists",
                 title: "播放列表",
                 image: UIImage(systemName: "music.note.list"),
-                children: [.playlists] + playlistChildren,
+                children: playlistsGroupChildren,
                 sidebarOnly: true
             ))
         }
@@ -93,8 +100,10 @@ struct LibraryAppTabs<Library: View>: View {
             case .library:
                 let navigation = self.navigation ?? sectionNavigation?(.library) ?? fallbackNavigations.navigation(for: .library)
                 navigation.configure(environment: environment, destination: destination)
-                return tab(id, navigation: navigation) {
-                    navigation.makeNavigationController(root: AnyView(library), initialPath: initialPath)
+                let libraryTitle = isPad ? "最近添加" : id.title
+                let libraryIcon = isPad ? UIImage(systemName: "clock") : UIImage(systemName: id.systemImage)
+                return tab(id, title: libraryTitle, image: libraryIcon, navigation: navigation) {
+                    navigation.makeNavigationController(root: AnyView(library), initialPath: initialPath, rootTitle: libraryTitle)
                 }
             case .search:
                 let searchNavigation = self.searchNavigation ?? sectionNavigation?(.search)
@@ -113,13 +122,21 @@ struct LibraryAppTabs<Library: View>: View {
             default:
                 guard let route = id.rootRoute else { return nil }
                 var title: String?
+                var icon: UIImage?
+                var pageTitle: String?
                 if case .playlist(let key) = id {
                     guard let playlistTitle = playlistTitles[key] else { return nil }
                     title = playlistTitle
+                } else if isPad && id == .playlists {
+                    title = "所有播放列表"
+                    icon = UIImage(systemName: "square.grid.2x2")
+                    pageTitle = "播放列表"
+                } else if isPad && id == .favorites {
+                    icon = SidebarBadgeImages.favorites
                 }
                 let bridge = configureSection(id, environment: environment)
-                let rootTitle = title != nil || id == .favorites ? "" : id.title
-                return tab(id, title: title, navigation: bridge) { [destination] in
+                let rootTitle = pageTitle ?? ((title != nil || id == .favorites) ? "" : id.title)
+                return tab(id, title: title, image: icon, navigation: bridge) { [destination] in
                     bridge.makeNavigationController(root: destination(route), rootTitle: rootTitle)
                 }
             }
@@ -135,10 +152,31 @@ struct LibraryAppTabs<Library: View>: View {
     private func tab(_ id: AppTab, title: String? = nil, image: UIImage? = nil, navigation: LibraryDetailNavigation,
                      makeController: @escaping @MainActor () -> UIViewController) -> FrontAMTabItem<AppTab> {
         FrontAMTabItem(id: id, identifier: id.rawValue, title: title ?? id.title,
-                       image: id == .home ? image : UIImage(systemName: id.systemImage), makeController: makeController,
+                       image: image ?? UIImage(systemName: id.systemImage), makeController: makeController,
                        updateNavigationAppearance: { style in
             navigation.navigationController?.navigationBar.overrideUserInterfaceStyle =
                 navigation.navigationBarColorScheme.map { UIUserInterfaceStyle($0) } ?? style
         })
     }
+}
+
+private enum SidebarBadgeImages {
+    static let favorites: UIImage = {
+        let size = CGSize(width: 22, height: 22)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            let rect = CGRect(origin: .zero, size: size)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 5)
+            UIColor(DesignTokens.Colors.favoritesBackground).setFill()
+            path.fill()
+            let config = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            if let star = UIImage(systemName: "star.fill", withConfiguration: config)?
+                .withTintColor(UIColor(DesignTokens.Colors.favoritesRed), renderingMode: .alwaysOriginal) {
+                let starSize = star.size
+                let origin = CGPoint(x: (size.width - starSize.width) / 2,
+                                     y: (size.height - starSize.height) / 2)
+                star.draw(at: origin)
+            }
+        }.withRenderingMode(.alwaysOriginal)
+    }()
 }

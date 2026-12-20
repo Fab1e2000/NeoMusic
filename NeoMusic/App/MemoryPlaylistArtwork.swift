@@ -36,20 +36,24 @@ struct HomeMemoryPlaylistShelf: View {
     let ownerID: String?
     let sources: LibraryArtworkSources
     let prepareNavigation: (LibraryNavigationPreview) -> Void
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ScaledMetric(relativeTo: .title3) private var headingSize: CGFloat = 20
 
     var body: some View {
+        let isRegular = sizeClass == .regular
+        let margin = HomeMetrics.margin(isRegular: isRegular)
+        let cardSpacing = HomeMetrics.cardSpacing(isRegular: isRegular)
         VStack(alignment: .leading, spacing: HomeMetrics.headingSpacing) {
             if !section.title.isEmpty {
                 Text(section.title)
-                    .font(.system(size: headingSize, weight: .bold))
-                    .padding(.horizontal, HomeMetrics.margin)
+                    .font(.system(size: isRegular ? headingSize + 2 : headingSize, weight: .bold))
+                    .padding(.horizontal, margin)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home.heading.\(section.id)")
             }
             if !section.items.isEmpty {
                 ScrollView(.horizontal) {
-                    LazyHStack(alignment: .top, spacing: HomeMetrics.cardSpacing) {
+                    LazyHStack(alignment: .top, spacing: cardSpacing) {
                         ForEach(section.items) { item in
                             HomeMemoryPlaylistCard(
                                 item: item,
@@ -62,7 +66,7 @@ struct HomeMemoryPlaylistShelf: View {
                     }
                     .scrollTargetLayout()
                 }
-                .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+                .contentMargins(.horizontal, margin, for: .scrollContent)
                 .scrollIndicators(.hidden)
                 .scrollClipDisabled()
                 .accessibilityIdentifier("home.shelf.\(section.id)")
@@ -81,6 +85,11 @@ private struct HomeMemoryPlaylistCard: View {
     @Environment(\.artworkLoadAction) private var loadArtwork
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var coverSize: CGFloat {
+        HomeMetrics.artworkSize(isRegular: sizeClass == .regular)
+    }
 
     var body: some View {
         Button {
@@ -104,7 +113,7 @@ private struct HomeMemoryPlaylistCard: View {
                 ) {
                     cardArtworkSurface
                 }
-                .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
+                .frame(width: coverSize, height: coverSize)
                 .clipShape(.rect(cornerRadius: DesignTokens.Radius.card))
                 .overlay {
                     RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
@@ -124,7 +133,7 @@ private struct HomeMemoryPlaylistCard: View {
                     }
                 }
             }
-            .frame(width: HomeMetrics.artworkSize, alignment: .leading)
+            .frame(width: coverSize, alignment: .leading)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -180,7 +189,7 @@ private struct HomeMemoryPlaylistCard: View {
             .padding(12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
-        .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
+        .frame(width: coverSize, height: coverSize)
     }
 
     @ViewBuilder

@@ -7,6 +7,7 @@ struct NeoMusicHomeFeedView: View {
     let model: HomeContentModel
     let heroModel: HomeHeroDeckModel
     @Environment(\.openLibraryRoute) private var openRoute
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var heroScrollID: String?
     @State private var quickActionSource: (() -> UIView?)?
     @State private var artworkSources = LibraryArtworkSources()
@@ -17,19 +18,22 @@ struct NeoMusicHomeFeedView: View {
     }
 
     var body: some View {
+        let isRegular = sizeClass == .regular
+        let margin = HomeMetrics.margin(isRegular: isRegular)
+        let cardSpacing = HomeMetrics.cardSpacing(isRegular: isRegular)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: HomeMetrics.sectionSpacing) {
+            LazyVStack(alignment: .leading, spacing: HomeMetrics.sectionSpacing(isRegular: isRegular)) {
                 if model.isGuest {
                     HStack(spacing: 16) {
                         Text("登录，发现为你推荐的音乐").font(.subheadline).foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                         Button("登录", action: model.login).font(.subheadline.weight(.semibold))
                     }
-                    .padding(.horizontal, HomeMetrics.margin)
+                    .padding(.horizontal, margin)
                 }
                 if !displayedHeroItems.isEmpty {
                     ScrollView(.horizontal) {
-                        LazyHStack(spacing: HomeMetrics.cardSpacing) {
+                        LazyHStack(spacing: cardSpacing) {
                             ForEach(displayedHeroItems) { entry in
                                 switch entry {
                                 case .quickAction(let item):
@@ -88,7 +92,7 @@ struct NeoMusicHomeFeedView: View {
                         }
                         .scrollTargetLayout()
                     }
-                    .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+                    .contentMargins(.horizontal, margin, for: .scrollContent)
                     .scrollTargetBehavior(.viewAligned)
                     .scrollIndicators(.hidden)
                     .scrollClipDisabled()
@@ -106,7 +110,7 @@ struct NeoMusicHomeFeedView: View {
                 }
                 ForEach(model.feedIssues.filter { $0.sectionID == nil }) { issue in
                     HomeFeedIssueRow(issue: issue) { await model.retryIssue(issue.id) }
-                        .padding(.horizontal, HomeMetrics.margin)
+                        .padding(.horizontal, margin)
                 }
                 ForEach(model.sections) { section in
                     if let memory = heroModel.memorySections[section.id] {
@@ -138,7 +142,7 @@ struct NeoMusicHomeFeedView: View {
                 }
             }
             .padding(.top, 15)
-            .padding(.bottom, 24)
+            .padding(.bottom, isRegular ? 88 : 24)
         }
         .refreshable { await model.refresh() }
         .environment(\.songMenuActions, heroModel.songMenuActions)
@@ -163,13 +167,18 @@ struct NeoMusicHomeFeedView: View {
 
 private struct HomePlaceholderShelf: View {
     let section: HomePlaceholderSection
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ScaledMetric(relativeTo: .title3) private var headingSize: CGFloat = 20
 
     var body: some View {
+        let isRegular = sizeClass == .regular
+        let margin = HomeMetrics.margin(isRegular: isRegular)
+        let cardSpacing = HomeMetrics.cardSpacing(isRegular: isRegular)
+        let coverSize = HomeMetrics.artworkSize(isRegular: isRegular)
         VStack(alignment: .leading, spacing: HomeMetrics.headingSpacing) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(section.title)
-                    .font(.system(size: headingSize, weight: .bold))
+                    .font(.system(size: isRegular ? headingSize + 2 : headingSize, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home.heading.\(section.id)")
                 Text("占位样式")
@@ -179,15 +188,15 @@ private struct HomePlaceholderShelf: View {
                     .padding(.vertical, 3)
                     .background(Color(.tertiarySystemFill), in: Capsule())
             }
-            .padding(.horizontal, HomeMetrics.margin)
+            .padding(.horizontal, margin)
 
             ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: HomeMetrics.cardSpacing) {
+                LazyHStack(alignment: .top, spacing: cardSpacing) {
                     ForEach(section.items) { item in
                         VStack(alignment: .leading, spacing: 6) {
                             RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
                                 .fill(Color(.secondarySystemBackground))
-                                .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
+                                .frame(width: coverSize, height: coverSize)
                                 .overlay {
                                     RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
                                         .strokeBorder(Color.secondary.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
@@ -208,13 +217,13 @@ private struct HomePlaceholderShelf: View {
                                     .lineLimit(1)
                             }
                         }
-                        .frame(width: HomeMetrics.artworkSize, alignment: .leading)
+                        .frame(width: coverSize, alignment: .leading)
                         .accessibilityIdentifier("home.placeholder-item.\(item.id)")
                     }
                 }
                 .scrollTargetLayout()
             }
-            .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+            .contentMargins(.horizontal, margin, for: .scrollContent)
             .scrollIndicators(.hidden)
             .accessibilityIdentifier("home.placeholder-shelf.\(section.id)")
         }
@@ -235,7 +244,9 @@ private struct NeoMusicHomeContentShelf: View {
     let prepareNavigation: (LibraryNavigationPreview) -> Void
     let retry: () async -> Void
     let play: (HomeContentItem) -> Void
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ScaledMetric(relativeTo: .title3) private var headingSize: CGFloat = 20
+    private var isRegular: Bool { sizeClass == .regular }
 
     private var songGroups: [HomeSongRowGroup] {
         var rawGroups: [[HomeContentItem]] = []
@@ -253,11 +264,12 @@ private struct NeoMusicHomeContentShelf: View {
     }
 
     var body: some View {
+        let margin = HomeMetrics.margin(isRegular: isRegular)
         VStack(alignment: .leading, spacing: HomeMetrics.headingSpacing) {
             if !section.title.isEmpty {
                 Text(section.title)
-                    .font(.system(size: headingSize, weight: .bold))
-                    .padding(.horizontal, HomeMetrics.margin)
+                    .font(.system(size: isRegular ? headingSize + 2 : headingSize, weight: .bold))
+                    .padding(.horizontal, margin)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home.heading.\(section.id)")
             }
@@ -270,14 +282,18 @@ private struct NeoMusicHomeContentShelf: View {
             }
             if let issue {
                 HomeFeedIssueRow(issue: issue, retry: retry)
-                    .padding(.horizontal, HomeMetrics.margin)
+                    .padding(.horizontal, margin)
             }
         }
     }
 
     private var scrollContent: some View {
-        ScrollView(.horizontal) {
-            LazyHStack(alignment: .top, spacing: HomeMetrics.cardSpacing) {
+        let margin = HomeMetrics.margin(isRegular: isRegular)
+        let spacing = section.kind == .songs
+            ? HomeMetrics.songColumnSpacing(isRegular: isRegular)
+            : HomeMetrics.cardSpacing(isRegular: isRegular)
+        return ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: spacing) {
                 if section.kind == .songs {
                     ForEach(songGroups) { group in
                         VStack(spacing: 0) {
@@ -297,7 +313,7 @@ private struct NeoMusicHomeContentShelf: View {
                             }
                         }
                         .containerRelativeFrame(.horizontal) { width, _ in
-                            max(240, width - 28)
+                            HomeMetrics.songColumnWidth(containerWidth: width, isRegular: isRegular)
                         }
                     }
                 } else {
@@ -317,7 +333,7 @@ private struct NeoMusicHomeContentShelf: View {
             }
             .scrollTargetLayout()
         }
-        .contentMargins(.horizontal, HomeMetrics.margin, for: .scrollContent)
+        .contentMargins(.horizontal, margin, for: .scrollContent)
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
         .accessibilityIdentifier("home.shelf.\(section.id)")
@@ -416,8 +432,10 @@ private struct NeoMusicHomeCoverCard: View {
     @Environment(\.openLibraryRoute) private var openRoute
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
+        let coverSize = HomeMetrics.artworkSize(isRegular: sizeClass == .regular)
         if large {
             HomeFeaturedCoverHeroCard(
                 card: .init(
@@ -463,7 +481,7 @@ private struct NeoMusicHomeCoverCard: View {
                         ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false)
                             .environment(\.nativeArtworkSurfaceEnabled, false)
                     }
-                    .frame(width: HomeMetrics.artworkSize, height: HomeMetrics.artworkSize)
+                    .frame(width: coverSize, height: coverSize)
                     .clipShape(.rect(cornerRadius: DesignTokens.Radius.card))
                     .overlay {
                         RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
@@ -482,7 +500,7 @@ private struct NeoMusicHomeCoverCard: View {
                         }
                     }
                 }
-                .frame(width: HomeMetrics.artworkSize, alignment: .leading)
+                .frame(width: coverSize, alignment: .leading)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
