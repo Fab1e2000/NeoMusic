@@ -27,12 +27,31 @@ Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组
 
 ## 应用截图
 
+### iPhone
+
 <table>
   <tr>
     <td align="center" width="25%"><a href="docs/screenshots/home.jpg"><img src="docs/screenshots/home.jpg" width="200" alt="首页：每日推荐、相似歌曲与悬浮迷你播放器"></a><br><b>首页</b></td>
     <td align="center" width="25%"><a href="docs/screenshots/artist.jpg"><img src="docs/screenshots/artist.jpg" width="200" alt="艺人主页：全幅封面、最新发行与歌曲排行"></a><br><b>艺人</b></td>
     <td align="center" width="25%"><a href="docs/screenshots/player.jpg"><img src="docs/screenshots/player.jpg" width="200" alt="播放器：专辑封面、无损标识与播放控制"></a><br><b>播放</b></td>
     <td align="center" width="25%"><a href="docs/screenshots/synced-lyrics.jpg"><img src="docs/screenshots/synced-lyrics.jpg" width="200" alt="逐行高亮歌词"></a><br><b>歌词</b></td>
+  </tr>
+</table>
+
+### iPad
+
+<table>
+  <tr>
+    <td align="center" width="33%"><a href="docs/screenshots/ipad-home-landscape.jpg"><img src="docs/screenshots/ipad-home-landscape.jpg" width="280" alt="iPad 横屏首页：推荐卡片与三段式悬浮迷你播放器"></a><br><b>横屏首页</b></td>
+    <td align="center" width="33%"><a href="docs/screenshots/ipad-sidebar-playlist.jpg"><img src="docs/screenshots/ipad-sidebar-playlist.jpg" width="280" alt="iPad 侧边栏与歌单详情"></a><br><b>侧边栏与歌单</b></td>
+    <td align="center" width="33%"><a href="docs/screenshots/ipad-lyrics-landscape.jpg"><img src="docs/screenshots/ipad-lyrics-landscape.jpg" width="280" alt="iPad 横屏双栏歌词"></a><br><b>横屏双栏歌词</b></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><a href="docs/screenshots/ipad-home-portrait.jpg"><img src="docs/screenshots/ipad-home-portrait.jpg" width="260" alt="iPad 竖屏首页：顶部悬浮标签栏与推荐内容"></a><br><b>竖屏首页</b></td>
+    <td align="center" width="50%"><a href="docs/screenshots/ipad-lyrics-portrait.jpg"><img src="docs/screenshots/ipad-lyrics-portrait.jpg" width="260" alt="iPad 竖屏逐行歌词"></a><br><b>竖屏逐行歌词</b></td>
   </tr>
 </table>
 
@@ -69,6 +88,7 @@ Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组
 - **桌面「正在播放」小组件**：支持小号（2×2）纯封面桌面小组件，随切歌实时同步专辑封面，轻点即可打开应用；无播放队列时自动按每日推荐、喜爱歌曲或本地曲库补位
 - **适配系统外观**：黑白斜条图标与桌面小组件均已适配浅色、深色、透明与染色主屏幕模式
 - **iPad 原生适配**：支持全方向旋转、可折叠侧边栏与顶部悬浮标签栏、宽屏分栏歌单/专辑/每日推荐详情页、三段式悬浮迷你播放器以及横竖屏分栏全屏播放器
+- **开发者留言板与检查更新**：设置页提供完全手动触发的「开发者留言板」与「检查更新」，支持一键跳转 SideStore 更新、下载安装包与前往发布页
 
 ## 运行环境
 
@@ -82,6 +102,7 @@ NeoMusic 以未签名的 IPA 形式发布，需使用常用 iOS 签名工具（�
 
 1. 打开 [最新发布页](https://github.com/Fab1e2000/NeoMusic/releases/latest)，在 **Assets** 中下载以 `-unsigned.ipa` 结尾的安装包。
 2. 使用 iOS 签名工具为 IPA 签名并安装到 iPhone 或 iPad。若需使用桌面小组件，请确认签名工具保留了小组件扩展，并为主应用和扩展配置了同一个 App Group。
+3. 使用 SideStore 时，也可添加更新源 `https://n015.top/neomusic/apps.json` 获取版本信息与更新。
 
 <details>
 <summary>在 Mac 上校验安装包完整性</summary>

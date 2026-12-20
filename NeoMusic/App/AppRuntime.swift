@@ -194,7 +194,7 @@ final class AppRuntime {
                 try? await Task.sleep(for: .milliseconds(450))
                 guard let self, !Task.isCancelled else { return }
                 let revalidation = Task { [weak self] in
-                    await self?.account.revalidate()
+                    await self?.account.revalidate(refreshHome: false)
                 }
                 try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled else {

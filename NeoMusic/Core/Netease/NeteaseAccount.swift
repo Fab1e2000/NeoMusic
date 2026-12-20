@@ -188,19 +188,19 @@ final class NeteaseAccount {
         session == nil && validationState == .unverified && !isAuthenticating && !isLoggingOut
     }
 
-    func revalidate() async {
+    func revalidate(refreshHome: Bool = true) async {
         if let logoutTask { _ = await logoutTask.result; return }
         guard !isAuthenticating, !Task.isCancelled else { return }
         if !hasRestored {
             await restoreCachedContent()
             guard !Task.isCancelled else { return }
             if !hasRestored {
-                if canRestorePublicHome { await home?.activate(nil) }
+                if canRestorePublicHome { await home?.activate(nil, refresh: refreshHome) }
                 return
             }
         }
-        guard session != nil else { await downloads?.activate(nil); await home?.activate(nil); await artists?.activate(nil); await search?.activate(nil); return }
-        await validate(restoring: false)
+        guard session != nil else { await downloads?.activate(nil); await home?.activate(nil, refresh: refreshHome); await artists?.activate(nil); await search?.activate(nil); return }
+        await validate(restoring: false, refreshHome: refreshHome)
     }
 
     func recheckAuthentication() async {
@@ -208,7 +208,7 @@ final class NeteaseAccount {
         await validate(restoring: false, refreshContent: false)
     }
 
-    private func validate(restoring: Bool, refreshContent: Bool = true, validateSession: Bool = true) async {
+    private func validate(restoring: Bool, refreshContent: Bool = true, validateSession: Bool = true, refreshHome: Bool = true) async {
         let startGeneration = generation
         while let existing = validationTask {
             let existingValidates = validationValidatesSession
@@ -268,7 +268,7 @@ final class NeteaseAccount {
                     guard validationID == id, generation == revision, !Task.isCancelled else { return }
                 }
                 guard validateSession else { validationState = previousState; return }
-                guard let saved = session else { validationState = .signedOut; error = nil; await home?.activate(nil); await artists?.activate(nil); await search?.activate(nil); return }
+                guard let saved = session else { validationState = .signedOut; error = nil; await home?.activate(nil, refresh: refreshHome); await artists?.activate(nil); await search?.activate(nil); return }
                 validationState = .validating
                 error = nil
                 let refreshed = try await validateCredential(saved.credential)
@@ -285,7 +285,7 @@ final class NeteaseAccount {
                 validationState = .valid
                 refreshAvatar()
                 guard refreshContent else { return }
-                await activateContent(updated)
+                await activateContent(updated, refreshHome: refreshHome)
             } catch is CancellationError {
                 AppLogger.account.notice("account.readOrValidate.cancelled")
                 if validationID == id, generation == revision { validationState = previousState }
@@ -340,7 +340,7 @@ final class NeteaseAccount {
                     validationState = .unverified
                     self.setError(error)
                     guard refreshContent, !restoring || hasRestored else { return }
-                    await activateContent(session)
+                    await activateContent(session, refreshHome: refreshHome)
                 }
             }
         }
@@ -348,9 +348,9 @@ final class NeteaseAccount {
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
-    private func activateContent(_ session: NeteaseSavedSession?, refresh: Bool = true) async {
+    private func activateContent(_ session: NeteaseSavedSession?, refresh: Bool = true, refreshHome: Bool = true) async {
         guard !Task.isCancelled else { return }
-        async let homeContent: Void? = home?.activate(session, refresh: refresh)
+        async let homeContent: Void? = home?.activate(session, refresh: refresh && refreshHome)
         await downloads?.activate(session)
         await activateLibraryContent(session, refresh: refresh)
         _ = await homeContent
