@@ -87,6 +87,22 @@ extension FrontAMNavigationChrome {
 
 extension View {
     func libraryHomeNavigation() -> some View { libraryHomeNavigation(title: "资料库") }
+
+    func libraryRootAccountButton() -> some View {
+        modifier(LibraryRootAccountToolbar())
+    }
+}
+
+private struct LibraryRootAccountToolbar: ViewModifier {
+    @Environment(\.libraryNavigationChrome) private var chrome
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            if chrome?.isRoot == true {
+                AccountToolbar()
+            }
+        }
+    }
 }
 
 private struct LibraryNavigationPreviewScope: View {
@@ -123,6 +139,7 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
             .environment(\.songMenuActions, sourceEnvironment.songMenuActions)
             .environment(\.songRowPlayback, sourceEnvironment.songRowPlayback)
             .environment(\.songPlaybackIndicatorsActive, sourceEnvironment.songPlaybackIndicatorsActive)
+            .environment(\.libraryToastCenter, sourceEnvironment.libraryToastCenter)
             .environment(\.playlistSignInPage, sourceEnvironment.playlistSignInPage)
             .environment(\.musicPickerSource, sourceEnvironment.musicPickerSource)
             .environment(\.libraryDownloads, sourceEnvironment.libraryDownloads)

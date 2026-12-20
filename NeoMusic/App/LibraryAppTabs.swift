@@ -24,12 +24,14 @@ struct LibraryAppTabs<Library: View>: View {
     var playlistTabs: [AppTabPlaylist] = []
     var onSidebarVisibilityChange: ((Bool) -> Void)? = nil
     @Environment(NeteaseAccount.self) private var account
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var fallbackNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     var body: some View {
+        let _ = horizontalSizeClass
         let order = storesOrder
             ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
             : tabOrder
@@ -45,7 +47,20 @@ struct LibraryAppTabs<Library: View>: View {
             if case .playlist(let id) = $0 { return playlistTitles[id] != nil }
             return true
         },
-                    sidebarBottomView: isPad ? { AnyView(SidebarAccountFooter().environment(account)) } : nil,
+                    sidebarBottomView: isPad ? { environment in
+                        AnyView(
+                            SidebarAccountFooter()
+                                .environment(environment[NeteaseAccount.self] ?? account)
+                                .environment(environment[PlaylistLibrary.self])
+                                .environment(\.songRowPlayback, environment.songRowPlayback)
+                                .environment(\.libraryToastCenter, environment.libraryToastCenter)
+                                .environment(\.libraryDownloads, environment.libraryDownloads)
+                                .environment(\.artworkLoadAction, environment.artworkLoadAction)
+                                .environment(\.playlistSignInPage, environment.playlistSignInPage)
+                                .environment(\.locale, environment.locale)
+                                .environment(\.dynamicTypeSize, environment.dynamicTypeSize)
+                        )
+                    } : nil,
                     onSidebarVisibilityChange: onSidebarVisibilityChange) { environment in
             fallbackNavigations.prunePlaylists(keeping: Set(playlistTitles.keys))
             return items(for: allTabIDs, playlistTitles: playlistTitles, environment: environment)
@@ -100,8 +115,14 @@ struct LibraryAppTabs<Library: View>: View {
             case .library:
                 let navigation = self.navigation ?? sectionNavigation?(.library) ?? fallbackNavigations.navigation(for: .library)
                 navigation.configure(environment: environment, destination: destination)
-                let libraryTitle = isPad ? "最近添加" : id.title
-                let libraryIcon = isPad ? UIImage(systemName: "clock") : UIImage(systemName: id.systemImage)
+                let usesRecentlyAddedTitle = isPad && environment.horizontalSizeClass != .compact
+                let libraryTitle = usesRecentlyAddedTitle ? "最近添加" : id.title
+                let libraryIcon = usesRecentlyAddedTitle ? UIImage(systemName: "clock") : UIImage(systemName: id.systemImage)
+                if let rootPage = navigation.navigationController?.viewControllers.first as? LibraryDetailHostingController,
+                   rootPage.chrome.title != libraryTitle {
+                    rootPage.chrome.title = libraryTitle
+                    rootPage.chrome.apply()
+                }
                 return tab(id, title: libraryTitle, image: libraryIcon, navigation: navigation) {
                     navigation.makeNavigationController(root: AnyView(library), initialPath: initialPath, rootTitle: libraryTitle)
                 }
@@ -138,7 +159,13 @@ struct LibraryAppTabs<Library: View>: View {
                 let bridge = configureSection(id, environment: environment)
                 let rootTitle = pageTitle ?? ((title != nil || id == .favorites) ? "" : id.title)
                 return tab(id, title: title, image: icon, navigation: bridge) { [destination] in
-                    bridge.makeNavigationController(root: destination(route), rootTitle: rootTitle)
+                    let nav = bridge.makeNavigationController(root: destination(route), rootTitle: rootTitle)
+                    if id == .downloaded,
+                       let rootPage = nav.viewControllers.first as? LibraryDetailHostingController {
+                        rootPage.chrome.locksLargeTitleOnRoot = true
+                        rootPage.chrome.apply()
+                    }
+                    return nav
                 }
             }
         }

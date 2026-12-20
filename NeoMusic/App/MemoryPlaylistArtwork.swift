@@ -312,67 +312,82 @@ private struct MemoryDetailHeroArtwork: View {
 
             // Position the Apple Music Replay–style emblem in the safe center above the title block.
             GeometryReader { geo in
-                heroEmblem
-                    .frame(maxWidth: min(280, geo.size.width * 0.64))
-                    .position(x: geo.size.width * 0.5, y: geo.size.height * 0.45)
+                let minSide = min(geo.size.width, geo.size.height)
+                let scale = min(1.0, max(0.5, minSide / 360.0))
+                let isCompactSquare = minSide < 300
+                heroEmblem(scale: scale)
+                    .frame(maxWidth: min(280, geo.size.width * (isCompactSquare ? 0.82 : 0.64)))
+                    .position(x: geo.size.width * 0.5, y: geo.size.height * (isCompactSquare ? 0.50 : 0.45))
             }
         }
     }
 
     @ViewBuilder
-    private var heroEmblem: some View {
+    private func heroEmblem(scale: CGFloat) -> some View {
         switch descriptor.period {
         case .monthly(let year, _):
             if let primary = descriptor.primaryBadge {
-                VStack(spacing: 4) {
+                VStack(spacing: 4 * scale) {
                     Text(descriptor.eyebrow)
-                        .font(.system(size: 13, weight: .semibold))
-                        .tracking(1.2)
+                        .font(.system(size: max(10, 13 * scale), weight: .semibold))
+                        .tracking(1.2 * scale)
                         .foregroundStyle(.white.opacity(0.86))
-                    HStack(alignment: .bottom, spacing: 10) {
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    HStack(alignment: .bottom, spacing: 10 * scale) {
                         Text(primary)
-                            .font(.system(size: 76, weight: .bold, design: .rounded))
+                            .font(.system(size: 76 * scale, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .tracking(-2.5)
+                            .tracking(-2.5 * scale)
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        VStack(alignment: .leading, spacing: 2) {
+                            .minimumScaleFactor(0.5)
+                        VStack(alignment: .leading, spacing: 2 * scale) {
                             if let abbr = descriptor.monthAbbreviation {
                                 Text(abbr)
-                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                    .font(.system(size: max(13, 22 * scale), weight: .semibold, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.95))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.6)
                             }
                             if let year {
                                 Text(String(year))
-                                    .font(.system(size: 16, weight: .medium, design: .rounded))
+                                    .font(.system(size: max(11, 16 * scale), weight: .medium, design: .rounded))
                                     .monospacedDigit()
                                     .foregroundStyle(.white.opacity(0.84))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.6)
                             }
                         }
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 12 * scale)
                     }
                 }
-                .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 4)
+                .shadow(color: .black.opacity(0.22), radius: 12 * scale, x: 0, y: 4 * scale)
             }
         case .annual:
             if let primary = descriptor.primaryBadge {
-                VStack(spacing: 4) {
+                VStack(spacing: 4 * scale) {
                     Text(descriptor.eyebrow)
-                        .font(.system(size: 13, weight: .semibold))
-                        .tracking(1.2)
+                        .font(.system(size: max(10, 13 * scale), weight: .semibold))
+                        .tracking(1.2 * scale)
                         .foregroundStyle(.white.opacity(0.86))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
                     Text(primary)
-                        .font(.system(size: 68, weight: .bold, design: .rounded))
+                        .font(.system(size: 68 * scale, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .tracking(-2.0)
+                        .tracking(-2.0 * scale)
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.5)
                     Text("年度听歌报告")
-                        .font(.system(size: 14, weight: .semibold))
-                        .tracking(1.4)
+                        .font(.system(size: max(11, 14 * scale), weight: .semibold))
+                        .tracking(1.4 * scale)
                         .foregroundStyle(.white.opacity(0.88))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
                 }
-                .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 4)
+                .shadow(color: .black.opacity(0.22), radius: 12 * scale, x: 0, y: 4 * scale)
             }
         case .footprint:
             EmptyView()

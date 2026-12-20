@@ -85,6 +85,7 @@ struct AppShell<Library: View>: View {
             .sheet(isPresented: loginPresentation) {
                 AccountPage(account: account, initialRoute: .login, onLoginCompleted: finishSuccessfulLogin)
                     .preferredColorScheme(presentationColorScheme)
+                    .presentationSizing(.page)
             }
             .sheet(isPresented: $showsAudioQualitySettings) {
                 if let music = account.music {
@@ -126,8 +127,9 @@ struct AppShell<Library: View>: View {
             .environment(referencePlayer)
             .environment(referenceLibrary)
             .environment(playlistLibrary)
+            .environment(\.libraryToastCenter, toasts)
             .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
-            .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login)) })
+            .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login).presentationSizing(.page)) })
             .environment(playerActionsCache.resolve(
                 hasAudioQuality: account.music != nil,
                 openFromPlayer: openFromPlayer,
@@ -145,6 +147,21 @@ struct AppShell<Library: View>: View {
                     isPlayerPresented = false
                     selection = tab
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .neoMusicFocusSearch)) { _ in
+                isPlayerPresented = false
+                if let search {
+                    if search.model.submitted { search.model.resumeEditing() }
+                    search.model.isSearching = true
+                }
+                let searchNav = tabNavigations.navigation(for: .search)
+                if let nav = searchNav.navigationController {
+                    if nav.viewControllers.count > 1 {
+                        nav.popToRootViewController(animated: false)
+                    }
+                    (nav.viewControllers.first as? LibraryDetailHostingController)?.chrome.focusSearch()
+                }
+                selection = .search
             }
             .onReceive(NotificationCenter.default.publisher(for: .neoMusicToggleNowPlaying)) { _ in
                 guard nowPlaying?.hasCurrent == true else { return }

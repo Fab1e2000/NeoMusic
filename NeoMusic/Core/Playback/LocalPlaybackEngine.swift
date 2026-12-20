@@ -100,9 +100,32 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored var onTimeChange: (() -> Void)?
     enum SeekSource: String, Sendable { case interaction, remote, previous, load, restore, resource }
 
+    private struct WeakEngineRef {
+        weak var engine: LocalPlaybackEngine?
+    }
+    private static var activeEngines: [WeakEngineRef] = []
+
+    private static func registerEngine(_ engine: LocalPlaybackEngine) {
+        activeEngines.removeAll { $0.engine == nil || $0.engine === engine }
+        activeEngines.append(WeakEngineRef(engine: engine))
+    }
+
+    private static func unregisterEngine(_ engine: LocalPlaybackEngine) {
+        activeEngines.removeAll { $0.engine == nil || $0.engine === engine }
+    }
+
+    private static func hasProtectedPlaybackSession() -> Bool {
+        activeEngines.removeAll { $0.engine == nil }
+        return activeEngines.contains {
+            guard let engine = $0.engine else { return false }
+            return engine.playRequested || engine.isPlaying || engine.isActivating || engine.resumeAfterInterruption
+        }
+    }
+
     init(backend: PlaybackAudioBackend = PlaybackAudioBackend(), activateSession: @escaping @Sendable () async throws -> Bool = LocalPlaybackEngine.activateAudioSession) {
         self.activateSession = activateSession
         self.backend = backend
+        Self.registerEngine(self)
         self.backendReadyTask = Task { @PlaybackAudioActor [weak self, backend] in
             backend.bootstrap(
                 onSnapshot: { [weak self] snapshot in
@@ -137,10 +160,23 @@ struct PlaybackResource: Sendable {
                 self?.handleInterruption(began: false, shouldResume: context.recommendation == .shouldResume)
             }
         })
-        notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+        notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self, weak backend] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            backend?.suppressPlaybackForUnavailableRoute()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.pause()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.pause()
+                }
+            }
+        })
+        notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self?.pause() }
+                self?.handleMediaServicesWereReset()
             }
         })
         notifications.append(NotificationCenter.default.addObserver(forName: .neomusicLocalAudioFilesInvalidated, object: nil, queue: .main) { [weak self] note in
@@ -531,27 +567,47 @@ struct PlaybackResource: Sendable {
         pause()
     }
 
-    @concurrent static func prepareVolumeSessionIfNeeded(isPlaying: Bool) async {
-        let session = AVAudioSession.sharedInstance()
-        if isPlaying, session.category == .playback { return }
-        do {
-            if session.category != .ambient || session.mode != .default {
-                try session.setCategory(.ambient, mode: .default)
-            }
-            try session.setActive(true)
-        } catch {
-            AppLogger.failure(AppLogger.playback, "engine.session.prepare_volume", error: error)
+    nonisolated static func prepareVolumeSessionIfNeeded(isPlaying: Bool) async {
+        guard !isPlaying else { return }
+        await PlaybackAudioSessionCoordinator.prepareVolumeSessionIfNeeded {
+            await MainActor.run { LocalPlaybackEngine.hasProtectedPlaybackSession() }
         }
     }
 
-    @concurrent private static func activateAudioSession() async throws -> Bool {
-        try Task.checkCancellation()
-        let session = AVAudioSession.sharedInstance()
-        if session.category != .playback || session.mode != .default || session.routeSharingPolicy != .longFormAudio {
-            try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+    nonisolated private static func activateAudioSession() async throws -> Bool {
+        try await PlaybackAudioSessionCoordinator.activatePlaybackSession()
+    }
+
+    func handleMediaServicesWereReset() {
+        AppLogger.playback.notice("engine.session.media_services_reset")
+        let shouldResume = playRequested || isPlaying || isActivating
+        let hadItem = hasLoadedItem
+        let frozenElapsed = elapsed
+        autoMixHandoff = nil
+        cancelActivation()
+        isPlaying = false
+        isPlaybackConfirmed = false
+        isCrossfading = false
+        if hadItem {
+            isLoading = true
+            updateAnchor(baseElapsed: frozenElapsed, rate: 0, duration: duration)
         }
-        try Task.checkCancellation()
-        return try await session.activate()
+        let seq = nextSequence()
+        enqueueBackend { backend in
+            backend.rebuildAfterMediaServicesReset(sequence: seq)
+        }
+        if shouldResume, hadItem, error == nil {
+            reportsActivationFailure = false
+            continuePlayback()
+        } else {
+            playRequested = false
+            Task {
+                await PlaybackAudioSessionCoordinator.reconfigureAfterMediaServicesReset(
+                    shouldConfigurePlayback: hadItem
+                )
+            }
+            onStateChange?()
+        }
     }
 
     private func cancelActivation() {
@@ -633,6 +689,7 @@ struct PlaybackResource: Sendable {
     }
 
     func shutdown() {
+        Self.unregisterEngine(self)
         stop()
         notifications.forEach(NotificationCenter.default.removeObserver)
         notifications.removeAll()
@@ -647,5 +704,96 @@ struct PlaybackResource: Sendable {
         return await Task { @PlaybackAudioActor in
             backend.debugState(prepared: prepared)
         }.value
+    }
+}
+
+@PlaybackAudioActor
+private enum PlaybackAudioSessionCoordinator {
+    private static var pendingOperation: Task<Void, Never>?
+    private static var activePlaybackActivations = 0
+    private static var hasConfiguredPlaybackCategory = false
+
+    static func prepareVolumeSessionIfNeeded(
+        isProtected: @escaping @Sendable () async -> Bool
+    ) async {
+        _ = try? await runSerialized {
+            guard !Task.isCancelled, activePlaybackActivations == 0, !hasConfiguredPlaybackCategory else { return }
+            if await isProtected() { return }
+            guard !Task.isCancelled, activePlaybackActivations == 0, !hasConfiguredPlaybackCategory else { return }
+            let session = AVAudioSession.sharedInstance()
+            if session.category == .playback {
+                hasConfiguredPlaybackCategory = true
+                return
+            }
+            do {
+                if session.category != .ambient || session.mode != .default {
+                    try session.setCategory(.ambient, mode: .default)
+                }
+                try session.setActive(true)
+            } catch {
+                AppLogger.failure(AppLogger.playback, "engine.session.prepare_volume", error: error)
+            }
+        }
+    }
+
+    static func activatePlaybackSession() async throws -> Bool {
+        try Task.checkCancellation()
+        activePlaybackActivations += 1
+        defer { activePlaybackActivations = max(0, activePlaybackActivations - 1) }
+        return try await runSerialized {
+            try Task.checkCancellation()
+            let activated = try await performPlaybackActivation()
+            if AVAudioSession.sharedInstance().category == .playback {
+                hasConfiguredPlaybackCategory = true
+            }
+            return activated
+        }
+    }
+
+    static func reconfigureAfterMediaServicesReset(shouldConfigurePlayback: Bool) async {
+        _ = try? await runSerialized {
+            guard shouldConfigurePlayback || hasConfiguredPlaybackCategory else { return }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                if session.category != .playback || session.mode != .default || session.routeSharingPolicy != .longFormAudio {
+                    try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+                }
+                hasConfiguredPlaybackCategory = true
+            } catch {
+                AppLogger.failure(AppLogger.playback, "engine.session.reset_reconfigure", error: error)
+            }
+        }
+    }
+
+    @concurrent private static func performPlaybackActivation() async throws -> Bool {
+        try Task.checkCancellation()
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback || session.mode != .default || session.routeSharingPolicy != .longFormAudio {
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        }
+        try Task.checkCancellation()
+        return try await session.activate()
+    }
+
+    private static func runSerialized<T: Sendable>(
+        _ operation: @escaping @PlaybackAudioActor @Sendable () async throws -> T
+    ) async throws -> T {
+        let previous = pendingOperation
+        let task = Task<Result<T, Error>, Never> { @PlaybackAudioActor in
+            await previous?.value
+            do {
+                return .success(try await operation())
+            } catch {
+                return .failure(error)
+            }
+        }
+        pendingOperation = Task { @PlaybackAudioActor in
+            _ = await task.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value.get()
+        } onCancel: {
+            task.cancel()
+        }
     }
 }

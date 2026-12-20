@@ -70,7 +70,7 @@ struct NeoMusicApp: App {
                 Button(player.isShuffled ? "关闭随机播放" : "随机播放") {
                     player.isShuffled.toggle()
                 }
-                .keyboardShortcut("s", modifiers: [.command, .option])
+                .keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(!player.hasCurrent)
 
                 Button("切换循环模式") {
@@ -104,7 +104,7 @@ struct NeoMusicApp: App {
                 .keyboardShortcut("3", modifiers: .command)
 
                 Button("搜索") {
-                    NotificationCenter.default.post(name: .neoMusicSelectTab, object: AppTab.search)
+                    NotificationCenter.default.post(name: .neoMusicFocusSearch, object: nil)
                 }
                 .keyboardShortcut("f", modifiers: .command)
             }
@@ -131,5 +131,6 @@ struct NeoMusicApp: App {
 
 extension Notification.Name {
     static let neoMusicSelectTab = Notification.Name("NeoMusic.SelectTab")
+    static let neoMusicFocusSearch = Notification.Name("NeoMusic.FocusSearch")
     static let neoMusicToggleNowPlaying = Notification.Name("NeoMusic.ToggleNowPlaying")
 }

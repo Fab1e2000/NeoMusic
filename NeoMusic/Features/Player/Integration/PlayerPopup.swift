@@ -23,7 +23,7 @@ struct PlayerPopup: ViewModifier {
         content
             .environment(\.songPlaybackIndicatorsActive, !isPresented)
             .task(id: volumeSessionTaskID) {
-                guard volumeSessionTaskID else { return }
+                guard volumeSessionTaskID, !player.isPlaying, !player.isLoading else { return }
                 await LocalPlaybackEngine.prepareVolumeSessionIfNeeded(isPlaying: player.isPlaying)
             }
             .modifier(FrontAMPlayerPopup(

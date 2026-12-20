@@ -4,6 +4,7 @@ import WebKit
 
 struct NeteaseLoginPage: View {
     let account: NeteaseAccount
+    var onClose: (() -> Void)? = nil
     let completed: () -> Void
     @State private var browser = NeteaseLoginBrowser()
     @State private var loginTask: Task<Void, Never>?
@@ -40,7 +41,16 @@ struct NeteaseLoginPage: View {
         }
         .navigationTitle("登录网易云音乐")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(onClose != nil)
+        .interactiveDismissDisabled(checking)
         .toolbar {
+            if let onClose {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", systemImage: "xmark", role: .close, action: onClose)
+                        .disabled(checking)
+                        .accessibilityIdentifier("account.login.close")
+                }
+            }
             ToolbarItem(placement: .confirmationAction) {
                 Button {
                     loginTask = Task { await finishLogin() }

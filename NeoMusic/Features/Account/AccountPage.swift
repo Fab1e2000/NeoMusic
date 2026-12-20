@@ -10,6 +10,7 @@ struct AccountPage: View {
     private let authenticationEnabled: Bool
     private let tabOrderDefaults: UserDefaults
     private let onLoginCompleted: (() -> Void)?
+    private let startsInLogin: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
@@ -22,6 +23,7 @@ struct AccountPage: View {
         self.tabOrderDefaults = tabOrderDefaults
         self.onLoginCompleted = onLoginCompleted
         let route = initialRoute == .login && !authenticationEnabled ? nil : initialRoute
+        self.startsInLogin = route == .login
         _path = State(initialValue: route.map { [$0] } ?? [])
     }
 
@@ -102,8 +104,12 @@ struct AccountPage: View {
                     TabOrderPage(defaults: tabOrderDefaults)
                 case .login:
                     if authenticationEnabled {
-                        NeteaseLoginPage(account: account) {
+                        NeteaseLoginPage(
+                            account: account,
+                            onClose: startsInLogin && path == [.login] ? { dismiss() } : nil
+                        ) {
                             if let onLoginCompleted { onLoginCompleted() }
+                            else if startsInLogin { dismiss() }
                             else { path.removeAll() }
                         }
                     }
@@ -111,6 +117,7 @@ struct AccountPage: View {
             }
             .accessibilityIdentifier("account.page")
         }
+        .presentationSizing(.page)
         .modifier(MusicQualityFeedback(isVisible: path.contains(.quality)))
         .onChange(of: account.profile?.userID) { previous, current in
             if previous != nil, current == nil { path.removeAll() }

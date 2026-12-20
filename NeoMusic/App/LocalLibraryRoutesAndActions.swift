@@ -1,6 +1,7 @@
 import FrontAMNavigation
 import FrontAMPlayer
 import SwiftUI
+import UIKit
 
 @MainActor
 extension AppContainer {
@@ -404,6 +405,8 @@ extension AppContainer {
         case .category(.downloaded):
             DownloadedLibraryView(albums: downloadedAlbumRows, storageError: downloads.storageRestoreError,
                                   retryStorage: downloads.retryStorageRestore.map { retry in { Task { await retry() } } })
+                .libraryRootAccountButton()
+                .libraryRootLargeTitle()
                 .environment(\.collectionMenuActions, downloadedMenuActions)
         case .downloadedCategory(.songs):
             SongsListView(songs: downloadedSongs, playAll: playSongs)
@@ -522,6 +525,7 @@ extension AppContainer {
 
 struct LocalLibraryHome: View {
     var container: AppContainer = .shared
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var body: some View {
         LibraryStartupContent(runtime: container.runtime) {
             LibraryHomeView(pinned: container.pinned, recentlyAdded: container.recentlyAdded,
@@ -543,6 +547,7 @@ struct LocalLibraryHome: View {
                 .safeAreaInset(edge: .bottom) {
                     if let error = container.playlistLibrary.persistenceError {
                         LibraryStatusMessage(message: error, title: "保存状态", isError: true)
+                            .padding(.bottom, horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom == .pad ? 90 : 0)
                     }
                 }
         }

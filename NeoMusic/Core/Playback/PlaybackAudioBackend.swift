@@ -35,7 +35,14 @@ struct PlaybackBackendSnapshot: Sendable {
 
 @PlaybackAudioActor
 final class PlaybackAudioBackend {
-    nonisolated let graph: SharedAudioGraph
+    private nonisolated let graphLock = NSLock()
+    private nonisolated(unsafe) var currentGraph: SharedAudioGraph
+    nonisolated var graph: SharedAudioGraph {
+        graphLock.withLock { currentGraph }
+    }
+    private nonisolated let routeLossLock = NSLock()
+    private nonisolated(unsafe) var routeLossSuppressed = false
+    private var requestedStartPosition: Double = 0
     private(set) var player: StreamingPlaybackDeck!
     var incoming: StreamingPlaybackDeck!
     var preparedResource: PlaybackResource?
@@ -79,7 +86,7 @@ final class PlaybackAudioBackend {
 
     nonisolated init(graph: SharedAudioGraph = SharedAudioGraph(),
                      makePlan override: (@Sendable (String, URL, String, URL, AutoMixThreshold) async throws -> AutoMixTransitionPlan)? = nil) {
-        self.graph = graph
+        self.currentGraph = graph
         self.makePlan = { outgoing, incoming, threshold in
             if let override { return try await override(outgoing.id, outgoing.url, incoming.id, incoming.url, threshold) }
             async let a = AutoMixAnalysisCache.shared.song(id: outgoing.id, url: outgoing.url, lease: outgoing.lease)
@@ -101,6 +108,56 @@ final class PlaybackAudioBackend {
         self.player = StreamingPlaybackDeck(graph: graph)
         self.incoming = StreamingPlaybackDeck(graph: graph)
         bindPlayer()
+        observeEngineConfigurationChanges()
+    }
+
+    private func replaceGraph(_ newGraph: SharedAudioGraph) {
+        graphLock.withLock { currentGraph = newGraph }
+    }
+
+    private nonisolated var isRouteLossSuppressed: Bool {
+        routeLossLock.withLock { routeLossSuppressed }
+    }
+
+    private nonisolated func setRouteLossSuppressed(_ suppressed: Bool) {
+        routeLossLock.withLock { routeLossSuppressed = suppressed }
+    }
+
+    nonisolated func suppressPlaybackForUnavailableRoute() {
+        setRouteLossSuppressed(true)
+        Task { @PlaybackAudioActor [weak self] in
+            self?.pauseImmediatelyForRouteLoss()
+        }
+    }
+
+    private func pauseImmediatelyForRouteLoss() {
+        guard isRouteLossSuppressed else { return }
+        pauseForRouteLossInternal()
+    }
+
+    private func pauseForRouteLossInternal() {
+        let wasActive = isPlaying || graph.engine.isRunning || (player?.rate ?? 0) > 0
+        isPlaying = false
+        if mixStartHostTime != nil {
+            cancelFade()
+            discardAutoMix()
+            prepareAutoMix()
+        }
+        cancelGapless()
+        player?.pause()
+        incoming?.pause()
+        graph.pause()
+        stopMonitor()
+        if wasActive, player != nil {
+            emitSnapshot(force: true)
+        }
+    }
+
+    private func observeEngineConfigurationChanges() {
+        if let engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(engineConfigurationObserver)
+            self.engineConfigurationObserver = nil
+        }
         engineConfigurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: graph.engine, queue: nil
         ) { [weak self] _ in
@@ -109,7 +166,10 @@ final class PlaybackAudioBackend {
     }
 
     private func recoverAfterConfigurationChange() {
-        guard player.itemID != nil else { return }
+        if isRouteLossSuppressed {
+            pauseForRouteLossInternal()
+        }
+        guard player != nil, player.itemID != nil else { return }
         cancelFade()
         cancelGapless()
         discardAutoMix()
@@ -120,6 +180,57 @@ final class PlaybackAudioBackend {
             incoming.recoverAfterConfigurationChange()
         }
         prepareAutoMix()
+        updateMonitorSchedule()
+        emitSnapshot(force: true)
+    }
+
+    func rebuildAfterMediaServicesReset(sequence: UInt64) {
+        latestSequence = max(latestSequence, sequence)
+        setRouteLossSuppressed(false)
+        let savedResource = currentResource
+        let savedPrepared = preparedResource
+        let rawPosition = player?.currentPlaybackTime ?? requestedStartPosition
+        let savedPosition = rawPosition.isFinite ? max(0, rawPosition) : 0
+        let savedAutoMixEnabled = graph.autoMixEnabled
+
+        isPlaying = false
+        stopMonitor()
+        if player != nil {
+            cancelFade()
+            cancelGapless()
+            discardAutoMix()
+            player.clear()
+            incoming.clear()
+        }
+        if let engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(engineConfigurationObserver)
+            self.engineConfigurationObserver = nil
+        }
+        graph.stop()
+
+        if graph.currentAutoMixSampleRate == nil {
+            graph.engine = AVAudioEngine()
+        } else {
+            let rebuiltGraph = SharedAudioGraph()
+            rebuiltGraph.autoMixEnabled = savedAutoMixEnabled
+            replaceGraph(rebuiltGraph)
+        }
+
+        self.player = StreamingPlaybackDeck(graph: graph)
+        self.incoming = StreamingPlaybackDeck(graph: graph)
+        bindPlayer()
+        observeEngineConfigurationChanges()
+
+        if let savedResource {
+            currentResource = savedResource
+            requestedStartPosition = savedPosition
+            player.load(url: savedResource.url, position: savedPosition, streamCache: savedResource.streamCache)
+            prepareNextInternal(savedPrepared)
+        } else {
+            currentResource = nil
+            preparedResource = nil
+            requestedStartPosition = 0
+        }
         updateMonitorSchedule()
         emitSnapshot(force: true)
     }
@@ -188,8 +299,10 @@ final class PlaybackAudioBackend {
         self.generation = generation
         self.latestSequence = sequence
         stopInternal(resetGeneration: false)
+        setRouteLossSuppressed(false)
         currentResource = resource
-        player.load(url: resource.url, position: max(0, position), streamCache: resource.streamCache)
+        requestedStartPosition = max(0, position)
+        player.load(url: resource.url, position: requestedStartPosition, streamCache: resource.streamCache)
         prepareNextInternal(next)
         emitSnapshot(force: true)
     }
@@ -247,6 +360,7 @@ final class PlaybackAudioBackend {
     func play(generation: Int, sequence: UInt64) {
         guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
+        setRouteLossSuppressed(false)
         guard player.itemID != nil, player.error == nil else {
             emitSnapshot(force: true)
             return
@@ -283,7 +397,8 @@ final class PlaybackAudioBackend {
         cancelFade()
         cancelGapless()
         discardAutoMix()
-        player.seek(to: max(0, seconds))
+        requestedStartPosition = max(0, seconds)
+        player.seek(to: requestedStartPosition)
         prepareAutoMix()
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -299,10 +414,12 @@ final class PlaybackAudioBackend {
     private func stopInternal(resetGeneration: Bool) {
         if resetGeneration { generation += 1 }
         automaticPredecessor = nil
+        setRouteLossSuppressed(false)
         isPlaying = false
         stopMonitor()
         discardAutoMix()
         currentResource = nil
+        requestedStartPosition = 0
         gaplessStart = nil
         // clear stops the nodes. Pausing first would publish an intermediate
         // position from the outgoing item under the new generation.
@@ -341,6 +458,7 @@ final class PlaybackAudioBackend {
         discardAutoMix()
         promoteIncomingInternal()
         if shouldContinuePlaying {
+            setRouteLossSuppressed(false)
             isPlaying = true
             player.play()
         } else {
@@ -393,6 +511,7 @@ final class PlaybackAudioBackend {
         discardAutoMix()
         player = candidate
         currentResource = resource
+        requestedStartPosition = max(0, position)
         bindPlayer()
         prepareAutoMix()
         player.seek(to: position)
@@ -403,6 +522,7 @@ final class PlaybackAudioBackend {
             throw CancellationError()
         }
         if latestSequence == swapSequence {
+            if resume { setRouteLossSuppressed(false) }
             isPlaying = resume
             if resume {
                 player.play()
@@ -434,6 +554,7 @@ final class PlaybackAudioBackend {
         player.clear()
         discardAutoMix(keepIncomingFile: true)
         currentResource = preparedResource
+        requestedStartPosition = 0
         player = incoming
         incoming = StreamingPlaybackDeck(graph: graph)
         player.volume = 1

@@ -147,7 +147,9 @@ struct AccountButton: View {
         .accessibilityLabel("账户")
         .accessibilityIdentifier("account.open")
         .sheet(isPresented: $isPresented) {
-            AccountPage(account: account).preferredColorScheme(colorScheme)
+            AccountPage(account: account)
+                .preferredColorScheme(colorScheme)
+                .presentationSizing(.page)
         }
     }
 }
@@ -182,7 +184,9 @@ struct SidebarAccountFooter: View {
         .accessibilityLabel("账户")
         .accessibilityIdentifier("sidebar.account.open")
         .sheet(isPresented: $isPresented) {
-            AccountPage(account: account).preferredColorScheme(colorScheme)
+            AccountPage(account: account)
+                .preferredColorScheme(colorScheme)
+                .presentationSizing(.page)
         }
     }
 }
