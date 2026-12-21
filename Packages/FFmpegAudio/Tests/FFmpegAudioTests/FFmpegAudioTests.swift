@@ -256,6 +256,184 @@ final class FFmpegAudioTests: XCTestCase {
         player.onBufferedDurationChanged = nil
         player.stop()
     }
+
+    func testAtomicGateUpdateAndReachedClearSemantics() {
+        let gate = FFAtomicRenderGate()
+        gate.activate(startHostTime: 1_000)
+        XCTAssertEqual(gate.load().startHostTime, 1_000)
+
+        gate.updateStartHostTimeIfPending(1_050)
+        XCTAssertEqual(gate.load().startHostTime, 1_050)
+
+        // Slice ending before target must NOT clear target.
+        gate.clearStartHostTimeIfReached(1_049)
+        XCTAssertEqual(gate.load().startHostTime, 1_050)
+
+        // Slice reaching target clears target to 0.
+        gate.clearStartHostTimeIfReached(1_100)
+        XCTAssertEqual(gate.load().startHostTime, 0)
+
+        // Once cleared to 0 (already rendering), refining must NEVER re-gate.
+        gate.updateStartHostTimeIfPending(2_000)
+        XCTAssertEqual(gate.load().startHostTime, 0)
+    }
+
+    func testGaplessSampleAccurateSineContinuityAcrossStreamBoundary() throws {
+        let sampleRate = 44_100
+        let track1Frames = 22_277 // intentionally unaligned to 512-frame slices (22277 % 512 == 261)
+        let track2Frames = 22_050
+        let freq = 440.0
+
+        func idealSample(_ index: Int) -> Float {
+            Float(0.6 * sin(2.0 * Double.pi * freq * Double(index) / Double(sampleRate)))
+        }
+
+        func makePCM16StereoWAV(startFrame: Int, frameCount: Int) -> Data {
+            let channels = 2
+            let bitsPerSample = 16
+            let dataSize = frameCount * channels * (bitsPerSample / 8)
+            var data = Data(capacity: 44 + dataSize)
+            func appendASCII(_ s: String) { data.append(contentsOf: s.utf8) }
+            func appendLE32(_ v: UInt32) { var le = v.littleEndian; data.append(Data(bytes: &le, count: 4)) }
+            func appendLE16(_ v: UInt16) { var le = v.littleEndian; data.append(Data(bytes: &le, count: 2)) }
+
+            appendASCII("RIFF")
+            appendLE32(UInt32(36 + dataSize))
+            appendASCII("WAVE")
+            appendASCII("fmt ")
+            appendLE32(16)
+            appendLE16(1) // PCM
+            appendLE16(UInt16(channels))
+            appendLE32(UInt32(sampleRate))
+            appendLE32(UInt32(sampleRate * channels * (bitsPerSample / 8)))
+            appendLE16(UInt16(channels * (bitsPerSample / 8)))
+            appendLE16(UInt16(bitsPerSample))
+            appendASCII("data")
+            appendLE32(UInt32(dataSize))
+
+            for i in 0..<frameCount {
+                let s = max(-1.0, min(1.0, idealSample(startFrame + i)))
+                var q = Int16((s * 32767.0).rounded()).littleEndian
+                withUnsafeBytes(of: &q) { bytes in
+                    data.append(contentsOf: bytes)
+                    data.append(contentsOf: bytes)
+                }
+            }
+            return data
+        }
+
+        let server1 = try LocalRangeHTTPServer(data: makePCM16StereoWAV(startFrame: 0, frameCount: track1Frames))
+        let server2 = try LocalRangeHTTPServer(data: makePCM16StereoWAV(startFrame: track1Frames, frameCount: track2Frames))
+        defer { server1.stop(); server2.stop() }
+
+        let player1 = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+        let player2 = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+        defer { player1.stop(); player2.stop() }
+
+        player1.play(url: server1.url, initialPosition: 0, startPlaying: true)
+        player2.play(url: server2.url, initialPosition: 0, startPlaying: false)
+
+        let readyDeadline = Date().addingTimeInterval(5.0)
+        while (!player1.hasReachedEOF || player2.bufferedDuration < 0.25) && Date() < readyDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(player1.hasReachedEOF, "Track 1 should reach EOF in ring buffer")
+        XCTAssertGreaterThanOrEqual(player2.bufferedDuration, 0.25, "Track 2 should preload standby PCM")
+
+        let hostTicksPerSecond = 1_000_000_000.0
+        let sliceFrames = 512
+        let format = player1.renderAudioFormat
+        let buf1 = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sliceFrames))!
+        let buf2 = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sliceFrames))!
+        buf1.frameLength = AVAudioFrameCount(sliceFrames)
+        buf2.frameLength = AVAudioFrameCount(sliceFrames)
+
+        let gate2 = FFAtomicRenderGate()
+        var gate2Armed = false
+        var summedLeft: [Float] = []
+        summedLeft.reserveCapacity(track1Frames + 4096)
+
+        var currentHostTime: UInt64 = 10_000_000_000
+        let totalSlices = (track1Frames + 2048) / sliceFrames + 1
+        for _ in 0..<totalSlices {
+            let status1 = player1.renderExternal(
+                inNumberFrames: UInt32(sliceFrames),
+                ioData: buf1.mutableAudioBufferList,
+                sliceStartHostTime: currentHostTime,
+                hostTicksPerSecond: hostTicksPerSecond
+            )
+            XCTAssertEqual(status1, noErr)
+
+            if let exactEnd = player1.exactEndHostTime {
+                if !gate2Armed {
+                    gate2.activate(startHostTime: exactEnd)
+                    player2.resume()
+                    gate2Armed = true
+                } else {
+                    gate2.updateStartHostTimeIfPending(exactEnd)
+                }
+            }
+
+            // Simulate StreamRenderGate for Track 2 at the exact same sliceStartHostTime
+            let p2Out = buf2.mutableAudioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+            memset(p2Out, 0, sliceFrames * 2 * MemoryLayout<Float>.size)
+            let (active2, targetHostTime) = gate2.load()
+            if active2 {
+                let sliceDuration = UInt64((Double(sliceFrames) / Double(sampleRate) * hostTicksPerSecond).rounded())
+                var skipFrames = 0
+                var shouldRender = true
+                if targetHostTime > 0 {
+                    if currentHostTime &+ sliceDuration <= targetHostTime {
+                        shouldRender = false
+                    } else {
+                        gate2.clearStartHostTimeIfReached(currentHostTime &+ sliceDuration)
+                        if currentHostTime < targetHostTime {
+                            let delaySeconds = Double(targetHostTime - currentHostTime) / hostTicksPerSecond
+                            skipFrames = min(sliceFrames, Int((delaySeconds * Double(sampleRate)).rounded()))
+                        }
+                    }
+                }
+                let renderFrames = sliceFrames - skipFrames
+                if shouldRender, renderFrames > 0 {
+                    if skipFrames == 0 {
+                        _ = player2.renderExternal(
+                            inNumberFrames: UInt32(sliceFrames),
+                            ioData: buf2.mutableAudioBufferList,
+                            sliceStartHostTime: currentHostTime,
+                            hostTicksPerSecond: hostTicksPerSecond
+                        )
+                    } else {
+                        let tmp = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(renderFrames))!
+                        tmp.frameLength = AVAudioFrameCount(renderFrames)
+                        _ = player2.renderExternal(
+                            inNumberFrames: UInt32(renderFrames),
+                            ioData: tmp.mutableAudioBufferList,
+                            sliceStartHostTime: currentHostTime &+ UInt64((Double(skipFrames) / Double(sampleRate) * hostTicksPerSecond).rounded()),
+                            hostTicksPerSecond: hostTicksPerSecond
+                        )
+                        let src = tmp.mutableAudioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+                        memcpy(p2Out + skipFrames * 2, src, renderFrames * 2 * MemoryLayout<Float>.size)
+                    }
+                }
+            }
+
+            let p1Out = buf1.mutableAudioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+            for i in 0..<sliceFrames {
+                summedLeft.append(p1Out[i * 2] + p2Out[i * 2])
+            }
+            currentHostTime &+= UInt64((Double(sliceFrames) / Double(sampleRate) * hostTicksPerSecond).rounded())
+        }
+
+        XCTAssertTrue(gate2Armed, "Track 2 gate should have been armed from Track 1 exactEndHostTime")
+        for idx in (track1Frames - 128)..<(track1Frames + 128) {
+            XCTAssertEqual(
+                summedLeft[idx],
+                idealSample(idx),
+                accuracy: 0.002,
+                "Waveform discontinuity at sample \(idx) (boundary=\(track1Frames))"
+            )
+        }
+    }
 }
 
 private final class SendableHeapToken: Sendable {}

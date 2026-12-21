@@ -254,7 +254,7 @@
         }
         do {
             try connectPlaybackNode(engine, node, engine.mainMixerNode, format)
-            engine.prepare()
+            if !engine.isRunning { engine.prepare() }
             return nil
         } catch {
             detach(node)

@@ -48,6 +48,7 @@ struct FFAudioDecoder {
     double current_pts_seconds;
     bool eof_reached;
     bool draining_codec;
+    bool draining_resampler;
     bool has_pending_packet;
 
     atomic_int interrupted;
@@ -126,6 +127,7 @@ static void close_internal(FFAudioDecoder *decoder) {
     decoder->current_pts_seconds = 0.0;
     decoder->eof_reached = false;
     decoder->draining_codec = false;
+    decoder->draining_resampler = false;
     decoder->has_pending_packet = false;
 }
 
@@ -378,11 +380,48 @@ int ff_audio_seek(FFAudioDecoder *decoder, double target_seconds) {
     decoder->staging_frame_count = 0;
     decoder->eof_reached = false;
     decoder->draining_codec = false;
+    decoder->draining_resampler = false;
     decoder->has_seek_target = target_seconds > 0.0;
     decoder->target_seek_seconds = target_seconds;
     decoder->current_pts_seconds = target_seconds;
 
     return 0;
+}
+
+static int flush_resampler_into_staging(FFAudioDecoder *decoder) {
+    if (!decoder || !decoder->swr_ctx || decoder->draining_resampler || decoder->has_seek_target) {
+        return FF_AUDIO_EOF;
+    }
+    decoder->draining_resampler = true;
+    int in_sample_rate = (decoder->codec_ctx && decoder->codec_ctx->sample_rate > 0)
+        ? decoder->codec_ctx->sample_rate
+        : decoder->out_sample_rate;
+    int64_t delay = swr_get_delay(decoder->swr_ctx, in_sample_rate);
+    int max_out = (int)av_rescale_rnd(
+        delay + 64,
+        decoder->out_sample_rate,
+        in_sample_rate,
+        AV_ROUND_UP
+    );
+    if (max_out <= 0) {
+        return FF_AUDIO_EOF;
+    }
+    if (ensure_staging_capacity(decoder, max_out) < 0) {
+        return FF_AUDIO_ERROR;
+    }
+    uint8_t *out_planes[1] = { (uint8_t *)decoder->staging };
+    int converted = swr_convert(decoder->swr_ctx, out_planes, max_out, NULL, 0);
+    if (converted < 0) {
+        return FF_AUDIO_ERROR;
+    }
+    if (converted == 0) {
+        return FF_AUDIO_EOF;
+    }
+    decoder->staging_head_frame = 0;
+    decoder->staging_frame_count = converted;
+    decoder->staging_pts_seconds = decoder->current_pts_seconds;
+    decoder->current_pts_seconds += (double)converted / (double)decoder->out_sample_rate;
+    return FF_AUDIO_OK;
 }
 
 static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
@@ -474,6 +513,13 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
         }
 
         if (ret == AVERROR_EOF) {
+            int flush_status = flush_resampler_into_staging(decoder);
+            if (flush_status == FF_AUDIO_OK) {
+                return FF_AUDIO_OK;
+            }
+            if (flush_status == FF_AUDIO_ERROR) {
+                return FF_AUDIO_ERROR;
+            }
             decoder->eof_reached = true;
             return FF_AUDIO_EOF;
         }
@@ -492,6 +538,13 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
         }
 
         if (decoder->draining_codec) {
+            int flush_status = flush_resampler_into_staging(decoder);
+            if (flush_status == FF_AUDIO_OK) {
+                return FF_AUDIO_OK;
+            }
+            if (flush_status == FF_AUDIO_ERROR) {
+                return FF_AUDIO_ERROR;
+            }
             decoder->eof_reached = true;
             return FF_AUDIO_EOF;
         }
@@ -801,6 +854,9 @@ struct FFStreamRenderControl {
     _Atomic uint32_t pending_events;
     _Atomic uint32_t volume_bits;
     _Atomic uint64_t progress_bits;
+    _Atomic uint64_t duration_bits;
+    _Atomic uint64_t exact_end_host_time;
+    _Atomic uint64_t estimated_end_host_time;
     _Atomic uint64_t finished_pts_bits;
 };
 
@@ -812,6 +868,9 @@ FFStreamRenderControl *ff_render_control_create(void) {
     atomic_init(&ctrl->pending_events, 0);
     atomic_init(&ctrl->volume_bits, ff_float_to_bits(1.0f));
     atomic_init(&ctrl->progress_bits, ff_double_to_bits(0.0));
+    atomic_init(&ctrl->duration_bits, ff_double_to_bits(0.0));
+    atomic_init(&ctrl->exact_end_host_time, 0);
+    atomic_init(&ctrl->estimated_end_host_time, 0);
     atomic_init(&ctrl->finished_pts_bits, ff_double_to_bits(0.0));
     return ctrl;
 }
@@ -874,6 +933,33 @@ double ff_render_control_get_progress(const FFStreamRenderControl *ctrl) {
 void ff_render_control_set_progress(FFStreamRenderControl *ctrl, double seconds) {
     if (!ctrl) return;
     atomic_store_explicit(&ctrl->progress_bits, ff_double_to_bits(seconds), memory_order_release);
+}
+
+double ff_render_control_get_duration(const FFStreamRenderControl *ctrl) {
+    return ctrl ? ff_bits_to_double(atomic_load_explicit(&ctrl->duration_bits, memory_order_acquire)) : 0.0;
+}
+
+void ff_render_control_set_duration(FFStreamRenderControl *ctrl, double seconds) {
+    if (!ctrl) return;
+    atomic_store_explicit(&ctrl->duration_bits, ff_double_to_bits(seconds), memory_order_release);
+}
+
+uint64_t ff_render_control_get_exact_end_host_time(const FFStreamRenderControl *ctrl) {
+    return ctrl ? atomic_load_explicit(&ctrl->exact_end_host_time, memory_order_acquire) : 0;
+}
+
+void ff_render_control_set_exact_end_host_time(FFStreamRenderControl *ctrl, uint64_t host_time) {
+    if (!ctrl) return;
+    atomic_store_explicit(&ctrl->exact_end_host_time, host_time, memory_order_release);
+}
+
+uint64_t ff_render_control_get_estimated_end_host_time(const FFStreamRenderControl *ctrl) {
+    return ctrl ? atomic_load_explicit(&ctrl->estimated_end_host_time, memory_order_acquire) : 0;
+}
+
+void ff_render_control_set_estimated_end_host_time(FFStreamRenderControl *ctrl, uint64_t host_time) {
+    if (!ctrl) return;
+    atomic_store_explicit(&ctrl->estimated_end_host_time, host_time, memory_order_release);
 }
 
 void ff_render_control_post_events(FFStreamRenderControl *ctrl, uint32_t events, double finished_pts) {
@@ -942,4 +1028,28 @@ bool ff_atomic_gate_load(const FFAtomicGateControl *gate, uint64_t *out_start_ho
 void ff_atomic_gate_clear_start_time(FFAtomicGateControl *gate, uint64_t expected_host_time) {
     if (!gate) return;
     atomic_compare_exchange_strong_explicit(&gate->start_host_time, &expected_host_time, 0, memory_order_acq_rel, memory_order_acquire);
+}
+
+void ff_atomic_gate_clear_start_time_if_reached(FFAtomicGateControl *gate, uint64_t slice_end_host_time) {
+    if (!gate) return;
+    uint64_t current = atomic_load_explicit(&gate->start_host_time, memory_order_acquire);
+    while (current != 0 && current <= slice_end_host_time) {
+        if (atomic_compare_exchange_weak_explicit(
+                &gate->start_host_time, &current, 0,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
+void ff_atomic_gate_update_start_time(FFAtomicGateControl *gate, uint64_t new_start_host_time) {
+    if (!gate || new_start_host_time == 0) return;
+    uint64_t current = atomic_load_explicit(&gate->start_host_time, memory_order_acquire);
+    while (current != 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &gate->start_host_time, &current, new_start_host_time,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
 }

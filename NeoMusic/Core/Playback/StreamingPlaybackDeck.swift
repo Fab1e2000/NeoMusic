@@ -81,11 +81,32 @@ import Foundation
         return audio.bufferedDuration > 0 && audio.bufferedDuration >= min(seconds, remaining)
     }
 
+    var hasExactEndHostTime: Bool {
+        if localNode != nil { return true }
+        return audio?.exactEndHostTime != nil
+    }
+
+    var exactRemainingTime: Double? {
+        if let localNode {
+            guard let dur = localNode.duration, let cur = localNode.currentTime else { return nil }
+            return max(0, dur - cur)
+        }
+        return audio?.exactRemainingDuration
+    }
+
     func exactEndHostTime() -> UInt64? {
         if let localNode { return localNode.exactEndHostTime() }
-        guard rate > 0, let pos = currentPlaybackTime, let dur = playbackDuration,
+        guard rate > 0, let audio else { return nil }
+        if let exact = audio.exactEndHostTime { return exact }
+        if let estimated = audio.estimatedEndHostTime { return estimated }
+        guard let pos = currentPlaybackTime, let dur = playbackDuration,
               dur > pos, let anchor = graph.currentHostTime else { return nil }
         return anchor + AVAudioTime.hostTime(forSeconds: dur - pos)
+    }
+
+    func updateScheduledHostTime(_ hostTime: UInt64) {
+        guard localNode == nil else { return }
+        renderGate?.updateStartHostTime(hostTime)
     }
 
     func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
@@ -593,6 +614,10 @@ final class StreamRenderGate: @unchecked Sendable {
         gate.activate(startHostTime: startHostTime)
     }
 
+    func updateStartHostTime(_ startHostTime: UInt64) {
+        gate.updateStartHostTimeIfPending(startHostTime)
+    }
+
     func deactivate() {
         gate.deactivate()
     }
@@ -620,16 +645,17 @@ final class StreamRenderGate: @unchecked Sendable {
             Self.zeroBuffers(outputData)
             return noErr
         }
+        let hasValidHostTime = timestamp.pointee.mFlags.contains(.hostTimeValid)
+        let sliceStart = hasValidHostTime ? timestamp.pointee.mHostTime : 0
         var skipFrames: AVAudioFrameCount = 0
         if targetHostTime > 0 {
-            if timestamp.pointee.mFlags.contains(.hostTimeValid) {
-                let sliceStart = timestamp.pointee.mHostTime
+            if hasValidHostTime {
                 let sliceDuration = UInt64((Double(frameCount) / sampleRate * hostTicksPerSecond).rounded())
                 if sliceStart &+ sliceDuration <= targetHostTime {
                     Self.zeroBuffers(outputData)
                     return noErr
                 }
-                gate.clearStartHostTime(matching: targetHostTime)
+                gate.clearStartHostTimeIfReached(sliceStart &+ sliceDuration)
                 if sliceStart < targetHostTime {
                     let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
                     skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
@@ -646,13 +672,29 @@ final class StreamRenderGate: @unchecked Sendable {
         }
 
         if skipFrames == 0 {
-            let status = player.renderExternal(inNumberFrames: frameCount, ioData: outputData)
+            let status = player.renderExternal(
+                inNumberFrames: frameCount,
+                ioData: outputData,
+                sliceStartHostTime: sliceStart,
+                hostTicksPerSecond: hostTicksPerSecond
+            )
             if status != noErr { Self.zeroBuffers(outputData) }
             return status
         }
         Self.zeroBuffers(outputData)
+        let delayedStart = hasValidHostTime
+            ? sliceStart &+ UInt64((Double(skipFrames) / sampleRate * hostTicksPerSecond).rounded())
+            : 0
+        let ticksPerSecond = hostTicksPerSecond
         return Self.renderDelayedSlice(into: outputData, frameCount: renderFrames, skipping: skipFrames,
-                                       bytesPerFrame: bytesPerFrame, render: player.renderExternal)
+                                       bytesPerFrame: bytesPerFrame) { frames, buffer in
+            player.renderExternal(
+                inNumberFrames: frames,
+                ioData: buffer,
+                sliceStartHostTime: delayedStart,
+                hostTicksPerSecond: ticksPerSecond
+            )
+        }
     }
 
     static func renderDelayedSlice(into outputData: UnsafeMutablePointer<AudioBufferList>,

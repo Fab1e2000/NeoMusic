@@ -32,6 +32,11 @@ extension PlaybackAudioBackend {
     func prepareAutoMix() {
         guard graph.autoMixEnabled, let outgoing = currentResource, let next = preparedResource,
               let a = outgoing.songID, let b = next.songID else { return }
+        if next.prefersGaplessTransition {
+            autoMixStatus = "同专辑连续曲目，使用无缝衔接。"
+            emitSnapshot(force: true)
+            return
+        }
         guard (outgoing.url.isFileURL || outgoing.autoMixSource != nil),
               (next.url.isFileURL || next.autoMixSource != nil) else {
             autoMixStatus = "当前音源不支持 AutoMix，使用常规衔接。"
@@ -191,24 +196,60 @@ extension PlaybackAudioBackend {
                                       rate: incoming.effects?.playbackRate ?? 1, duration: duration)
     }
 
+    func gaplessLatencyAdjustedEndHostTime() -> UInt64? {
+        guard let rawEnd = player.exactEndHostTime() else { return nil }
+        let outgoingLatency = player.effects?.latency ?? 0
+        let incomingLatency = incoming.effects?.latency ?? 0
+        let delta = outgoingLatency - incomingLatency
+        if delta > 0.0005 {
+            return rawEnd &+ AVAudioTime.hostTime(forSeconds: delta)
+        } else if delta < -0.0005 {
+            let subtract = AVAudioTime.hostTime(forSeconds: -delta)
+            return rawEnd > subtract ? rawEnd - subtract : rawEnd
+        }
+        return rawEnd
+    }
+
     func updateGapless(elapsed: Double?, duration: Double?) {
-        if let gaplessStart, player.localNode?.effects != nil,
-           mach_absolute_time() >= gaplessStart, incoming.localNode?.isPlaying == true {
-            finishAutomaticHandoff()
+        if var activeGaplessStart = gaplessStart {
+            if player.localNode == nil, incoming.localNode == nil,
+               let refined = gaplessLatencyAdjustedEndHostTime() {
+                gaplessStart = refined
+                incoming.updateScheduledHostTime(refined)
+                activeGaplessStart = refined
+            }
+            let now = graph.lastRenderHostTime ?? mach_absolute_time()
+            let tailMargin = AVAudioTime.hostTime(forSeconds: 0.08 + (player.effects?.latency ?? 0))
+            let canPromote = gaplessOutgoingEnded
+                || (player.localNode?.effects != nil && incoming.localNode?.isPlaying == true)
+            if canPromote, now >= activeGaplessStart &+ tailMargin {
+                finishAutomaticHandoff()
+            }
             return
         }
-        guard !crossfadeEnabled, !isGaplessArmed, isPlaying, !player.isLoading,
-              let elapsed, let duration,
-              duration > 0, duration - elapsed <= 1.5,
-              preparedResource?.isValid == true, incoming.isReadyForHandoff(),
-              let endHostTime = player.exactEndHostTime() else { return }
+        guard (!crossfadeEnabled || preparedResource?.prefersGaplessTransition == true), isPlaying, !player.isLoading,
+              preparedResource?.isValid == true, incoming.isReadyForHandoff() else { return }
+        let remaining: Double?
+        if let exactRemaining = player.exactRemainingTime {
+            remaining = exactRemaining
+        } else if let elapsed, let duration, duration > 0 {
+            remaining = duration - elapsed
+        } else {
+            remaining = nil
+        }
+        guard let remaining, remaining <= 1.5 else { return }
+        if player.localNode == nil, !player.hasExactEndHostTime, remaining > 0.4 {
+            return
+        }
+        guard let endHostTime = gaplessLatencyAdjustedEndHostTime() else { return }
         gaplessStart = endHostTime
+        gaplessOutgoingEnded = false
         incoming.volume = 1
         incoming.play(atHostTime: endHostTime)
     }
 
     func updateFade(elapsed: Double?, duration: Double?) {
-        guard crossfadeEnabled, isPlaying, !player.isLoading,
+        guard crossfadeEnabled, preparedResource?.prefersGaplessTransition != true, isPlaying, !player.isLoading,
               let elapsed, let duration,
               duration > 3,
               (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,

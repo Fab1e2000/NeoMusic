@@ -13,6 +13,7 @@ struct PlaybackResource: Sendable {
     var entryID: UUID? = nil
     var autoMixSource: AutoMixRemoteSource? = nil
     var streamCache: OnlineStreamCachePlan? = nil
+    var prefersGaplessTransition: Bool = false
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }
@@ -331,9 +332,13 @@ struct PlaybackResource: Sendable {
     }
 
     func load(url: URL, nextURL: URL? = nil, songID: String? = nil, nextSongID: String? = nil,
-              entryID: UUID? = nil, nextEntryID: UUID? = nil, position: Double = 0, autoplay: Bool = false) {
+              entryID: UUID? = nil, nextEntryID: UUID? = nil, nextPrefersGaplessTransition: Bool = false,
+              position: Double = 0, autoplay: Bool = false) {
         load(resource: PlaybackResource(url: url, songID: songID, entryID: entryID),
-             next: nextURL.map { PlaybackResource(url: $0, songID: nextSongID, entryID: nextEntryID) }, position: position, autoplay: autoplay)
+             next: nextURL.map {
+                 PlaybackResource(url: $0, songID: nextSongID, entryID: nextEntryID,
+                                  prefersGaplessTransition: nextPrefersGaplessTransition)
+             }, position: position, autoplay: autoplay)
     }
 
     func load(resource: PlaybackResource, next: PlaybackResource? = nil, position: Double = 0, autoplay: Bool = false) {
@@ -358,8 +363,12 @@ struct PlaybackResource: Sendable {
         if autoplay { play() }
     }
 
-    func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil, entryID: UUID? = nil) {
-        prepareNext(resource: url.map { PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID, entryID: entryID) })
+    func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil, entryID: UUID? = nil,
+                     prefersGaplessTransition: Bool = false) {
+        prepareNext(resource: url.map {
+            PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID, entryID: entryID,
+                             prefersGaplessTransition: prefersGaplessTransition)
+        })
     }
 
     func invalidateLocalFiles(_ urls: [URL]) {

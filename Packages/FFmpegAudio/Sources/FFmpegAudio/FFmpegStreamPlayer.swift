@@ -79,6 +79,14 @@ public final class FFAtomicRenderGate: @unchecked Sendable {
     public func clearStartHostTime(matching expected: UInt64) {
         ff_atomic_gate_clear_start_time(raw, expected)
     }
+
+    public func clearStartHostTimeIfReached(_ sliceEndHostTime: UInt64) {
+        ff_atomic_gate_clear_start_time_if_reached(raw, sliceEndHostTime)
+    }
+
+    public func updateStartHostTimeIfPending(_ newStartHostTime: UInt64) {
+        ff_atomic_gate_update_start_time(raw, newStartHostTime)
+    }
 }
 
 private struct SendableDecoderPointer: @unchecked Sendable {
@@ -255,6 +263,34 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         Double(ringBuffer.usedFrames) / sampleRate
     }
 
+    public var hasReachedEOF: Bool {
+        (ff_render_control_get_flags(renderControl) & FF_RENDER_FLAG_REACHED_EOF) != 0
+    }
+
+    /// Exact remaining playable PCM duration once the decoder has reached EOF and all trailing
+    /// frames are buffered in the ring buffer. Returns `nil` before EOF or during seeking.
+    public var exactRemainingDuration: TimeInterval? {
+        let flags = ff_render_control_get_flags(renderControl)
+        guard (flags & FF_RENDER_FLAG_REACHED_EOF) != 0,
+              (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK | FF_RENDER_FLAG_STOP_REQUESTED)) == 0 else {
+            return nil
+        }
+        return Double(ringBuffer.usedFrames) / sampleRate
+    }
+
+    /// Sample-accurate hostTime of the exact sample immediately after the track's final PCM frame,
+    /// captured directly from the CoreAudio render callback once EOF has been decoded.
+    public var exactEndHostTime: UInt64? {
+        let hostTime = ff_render_control_get_exact_end_host_time(renderControl)
+        return hostTime > 0 ? hostTime : nil
+    }
+
+    /// Render-callback-anchored estimated end hostTime before EOF is reached.
+    public var estimatedEndHostTime: UInt64? {
+        let hostTime = ff_render_control_get_estimated_end_host_time(renderControl)
+        return hostTime > 0 ? hostTime : nil
+    }
+
     public var volume: Float {
         get { ff_render_control_get_volume(renderControl) }
         set { ff_render_control_set_volume(renderControl, min(1, max(0, newValue))) }
@@ -304,6 +340,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             ff_render_control_clear_events(renderControl)
             ff_render_control_replace_flags(renderControl, initialFlags)
             ff_render_control_set_progress(renderControl, startPos)
+            ff_render_control_set_duration(renderControl, 0)
+            ff_render_control_set_exact_end_host_time(renderControl, 0)
+            ff_render_control_set_estimated_end_host_time(renderControl, 0)
             ff_render_control_set_state(renderControl, FF_RENDER_STATE_BUFFERING)
             ringBuffer.reset(ptsSeconds: startPos, sessionID: currentSessionID)
             return currentSessionID
@@ -330,6 +369,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         var shouldNotify = false
         stateLock.withLock {
             ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING, false)
+            ff_render_control_set_exact_end_host_time(renderControl, 0)
+            ff_render_control_set_estimated_end_host_time(renderControl, 0)
             let cur = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
             if cur == .playing || cur == .buffering {
                 ff_render_control_set_state(renderControl, FF_RENDER_STATE_PAUSED)
@@ -381,6 +422,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             ff_render_control_replace_flags(renderControl, nextFlags)
             ff_render_control_set_state(renderControl, FF_RENDER_STATE_BUFFERING)
             ff_render_control_set_progress(renderControl, target)
+            ff_render_control_set_exact_end_host_time(renderControl, 0)
+            ff_render_control_set_estimated_end_host_time(renderControl, 0)
             ringBuffer.reset(ptsSeconds: target)
             if _isOpened {
                 ff_audio_interrupt(dec)
@@ -402,6 +445,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             _pendingSeekTarget = nil
             ff_render_control_clear_events(renderControl)
             ff_render_control_replace_flags(renderControl, FF_RENDER_FLAG_STOP_REQUESTED)
+            ff_render_control_set_exact_end_host_time(renderControl, 0)
+            ff_render_control_set_estimated_end_host_time(renderControl, 0)
             ff_render_control_set_state(renderControl, FF_RENDER_STATE_STOPPED)
             if let dec = decoder {
                 // Interrupt under stateLock so `runDecodeLoop` cannot destroy `dec` before this atomic store completes.
@@ -419,7 +464,12 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
     // MARK: - Real-Time Audio Render (called on Core Audio I/O thread — ZERO locks, ZERO heap allocs, ZERO dispatches)
 
-    public func renderExternal(inNumberFrames: UInt32, ioData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
+    public func renderExternal(
+        inNumberFrames: UInt32,
+        ioData: UnsafeMutablePointer<AudioBufferList>,
+        sliceStartHostTime: UInt64 = 0,
+        hostTicksPerSecond: Double = 0
+    ) -> OSStatus {
         let bufferList = UnsafeMutableAudioBufferListPointer(ioData)
         guard let rawData = bufferList.first?.mData else { return noErr }
         let outFloats = rawData.assumingMemoryBound(to: Float.self)
@@ -478,6 +528,22 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             let postFlags = ff_render_control_get_flags(renderControl)
             if (postFlags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK | FF_RENDER_FLAG_STOP_REQUESTED)) == 0 {
                 ff_render_control_set_progress(renderControl, newPTS)
+                if sliceStartHostTime > 0, hostTicksPerSecond > 0 {
+                    if (postFlags & FF_RENDER_FLAG_REACHED_EOF) != 0 {
+                        let totalRemainingFrames = Double(framesRead + Int(remaining))
+                        let exactEnd = sliceStartHostTime &+ UInt64((totalRemainingFrames / sampleRate * hostTicksPerSecond).rounded())
+                        ff_render_control_set_exact_end_host_time(renderControl, exactEnd)
+                        ff_render_control_set_estimated_end_host_time(renderControl, exactEnd)
+                    } else {
+                        ff_render_control_set_exact_end_host_time(renderControl, 0)
+                        let dur = ff_render_control_get_duration(renderControl)
+                        if dur > newPTS {
+                            let estRemainingSeconds = Double(framesRead) / sampleRate + (dur - newPTS)
+                            let estEnd = sliceStartHostTime &+ UInt64((estRemainingSeconds * hostTicksPerSecond).rounded())
+                            ff_render_control_set_estimated_end_host_time(renderControl, estEnd)
+                        }
+                    }
+                }
             }
         }
 
@@ -568,6 +634,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, _sessionID == sessionID else { return false }
             _isOpened = true
             _duration = durationSeconds
+            ff_render_control_set_duration(renderControl, durationSeconds)
             return true
         }
         guard stillActive else { return }

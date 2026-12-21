@@ -485,15 +485,36 @@ extension NowPlayingModel {
         }
     }
 
+    static func isConsecutiveAlbumPair(_ current: LibrarySongItem, _ next: LibrarySongItem) -> Bool {
+        guard current.id != next.id else { return false }
+        guard current.trackNumber > 0, next.trackNumber == current.trackNumber + 1 else { return false }
+        guard current.discNumber == next.discNumber else { return false }
+        let currentAlbum = current.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextAlbum = next.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentAlbum.isEmpty, !nextAlbum.isEmpty,
+              !LibraryMetadataPlaceholder.isMissing(currentAlbum),
+              !LibraryMetadataPlaceholder.isMissing(nextAlbum) else { return false }
+        if let a = current.onlineAlbumID, let b = next.onlineAlbumID {
+            return a > 0 && a == b
+        }
+        if current.onlineAlbumID != nil || next.onlineAlbumID != nil {
+            return false
+        }
+        return !current.albumID.isEmpty && current.albumID == next.albumID
+    }
+
     func prepareNext() {
         guard !applyingState, !configuringAudio, let audio else { return }
         let next = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? $0 : nil }
         guard let resolveResource else {
             let nextEntry = next.map { occurrences[$0].id }
             preparedEntry = nextEntry
-            let nextURL = next.flatMap { resolveURL?(occurrences[$0].song.id) }
+            let nextSong = next.map { occurrences[$0].song }
+            let nextURL = nextSong.flatMap { resolveURL?($0.id) }
+            let consecutive = nextSong.map { hasCurrent && Self.isConsecutiveAlbumPair(current, $0) } ?? false
             preparedResourceMetadata = nextURL.map { ($0, nil) }
-            audio.prepareNext(url: nextURL, songID: next.map { occurrences[$0].song.id }, entryID: nextEntry)
+            audio.prepareNext(url: nextURL, songID: nextSong?.id, entryID: nextEntry,
+                              prefersGaplessTransition: consecutive)
             return
         }
         guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
@@ -502,6 +523,7 @@ extension NowPlayingModel {
             return
         }
         let song = occurrences[next].song
+        let consecutiveAlbumPair = Self.isConsecutiveAlbumPair(current, song)
         let needsNetwork = song.isOnline && offlineSong?(song.id) == nil
         if needsNetwork {
             guard hasResolvedOnlineIdentity, let owner = song.onlineOwnerID, owner == resolvedOnlineOwnerID,
@@ -524,6 +546,7 @@ extension NowPlayingModel {
             guard var resource, resource.isValid else { return }
             resource.songID = target.songID
             resource.entryID = target.entry
+            resource.prefersGaplessTransition = consecutiveAlbumPair
             self.preparedEntry = target.entry
             self.preparedResourceMetadata = (resource.url, resource.quality)
             audio.prepareNext(resource: resource)
@@ -661,16 +684,19 @@ extension NowPlayingModel {
         noteReportingTrackLoad(position: max(0, position))
         let next = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? $0 : nil }
         let nextEntry = next.map { occurrences[$0].id }
+        let nextSong = next.map { occurrences[$0].song }
         preparedEntry = nextEntry
-        let nextURL = next.flatMap { resolveURL(occurrences[$0].song.id) }
+        let nextURL = nextSong.flatMap { resolveURL($0.id) }
+        let consecutiveAlbumPair = nextSong.map { Self.isConsecutiveAlbumPair(current, $0) } ?? false
         preparedResourceMetadata = nextURL.map { ($0, nil) }
         ensureAudioEngine().load(
             url: url,
             nextURL: nextURL,
             songID: current.id,
-            nextSongID: next.map { occurrences[$0].song.id },
+            nextSongID: nextSong?.id,
             entryID: currentEntry,
             nextEntryID: nextEntry,
+            nextPrefersGaplessTransition: consecutiveAlbumPair,
             position: position,
             autoplay: autoplay
         )

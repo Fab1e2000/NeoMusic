@@ -7,6 +7,11 @@ import AVFoundation
     private let eq = AVAudioUnitEQ(numberOfBands: 3)
     let output = AVAudioMixerNode()
     var playbackRate: Double { Double(pitch.rate) }
+    var latency: TimeInterval {
+        let pitchLatency = pitch.bypass ? 0 : max(0, pitch.auAudioUnit.latency)
+        let eqLatency = eq.bypass ? 0 : max(0, eq.auAudioUnit.latency)
+        return pitchLatency + eqLatency
+    }
     private var overlapGain: Float = 0
     var deckVolume: Float = 0 {
         didSet { updateOutputVolume() }
@@ -71,7 +76,12 @@ import AVFoundation
         if rates.0 != 1 || rates.1 != 1, pitch.bypass { pitch.bypass = false }
         pitch.rate = AutoMixTempoEnvelope.playbackRate(at: progress, startRate: rates.0, endRate: rates.1)
         let gains = AutoMixFadeEnvelope.gains(at: progress)
-        overlapGain = outgoing ? gains.outgoing : gains.incoming
+        let clampedProgress = Float(min(max(progress, 0), 1))
+        let smooth = clampedProgress * clampedProgress * (3 - 2 * clampedProgress)
+        let loudnessScale: Float = outgoing
+            ? (1 + (plan.outgoingEndGainScale - 1) * smooth)
+            : (plan.incomingStartGainScale + (1 - plan.incomingStartGainScale) * smooth)
+        overlapGain = (outgoing ? gains.outgoing : gains.incoming) * loudnessScale
         updateOutputVolume()
         let adjustments = AutoMixEqualizerEnvelope.adjustments(at: progress)
         let bands = outgoing ? adjustments.outgoing : adjustments.incoming

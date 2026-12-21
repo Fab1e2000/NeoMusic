@@ -69,6 +69,7 @@ final class PlaybackAudioBackend {
     var fadeStart: Double?
     var isCrossfading = false
     var gaplessStart: UInt64?
+    var gaplessOutgoingEnded = false
     var isGaplessArmed: Bool { gaplessStart != nil }
     var isPlaying = false
     private var generation = 0
@@ -258,7 +259,24 @@ final class PlaybackAudioBackend {
                 return
             }
             if self.preparedResource?.isValid == true, self.incoming.itemID != nil, self.incoming.error == nil {
-                if !self.isCrossfading { self.incoming.play() }
+                if let armedStart = self.gaplessStart {
+                    var effectiveStart = armedStart
+                    if self.player.localNode == nil, self.incoming.localNode == nil,
+                       let refined = self.gaplessLatencyAdjustedEndHostTime() {
+                        self.gaplessStart = refined
+                        self.incoming.updateScheduledHostTime(refined)
+                        effectiveStart = refined
+                    }
+                    let now = self.graph.lastRenderHostTime ?? mach_absolute_time()
+                    let tailMargin = AVAudioTime.hostTime(forSeconds: 0.08 + (self.player.effects?.latency ?? 0))
+                    if now < effectiveStart &+ tailMargin {
+                        self.gaplessOutgoingEnded = true
+                        self.updateMonitorSchedule()
+                        return
+                    }
+                } else if !self.isCrossfading {
+                    self.incoming.play()
+                }
                 self.finishAutomaticHandoff()
             } else {
                 self.isPlaying = false
@@ -323,6 +341,7 @@ final class PlaybackAudioBackend {
         fadeStart = nil
         isCrossfading = false
         gaplessStart = nil
+        gaplessOutgoingEnded = false
         discardAutoMix()
         preparedResource = resource
         if let url = resource?.url, !url.isFileURL || FileManager.default.fileExists(atPath: url.path) {
@@ -333,6 +352,7 @@ final class PlaybackAudioBackend {
                 self.isCrossfading = false
                 self.fadeStart = nil
                 self.gaplessStart = nil
+                self.gaplessOutgoingEnded = false
                 self.discardAutoMix()
                 self.emitSnapshot(force: true)
             }
@@ -421,6 +441,7 @@ final class PlaybackAudioBackend {
         currentResource = nil
         requestedStartPosition = 0
         gaplessStart = nil
+        gaplessOutgoingEnded = false
         // clear stops the nodes. Pausing first would publish an intermediate
         // position from the outgoing item under the new generation.
         let hadItem = player.itemID != nil || incoming.itemID != nil
@@ -574,6 +595,7 @@ final class PlaybackAudioBackend {
         fadeStart = nil
         isCrossfading = false
         gaplessStart = nil
+        gaplessOutgoingEnded = false
         bindPlayer()
         if player.error != nil {
             isPlaying = false
@@ -598,6 +620,7 @@ final class PlaybackAudioBackend {
         incoming.pause()
         incoming.seek(to: 0)
         gaplessStart = nil
+        gaplessOutgoingEnded = false
     }
 
     private func updateMonitorSchedule() {
@@ -662,13 +685,13 @@ final class PlaybackAudioBackend {
             emitSnapshot(force: true)
         }
 
-        if mixStartHostTime != nil { return .milliseconds(20) }
+        if mixStartHostTime != nil || isGaplessArmed { return .milliseconds(20) }
         if isCrossfading {
             return .milliseconds(33)
         }
-        if preparedResource != nil, let elapsed, let duration, duration > 0 {
-            let remaining = duration - elapsed
-            if remaining <= 4.5 {
+        if preparedResource != nil {
+            let remaining = player.exactRemainingTime ?? ((duration ?? 0) > 0 && elapsed != nil ? duration! - elapsed! : nil)
+            if let remaining, remaining <= 4.5 {
                 return .milliseconds(40)
             }
         }

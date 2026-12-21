@@ -10,6 +10,7 @@ nonisolated struct BeatNetFeatures: Sendable {
     let midFrequencyRatios: [Float]
     let highFrequencyRatios: [Float]
     let spectralNovelty: [Float]
+    let chromaTotals: [Double]
 }
 
 nonisolated enum BeatNetFeatureExtractorError: Error { case unableToCreateFFT }
@@ -37,9 +38,16 @@ nonisolated final class BeatNetFeatureExtractor {
         let highRange: Range<Int>
     }
 
+    private struct ChromaBinWeight {
+        let bin: Int
+        let pitchClass: Int
+        let weight: Float
+    }
+
     private let fftSetup: FFTSetup
     private let window: [Float]
     private let filterBank: FlatFilterBank
+    private let chromaBins: [ChromaBinWeight]
 
     init() throws {
         guard let fftSetup = vDSP_create_fftsetup(Self.fftLog2Size, FFTRadix(kFFTRadix2)) else {
@@ -49,6 +57,7 @@ nonisolated final class BeatNetFeatureExtractor {
         window = vDSP.window(
             ofType: Float.self, usingSequence: .hanningDenormalized, count: Self.frameSize, isHalfWindow: false)
         filterBank = Self.makeFilters()
+        chromaBins = Self.makeChromaBins()
     }
 
     deinit { vDSP_destroy_fftsetup(fftSetup) }
@@ -128,6 +137,8 @@ nonisolated final class BeatNetFeatureExtractor {
         var real = [Float](repeating: 0, count: Self.fftBinCount)
         var imaginary = [Float](repeating: 0, count: Self.fftBinCount)
         var magnitudes = [Float](repeating: 0, count: Self.fftBinCount)
+        var chromaTotals = [Double](repeating: 0, count: 12)
+        let chromaBins = self.chromaBins
 
         let bandCount = Self.bandCount
         let bandCountLength = vDSP_Length(bandCount)
@@ -190,6 +201,12 @@ nonisolated final class BeatNetFeatureExtractor {
                                         vDSP_fft_zrip(fftSetup, &split, 1, Self.fftLog2Size, FFTDirection(FFT_FORWARD))
                                         vDSP_zvabs(&split, 1, magBase, 1, vDSP_Length(Self.fftBinCount))
                                         // Factor of 0.5 is pre-folded into filterBank.flatWeights; bin 0 is unused by filters.
+                                        if rawEnergy[frameIndex] > 1e-4 {
+                                            for entry in chromaBins {
+                                                let mag = magBase[entry.bin]
+                                                chromaTotals[entry.pitchClass] += Double(mag * mag * entry.weight)
+                                            }
+                                        }
 
                                         for bandIndex in 0..<bandCount {
                                             var filteredMagnitude: Float = 0
@@ -261,7 +278,25 @@ nonisolated final class BeatNetFeatureExtractor {
             lowFrequencyRatios: lowFrequencyRatios, midFrequencyRatios: midFrequencyRatios,
             highFrequencyRatios: highFrequencyRatios,
             spectralNovelty: Self.makeSpectralNovelty(
-                spectralFlux: rawSpectralFlux, normalizedEnergy: normalizedEnergy))
+                spectralFlux: rawSpectralFlux, normalizedEnergy: normalizedEnergy),
+            chromaTotals: chromaTotals)
+    }
+
+    private static func makeChromaBins() -> [ChromaBinWeight] {
+        let binSpacing = Double(sampleRate) / Double(fftSize)
+        var result: [ChromaBinWeight] = []
+        for bin in 1..<fftBinCount {
+            let frequency = Double(bin) * binSpacing
+            guard frequency >= 65.4, frequency <= 2_093.0 else { continue }
+            let midi = 69.0 + 12.0 * log2(frequency / 440.0)
+            let nearest = midi.rounded()
+            let delta = midi - nearest
+            let weight = Float(exp(-0.5 * (delta / 0.35) * (delta / 0.35)))
+            guard weight > 0.1 else { continue }
+            let pitchClass = ((Int(nearest) % 12) + 12) % 12
+            result.append(ChromaBinWeight(bin: bin, pitchClass: pitchClass, weight: weight))
+        }
+        return result
     }
 
     private static func makeFilters() -> FlatFilterBank {
