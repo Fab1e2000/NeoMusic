@@ -577,17 +577,40 @@ final class NeteaseMusicStore {
             failure = error
         }
         let readVersion = listWriteRevision
-        let value = try await run { [client] in try await client.playlists(userID: userID, credential: $0) }
-        guard generation == revision, !Task.isCancelled else { throw CancellationError() }
-        let confirmed = value.first { $0.id == id && $0.isSubscribed == true }
-        guard (confirmed != nil) == subscribed else { throw failure ?? NeteaseAccountError.invalidResponse }
-        if listWriteRevision == readVersion {
-            playlists = value
-        } else if let confirmed {
-            if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = confirmed }
-            else { playlists.append(confirmed) }
+        if let failure {
+            let value = try await run { [client] in try await client.playlists(userID: userID, credential: $0) }
+            guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+            let confirmed = value.first { $0.id == id && $0.isSubscribed == true }
+            guard (confirmed != nil) == subscribed else { throw failure }
+            applyPlaylistSubscriptionUpdate(id: id, subscribed: subscribed, fetched: value, confirmed: confirmed, readVersion: readVersion)
+            return
+        }
+        let fetched = try? await run { [client] in try await client.playlists(userID: userID, credential: $0) }
+        guard generation == revision, !Task.isCancelled else { return }
+        let confirmed = fetched?.first { $0.id == id && $0.isSubscribed == true }
+        applyPlaylistSubscriptionUpdate(id: id, subscribed: subscribed, fetched: fetched, confirmed: confirmed, readVersion: readVersion)
+    }
+
+    private func applyPlaylistSubscriptionUpdate(id: Int64, subscribed: Bool, fetched: [NeteaseMusicPlaylist]?,
+                                                 confirmed: NeteaseMusicPlaylist?, readVersion: UUID) {
+        if subscribed {
+            if let fetched, confirmed != nil, listWriteRevision == readVersion {
+                playlists = fetched
+            } else if let confirmed {
+                if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = confirmed }
+                else { playlists.append(confirmed) }
+            } else if let index = playlists.firstIndex(where: { $0.id == id }) {
+                playlists[index].isSubscribed = true
+            } else if var cached = details[id]?.playlist {
+                cached.isSubscribed = true
+                playlists.append(cached)
+            }
         } else {
-            playlists.removeAll { $0.id == id && $0.isSubscribed == true }
+            if let fetched, confirmed == nil, listWriteRevision == readVersion {
+                playlists = fetched
+            } else {
+                playlists.removeAll { $0.id == id && $0.isSubscribed == true }
+            }
         }
         listWriteRevision = UUID()
         saveSummary(); onChange?()
@@ -644,8 +667,9 @@ final class NeteaseMusicStore {
     }
 
     private static func shouldFallbackFavoriteToPlaylistWrite(after error: Error) -> Bool {
-        guard case .server(let code) = error as? NeteaseAccountError else { return false }
-        return code != -460
+        if case .server(let code) = error as? NeteaseAccountError { return code != -460 }
+        if let webError = error as? NeteaseWebResponseError { return webError.code != -460 }
+        return false
     }
 
     private func writeFavorite(_ edit: FavoriteEdit, owner: Int64) async throws {

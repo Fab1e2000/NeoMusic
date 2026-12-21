@@ -32,28 +32,32 @@ extension NeteaseMusicClient {
         for id in ids where unique.insert(id).inserted { ordered.append(id) }
         var songs: [Int64: NeteaseDownloadSong] = Dictionary(minimumCapacity: ordered.count)
         let ranges = stride(from: 0, to: ordered.count, by: 100).map { $0..<min($0 + 100, ordered.count) }
+        let uniqueIDs = unique
+        @Sendable func fetchBatch(_ slice: [Int64]) async throws -> [NeteaseDownloadSong] {
+            try Task.checkCancellation()
+            let data = try JSONSerialization.data(withJSONObject: slice.map { ["id": $0] })
+            let fields: [String: any Sendable] = ["c": String(decoding: data, as: UTF8.self)]
+            let response: Response
+            do {
+                response = try await self.read("/api/v3/song/detail", fields, credential)
+            } catch NeteaseAccountError.emptyResponse {
+                let webData = try await self.transport.requestWeb(path: "/api/v3/song/detail", fields: fields, credential: credential, retryTLS: true)
+                response = try JSONDecoder().decode(Response.self, from: webData)
+            }
+            return (response.songs?.items ?? []).compactMap { uniqueIDs.contains($0.id) ? $0.model : nil }
+        }
         if ranges.count <= 1 {
             for range in ranges {
-                try Task.checkCancellation()
-                let batch = ordered[range]
-                let data = try JSONSerialization.data(withJSONObject: batch.map { ["id": $0] })
-                let response: Response = try await read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
-                for item in response.songs?.items ?? [] where unique.contains(item.id) { songs[item.id] = item.model }
+                for model in try await fetchBatch(Array(ordered[range])) { songs[model.song.id] = model }
             }
         } else {
-            let uniqueIDs = unique
             let batchResults = try await withThrowingTaskGroup(of: [NeteaseDownloadSong].self) { group in
                 var next = 0
                 var collected: [NeteaseDownloadSong] = []
                 collected.reserveCapacity(ordered.count)
                 func submit(_ range: Range<Int>) {
                     let slice = Array(ordered[range])
-                    group.addTask {
-                        try Task.checkCancellation()
-                        let data = try JSONSerialization.data(withJSONObject: slice.map { ["id": $0] })
-                        let response: Response = try await self.read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
-                        return (response.songs?.items ?? []).compactMap { uniqueIDs.contains($0.id) ? $0.model : nil }
-                    }
+                    group.addTask { try await fetchBatch(slice) }
                 }
                 for _ in 0..<min(3, ranges.count) { submit(ranges[next]); next += 1 }
                 while let items = try await group.next() {

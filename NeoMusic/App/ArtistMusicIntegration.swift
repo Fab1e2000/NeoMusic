@@ -659,10 +659,6 @@ import Observation
                 if route.isCatalogAlbum { try await store.setAlbumSubscribed(id: id, subscribed: subscribed) }
                 else { try await store.setArtistSubscribed(id: id, subscribed: subscribed) }
                 guard !Task.isCancelled, capturedOwner == owner, revision == store.sessionRevision else { return }
-                let confirmed = route.isCatalogAlbum
-                    ? store.subscribedAlbums.contains { $0.id == id }
-                    : store.subscribedArtists.contains { $0.id == id }
-                guard confirmed == subscribed else { throw NeteaseAccountError.invalidResponse }
                 if !route.isCatalogAlbum { container.toasts.show(subscribed ? .favorited : .unfavorited) }
             } catch is CancellationError {
             } catch {

@@ -63,7 +63,7 @@ final class NeteaseAccountClient: Sendable {
         do { envelope = try JSONDecoder().decode(AccountResponse.self, from: data) }
         catch {
             AppLogger.account.error("transport.profile.decode_failed")
-            throw NeteaseAccountError.invalidResponse
+            throw Self.decodingFallbackError(from: data)
         }
         try Self.validateCode(envelope.code) { NeteaseAccountError.server(envelope.code) }
         if envelope.isExplicitlySignedOut { throw NeteaseAccountError.authenticationRequired }
@@ -200,7 +200,7 @@ final class NeteaseAccountClient: Sendable {
         do { _ = try JSONDecoder().decode(CheckedResponse<EmptyResponse>.self, from: data) }
         catch let error as DecodingError {
             AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
-            throw NeteaseAccountError.invalidResponse
+            throw Self.decodingFallbackError(from: data)
         }
         return data
     }
@@ -211,10 +211,38 @@ final class NeteaseAccountClient: Sendable {
         do { response = try JSONDecoder().decode(CheckedResponse<Response>.self, from: data).value }
         catch let error as DecodingError {
             AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
-            throw NeteaseAccountError.invalidResponse
+            throw Self.decodingFallbackError(from: data)
         }
         try Task.checkCancellation()
         return response
+    }
+
+    private nonisolated static func decodingFallbackError(from data: Data, statusCode: Int = 200, requiresAuthenticationFor301: Bool = true) -> Error {
+        guard let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return NeteaseAccountError.invalidResponse
+        }
+        let rawMessage = (payload["message"] as? String) ?? (payload["msg"] as? String)
+        let message = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyMessage = message?.isEmpty == false ? message : nil
+        if let code = payload["code"] as? Int {
+            if code == 401 || (code == 301 && (requiresAuthenticationFor301 || !(nonEmptyMessage.map(CheckedWebResponse.isBusinessMessage) ?? false))) {
+                return NeteaseAccountError.authenticationRequired
+            }
+            if code != 200 {
+                if let nonEmptyMessage {
+                    return NeteaseWebResponseError(code: code, message: nonEmptyMessage)
+                }
+                return NeteaseAccountError.server(code)
+            }
+            if let nonEmptyMessage {
+                return NeteaseWebResponseError(code: code, message: nonEmptyMessage)
+            }
+            return NeteaseAccountError.invalidResponse
+        }
+        if let nonEmptyMessage {
+            return NeteaseWebResponseError(code: statusCode, message: nonEmptyMessage)
+        }
+        return NeteaseAccountError.invalidResponse
     }
 
     private nonisolated static func decodeErrorSummary(_ error: DecodingError) -> String {
@@ -263,6 +291,10 @@ final class NeteaseAccountClient: Sendable {
             AppLogger.account.error("transport.response.rejected status=\(http.statusCode)")
             if http.statusCode == 401 { throw NeteaseAccountError.authenticationRequired }
             throw NeteaseAccountError.http(http.statusCode)
+        }
+        guard !data.isEmpty else {
+            AppLogger.account.error("transport.response.empty status=\(http.statusCode)")
+            throw NeteaseAccountError.emptyResponse(http.statusCode)
         }
         return data
     }
@@ -416,11 +448,18 @@ final class NeteaseAccountClient: Sendable {
     private struct EmptyResponse: Decodable {}
     private struct CheckedResponse<Value: Decodable>: Decodable {
         let value: Value
-        private enum CodingKeys: String, CodingKey { case code }
+        private enum CodingKeys: String, CodingKey { case code, message, msg }
         init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             let code = try values.decode(Int.self, forKey: .code)
-            try NeteaseAccountClient.validateCode(code) { NeteaseAccountError.server(code) }
+            try NeteaseAccountClient.validateCode(code) {
+                let rawMessage = (try? values.decodeIfPresent(String.self, forKey: .message))
+                    ?? (try? values.decodeIfPresent(String.self, forKey: .msg))
+                if let cleaned = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {
+                    return NeteaseWebResponseError(code: code, message: cleaned)
+                }
+                return NeteaseAccountError.server(code)
+            }
             value = try Value(from: decoder)
         }
     }
@@ -496,16 +535,27 @@ final class NeteaseAccountClient: Sendable {
         request.httpBody = Data("params=\(encoded)&encSecKey=\(rsa)".utf8)
         return PreparedRequest(request: request, authenticated: credential != nil, cookieStorage: storage, sessionCookie: cookie)
     }
-    @concurrent func requestWeb(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, retryTLS: Bool = false) async throws -> Data {
-        try Task.checkCancellation()
-        let request = try prepareWebRequest(path: path, fields: fields, credential: credential)
-        let data = try await validatedData(for: request, retryTLS: retryTLS)
-        do { _ = try JSONDecoder().decode(CheckedWebResponse.self, from: data) }
-        catch is DecodingError {
-            AppLogger.account.error("transport.response.decode_failed")
-            throw NeteaseAccountError.invalidResponse
+    @concurrent func requestWeb(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, retryTLS: Bool = false, retryEmptyResponse: Bool = true) async throws -> Data {
+        let attempts = retryEmptyResponse ? 3 : 1
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
+            let request = try prepareWebRequest(path: path, fields: fields, credential: credential)
+            do {
+                let data = try await validatedData(for: request, retryTLS: retryTLS)
+                do { _ = try JSONDecoder().decode(CheckedWebResponse.self, from: data) }
+                catch let error as DecodingError {
+                    AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
+                    throw Self.decodingFallbackError(from: data, requiresAuthenticationFor301: false)
+                }
+                return data
+            } catch NeteaseAccountError.emptyResponse(let status) {
+                guard attempt + 1 < attempts else {
+                    throw NeteaseAccountError.emptyResponse(status)
+                }
+                try await Task.sleep(for: .milliseconds(180 * (attempt + 1)))
+            }
         }
-        return data
+        throw NeteaseAccountError.invalidResponse
     }
 
     private struct CheckedWebResponse: Decodable {
@@ -531,7 +581,7 @@ final class NeteaseAccountClient: Sendable {
             _ = try messages()
         }
 
-        private static func isBusinessMessage(_ message: String) -> Bool {
+        static func isBusinessMessage(_ message: String) -> Bool {
             let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: ".。!！")))
                 .replacingOccurrences(of: "登陆", with: "登录")
                 .lowercased()

@@ -142,7 +142,7 @@ extension NeteaseMusicClient {
             let response: NeteaseHomeSupplemental.Similar = try await read("/api/v1/discovery/simiSong",
                 ["songid": id, "limit": bounded, "offset": 0], credential)
             return response.models
-        } catch NeteaseAccountError.invalidResponse {
+        } catch let error as NeteaseAccountError where error == .invalidResponse || error.isEmptyResponse {
             let webData = try await transport.requestWeb(path: "/api/v1/discovery/simiSong",
                 fields: ["songid": id, "limit": bounded, "offset": 0], credential: credential, retryTLS: true)
             return try JSONDecoder().decode(NeteaseHomeSupplemental.Similar.self, from: webData).models

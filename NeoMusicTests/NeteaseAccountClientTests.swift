@@ -231,7 +231,7 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
             ("", 401, .authenticationRequired),
             ("", 503, .http(503)),
             (#"{"code":460}"#, 200, .server(460)),
-            ("", 200, .invalidResponse),
+            ("", 200, .emptyResponse(200)),
             (#"{"code":200}"#, 200, .invalidResponse),
             (#"{"code":200,"profile":null}"#, 200, .invalidResponse),
             (#"{"code":200,"account":null}"#, 200, .invalidResponse),
@@ -271,25 +271,38 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor func testRawEAPINormalizesMalformedResponses() async throws {
-        for body in ["", "<html>Unavailable</html>", "{}", #"{"code":"200"}"#] {
+        let cases: [(String, NeteaseAccountError)] = [
+            ("", .emptyResponse(200)),
+            ("<html>Unavailable</html>", .invalidResponse),
+            ("{}", .invalidResponse),
+            (#"{"code":"200"}"#, .invalidResponse)
+        ]
+        for (body, expected) in cases {
             let (client, session) = makeClient(body: body)
             defer { session.invalidateAndCancel() }
             do {
                 _ = try await client.request(path: "/api/test", credential: credential())
                 XCTFail("Accepted malformed EAPI response")
-            } catch { XCTAssertEqual(error as? NeteaseAccountError, .invalidResponse) }
+            } catch { XCTAssertEqual(error as? NeteaseAccountError, expected) }
         }
     }
 
     @MainActor func testTypedEAPINormalizesMalformedEnvelopeAndPayload() async throws {
         struct Response: Decodable, Sendable { let value: Int }
-        for body in ["", "{}", #"{"code":"200"}"#, #"{"code":200}"#, #"{"code":200,"value":"invalid"}"#] {
+        let cases: [(String, NeteaseAccountError)] = [
+            ("", .emptyResponse(200)),
+            ("{}", .invalidResponse),
+            (#"{"code":"200"}"#, .invalidResponse),
+            (#"{"code":200}"#, .invalidResponse),
+            (#"{"code":200,"value":"invalid"}"#, .invalidResponse)
+        ]
+        for (body, expected) in cases {
             let (client, session) = makeClient(body: body)
             defer { session.invalidateAndCancel() }
             do {
                 let _: Response = try await client.decoded(path: "/api/test", fields: [:], credential: credential())
                 XCTFail("Accepted malformed typed EAPI response")
-            } catch { XCTAssertEqual(error as? NeteaseAccountError, .invalidResponse) }
+            } catch { XCTAssertEqual(error as? NeteaseAccountError, expected) }
         }
     }
 
@@ -306,13 +319,37 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor func testWEAPINormalizesMalformedResponses() async throws {
-        for body in ["", "<html>Unavailable</html>", "{}", #"{"code":"200"}"#] {
+        let cases: [(String, NeteaseAccountError)] = [
+            ("", .emptyResponse(200)),
+            ("<html>Unavailable</html>", .invalidResponse),
+            ("{}", .invalidResponse),
+            (#"{"code":"200"}"#, .invalidResponse)
+        ]
+        for (body, expected) in cases {
             let (client, session) = makeClient(body: body)
             defer { session.invalidateAndCancel() }
             do {
-                _ = try await client.requestWeb(path: "/api/test", fields: [:], credential: credential())
+                _ = try await client.requestWeb(path: "/api/test", fields: [:], credential: credential(), retryEmptyResponse: false)
                 XCTFail("Accepted malformed WEAPI response")
-            } catch { XCTAssertEqual(error as? NeteaseAccountError, .invalidResponse) }
+            } catch { XCTAssertEqual(error as? NeteaseAccountError, expected) }
+        }
+    }
+
+    @MainActor func testDecodeFailureExtractsServerCodeAndMessageInsteadOfInvalidResponse() async throws {
+        struct Response: Decodable, Sendable { let value: Int }
+        let cases: [(String, Int, String)] = [
+            (#"{"code":400,"msg":"参数异常"}"#, 400, "参数异常"),
+            (#"{"code":200,"message":"服务暂不可用"}"#, 200, "服务暂不可用")
+        ]
+        for (body, code, message) in cases {
+            let (client, session) = makeClient(body: body)
+            defer { session.invalidateAndCancel() }
+            do {
+                let _: Response = try await client.decoded(path: "/api/test", fields: [:], credential: credential())
+                XCTFail("Expected server message error")
+            } catch let error as NeteaseWebResponseError {
+                XCTAssertEqual(error, NeteaseWebResponseError(code: code, message: message))
+            }
         }
     }
 
@@ -1790,6 +1827,63 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
 
             XCTAssertTrue(store.likedIDs.contains(88001))
             XCTAssertEqual(store.playlistTracks[900], [88001])
+        }.value
+    }
+
+    func testWEAPIRetriesEmptyResponseUpToThreeTimesAndSongsFallsBackOnEmptyEAPI() async throws {
+        let songReply = #"{"code":200,"songs":[{"id":103,"name":"正常歌曲","ar":[{"id":1,"name":"歌手"}],"al":{"id":2,"name":"专辑"},"dt":200000}]}"#
+        let session = NeteaseReplySequenceProtocol.session([
+            "",
+            "",
+            "",
+            songReply
+        ])
+        defer { session.invalidateAndCancel() }
+        let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        let client = NeteaseMusicClient(transport: transport)
+        let songs = try await client.songs(ids: [103], credential: nil)
+        XCTAssertEqual(songs.map(\.id), [103])
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock(\.paths), [
+            "/eapi/v3/song/detail",
+            "/weapi/v3/song/detail",
+            "/weapi/v3/song/detail",
+            "/weapi/v3/song/detail"
+        ])
+    }
+
+    func testSubscriptionWritesTrustServerSuccessWithoutFailingOnStaleListCache() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseSubTrust-\(UUID().uuidString)"))
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
+                "/eapi/song/like/get": #"{"code":200,"ids":[]}"#,
+                "/eapi/v6/playlist/detail": Self.favoriteTestDetailResponse,
+                "/weapi/playlist/subscribe": #"{"code":200}"#,
+                "/eapi/artist/sublist": #"{"code":200,"data":[],"hasMore":false}"#,
+                "/eapi/album/sublist": #"{"code":200,"data":[],"hasMore":false}"#,
+                "/weapi/artist/sub": #"{"code":200}"#,
+                "/weapi/album/sub": #"{"code":200}"#
+            ])
+            defer { session.invalidateAndCancel() }
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let client = NeteaseMusicClient(transport: transport)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+
+            let musicStore = NeteaseMusicStore(client: client, directory: tempDir.appending(path: "music"), defaults: defaults)
+            await musicStore.activate(saved, refresh: false)
+            try await musicStore.setPlaylistSubscribed(id: 555, subscribed: true)
+
+            let artistStore = NeteaseArtistStore(client: client, directory: tempDir.appending(path: "artists"))
+            await artistStore.activate(saved, refresh: false)
+            try await artistStore.setArtistSubscribed(id: 77, subscribed: true)
+            XCTAssertTrue(artistStore.subscribedArtists.contains { $0.id == 77 })
+            try await artistStore.setAlbumSubscribed(id: 88, subscribed: true)
+            XCTAssertTrue(artistStore.subscribedAlbums.contains { $0.id == 88 })
         }.value
     }
 

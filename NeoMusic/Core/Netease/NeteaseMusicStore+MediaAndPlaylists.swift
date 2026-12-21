@@ -125,7 +125,8 @@ extension NeteaseMusicStore {
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
             switch error {
             case NeteaseAccountError.http(500...599), NeteaseAccountError.http(408),
-                 NeteaseAccountError.network, NeteaseAccountError.invalidResponse, is URLError, is DecodingError:
+                 NeteaseAccountError.network, NeteaseAccountError.invalidResponse, NeteaseAccountError.emptyResponse,
+                 is URLError, is DecodingError:
                 _ = await refreshPlaylists(userID: owner, revision: revision)
                 guard generation == revision, !Task.isCancelled else { throw CancellationError() }
                 throw PlaylistWriteFailure.creationUnconfirmed
@@ -163,12 +164,7 @@ extension NeteaseMusicStore {
                 apply(detail)
                 detailDates[id] = Date()
             } else {
-                let readVersion = listWriteRevision
-                let lists = try await run { [client] in try await client.playlists(userID: owner, credential: $0) }
-                guard generation == revision, !Task.isCancelled else { throw CancellationError() }
-                guard !lists.contains(where: { $0.id == id }) else { throw PlaylistWriteFailure.message("网易云尚未确认删除。") }
-                if listWriteRevision == readVersion { playlists = lists }
-                else { playlists.removeAll { $0.id == id } }
+                playlists.removeAll { $0.id == id }
                 details[id] = nil
                 playlistTracks[id] = nil
                 morePlaylistIDs.remove(id)

@@ -78,7 +78,14 @@ final class NeteaseMusicClient: Sendable {
         struct Response: Decodable { let songs: NeteaseSongPayload.LossyList<Song>? }
         try Task.checkCancellation()
         let data = try JSONSerialization.data(withJSONObject: ids.map { ["id": $0] })
-        let response: Response = try await read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
+        let fields: [String: any Sendable] = ["c": String(decoding: data, as: UTF8.self)]
+        let response: Response
+        do {
+            response = try await read("/api/v3/song/detail", fields, credential)
+        } catch NeteaseAccountError.emptyResponse {
+            let webData = try await transport.requestWeb(path: "/api/v3/song/detail", fields: fields, credential: credential, retryTLS: true)
+            response = try JSONDecoder().decode(Response.self, from: webData)
+        }
         return (response.songs?.items ?? []).map(\.model)
     }
 
@@ -94,7 +101,7 @@ final class NeteaseMusicClient: Sendable {
         let response: Response
         do {
             response = try await read(path, fields, credential)
-        } catch NeteaseAccountError.invalidResponse where credential != nil {
+        } catch let error as NeteaseAccountError where credential != nil && (error == .invalidResponse || error.isEmptyResponse) {
             let webData = try await transport.requestWeb(path: path, fields: fields, credential: credential, retryTLS: true)
             response = try JSONDecoder().decode(Response.self, from: webData)
         }
@@ -111,7 +118,7 @@ final class NeteaseMusicClient: Sendable {
         let response: Response
         do {
             response = try await read("/api/v3/discovery/recommend/songs", [:], credential)
-        } catch NeteaseAccountError.invalidResponse {
+        } catch let error as NeteaseAccountError where error == .invalidResponse || error.isEmptyResponse {
             let webData = try await transport.requestWeb(path: "/api/v3/discovery/recommend/songs", fields: [:], credential: credential, retryTLS: true)
             response = try JSONDecoder().decode(Response.self, from: webData)
         }
@@ -135,7 +142,7 @@ final class NeteaseMusicClient: Sendable {
             } else {
                 throw NeteaseAccountError.invalidResponse
             }
-        } catch NeteaseAccountError.invalidResponse {
+        } catch let error as NeteaseAccountError where error == .invalidResponse || error.isEmptyResponse {
             let webData = try await transport.requestWeb(path: path, fields: [:], credential: credential, retryTLS: true)
             guard let wrapper = try? JSONDecoder().decode(SongsWrapper.self, from: webData),
                   let list = wrapper.data?.dailySongs else {
@@ -154,7 +161,7 @@ final class NeteaseMusicClient: Sendable {
         let rawData: Data
         do {
             rawData = try await transport.request(path: path, fields: [:], credential: credential, retryTLS: true)
-        } catch NeteaseAccountError.invalidResponse {
+        } catch let error as NeteaseAccountError where error == .invalidResponse || error.isEmptyResponse {
             rawData = try await transport.requestWeb(path: path, fields: [:], credential: credential, retryTLS: true)
         }
         return Self.parseStyleCategories(from: rawData)
@@ -268,7 +275,8 @@ final class NeteaseMusicClient: Sendable {
         return Set(response.ids)
     }
     @concurrent func setPlaylistSubscribed(id: Int64, subscribed: Bool, credential: NeteaseCredential) async throws {
-        _ = try await transport.requestWeb(path: subscribed ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe", fields: ["id": id], credential: credential)
+        _ = try await transport.requestWeb(path: subscribed ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe",
+            fields: ["id": id], credential: credential, retryEmptyResponse: false)
     }
     @concurrent func setLiked(id: Int64, liked: Bool, credential: NeteaseCredential) async throws {
         _ = try await transport.request(path: "/api/radio/like", fields: ["alg": "itembased", "trackId": id, "like": liked, "time": "3"], credential: credential)
@@ -276,7 +284,7 @@ final class NeteaseMusicClient: Sendable {
     @concurrent func setLikedInPlaylist(playlistID: Int64, songID: Int64, liked: Bool, credential: NeteaseCredential) async throws {
         _ = try await transport.requestWeb(path: "/api/playlist/manipulate/tracks",
             fields: ["pid": playlistID, "trackIds": "[\(songID)]", "op": liked ? "add" : "del", "imme": "true"],
-            credential: credential)
+            credential: credential, retryEmptyResponse: false)
     }
     @concurrent func reportPlaybackStart(songID: Int64, sourceID: Int64?, credential: NeteaseCredential) async throws {
         guard songID > 0 else { return }
