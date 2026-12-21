@@ -177,4 +177,39 @@ final class AuditAppPlayerTests: XCTestCase {
         XCTAssertEqual(manualChanges, 1)
         XCTAssertEqual(networkChanges, 1)
     }
+
+    func testImmediateCellularTransitionDisablesFullTrackPrefetchDuringDebounce() throws {
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let suiteName = "NeoMusicTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = NeteaseMusicStore(directory: dir, defaults: defaults, networkTypeDebounce: .seconds(3))
+        store.streamCache.allowsCellular = false
+        let stream = NeteaseMusicStream(
+            url: URL(string: "https://example.com/song/1.flac")!,
+            expiresAt: Date().addingTimeInterval(300),
+            quality: .lossless,
+            fileExtension: "flac",
+            byteCount: 20_000_000,
+            checksum: nil
+        )
+
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: false)
+        XCTAssertTrue(store.streamCacheConfiguration(owner: 1, songID: 1, stream: stream).prefetchFullTrack)
+
+        // Immediately upon leaving Wi-Fi, quality stays debounced but cellular prefetch is blocked right away.
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: true)
+        XCTAssertFalse(store.isCellular)
+        XCTAssertTrue(store.isImmediateCellular)
+        XCTAssertFalse(store.streamCacheConfiguration(owner: 1, songID: 1, stream: stream).prefetchFullTrack)
+
+        // Returning to Wi-Fi within debounce re-enables prefetch immediately.
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: false)
+        XCTAssertFalse(store.isImmediateCellular)
+        XCTAssertTrue(store.streamCacheConfiguration(owner: 1, songID: 1, stream: stream).prefetchFullTrack)
+    }
 }

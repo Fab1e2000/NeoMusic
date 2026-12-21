@@ -9,6 +9,7 @@ extension NeteaseMusicStore {
             pendingNetworkIsCellular = nil
             return
         }
+        isImmediateCellular = cellular
         if !hasResolvedInitialNetworkType {
             updateNetworkType(isCellular: cellular)
             return
@@ -50,7 +51,7 @@ extension NeteaseMusicStore {
     }
 
     func streamCacheConfiguration(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> OnlineStreamCachePlan {
-        streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isCellular)
+        streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isImmediateCellular)
     }
 
     func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {

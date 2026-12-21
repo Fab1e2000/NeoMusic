@@ -46,7 +46,13 @@ enum OnlineAudioCacheLimit: Int, CaseIterable, Codable, Sendable, Hashable {
     }
 
     var byteLimit: Int64 {
-        Int64(rawValue) * 1024 * 1024
+        switch self {
+        case .disabled: 0
+        case .mb256: 256_000_000
+        case .mb512: 512_000_000
+        case .gb1: 1_000_000_000
+        case .gb2: 2_000_000_000
+        }
     }
 
     var isEnabled: Bool {
@@ -57,7 +63,7 @@ enum OnlineAudioCacheLimit: Int, CaseIterable, Codable, Sendable, Hashable {
 @MainActor
 @Observable
 final class OnlineAudioCacheStore {
-    private static let maxSingleFileBytes: Int64 = 256 * 1024 * 1024
+    private static let maxSingleFileBytes: Int64 = 256_000_000
 
     var limit: OnlineAudioCacheLimit {
         didSet {

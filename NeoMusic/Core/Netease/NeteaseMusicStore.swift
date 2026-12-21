@@ -46,6 +46,7 @@ final class NeteaseMusicStore {
     }
     private(set) var isOffline = false
     private(set) var isCellular = false
+    var isImmediateCellular = false
     var playbackQuality: NeteaseMusicQuality { isCellular ? cellularQuality : wifiQuality }
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onArtworkChange: ((Set<URL>) -> Void)?
@@ -182,6 +183,7 @@ final class NeteaseMusicStore {
         pendingNetworkTypeTask = nil
         pendingNetworkIsCellular = nil
         hasResolvedInitialNetworkType = true
+        isImmediateCellular = cellular
         guard isCellular != cellular else { return }
         let previous = playbackQuality
         isCellular = cellular
