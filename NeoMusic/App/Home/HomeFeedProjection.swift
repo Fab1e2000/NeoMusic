@@ -158,8 +158,11 @@ extension HomeMusicIntegration {
                 for resource in block.resources {
                     guard let item = itemsByID[resource.id] else { continue }
                     if case .navigate(.playlist) = item.action, let id = resource.numericID {
-                        let creator = home.cachedDetail(id: id)?.playlist.creator ?? resource.uiElement?.subTitle?.title ?? ""
-                        if RadarPlaylistTheme.match(title: resource.title, creator: creator, category: block.category) == nil {
+                        let cached = home.cachedDetail(id: id)
+                        let creator = cached?.playlist.creator ?? resource.uiElement?.subTitle?.title ?? ""
+                        let radarTheme = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: block.category)
+                            ?? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: block.category) }
+                        if radarTheme == nil {
                             let remote = home.resolvedPlaylistArtworkURL(
                                 id: id,
                                 fallback: resource.artworkURL,
@@ -206,7 +209,6 @@ extension HomeMusicIntegration {
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         let expandedEntries = expandedSectionBlocks(feed?.blocks ?? [])
         var radarPlaylistIDs = knownRadarPlaylistIDs
-        radarPlaylistIDs.insert(RadarPlaylistTheme.primaryPrivateRadarID)
         for entry in expandedEntries where entry.block.category == .radarPlaylists {
             for resource in entry.block.resources {
                 if let id = resource.numericID, id > 0 { radarPlaylistIDs.insert(id) }
@@ -282,13 +284,7 @@ extension HomeMusicIntegration {
                     case "list", "playlist":
                         let cached = playlistDetail(id)
                         let creator = cached?.playlist.creator ?? playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
-                        let detailTitle = cached?.playlist.title
-                        if category != .radarPlaylists,
-                           radarPlaylistIDs.contains(id)
-                            || RadarPlaylistTheme.match(title: resource.title, creator: creator, category: nil) != nil
-                            || detailTitle.map({ RadarPlaylistTheme.match(title: $0, creator: creator, category: nil) != nil }) == true
-                            || RadarPlaylistTheme.matchesOfficialRadarAlias(title: resource.title)
-                            || detailTitle.map(RadarPlaylistTheme.matchesOfficialRadarAlias(title:)) == true {
+                        if category != .radarPlaylists, radarPlaylistIDs.contains(id) {
                             return nil
                         }
                         seen.insert(resource.id)
@@ -314,8 +310,9 @@ extension HomeMusicIntegration {
                             )
                         }
                         let title = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
-                        let cover = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
-                            .map(RadarPlaylistArtworkStore.cardArtwork(for:))
+                        let radarTheme = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
+                            ?? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: category) }
+                        let cover = radarTheme.map(RadarPlaylistArtworkStore.cardArtwork(for:))
                             ?? playlistArtwork?(id, resource.artworkURL)
                             ?? artwork(resource.artworkURL)
                         return .init(

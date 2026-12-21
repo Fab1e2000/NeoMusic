@@ -1,43 +1,6 @@
 import Foundation
 
 nonisolated extension NeteaseRecommendPageParser {
-    private static func isRadarPlaylistItem(_ item: [String: Any]) -> Bool {
-        if let moduleType = item["moduleType"] as? String,
-           moduleType.lowercased().contains("radar") {
-            return true
-        }
-        if let action = item["action"] as? String,
-           action.lowercased().contains("radar") {
-            return true
-        }
-        if let alg = item["alg"] as? String,
-           alg.lowercased().contains("radar") {
-            return true
-        }
-        for key in ["subTitle", "singleLineTitle", "tagText", "iconText", "label"] {
-            if let value = item[key] as? String, value.contains("雷达") {
-                return true
-            }
-        }
-        if let labels = item["labelTexts"] as? [String],
-           labels.contains(where: { $0.contains("雷达") }) {
-            return true
-        }
-        if let ext = item["resourceExtInfo"] as? [String: Any] {
-            if let coverText = ext["coverText"] as? [String],
-               coverText.joined().contains("雷达") {
-                return true
-            }
-            if let extAlg = ext["alg"] as? String, extAlg.lowercased().contains("radar") {
-                return true
-            }
-            if let extTag = ext["tag"] as? String, extTag.contains("雷达") {
-                return true
-            }
-        }
-        return false
-    }
-
     static func parseMusicBlock(positionCode: String, dsl: [String: Any]) -> NeteaseHomeFeed.Block? {
         if positionCode == "PAGE_RECOMMEND_ARTIST_TREND" {
             return parseArtistTrendBlock(positionCode: positionCode, dsl: dsl)
@@ -73,9 +36,6 @@ nonisolated extension NeteaseRecommendPageParser {
                         || action.contains("playlist/detail")
                         || action.hasPrefix("orpheus://playlist/")
                     if isPlaylist {
-                        if positionCode != "PAGE_RECOMMEND_RADAR" && isRadarPlaylistItem(itemDict) {
-                            continue
-                        }
                         let key = "list:\(numericID)"
                         guard seenCoverIDs.insert(key).inserted else { continue }
                         let sub = (itemDict["subTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -155,9 +115,6 @@ nonisolated extension NeteaseRecommendPageParser {
 
             if ["playlist", "list", "toplist"].contains(rawType),
                let numericID = Int64(rawID), numericID > 0 {
-                if !isRadar && isRadarPlaylistItem(item) {
-                    continue
-                }
                 if isMemory {
                     let memoryMeta = parseMemoryPlaylistMeta(from: item)
                     let descriptor = NeteaseMemoryPlaylist.parseDescriptor(

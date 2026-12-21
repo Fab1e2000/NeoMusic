@@ -104,6 +104,36 @@ import Foundation
         return anchor + AVAudioTime.hostTime(forSeconds: dur - pos)
     }
 
+    func hostTime(forPlaybackTime targetTime: Double) -> UInt64? {
+        guard targetTime.isFinite else { return nil }
+        if let localNode {
+            guard let end = localNode.exactEndHostTime(), let duration = localNode.duration else { return nil }
+            return Self.hostTime(forPlaybackTime: targetTime, localEndHostTime: end, localDuration: duration)
+        }
+        guard rate > 0, let pos = currentPlaybackTime,
+              let anchor = graph.currentHostTime else { return nil }
+        return Self.hostTime(forPlaybackTime: targetTime, streamElapsed: pos, anchorHostTime: anchor)
+    }
+
+    nonisolated static func hostTime(
+        forPlaybackTime targetTime: Double,
+        localEndHostTime end: UInt64,
+        localDuration duration: Double
+    ) -> UInt64? {
+        guard targetTime.isFinite, duration.isFinite, duration > 0 else { return nil }
+        let offset = AVAudioTime.hostTime(forSeconds: max(0, duration - targetTime))
+        return end > offset ? end - offset : nil
+    }
+
+    nonisolated static func hostTime(
+        forPlaybackTime targetTime: Double,
+        streamElapsed elapsed: Double,
+        anchorHostTime anchor: UInt64
+    ) -> UInt64? {
+        guard targetTime.isFinite, elapsed.isFinite, targetTime > elapsed else { return nil }
+        return anchor &+ AVAudioTime.hostTime(forSeconds: targetTime - elapsed)
+    }
+
     func updateScheduledHostTime(_ hostTime: UInt64) {
         guard localNode == nil else { return }
         renderGate?.updateStartHostTime(hostTime)

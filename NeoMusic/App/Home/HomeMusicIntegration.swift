@@ -718,15 +718,8 @@ import SwiftUI
         let hasOpenDetail = detailLibrary.playlist(route) != nil
         if hasOpenDetail { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
         if number == home.hotChartID { publishQuickActions() }
-        let isLeakedRadarInFeed = RadarPlaylistTheme.match(
-            title: detail.playlist.title,
-            creator: detail.playlist.creator,
-            category: nil
-        ) != nil && home.displayFeedBlocks.contains { block in
-            block.category != .radarPlaylists && block.resources.contains { $0.numericID == number }
-        }
         if hasOpenDetail {
-            if home.memoryResource(id: number) != nil || isLeakedRadarInFeed { publishFeed() }
+            if home.memoryResource(id: number) != nil { publishFeed() }
             retainReferencedSongs()
             syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
             refreshRetainedArtwork(contentChanged: true)

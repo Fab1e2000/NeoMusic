@@ -392,6 +392,7 @@ final class NowPlayingModel {
         }
         if position == 0, index != currentIndex, hasCurrent,
            loadedEntry == occurrences[currentIndex].id, preparedEntry == occurrences[index].id,
+           activeAutoMixDestination == nil,
            audio?.advancePrepared() == true {
             return
         }

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import FrontAMPages
 import XCTest
@@ -230,5 +231,48 @@ final class AutoMixEnhancementsTests: XCTestCase {
             XCTAssertEqual(out[idx * 2], Float(i + 1))
             XCTAssertEqual(out[idx * 2 + 1], -Float(i + 1))
         }
+    }
+
+    func testAutoMixHostTimeAnchoringForLocalAndOnlineStreams() throws {
+        let anchor: UInt64 = 10_000_000_000
+        let elapsed: Double = 194.6
+        let targetTime: Double = 195.0
+        let localDuration: Double = 200.0
+
+        let localEnd = anchor &+ AVAudioTime.hostTime(forSeconds: localDuration - elapsed)
+        let localStart = try XCTUnwrap(
+            StreamingPlaybackDeck.hostTime(
+                forPlaybackTime: targetTime,
+                localEndHostTime: localEnd,
+                localDuration: localDuration
+            )
+        )
+        let expectedStart = anchor &+ AVAudioTime.hostTime(forSeconds: targetTime - elapsed)
+        XCTAssertEqual(
+            AVAudioTime.seconds(forHostTime: localStart),
+            AVAudioTime.seconds(forHostTime: expectedStart),
+            accuracy: 0.0005
+        )
+
+        let streamStart = try XCTUnwrap(
+            StreamingPlaybackDeck.hostTime(
+                forPlaybackTime: targetTime,
+                streamElapsed: elapsed,
+                anchorHostTime: anchor
+            )
+        )
+        XCTAssertEqual(streamStart, expectedStart)
+        XCTAssertNil(
+            StreamingPlaybackDeck.hostTime(
+                forPlaybackTime: elapsed,
+                streamElapsed: elapsed,
+                anchorHostTime: anchor
+            )
+        )
+    }
+
+    @MainActor
+    func testNeteaseAutoMixAnalysisCacheVersionMatchesV3() {
+        XCTAssertEqual(NeteaseAutoMixFiles.analysisDirectoryName, "BeatNet-4934cc9-v3")
     }
 }

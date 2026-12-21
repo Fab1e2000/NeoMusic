@@ -52,14 +52,21 @@ import FrontAMPlayer
     }
     var isShuffled: Bool { model.isShuffled }
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
-    var canPlayNext: Bool { model.canSkipForward }
+    var canPlayNext: Bool {
+        if let destination = model.activeAutoMixDestination {
+            return model.occurrences.indices.contains(destination.index + 1)
+                || model.tailContinuation != nil
+                || model.repeatMode == .all
+        }
+        return model.canSkipForward
+    }
     private var previousIndex: Int {
         if currentQueueIndex > 0 { return currentQueueIndex - 1 }
         if repeatMode == .all && !model.queueContinues && count > 1 { return count - 1 }
         return -1
     }
     var canPlayPrevious: Bool {
-        model.occurrences.indices.contains(previousIndex)
+        model.activeAutoMixDestination != nil || model.occurrences.indices.contains(previousIndex)
     }
     private var count: Int { model.occurrences.count }
     var previousInOrder: PlayerAdjacentTrack? { item(at: previousIndex) }
@@ -77,15 +84,43 @@ import FrontAMPlayer
         }
         return result
     }
+    private var upcomingAnchorIndex: Int {
+        model.activeAutoMixDestination?.index ?? currentQueueIndex
+    }
+
+    private var handoffExcludedIndex: Int? {
+        guard model.activeAutoMixDestination != nil,
+              repeatMode == .all, !model.queueContinues else { return nil }
+        return currentQueueIndex
+    }
+
+    private func upcomingIndices(limit: Int? = nil) -> [Int] {
+        let anchor = upcomingAnchorIndex
+        guard model.occurrences.indices.contains(anchor) else { return [] }
+        let excluded = handoffExcludedIndex
+        var indices: [Int] = []
+        if let limit { indices.reserveCapacity(limit) }
+        func appendRange(_ range: Range<Int>) {
+            for index in range {
+                if let limit, indices.count >= limit { return }
+                if index == excluded { continue }
+                indices.append(index)
+            }
+        }
+        appendRange((anchor + 1)..<count)
+        if repeatMode == .all && !model.queueContinues {
+            appendRange(0..<anchor)
+        }
+        return indices
+    }
+
     var upcoming: [PlayerAdjacentTrack] {
-        guard model.occurrences.indices.contains(currentQueueIndex) else { return [] }
-        let indices = Array((currentQueueIndex + 1)..<count) + (repeatMode == .all && !model.queueContinues ? Array(0..<currentQueueIndex) : [])
-        return indices.compactMap(item(at:))
+        upcomingIndices().compactMap(item(at:))
     }
 
     var upcomingQueueVersion: PlayerQueueVersion {
-        PlayerQueueVersion(revision: model.queueRevision, index: currentQueueIndex, repeatMode: repeatMode,
-                             queueContinues: model.queueContinues)
+        PlayerQueueVersion(revision: model.queueRevision, index: upcomingAnchorIndex, repeatMode: repeatMode,
+                             queueContinues: model.queueContinues, excludedIndex: handoffExcludedIndex)
     }
 
     var upcomingQueueEntries: [PlayerQueueEntry] {
@@ -93,17 +128,13 @@ import FrontAMPlayer
         if let queuePresentation, queuePresentation.version == version {
             return queuePresentation.entries
         }
-        guard model.occurrences.indices.contains(currentQueueIndex) else {
+        guard model.occurrences.indices.contains(upcomingAnchorIndex) else {
             queuePresentation = (version, [])
             return []
         }
         let interval = PerformanceDiagnostics.begin("QueueProjection")
         defer { PerformanceDiagnostics.end("QueueProjection", interval) }
-        var indices = Array(model.occurrences.indices.dropFirst(currentQueueIndex + 1).prefix(20))
-        if repeatMode == .all && !model.queueContinues {
-            indices.append(contentsOf: model.occurrences.indices.prefix(currentQueueIndex).prefix(20 - indices.count))
-        }
-        let entries = indices.compactMap { index -> PlayerQueueEntry? in
+        let entries = upcomingIndices(limit: 20).compactMap { index -> PlayerQueueEntry? in
             guard model.occurrences.indices.contains(index) else { return nil }
             let entry = model.occurrences[index]
             let song = entry.song
@@ -138,13 +169,42 @@ import FrontAMPlayer
     func seekPresentedProgress(to value: Double) {
         guard value.isFinite else { return }
         if let destination = model.activeAutoMixDestination {
-            model.select(destination.index, at: min(destination.timing.incomingTimeline.duration, max(0, value)))
+            let limit = destination.timing.incomingTimeline.duration
+            let target = limit > 0 ? min(limit, max(0, value)) : max(0, value)
+            model.select(destination.index, at: target)
         } else {
             seek(to: value)
         }
     }
-    func next() { model.skipForward() }
-    func previous() { model.skipBackward() }
+    func next() {
+        if let destination = model.activeAutoMixDestination {
+            let nextIndex = destination.index + 1
+            if model.occurrences.indices.contains(nextIndex) {
+                model.select(nextIndex)
+            } else if let tailContinuation = model.tailContinuation {
+                let incomingElapsed = destination.timing.incomingTimeline.elapsed()
+                let limit = destination.timing.incomingTimeline.duration
+                let position = limit > 0 ? min(limit, max(0, incomingElapsed)) : max(0, incomingElapsed)
+                model.select(destination.index, at: position)
+                model.replenish(tailContinuation, true, false)
+            } else if model.repeatMode == .all, model.hasCurrent {
+                model.select(0)
+            }
+            return
+        }
+        model.skipForward()
+    }
+    func previous() {
+        if let destination = model.activeAutoMixDestination {
+            if destination.timing.incomingTimeline.elapsed() > 3 {
+                model.select(destination.index, at: 0)
+            } else {
+                model.select(model.currentIndex, at: 0)
+            }
+            return
+        }
+        model.skipBackward()
+    }
     func skip(toQueueIndex index: Int) { model.select(index) }
     func playFromQueue(at index: Int) { skip(toQueueIndex: index); isPlaying = currentTrack != nil }
     func playFromHistory(_ eventID: UUID) { model.playFromHistory(eventID) }
@@ -166,6 +226,7 @@ import FrontAMPlayer
         model.reorderUpcoming(indices: upcomingQueueEntries.map(\.queueIndex), fromOffsets: source, toOffset: destination)
     }
     func removeFromQueue(at index: Int) {
+        guard model.activeAutoMixDestination?.index != index else { return }
         model.removeQueueEntry(at: index)
     }
     private static func coverURL(for song: LibrarySongItem) -> URL? {

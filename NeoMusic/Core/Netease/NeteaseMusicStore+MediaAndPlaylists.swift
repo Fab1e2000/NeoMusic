@@ -197,13 +197,24 @@ extension NeteaseMusicStore {
         defer { if revision == generation { writingPlaylistIDs.remove(id) } }
         if let pending = detailTasks[id] { _ = await pending.value }
         guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+        try await restorePlaylist(id: id)
+        guard revision == generation, !Task.isCancelled else { throw CancellationError() }
+        let existing = details[id]
+        let prefetchedSongs = Self.prefetchedSongs(for: change, existing: existing, storeSongs: songs)
         do {
-            let detail = try await run { [client] in try await client.write(change, id: id, owner: owner, credential: $0) }
+            let detail = try await run { [client] in
+                try await client.write(change, id: id, owner: owner, credential: $0,
+                                       cachedDetail: existing, prefetchedSongs: prefetchedSongs)
+            }
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
             if let detail {
                 if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = detail.playlist }
                 apply(detail)
-                detailDates[id] = Date()
+                if detail.hasInitialPage {
+                    detailDates[id] = Date()
+                } else {
+                    detailDates.removeValue(forKey: id)
+                }
             } else {
                 playlists.removeAll { $0.id == id }
                 details[id] = nil
@@ -217,8 +228,11 @@ extension NeteaseMusicStore {
         } catch {
             AppLogger.failure(AppLogger.library, "action.playlist.edit.fail", error: error)
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
-            if let fresh = try? await run({ [client] in try await client.detail(id: id, credential: $0, trackLimit: 100) }),
-               generation == revision {
+            if let fresh = try? await run({ [client] in
+                try await client.detail(id: id, credential: $0,
+                                        trackLimit: max(NeteasePlaylistDetail.initialPageSize, existing?.nextOffset ?? 0),
+                                        prefetched: existing?.songs ?? [])
+            }), generation == revision {
                 apply(fresh)
                 if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = fresh.playlist }
                 listWriteRevision = UUID()
@@ -227,6 +241,23 @@ extension NeteaseMusicStore {
             }
             throw error
         }
+    }
+
+    private static func prefetchedSongs(for change: NeteasePlaylistChange,
+                                        existing: NeteasePlaylistDetail?,
+                                        storeSongs: [Int64: NeteaseMusicSong]) -> [NeteaseMusicSong] {
+        guard case .tracks(let trackChange) = change else { return [] }
+        let referencedIDs: [Int64] = switch trackChange {
+        case .prepend(let ids): ids
+        case .edit(_, let desired): desired
+        case .remove: []
+        }
+        var seen = Set(existing?.songs.map(\.id) ?? [])
+        var resolved: [NeteaseMusicSong] = []
+        for songID in referencedIDs where seen.insert(songID).inserted {
+            if let song = storeSongs[songID] { resolved.append(song) }
+        }
+        return resolved
     }
 
     func recordPlaybackStart(ownerID: String, songID: Int64, sourceID: Int64?) {

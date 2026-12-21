@@ -435,18 +435,16 @@ struct RadarPlaylistDetailScope<Content: View>: View {
             return fallbackTheme
         }()
         let resolvedNickname = nickname ?? account?.profile?.nickname
-        if let resolvedTheme {
-            content()
-                .environment(\.featuredPlaylistDetailStyle,
-                             RadarPlaylistArtworkStore.detailStyle(for: resolvedTheme, nickname: resolvedNickname))
-        } else {
-            MemoryPlaylistDetailScope(
-                playlistID: playlistID,
-                library: library,
-                fallbackDescriptor: fallbackMemory,
-                disabled: disabled,
-                content: content
-            )
+        let radarStyle = resolvedTheme.map {
+            RadarPlaylistArtworkStore.detailStyle(for: $0, nickname: resolvedNickname)
         }
+        MemoryPlaylistDetailScope(
+            playlistID: playlistID,
+            library: library,
+            fallbackDescriptor: fallbackMemory,
+            disabled: disabled,
+            overrideStyle: radarStyle,
+            content: content
+        )
     }
 }

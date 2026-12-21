@@ -210,8 +210,8 @@ import Observation
         }
     }
     private func publishSubscribedArtists(changedIDs: Set<Int64>? = nil) {
-        let values = store?.subscribedArtists ?? []
-        subscribedArtistIDs = Set(values.map(\.id))
+        let values = (store?.subscribedArtists ?? []).filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        subscribedArtistIDs = store?.subscribedArtistIDs ?? Set(values.map(\.id))
         let existing = Dictionary(container.catalog.artists.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { value in
             if changedIDs?.contains(value.id) == false, let item = existing["catalog:artist:\(value.id)"] { return item }
@@ -221,8 +221,8 @@ import Observation
         container.catalog.artistOwnerID = owner.map(String.init)
     }
     private func publishSubscribedAlbums(changedIDs: Set<Int64>? = nil) {
-        let values = store?.subscribedAlbums ?? []
-        subscribedAlbumIDs = Set(values.map(\.id))
+        let values = (store?.subscribedAlbums ?? []).filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        subscribedAlbumIDs = store?.subscribedAlbumIDs ?? Set(values.map(\.id))
         let existing = Dictionary(container.catalog.albums.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { value in
             if changedIDs?.contains(value.id) == false, let item = existing["catalog:album:\(value.id)"] { return item }
@@ -621,8 +621,8 @@ import Observation
         }
         guard let id = Self.number(route), let store else { return }
         let current = route.isCatalogAlbum
-            ? store.subscribedAlbums.contains { $0.id == id }
-            : store.subscribedArtists.contains { $0.id == id }
+            ? store.isAlbumSubscribed(id)
+            : store.isArtistSubscribed(id)
         setSubscribed(route, subscribed: !current)
     }
 
@@ -647,8 +647,8 @@ import Observation
         let capturedOwner = owner
         let revision = store.sessionRevision
         let current = route.isCatalogAlbum
-            ? store.subscribedAlbums.contains { $0.id == id }
-            : store.subscribedArtists.contains { $0.id == id }
+            ? store.isAlbumSubscribed(id)
+            : store.isArtistSubscribed(id)
         guard current != subscribed else { return nil }
         LibraryHaptics.success()
         return Task {

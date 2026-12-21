@@ -112,16 +112,12 @@ extension PlaybackAudioBackend {
             let remaining = plan.outgoingStartTime - elapsed
             if remaining > 0.7 { return true }
             guard remaining > 0,
-                  let end = player.exactEndHostTime(), let duration,
-                  (incoming.autoMixDuration ?? 0) > 0 else {
+                  (incoming.autoMixDuration ?? 0) > 0,
+                  let start = player.hostTime(forPlaybackTime: plan.outgoingStartTime),
+                  start > mach_absolute_time() else {
                 discardAutoMix()
                 autoMixStatus = "已错过切入点，使用常规衔接。"
                 emitSnapshot(force: true)
-                return false
-            }
-            let offset = AVAudioTime.hostTime(forSeconds: max(0, duration - plan.outgoingStartTime))
-            guard end > offset, end - offset > mach_absolute_time() else {
-                discardAutoMix()
                 return false
             }
             guard player.effects != nil, let incomingEffects = incoming.effects else {
@@ -130,8 +126,6 @@ extension PlaybackAudioBackend {
                 emitSnapshot(force: true)
                 return false
             }
-            let start = end - offset
-            guard start > mach_absolute_time() else { discardAutoMix(); return false }
             mixStartHostTime = start
             incomingEffects.apply(plan, deck: .incoming, progress: 0)
             incoming.volume = 1

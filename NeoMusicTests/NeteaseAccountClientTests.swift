@@ -1489,7 +1489,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(block.resources[1].memoryMeta?.isAnnual, true)
     }
 
-    func testNonRadarSectionFiltersRadarAliasesMetadataAndDedicatedCreator() throws {
+    func testNonRadarSectionRetainsRadarPlaylistsAndDeduplicatesHeroIDs() throws {
         let json: [String: Any] = [
             "code": 200,
             "data": [
@@ -1546,8 +1546,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         let data = try JSONSerialization.data(withJSONObject: json)
         let parsed = try NeteaseRecommendPageParser.parsePage(from: data)
         let block = try XCTUnwrap(parsed.blocks.first(where: { $0.blockCode == "PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD" }))
-        // 9002 (moduleType=radar) and 9003 (coverText contains 雷达) are dropped at parse time.
-        XCTAssertEqual(block.resources.compactMap(\.numericID), [9001, 9004, 9005])
+        XCTAssertEqual(block.resources.compactMap(\.numericID), [9001, 9002, 9003, 9004, 9005])
 
         let sections = HomeMusicIntegration.feedSections(
             NeteaseHomeFeed(blocks: parsed.blocks, hasMore: false, cursor: nil),
@@ -1555,8 +1554,22 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             artwork: { _ in .playlist }
         )
         let interestSection = try XCTUnwrap(sections.first(where: { $0.title == "试试这些？你可能感兴趣的" }))
-        // 9001 ("怀旧精选") and 9004 (creator "云音乐私人雷达") are intercepted; 9005 ("80年代怀旧老歌精选") stays.
-        XCTAssertEqual(interestSection.items.map(\.title), ["80年代怀旧老歌精选"])
+        XCTAssertEqual(
+            interestSection.items.map(\.title),
+            ["怀旧精选", "今天从《暗闇》听起", "反复聆听", "今天从《夜航星》听起", "80年代怀旧老歌精选"]
+        )
+
+        let dedupedSections = HomeMusicIntegration.feedSections(
+            NeteaseHomeFeed(blocks: parsed.blocks, hasMore: false, cursor: nil),
+            knownRadarPlaylistIDs: [9002],
+            playlistCreator: { id in id == 9004 ? "云音乐私人雷达" : nil },
+            artwork: { _ in .playlist }
+        )
+        let dedupedInterest = try XCTUnwrap(dedupedSections.first(where: { $0.title == "试试这些？你可能感兴趣的" }))
+        XCTAssertEqual(
+            dedupedInterest.items.map(\.title),
+            ["怀旧精选", "反复聆听", "今天从《夜航星》听起", "80年代怀旧老歌精选"]
+        )
     }
 
     func testPlaylistDetailToleratesCloudDiskMissingFieldsAndMalformedEntries() async throws {
@@ -1864,7 +1877,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                 "/eapi/artist/sublist": #"{"code":200,"data":[],"hasMore":false}"#,
                 "/eapi/album/sublist": #"{"code":200,"data":[],"hasMore":false}"#,
                 "/weapi/artist/sub": #"{"code":200}"#,
-                "/weapi/album/sub": #"{"code":200}"#
+                "/weapi/album/sub": #"{"code":200}"#,
+                "/eapi/v1/artist/77": #"{"code":200,"artist":{"id":77,"name":"花譜","picUrl":"https://p1.music.126.net/kaf.jpg"},"hotSongs":[]}"#,
+                "/eapi/v1/album/88": #"{"code":200,"album":{"id":88,"name":"観測","picUrl":"https://p1.music.126.net/obs.jpg","size":12,"artists":[{"id":77,"name":"花譜"}]},"songs":[]}"#
             ])
             defer { session.invalidateAndCancel() }
             let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
@@ -1881,9 +1896,220 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let artistStore = NeteaseArtistStore(client: client, directory: tempDir.appending(path: "artists"))
             await artistStore.activate(saved, refresh: false)
             try await artistStore.setArtistSubscribed(id: 77, subscribed: true)
-            XCTAssertTrue(artistStore.subscribedArtists.contains { $0.id == 77 })
+            XCTAssertEqual(artistStore.subscribedArtists.first?.id, 77)
+            XCTAssertEqual(artistStore.subscribedArtists.first?.name, "花譜")
             try await artistStore.setAlbumSubscribed(id: 88, subscribed: true)
-            XCTAssertTrue(artistStore.subscribedAlbums.contains { $0.id == 88 })
+            XCTAssertEqual(artistStore.subscribedAlbums.first?.id, 88)
+            XCTAssertEqual(artistStore.subscribedAlbums.first?.title, "観測")
+        }.value
+    }
+
+    func testUncachedSubscriptionNeverInsertsOrPersistsBlankRowWhenMetadataUnavailable() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/artist/sublist": #"{"code":200,"data":[],"hasMore":false}"#,
+                "/eapi/album/sublist": #"{"code":200,"data":[],"hasMore":false}"#,
+                "/weapi/artist/sub": #"{"code":200}"#,
+                "/weapi/album/sub": #"{"code":200}"#,
+                "/eapi/v1/artist/77": #"{"code":500}"#,
+                "/eapi/v1/album/88": #"{"code":500}"#
+            ])
+            defer { session.invalidateAndCancel() }
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let client = NeteaseMusicClient(transport: transport)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+
+            let dir = tempDir.appending(path: "artists")
+            let artistStore = NeteaseArtistStore(client: client, directory: dir)
+            await artistStore.activate(saved, refresh: false)
+            try await artistStore.setArtistSubscribed(id: 77, subscribed: true)
+            try await artistStore.setAlbumSubscribed(id: 88, subscribed: true)
+            await artistStore.waitForCacheWrites()
+
+            XCTAssertTrue(artistStore.subscribedArtists.isEmpty)
+            XCTAssertTrue(artistStore.subscribedAlbums.isEmpty)
+            XCTAssertTrue(artistStore.isArtistSubscribed(77))
+            XCTAssertTrue(artistStore.isAlbumSubscribed(88))
+
+            let reloaded = NeteaseArtistStore(client: client, directory: dir)
+            await reloaded.activate(saved, refresh: false)
+            XCTAssertTrue(reloaded.subscribedArtists.isEmpty)
+            XCTAssertTrue(reloaded.subscribedAlbums.isEmpty)
+        }.value
+    }
+
+    func testPlaylistRenamePreservesCachedSongsAndDiskCacheWhenPostWriteDetailFails() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteasePlaylistRenamePreserve-\(UUID().uuidString)"))
+            let initialDetail = """
+            {
+                "code": 200,
+                "playlist": {
+                    "id": 901,
+                    "name": "旧歌单",
+                    "creator": { "userId": 1, "nickname": "Tester" },
+                    "trackCount": 2,
+                    "specialType": 0,
+                    "privacy": 0,
+                    "subscribed": false,
+                    "trackIds": [
+                        { "id": 101, "at": 1700000000000 },
+                        { "id": 102, "at": 1700000001000 }
+                    ],
+                    "tracks": [
+                        { "id": 101, "name": "Song A", "ar": [{ "id": 1, "name": "Artist A" }], "al": { "id": 10, "name": "Album A" }, "dt": 180000 },
+                        { "id": 102, "name": "Song B", "ar": [{ "id": 2, "name": "Artist B" }], "al": { "id": 20, "name": "Album B" }, "dt": 200000 }
+                    ]
+                }
+            }
+            """
+            let beforeDetail = """
+            {
+                "code": 200,
+                "playlist": {
+                    "id": 901,
+                    "name": "旧歌单",
+                    "creator": { "userId": 1, "nickname": "Tester" },
+                    "trackCount": 2,
+                    "specialType": 0,
+                    "privacy": 0,
+                    "subscribed": false,
+                    "trackIds": [
+                        { "id": 101, "at": 1700000000000 },
+                        { "id": 102, "at": 1700000001000 }
+                    ],
+                    "tracks": []
+                }
+            }
+            """
+            let session = NeteaseReplySequenceProtocol.session([
+                initialDetail,
+                beforeDetail,
+                #"{"code":200}"#,
+                #"{"code":500}"#
+            ])
+            defer { session.invalidateAndCancel() }
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved, refresh: false)
+            store.playlists = [
+                NeteaseMusicPlaylist(id: 901, title: "旧歌单", creator: "Tester", creatorID: 1,
+                                     artworkURL: nil, trackCount: 2, isFavorites: false,
+                                     isSubscribed: false, privacy: 0, specialType: 0)
+            ]
+            await store.loadPlaylist(id: 901, force: true)
+            XCTAssertEqual(store.playlistTracks[901], [101, 102])
+
+            try await store.changeAccountPlaylist(901, change: .name("新歌单"))
+            await store.waitForCacheWrites()
+
+            XCTAssertEqual(store.playlists.first(where: { $0.id == 901 })?.title, "新歌单")
+            XCTAssertEqual(store.playlistTracks[901], [101, 102])
+            XCTAssertEqual(store.details[901]?.songs.map(\.id), [101, 102])
+            XCTAssertEqual(store.details[901]?.loadedTrackCount, 2)
+            let cached = try await store.pages.load(NeteasePlaylistDetail.self, scope: "1", key: "playlist:901")
+            XCTAssertEqual(cached?.playlist.title, "新歌单")
+            XCTAssertEqual(cached?.songs.map(\.id), [101, 102])
+        }.value
+    }
+
+    func testPlaylistPrependResolvesAddedSongAndPreservesCachedSongsOnStaleDetail() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteasePlaylistStaleAdd-\(UUID().uuidString)"))
+            let initialDetail = """
+            {
+                "code": 200,
+                "playlist": {
+                    "id": 902,
+                    "name": "测试歌单",
+                    "creator": { "userId": 1, "nickname": "Tester" },
+                    "trackCount": 2,
+                    "specialType": 0,
+                    "privacy": 0,
+                    "subscribed": false,
+                    "trackIds": [
+                        { "id": 101, "at": 1700000000000 },
+                        { "id": 102, "at": 1700000001000 }
+                    ],
+                    "tracks": [
+                        { "id": 101, "name": "Song A", "ar": [{ "id": 1, "name": "Artist A" }], "al": { "id": 10, "name": "Album A" }, "dt": 180000 },
+                        { "id": 102, "name": "Song B", "ar": [{ "id": 2, "name": "Artist B" }], "al": { "id": 20, "name": "Album B" }, "dt": 200000 }
+                    ]
+                }
+            }
+            """
+            let staleBefore = """
+            {
+                "code": 200,
+                "playlist": {
+                    "id": 902,
+                    "name": "测试歌单",
+                    "creator": { "userId": 1, "nickname": "Tester" },
+                    "trackCount": 2,
+                    "specialType": 0,
+                    "privacy": 0,
+                    "subscribed": false,
+                    "trackIds": [
+                        { "id": 101, "at": 1700000000000 },
+                        { "id": 102, "at": 1700000001000 }
+                    ],
+                    "tracks": []
+                }
+            }
+            """
+            let addedSongReply = """
+            {
+                "code": 200,
+                "songs": [
+                    { "id": 103, "name": "Song C", "ar": [{ "id": 3, "name": "Artist C" }], "al": { "id": 30, "name": "Album C" }, "dt": 210000 }
+                ]
+            }
+            """
+            let session = NeteaseReplySequenceProtocol.session([
+                initialDetail,
+                staleBefore,
+                #"{"code":200}"#,
+                staleBefore,
+                #"{"code":200}"#,
+                initialDetail,
+                addedSongReply
+            ])
+            defer { session.invalidateAndCancel() }
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved, refresh: false)
+            store.playlists = [
+                NeteaseMusicPlaylist(id: 902, title: "测试歌单", creator: "Tester", creatorID: 1,
+                                     artworkURL: nil, trackCount: 2, isFavorites: false,
+                                     isSubscribed: false, privacy: 0, specialType: 0)
+            ]
+            await store.loadPlaylist(id: 902, force: true)
+            XCTAssertEqual(store.playlistTracks[902], [101, 102])
+
+            try await store.changeAccountPlaylist(902, change: .tracks(.prepend([103])))
+            await store.waitForCacheWrites()
+
+            XCTAssertEqual(store.playlistTracks[902], [103, 101, 102])
+            XCTAssertEqual(store.details[902]?.orderedTrackIDs, [103, 101, 102])
+            XCTAssertEqual(store.details[902]?.loadedTrackCount, 3)
+            XCTAssertTrue(store.details[902]?.isComplete == true)
         }.value
     }
 
