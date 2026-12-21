@@ -46,12 +46,14 @@ final class NeteaseMusicStore {
     }
     private(set) var isOffline = false
     private(set) var isCellular = false
+    var isImmediateCellular = false
     var playbackQuality: NeteaseMusicQuality { isCellular ? cellularQuality : wifiQuality }
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onArtworkChange: ((Set<URL>) -> Void)?
     var sessionRevision: UUID { generation }
     @ObservationIgnored var onSessionInvalidated: (() -> Void)?
     @ObservationIgnored var onQualityChange: (() -> Void)?
+    @ObservationIgnored var onNetworkQualityChange: (() -> Void)?
     @ObservationIgnored let client: NeteaseMusicClient
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let directory: URL
@@ -80,10 +82,15 @@ final class NeteaseMusicStore {
     @ObservationIgnored var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
+    @ObservationIgnored let networkTypeDebounce: Duration
+    @ObservationIgnored var hasResolvedInitialNetworkType = false
+    @ObservationIgnored var pendingNetworkTypeTask: Task<Void, Never>?
+    @ObservationIgnored var pendingNetworkIsCellular: Bool?
 
     init(client: NeteaseMusicClient = NeteaseMusicClient(), directory: URL? = nil, defaults: UserDefaults = .standard,
-         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil) {
-        self.client = client; self.defaults = defaults
+         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil,
+         networkTypeDebounce: Duration = .seconds(3)) {
+        self.client = client; self.defaults = defaults; self.networkTypeDebounce = networkTypeDebounce
         let directory = directory ?? AppStoragePaths.neteaseMusicCache
         self.directory = directory
         pages = NeteasePageCache(directory: directory)
@@ -97,11 +104,14 @@ final class NeteaseMusicStore {
         wifiQuality = NeteaseMusicQuality(rawValue: defaults.string(forKey: AppDefaultsKey.neteaseWiFiQuality) ?? "") ?? .lossless
         cellularQuality = NeteaseMusicQuality(rawValue: defaults.string(forKey: AppDefaultsKey.neteaseCellularQuality) ?? "") ?? .high
         monitor.pathUpdateHandler = { [weak self] path in
-            let offline = path.status == .unsatisfied
-            let cellular = path.usesInterfaceType(.cellular)
+            let classification = Self.classifyNetworkPath(
+                status: path.status,
+                interfaceTypes: path.availableInterfaces.map(\.type),
+                usesWiFiOrWiredFallback: path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet),
+                usesCellularFallback: path.usesInterfaceType(.cellular)
+            )
             Task { @MainActor [weak self] in
-                self?.updateOfflineStatus(offline)
-                self?.updateNetworkType(isCellular: cellular)
+                self?.applyMonitoredNetworkPath(isOffline: classification.isOffline, isCellular: classification.isCellular)
             }
         }
         monitor.start(queue: DispatchQueue(label: "NeoMusic.NetworkQuality"))
@@ -111,6 +121,7 @@ final class NeteaseMusicStore {
     }
 
     isolated deinit {
+        pendingNetworkTypeTask?.cancel()
         monitor.cancel()
         nonCellularMonitor?.cancel()
     }
@@ -162,15 +173,40 @@ final class NeteaseMusicStore {
         guard isOffline != offline else { return }
         let cameOnline = isOffline && !offline
         isOffline = offline
+        AppLogger.network.notice("network.state offline=\(offline) cellular=\(self.isCellular)")
         onChange?()
         if cameOnline { flushPendingPlaybackReports() }
     }
 
     func updateNetworkType(isCellular cellular: Bool) {
+        pendingNetworkTypeTask?.cancel()
+        pendingNetworkTypeTask = nil
+        pendingNetworkIsCellular = nil
+        hasResolvedInitialNetworkType = true
+        isImmediateCellular = cellular
         guard isCellular != cellular else { return }
         let previous = playbackQuality
         isCellular = cellular
-        if playbackQuality != previous { onQualityChange?() }
+        AppLogger.network.notice("network.state offline=\(self.isOffline) cellular=\(cellular)")
+        if playbackQuality != previous { onNetworkQualityChange?() }
+    }
+
+    nonisolated static func classifyNetworkPath(
+        status: NWPath.Status,
+        interfaceTypes: [NWInterface.InterfaceType],
+        usesWiFiOrWiredFallback: Bool = false,
+        usesCellularFallback: Bool = false
+    ) -> (isOffline: Bool, isCellular: Bool?) {
+        let offline = status == .unsatisfied
+        guard status == .satisfied else { return (offline, nil) }
+        if let primaryPhysical = interfaceTypes.first(where: {
+            $0 == .wifi || $0 == .wiredEthernet || $0 == .cellular
+        }) {
+            return (false, primaryPhysical == .cellular)
+        }
+        if usesWiFiOrWiredFallback { return (false, false) }
+        if usesCellularFallback { return (false, true) }
+        return (false, nil)
     }
 
     func observeNonCellularPath(_ update: @escaping @MainActor @Sendable (Bool) -> Void) {
@@ -254,6 +290,9 @@ final class NeteaseMusicStore {
             if !force || existingForced { return }
         }
         if !force, let refreshedAt, Date().timeIntervalSince(refreshedAt) < 300 { return }
+        if force {
+            AppLogger.library.notice("action.library.refresh force=true")
+        }
         let task = sessionScope.task { [self] in
             let interval = PerformanceDiagnostics.begin("MusicRefresh")
             defer { PerformanceDiagnostics.end("MusicRefresh", interval) }
@@ -577,17 +616,41 @@ final class NeteaseMusicStore {
             failure = error
         }
         let readVersion = listWriteRevision
-        let value = try await run { [client] in try await client.playlists(userID: userID, credential: $0) }
-        guard generation == revision, !Task.isCancelled else { throw CancellationError() }
-        let confirmed = value.first { $0.id == id && $0.isSubscribed == true }
-        guard (confirmed != nil) == subscribed else { throw failure ?? NeteaseAccountError.invalidResponse }
-        if listWriteRevision == readVersion {
-            playlists = value
-        } else if let confirmed {
-            if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = confirmed }
-            else { playlists.append(confirmed) }
+        if let failure {
+            let value = try await run { [client] in try await client.playlists(userID: userID, credential: $0) }
+            guard generation == revision, !Task.isCancelled else { throw CancellationError() }
+            let confirmed = value.first { $0.id == id && $0.isSubscribed == true }
+            guard (confirmed != nil) == subscribed else { throw failure }
+            applyPlaylistSubscriptionUpdate(id: id, subscribed: subscribed, fetched: value, confirmed: confirmed, readVersion: readVersion)
+            return
+        }
+        let fetched = try? await run { [client] in try await client.playlists(userID: userID, credential: $0) }
+        guard generation == revision, !Task.isCancelled else { return }
+        let confirmed = fetched?.first { $0.id == id && $0.isSubscribed == true }
+        applyPlaylistSubscriptionUpdate(id: id, subscribed: subscribed, fetched: fetched, confirmed: confirmed, readVersion: readVersion)
+        AppLogger.library.notice("action.playlist.subscribe.ok playlist_id=\(id) subscribed=\(subscribed)")
+    }
+
+    private func applyPlaylistSubscriptionUpdate(id: Int64, subscribed: Bool, fetched: [NeteaseMusicPlaylist]?,
+                                                 confirmed: NeteaseMusicPlaylist?, readVersion: UUID) {
+        if subscribed {
+            if let fetched, confirmed != nil, listWriteRevision == readVersion {
+                playlists = fetched
+            } else if let confirmed {
+                if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = confirmed }
+                else { playlists.append(confirmed) }
+            } else if let index = playlists.firstIndex(where: { $0.id == id }) {
+                playlists[index].isSubscribed = true
+            } else if var cached = details[id]?.playlist {
+                cached.isSubscribed = true
+                playlists.append(cached)
+            }
         } else {
-            playlists.removeAll { $0.id == id && $0.isSubscribed == true }
+            if let fetched, confirmed == nil, listWriteRevision == readVersion {
+                playlists = fetched
+            } else {
+                playlists.removeAll { $0.id == id && $0.isSubscribed == true }
+            }
         }
         listWriteRevision = UUID()
         saveSummary(); onChange?()
@@ -630,8 +693,10 @@ final class NeteaseMusicStore {
             }
             if failure == nil {
                 commitFavorite(edit)
+                AppLogger.library.notice("action.favorite.ok song_id=\(songID) liked=\(liked)")
             } else {
                 publishFavorites()
+                if let failure { AppLogger.failure(AppLogger.library, "action.favorite.fail", error: failure) }
             }
             onChange?()
             guard latest else { throw CancellationError() }
@@ -644,8 +709,9 @@ final class NeteaseMusicStore {
     }
 
     private static func shouldFallbackFavoriteToPlaylistWrite(after error: Error) -> Bool {
-        guard case .server(let code) = error as? NeteaseAccountError else { return false }
-        return code != -460
+        if case .server(let code) = error as? NeteaseAccountError { return code != -460 }
+        if let webError = error as? NeteaseWebResponseError { return webError.code != -460 }
+        return false
     }
 
     private func writeFavorite(_ edit: FavoriteEdit, owner: Int64) async throws {
@@ -659,6 +725,7 @@ final class NeteaseMusicStore {
             var finalError: Error = writeError
             var succeeded = false
             if let favorites, Self.shouldFallbackFavoriteToPlaylistWrite(after: writeError) {
+                AppLogger.library.notice("action.favorite.fallback song_id=\(edit.songID) playlist_id=\(favorites.id)")
                 do {
                     try await run { [client] in
                         try await client.setLikedInPlaylist(playlistID: favorites.id, songID: edit.songID, liked: edit.liked, credential: $0)

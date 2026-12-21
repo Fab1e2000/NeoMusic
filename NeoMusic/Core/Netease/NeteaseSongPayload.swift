@@ -56,7 +56,7 @@ enum NeteaseSongPayload {
         }
 
         var reference: NeteaseArtistReference? {
-            guard let id, let displayName else { return nil }
+            guard let id, id > 0, let displayName else { return nil }
             return .init(id: id, name: displayName)
         }
     }
@@ -107,11 +107,11 @@ enum NeteaseSongPayload {
 
     struct Download: Decodable, Sendable {
         private let item: Music
-        private let albumID: Int64
+        private let albumID: Int64?
 
         init(from decoder: any Decoder) throws {
             item = try Music(from: decoder)
-            albumID = item.al?.id ?? 0
+            albumID = NeteaseSongPayload.validCatalogID(item.al?.id)
         }
 
         var id: Int64 { item.id }
@@ -180,12 +180,31 @@ enum NeteaseSongPayload {
         var model: NeteaseMusicSong {
             let performers = ar ?? artists ?? []
             let release = (al ?? album).map { NeteaseSongPayload.Album(id: $0.id, name: $0.name, picUrl: $0.picUrl) }
+            let credits = performers.map(\.reference).filter { $0.id > 0 }
             return NeteaseSongPayload.song(id: id, name: name, artistNames: performers.map(\.name),
-                album: release, duration: dt ?? duration ?? 0, credits: performers.map(\.reference))
+                album: release, duration: dt ?? duration ?? 0, credits: credits.isEmpty ? nil : credits)
         }
     }
 
     static let missingValuePlaceholder = "——"
+
+    static func isMissingPlaceholder(_ value: String) -> Bool {
+        value.trimmingCharacters(in: .whitespacesAndNewlines) == missingValuePlaceholder
+    }
+
+    static func realText(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != missingValuePlaceholder else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func validCatalogID(_ id: Int64?) -> Int64? {
+        guard let id, id > 0 else { return nil }
+        return id
+    }
 
     private static func textOrPlaceholder(_ value: String?) -> String {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -199,6 +218,7 @@ enum NeteaseSongPayload {
         let validArtists = artistNames
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let validCredits = credits?.filter { $0.id > 0 }
         return .init(
             id: id,
             title: textOrPlaceholder(name),
@@ -206,8 +226,8 @@ enum NeteaseSongPayload {
             album: textOrPlaceholder(album?.name),
             artworkURL: NeteaseMusicClient.url(album?.picUrl),
             duration: duration / 1000,
-            artists: credits,
-            albumID: album?.id,
+            artists: validCredits?.isEmpty == false ? validCredits : nil,
+            albumID: validCatalogID(album?.id),
             trackNumber: trackNumber,
             discNumber: discNumber
         )

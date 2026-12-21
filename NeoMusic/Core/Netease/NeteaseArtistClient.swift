@@ -102,10 +102,11 @@ extension NeteaseMusicClient {
     @concurrent func setArtistSubscribed(id: Int64, subscribed: Bool, credential: NeteaseCredential) async throws {
         // Artist subscription requests reference NeteaseCloudMusicApiEnhanced's artist_sub module.
         _ = try await transport.requestWeb(path: subscribed ? "/api/artist/sub" : "/api/artist/unsub",
-            fields: ["artistId": id, "artistIds": "[\(id)]"], credential: credential)
+            fields: ["artistId": id, "artistIds": "[\(id)]"], credential: credential, retryEmptyResponse: false)
     }
     @concurrent func setAlbumSubscribed(id: Int64, subscribed: Bool, credential: NeteaseCredential) async throws {
-        _ = try await transport.requestWeb(path: subscribed ? "/api/album/sub" : "/api/album/unsub", fields: ["id": id], credential: credential)
+        _ = try await transport.requestWeb(path: subscribed ? "/api/album/sub" : "/api/album/unsub",
+            fields: ["id": id], credential: credential, retryEmptyResponse: false)
     }
     private struct ArtistDTO: Decodable {
         let id: Int64; let name: String; let picUrl: String?; let img1v1Url: String?; let briefDesc: String?

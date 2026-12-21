@@ -61,6 +61,9 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
                 #endif
             },
             onRouteEvent: { event, route in
+                if event == "push" {
+                    AppLogger.navigation.notice("nav.push page=\(route.diagnosticLabel, privacy: .public)")
+                }
                 #if DEBUG
                 NavigationDiagnostics.event("UIKitLibrary.\(event)", page: route.diagnosticPage)
                 #endif
@@ -164,6 +167,38 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
 }
 
 extension LibraryRoute {
+    var diagnosticLabel: String {
+        switch self {
+        case .category(let category): "category.\(category)"
+        case .downloadedCategory(let category): "downloaded.\(category)"
+        case .downloadedAlbum(let id):
+            CatalogRouteIdentity.parseAlbumID(id).map { "downloaded.album album_id=\($0)" } ?? "downloaded.album"
+        case .downloadedPlaylist(let id):
+            PlaylistRouteIdentity(id).onlinePlaylistNumber.map { "downloaded.playlist playlist_id=\($0)" } ?? "downloaded.playlist"
+        case .downloadedArtist: "downloaded.artist"
+        case .album(let id):
+            CatalogRouteIdentity.parseAlbumID(id).map { "album album_id=\($0)" } ?? "album"
+        case .artist(let id):
+            CatalogRouteIdentity.parseArtistID(id).map { "artist artist_id=\($0)" } ?? "artist"
+        case .libraryArtist: "libraryArtist"
+        case .libraryArtistAlbum: "libraryArtist.album"
+        case .artistSection(let id, let section):
+            CatalogRouteIdentity.parseArtistID(id).map { "artist.\(section.rawValue) artist_id=\($0)" } ?? "artist.\(section.rawValue)"
+        case .playlist(let id):
+            switch PlaylistRouteIdentity(id) {
+            case .favorites: "playlist.favorites"
+            case .account(_, let playlistID): "playlist playlist_id=\(playlistID)"
+            case .homePlaylist(let playlistID): "playlist.home playlist_id=\(playlistID)"
+            case .daily: "playlist.daily"
+            case .styleDaily: "playlist.style_daily"
+            case .downloaded(let playlistID): "downloaded.playlist playlist_id=\(playlistID)"
+            case .local: "playlist.local"
+            }
+        case .playlistFolder: "playlistFolder"
+        case .searchCategory: "searchCategory"
+        }
+    }
+
     fileprivate var isArtist: Bool {
         if case .artist = self { return true }
         return false

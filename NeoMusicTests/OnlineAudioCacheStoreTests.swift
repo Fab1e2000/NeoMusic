@@ -190,4 +190,17 @@ final class OnlineAudioCacheStoreTests: XCTestCase {
         XCTAssertNotNil(store.cachedFileURL(owner: owner, songID: 505, stream: stream))
         XCTAssertEqual(store.cachedBytes, Int64(payload.count))
     }
+
+    func testCacheLimitsMatchDecimalFileDisplayUnits() {
+        XCTAssertEqual(OnlineAudioCacheLimit.disabled.byteLimit, 0)
+        XCTAssertEqual(OnlineAudioCacheLimit.mb256.byteLimit, 256_000_000)
+        XCTAssertEqual(OnlineAudioCacheLimit.mb512.byteLimit, 512_000_000)
+        XCTAssertEqual(OnlineAudioCacheLimit.gb1.byteLimit, 1_000_000_000)
+        XCTAssertEqual(OnlineAudioCacheLimit.gb2.byteLimit, 2_000_000_000)
+
+        for limit in OnlineAudioCacheLimit.allCases where limit.isEnabled {
+            let formatted = ByteCountFormatter.string(fromByteCount: limit.byteLimit, countStyle: .file)
+            XCTAssertEqual(formatted, limit.title)
+        }
+    }
 }

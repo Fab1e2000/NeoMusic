@@ -1,6 +1,46 @@
 import Foundation
 
 extension NeteaseMusicStore {
+    func applyMonitoredNetworkPath(isOffline offline: Bool, isCellular cellular: Bool?) {
+        updateOfflineStatus(offline)
+        guard !offline, let cellular else {
+            pendingNetworkTypeTask?.cancel()
+            pendingNetworkTypeTask = nil
+            pendingNetworkIsCellular = nil
+            return
+        }
+        isImmediateCellular = cellular
+        if !hasResolvedInitialNetworkType {
+            updateNetworkType(isCellular: cellular)
+            return
+        }
+        if cellular == isCellular {
+            pendingNetworkTypeTask?.cancel()
+            pendingNetworkTypeTask = nil
+            pendingNetworkIsCellular = nil
+            return
+        }
+        if pendingNetworkIsCellular == cellular, pendingNetworkTypeTask != nil { return }
+        pendingNetworkTypeTask?.cancel()
+        pendingNetworkIsCellular = cellular
+        guard networkTypeDebounce > .zero else {
+            updateNetworkType(isCellular: cellular)
+            return
+        }
+        let delay = networkTypeDebounce
+        pendingNetworkTypeTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self,
+                  !self.isOffline,
+                  self.pendingNetworkIsCellular == cellular else { return }
+            self.updateNetworkType(isCellular: cellular)
+        }
+    }
+
     func stream(songID: Int64) async throws -> NeteaseMusicStream {
         let quality = playbackQuality
         return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }
@@ -11,7 +51,7 @@ extension NeteaseMusicStore {
     }
 
     func streamCacheConfiguration(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> OnlineStreamCachePlan {
-        streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isCellular)
+        streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isImmediateCellular)
     }
 
     func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {
@@ -125,7 +165,8 @@ extension NeteaseMusicStore {
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
             switch error {
             case NeteaseAccountError.http(500...599), NeteaseAccountError.http(408),
-                 NeteaseAccountError.network, NeteaseAccountError.invalidResponse, is URLError, is DecodingError:
+                 NeteaseAccountError.network, NeteaseAccountError.invalidResponse, NeteaseAccountError.emptyResponse,
+                 is URLError, is DecodingError:
                 _ = await refreshPlaylists(userID: owner, revision: revision)
                 guard generation == revision, !Task.isCancelled else { throw CancellationError() }
                 throw PlaylistWriteFailure.creationUnconfirmed
@@ -142,6 +183,7 @@ extension NeteaseMusicStore {
         apply(.init(playlist: item, songs: [], addedTimes: [:], trackIDs: [], loadedTrackCount: 0))
         saveSummary()
         onChange?()
+        AppLogger.library.notice("action.playlist.create.ok playlist_id=\(id) public=\(isPublic)")
         return id
     }
 
@@ -163,12 +205,7 @@ extension NeteaseMusicStore {
                 apply(detail)
                 detailDates[id] = Date()
             } else {
-                let readVersion = listWriteRevision
-                let lists = try await run { [client] in try await client.playlists(userID: owner, credential: $0) }
-                guard generation == revision, !Task.isCancelled else { throw CancellationError() }
-                guard !lists.contains(where: { $0.id == id }) else { throw PlaylistWriteFailure.message("网易云尚未确认删除。") }
-                if listWriteRevision == readVersion { playlists = lists }
-                else { playlists.removeAll { $0.id == id } }
+                playlists.removeAll { $0.id == id }
                 details[id] = nil
                 playlistTracks[id] = nil
                 morePlaylistIDs.remove(id)
@@ -176,7 +213,9 @@ extension NeteaseMusicStore {
             listWriteRevision = UUID()
             saveSummary()
             onChange?()
+            AppLogger.library.notice("action.playlist.edit.ok playlist_id=\(id) kind=\(change.diagnosticKind, privacy: .public)")
         } catch {
+            AppLogger.failure(AppLogger.library, "action.playlist.edit.fail", error: error)
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
             if let fresh = try? await run({ [client] in try await client.detail(id: id, credential: $0, trackLimit: 100) }),
                generation == revision {
@@ -282,11 +321,28 @@ extension NeteaseMusicStore {
                     playbackReports.remove(id: entry.id, ownerID: userID)
                 } catch {
                     AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
+                    if Self.shouldDropFailedPlaybackReport(after: error) {
+                        playbackReports.remove(id: entry.id, ownerID: userID)
+                        continue
+                    }
                     break
                 }
             }
         }
         playbackReportChain = task
+    }
+
+    private static func shouldDropFailedPlaybackReport(after error: Error) -> Bool {
+        switch error {
+        case NeteaseAccountError.server(let code):
+            return code != -460 && code != 429 && code < 500
+        case NeteaseAccountError.http(let status):
+            return (400..<500).contains(status) && status != 408 && status != 429
+        case let webError as NeteaseWebResponseError:
+            return webError.code != -460 && webError.code != 429 && webError.code < 500
+        default:
+            return false
+        }
     }
 
     private func enqueuePlaybackReport(ownerID: String,

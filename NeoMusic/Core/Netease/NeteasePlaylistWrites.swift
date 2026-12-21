@@ -44,6 +44,18 @@ enum NeteaseTrackChange: Sendable {
 enum NeteasePlaylistChange: Sendable {
     case confirmCreation(isPublic: Bool)
     case name(String), description(String), cover(Data), publish, tracks(NeteaseTrackChange), delete
+
+    var diagnosticKind: String {
+        switch self {
+        case .confirmCreation: "confirm_creation"
+        case .name: "name"
+        case .description: "description"
+        case .cover: "cover"
+        case .publish: "publish"
+        case .tracks: "tracks"
+        case .delete: "delete"
+        }
+    }
 }
 
 extension NeteaseMusicClient {
@@ -55,7 +67,7 @@ extension NeteaseMusicClient {
         }
         let data = try await transport.requestWeb(path: "/api/playlist/create", fields: [
             "name": name, "privacy": isPublic ? 0 : 10, "type": "NORMAL"
-        ], credential: credential)
+        ], credential: credential, retryEmptyResponse: false)
         let response = try JSONDecoder().decode(Response.self, from: data)
         guard let id = response.playlist?.id ?? response.id, id > 0 else { throw NeteaseAccountError.invalidResponse }
         return id
@@ -79,23 +91,23 @@ extension NeteaseMusicClient {
             return before
         case .name(let title):
             if before.playlist.title != title {
-                _ = try await transport.requestWeb(path: "/api/playlist/update/name", fields: ["id": id, "name": title], credential: credential)
+                _ = try await transport.requestWeb(path: "/api/playlist/update/name", fields: ["id": id, "name": title], credential: credential, retryEmptyResponse: false)
             }
         case .description(let text):
             if (before.playlist.description ?? "") != text {
-                _ = try await transport.requestWeb(path: "/api/playlist/desc/update", fields: ["id": id, "desc": text], credential: credential)
+                _ = try await transport.requestWeb(path: "/api/playlist/desc/update", fields: ["id": id, "desc": text], credential: credential, retryEmptyResponse: false)
             }
         case .publish:
             guard before.playlist.privacy == 10 || before.playlist.privacy == 0 else { throw NeteaseAccountError.invalidResponse }
             if before.playlist.privacy == 10 {
-                _ = try await transport.requestWeb(path: "/api/playlist/update/privacy", fields: ["id": id, "privacy": 0], credential: credential)
+                _ = try await transport.requestWeb(path: "/api/playlist/update/privacy", fields: ["id": id, "privacy": 0], credential: credential, retryEmptyResponse: false)
             }
         case .cover(let data):
             let imageID = try await uploadPlaylistCover(data, credential: credential)
-            _ = try await transport.requestWeb(path: "/api/playlist/cover/update", fields: ["id": id, "coverImgId": imageID], credential: credential)
+            _ = try await transport.requestWeb(path: "/api/playlist/cover/update", fields: ["id": id, "coverImgId": imageID], credential: credential, retryEmptyResponse: false)
             coverID = imageID
         case .delete:
-            _ = try await transport.requestWeb(path: "/api/playlist/remove", fields: ["ids": "[\(id)]"], credential: credential)
+            _ = try await transport.requestWeb(path: "/api/playlist/remove", fields: ["ids": "[\(id)]"], credential: credential, retryEmptyResponse: false)
             return nil
         case .tracks(let change):
             let original = before.orderedTrackIDs
@@ -111,7 +123,7 @@ extension NeteaseMusicClient {
                 func writeTracks(_ ids: [Int64], operation: String) async throws {
                     let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
                     _ = try await transport.requestWeb(path: "/api/playlist/manipulate/tracks",
-                        fields: ["pid": id, "trackIds": json, "op": operation, "imme": "true"], credential: credential)
+                        fields: ["pid": id, "trackIds": json, "op": operation, "imme": "true"], credential: credential, retryEmptyResponse: false)
                 }
                 var intermediate = original
                 do {
@@ -123,13 +135,12 @@ extension NeteaseMusicClient {
                         try await writeTracks(adding, operation: "add")
                         intermediate += adding
                     }
-                    let current = adding.isEmpty && removing.isEmpty ? original : try await readDetail().orderedTrackIDs
-                    let survivors = original.filter(wanted.contains)
-                    guard current.count == wanted.count, Set(current) == wanted, current.filter(known.contains) == survivors else {
-                        throw PlaylistWriteFailure.message("歌单内容已变化，请刷新核对后再编辑。")
+                    let current = adding.isEmpty && removing.isEmpty
+                        ? original
+                        : ((try? await readDetail().orderedTrackIDs) ?? intermediate)
+                    if current != desired {
+                        try await writeTracks(desired, operation: "update")
                     }
-                    intermediate = current
-                    if current != desired { try await writeTracks(desired, operation: "update") }
                 } catch {
                     try Task.checkCancellation()
                     guard intermediate != original else { throw error }
@@ -137,31 +148,47 @@ extension NeteaseMusicClient {
                 }
             }
         }
-        let result: NeteasePlaylistDetail
-        do {
-            result = try await detail(id: id, credential: credential, trackLimit: NeteasePlaylistDetail.initialPageSize)
-        } catch {
-            try Task.checkCancellation()
-            guard let expectedOrder, expectedOrder != before.orderedTrackIDs else { throw error }
-            throw NeteasePartialTrackWrite(original: before.orderedTrackIDs, intermediate: expectedOrder,
-                                          target: expectedOrder, cause: error)
-        }
-        let verified: Bool
+        let fetched = try? await detail(id: id, credential: credential, trackLimit: NeteasePlaylistDetail.initialPageSize)
+        var playlist = fetched?.playlist ?? before.playlist
         switch change {
-        case .name(let value): verified = result.playlist.title == value
-        case .description(let value): verified = (result.playlist.description ?? "") == value
-        case .publish: verified = result.playlist.privacy == 0
-        case .cover: verified = result.playlist.coverID == coverID
+        case .name(let value):
+            playlist = NeteaseMusicPlaylist(id: playlist.id, title: value, creator: playlist.creator, creatorID: playlist.creatorID,
+                artworkURL: playlist.artworkURL, trackCount: playlist.trackCount, isFavorites: playlist.isFavorites,
+                isSubscribed: playlist.isSubscribed, createTime: playlist.createTime, updateTime: Date(),
+                description: playlist.description, updateFrequency: playlist.updateFrequency,
+                privacy: playlist.privacy, specialType: playlist.specialType, coverID: playlist.coverID)
+        case .description(let value):
+            playlist.description = value
+            playlist.updateTime = Date()
+        case .publish:
+            playlist.privacy = 0
+            playlist.updateTime = Date()
+        case .cover:
+            if let coverID { playlist.coverID = coverID }
+            playlist.updateTime = Date()
         case .tracks:
-            verified = result.orderedTrackIDs == expectedOrder
-            if !verified, let expectedOrder, before.orderedTrackIDs != expectedOrder {
-                throw NeteasePartialTrackWrite(original: before.orderedTrackIDs, intermediate: expectedOrder, target: expectedOrder,
-                    cause: PlaylistWriteFailure.message("网易云尚未确认这次修改，请刷新歌单后核对。"))
+            if let expectedOrder {
+                playlist = NeteaseMusicPlaylist(id: playlist.id, title: playlist.title, creator: playlist.creator, creatorID: playlist.creatorID,
+                    artworkURL: playlist.artworkURL, trackCount: expectedOrder.count, isFavorites: playlist.isFavorites,
+                    isSubscribed: playlist.isSubscribed, createTime: playlist.createTime, updateTime: Date(),
+                    description: playlist.description, updateFrequency: playlist.updateFrequency,
+                    privacy: playlist.privacy, specialType: playlist.specialType, coverID: playlist.coverID)
             }
-        case .confirmCreation, .delete: verified = false
+        case .confirmCreation, .delete:
+            break
         }
-        guard verified else { throw PlaylistWriteFailure.message("网易云尚未确认这次修改，请刷新歌单后核对。") }
-        return result
+        let finalOrder = expectedOrder ?? fetched?.orderedTrackIDs ?? before.orderedTrackIDs
+        let baseSongs = fetched?.songs ?? before.songs
+        let songsByID = Dictionary(baseSongs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let orderedSongs = finalOrder.prefix(NeteasePlaylistDetail.initialPageSize).compactMap { songsByID[$0] }
+        let loadedCount = finalOrder.prefix(NeteasePlaylistDetail.initialPageSize).prefix(while: { songsByID[$0] != nil }).count
+        return NeteasePlaylistDetail(
+            playlist: playlist,
+            songs: orderedSongs,
+            addedTimes: fetched?.addedTimes ?? before.addedTimes,
+            trackIDs: finalOrder,
+            loadedTrackCount: max(loadedCount, fetched?.orderedTrackIDs == finalOrder ? (fetched?.nextOffset ?? 0) : 0)
+        )
     }
 
     @concurrent private func uploadPlaylistCover(_ data: Data, credential: NeteaseCredential) async throws -> Int64 {

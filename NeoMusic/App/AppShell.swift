@@ -108,8 +108,12 @@ struct AppShell<Library: View>: View {
             .onChange(of: artworkSessions) { previous, current in
                 LocalArtworkImages.removeResolvedArtwork(sessions: previous.subtracting(current))
             }
-            .onChange(of: selection) { _, _ in
+            .onChange(of: selection) { _, current in
+                AppLogger.navigation.notice("nav.tab tab=\(current.diagnosticLabel, privacy: .public)")
                 home?.cancelPendingNavigationActions()
+            }
+            .onChange(of: isPlayerPresented) { _, presented in
+                AppLogger.navigation.notice("nav.player presented=\(presented)")
             }
             .onChange(of: home != nil, initial: true) { _, _ in
                 home?.openNowPlaying = { isPlayerPresented = true }

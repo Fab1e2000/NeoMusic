@@ -48,9 +48,17 @@ enum OnlineSongIdentity: Equatable, Hashable, Sendable {
     }
 }
 
+enum LibraryMetadataPlaceholder {
+    static let missing = "——"
+
+    static func isMissing(_ value: String) -> Bool {
+        value.trimmingCharacters(in: .whitespacesAndNewlines) == missing
+    }
+}
+
 enum LibraryAlbumIdentity {
     static func id(catalogID: Int64?, directory: String?, artist: String, title: String) -> String {
-        if let catalogID { return CatalogRouteIdentity.albumID(catalogID) }
+        if let catalogID, catalogID > 0 { return CatalogRouteIdentity.albumID(catalogID) }
         if let directory { return "folder:" + directory }
         return artist + "\u{001F}" + title
     }

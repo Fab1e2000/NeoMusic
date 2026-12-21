@@ -1,3 +1,4 @@
+import FrontAMPlayer
 import XCTest
 @testable import NeoMusic
 
@@ -124,6 +125,56 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertEqual(restarted.songs(in: id).map(\.id), [track.id])
         XCTAssertFalse(try XCTUnwrap(AtomicJSONStore.read(PlaylistLibrary.Snapshot.self, from: url))
             .playlists.contains { $0.id == id })
+    }
+
+    func testDownloadedUnmatchedCloudSongDoesNotCreatePlaceholderAlbumOrArtist() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection] = []
+            let jobs: [NeteaseDownloadJob] = []
+        }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+        let path = "网易云/未归类单曲 [88001]/01-00 云盘曲目 [88001].flac"
+        let file = music.appending(path: path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: file)
+        // Simulate even a legacy index entry that stored albumID = 0 and "——" placeholders.
+        let cloudSong = NeteaseMusicSong(id: 88001, title: "云盘曲目", artist: "——", album: "——",
+            artworkURL: nil, duration: 120, artists: [.init(id: 0, name: "——")], albumID: 0)
+        let record = NeteaseDownloadRecord(
+            metadata: .init(song: cloudSong, albumArtist: "——", trackNumber: 0, discNumber: 1),
+            relativePath: path, lyricsRelativePath: nil, quality: .lossless,
+            downloadedAt: Date(), ownerID: 7)
+        try AtomicJSONStore.write(DownloadIndex(records: [record]), to: root.appending(path: "index.json"))
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, downloads: store)
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let scannedLocal = LibrarySongItem(id: path, title: "云盘曲目", artist: "未知艺人", album: "未归类单曲 [88001]",
+            albumArtist: "未知艺人", trackNumber: 0, artwork: .missing, albumDirectory: "网易云/未归类单曲 [88001]")
+        app.songLibrary.replace([scannedLocal])
+        await integration.restore()
+
+        XCTAssertTrue(app.catalog.downloadedAlbums.isEmpty)
+        XCTAssertTrue(app.songLibrary.albumIndex.items.isEmpty)
+        XCTAssertFalse(app.libraryArtists.contains { $0.name == "——" })
+        XCTAssertFalse(app.downloadedArtists.contains { $0.name == "——" })
+        let localProjected = try XCTUnwrap(app.songLibrary.song(id: path))
+        XCTAssertNil(localProjected.onlineAlbumID)
+        XCTAssertTrue(localProjected.artistReferences.isEmpty)
+
+        let playerActions = app.playerActions(navigate: { _, _ in }, openAudioQualitySettings: nil)
+        XCTAssertEqual(playerActions.artistNames(for: PlayerTrack(id: path, title: "云盘曲目", artists: "——", albumTitle: "——", coverURL: nil, duration: 120)), [])
+        withExtendedLifetime(integration) {}
     }
 
     func testIndividualDownloadDoesNotActivateCollectionButton() {

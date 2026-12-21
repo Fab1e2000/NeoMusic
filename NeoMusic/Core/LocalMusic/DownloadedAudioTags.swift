@@ -23,8 +23,11 @@ nonisolated enum DownloadedAudioTags {
 
     @concurrent static func write(_ metadata: Metadata, to url: URL) async throws {
         try Task.checkCancellation()
-        var values = ["TITLE": [metadata.title], "ARTIST": [metadata.artist],
-                      "ALBUM": [metadata.album], "ALBUMARTIST": [metadata.albumArtist]]
+        var values: [String: [String]] = [:]
+        if !metadata.title.isEmpty { values["TITLE"] = [metadata.title] }
+        if !metadata.artist.isEmpty { values["ARTIST"] = [metadata.artist] }
+        if !metadata.album.isEmpty { values["ALBUM"] = [metadata.album] }
+        if !metadata.albumArtist.isEmpty { values["ALBUMARTIST"] = [metadata.albumArtist] }
         if metadata.trackNumber > 0 { values["TRACKNUMBER"] = [String(metadata.trackNumber)] }
         if metadata.discNumber > 0 { values["DISCNUMBER"] = [String(metadata.discNumber)] }
         if let lyrics = metadata.lyrics, !lyrics.isEmpty { values["LYRICS"] = [lyrics] }

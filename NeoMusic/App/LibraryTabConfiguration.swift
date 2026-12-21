@@ -79,6 +79,26 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
     }
     static let defaultOrder: [AppTab] = [.home, .library, .search]
     static let reorderable: [AppTab] = [.home, .library, .favorites, .playlists, .albums, .artists, .songs, .downloaded]
+
+    var diagnosticLabel: String {
+        switch self {
+        case .home: "home"
+        case .library: "library"
+        case .favorites: "favorites"
+        case .playlists: "playlists"
+        case .albums: "albums"
+        case .artists: "artists"
+        case .songs: "songs"
+        case .downloaded: "downloaded"
+        case .search: "search"
+        case .playlist(let id):
+            if let playlistID = PlaylistRouteIdentity(id).onlinePlaylistNumber {
+                "playlist playlist_id=\(playlistID)"
+            } else {
+                "playlist.local"
+            }
+        }
+    }
 }
 
 @MainActor

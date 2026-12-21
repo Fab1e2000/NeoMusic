@@ -315,6 +315,7 @@ final class NeteaseArtistStore {
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
     func prepareArtistPlayback(id: Int64) async -> Bool {
+        guard id > 0 else { return false }
         let token = revision
         await restoreArtistPage(id: id)
         guard token == revision, isReady, !Task.isCancelled else { return false }
@@ -322,6 +323,7 @@ final class NeteaseArtistStore {
         return token == revision && !Task.isCancelled && details[id] != nil
     }
     func prepareAlbumPlayback(id: Int64) async -> Bool {
+        guard id > 0 else { return false }
         let token = revision
         await restoreAlbumPage(id: id)
         guard token == revision, isReady, !Task.isCancelled else { return false }
@@ -329,6 +331,7 @@ final class NeteaseArtistStore {
         return token == revision && !Task.isCancelled && albums[id] != nil
     }
     func loadArtistSongs(id: Int64, force: Bool = false) async {
+        guard id > 0 else { return }
         let requestedSession = revision
         await restoreArtistPage(id: id)
         guard requestedSession == revision, !Task.isCancelled else { return }
@@ -347,6 +350,7 @@ final class NeteaseArtistStore {
         }
     }
     func loadArtist(id: Int64, force: Bool = false) async {
+        guard id > 0 else { return }
         let requestedSession = revision
         await restoreArtistPage(id: id)
         guard requestedSession == revision, !Task.isCancelled else { return }
@@ -405,7 +409,7 @@ final class NeteaseArtistStore {
         }
     }
     func song(id: Int64) async throws -> NeteaseMusicSong {
-        if let song = resolvedSongs[id], song.albumID != nil, song.artists?.isEmpty == false { return song }
+        if let song = resolvedSongs[id], (song.albumID ?? 0) > 0, song.artists?.contains(where: { $0.id > 0 }) == true { return song }
         let token = revision, credential = credential
         await run("song:\(id)", token: token) { [self] in
             let value = try await client.songDetail(id: id, credential: credential)
@@ -417,6 +421,7 @@ final class NeteaseArtistStore {
         return result
     }
     func loadAlbum(id: Int64, force: Bool = false) async {
+        guard id > 0 else { return }
         let requestedSession = revision
         await restoreAlbumPage(id: id)
         guard requestedSession == revision, !Task.isCancelled else { return }
@@ -455,36 +460,78 @@ final class NeteaseArtistStore {
             try check(token)
             let readVersion = subscriptionWriteVersion
             if artist {
-                let fetched = try await client.subscribedArtists(credential: credential)
-                try check(token)
-                guard fetched.contains(where: { $0.id == id }) == subscribed else {
-                    throw failure ?? NeteaseAccountError.invalidResponse
+                if let failure {
+                    let fetched = try await client.subscribedArtists(credential: credential)
+                    try check(token)
+                    guard fetched.contains(where: { $0.id == id }) == subscribed else { throw failure }
+                    let value = Self.mergingSubscriptions(fetched, current: subscribedArtists, writes: confirmedArtistWrites, since: readVersion)
+                    let ids = Self.changedArtistIDs(subscribedArtists, value)
+                    subscriptionWriteVersion += 1
+                    confirmedArtistWrites[id] = subscriptionWriteVersion
+                    subscribedArtists = value
+                    recordKnownPortraits(value, token: token)
+                    return .subscribedArtists(ids)
                 }
-                let value = Self.mergingSubscriptions(fetched, current: subscribedArtists, writes: confirmedArtistWrites, since: readVersion)
-                let ids = Self.changedArtistIDs(subscribedArtists, value)
+                let previous = subscribedArtists
+                var updated = subscribedArtists
+                if subscribed {
+                    if !updated.contains(where: { $0.id == id }) {
+                        let known = details[id]?.artist
+                            ?? similar.values.lazy.flatMap { $0 }.first(where: { $0.id == id })
+                            ?? albums.values.lazy.compactMap(\.album.artists).flatMap { $0 }.first(where: { $0.id == id })
+                            ?? NeteaseArtistReference(id: id, name: "")
+                        updated.insert(known, at: 0)
+                    }
+                } else {
+                    updated.removeAll { $0.id == id }
+                }
                 subscriptionWriteVersion += 1
                 confirmedArtistWrites[id] = subscriptionWriteVersion
-                subscribedArtists = value
-                recordKnownPortraits(value, token: token)
-                return .subscribedArtists(ids)
+                subscribedArtists = updated
+                recordKnownPortraits(updated, token: token)
+                return .subscribedArtists(Self.changedArtistIDs(previous, updated).union([id]))
             }
-            let fetched = try await client.subscribedAlbums(credential: credential)
-            try check(token)
-            guard fetched.contains(where: { $0.id == id }) == subscribed else {
-                throw failure ?? NeteaseAccountError.invalidResponse
+            if let failure {
+                let fetched = try await client.subscribedAlbums(credential: credential)
+                try check(token)
+                guard fetched.contains(where: { $0.id == id }) == subscribed else { throw failure }
+                let value = Self.mergingSubscriptions(fetched, current: subscribedAlbums, writes: confirmedAlbumWrites, since: readVersion)
+                let now = Date()
+                if subscribed { albumAdditions.stamp(id, at: now) }
+                albumAdditions.observe(previous: subscribedAlbums.map(\.id), current: value.map(\.id), now: now)
+                let ids = Self.changedAlbumIDs(subscribedAlbums, value)
+                subscriptionWriteVersion += 1
+                confirmedAlbumWrites[id] = subscriptionWriteVersion
+                subscribedAlbums = value
+                return .subscribedAlbums(ids)
             }
-            let value = Self.mergingSubscriptions(fetched, current: subscribedAlbums, writes: confirmedAlbumWrites, since: readVersion)
+            let previous = subscribedAlbums
+            var updated = subscribedAlbums
+            if subscribed {
+                if !updated.contains(where: { $0.id == id }) {
+                    let known = albums[id]?.album
+                        ?? releases.values.lazy.flatMap { $0 }.first(where: { $0.id == id })
+                        ?? NeteaseArtistAlbum(id: id, title: "", artist: "", artworkURL: nil, publishTime: nil, type: "", trackCount: 0)
+                    updated.insert(known, at: 0)
+                }
+            } else {
+                updated.removeAll { $0.id == id }
+            }
             let now = Date()
             if subscribed { albumAdditions.stamp(id, at: now) }
-            albumAdditions.observe(previous: subscribedAlbums.map(\.id), current: value.map(\.id), now: now)
-            let ids = Self.changedAlbumIDs(subscribedAlbums, value)
+            albumAdditions.observe(previous: previous.map(\.id), current: updated.map(\.id), now: now)
             subscriptionWriteVersion += 1
             confirmedAlbumWrites[id] = subscriptionWriteVersion
-            subscribedAlbums = value
-            return .subscribedAlbums(ids)
+            subscribedAlbums = updated
+            return .subscribedAlbums(Self.changedAlbumIDs(previous, updated).union([id]))
         }
         try check(token)
         if let error = errors[key] { throw NSError(domain: "NeteaseArtist", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+        if artist {
+            AppLogger.library.notice("action.artist.subscribe.ok artist_id=\(id) subscribed=\(subscribed)")
+        } else {
+            AppLogger.library.notice("action.album.subscribe.ok album_id=\(id) subscribed=\(subscribed)")
+        }
     }
     func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
@@ -731,8 +778,7 @@ final class NeteaseArtistStore {
                     let url: URL?
                     do {
                         url = try await client.artistPortraitURL(id: id, credential: credential)
-                    } catch let error as NeteaseAccountError
-                            where error == .server(-460) || error == .server(429) || error == .http(429) {
+                    } catch let error where Self.isRateLimitedError(error) {
                         try check(token)
                         let step = min(portraitMetadataBackoffStep, Self.portraitMetadataBackoffSchedule.count - 1)
                         let delay = Self.portraitMetadataBackoffSchedule[step]
@@ -763,16 +809,20 @@ final class NeteaseArtistStore {
         } catch {
             guard token == revision, !Task.isCancelled else { return }
             sessionScope.report(error, revision: token, signedIn: credential != nil)
-            let isRateLimited: Bool
-            if let accountError = error as? NeteaseAccountError {
-                isRateLimited = accountError == .server(-460) || accountError == .server(429) || accountError == .http(429)
-            } else {
-                isRateLimited = false
-            }
-            if !isRateLimited {
+            if !Self.isRateLimitedError(error) {
                 portraitRetryAfter[id] = Date().addingTimeInterval(15)
             }
         }
+    }
+
+    private static func isRateLimitedError(_ error: Error) -> Bool {
+        if let accountError = error as? NeteaseAccountError {
+            return accountError == .server(-460) || accountError == .server(429) || accountError == .http(429)
+        }
+        if let webError = error as? NeteaseWebResponseError {
+            return webError.code == -460 || webError.code == 429
+        }
+        return false
     }
 
     private func notifyArtworkChange(_ urls: Set<URL>) {
