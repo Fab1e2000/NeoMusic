@@ -1528,6 +1528,133 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(detail.songs[2].album, "正常专辑")
     }
 
+    func testUnlikingUnmatchedCloudSongFallsBackToPlaylistManipulateTracks() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseFavoriteFallback-\(UUID().uuidString)"))
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
+                "/eapi/song/like/get": #"{"code":200,"ids":[88001]}"#,
+                "/eapi/v6/playlist/detail": Self.favoriteTestDetailResponse,
+                "/eapi/radio/like": #"{"code":400}"#,
+                "/weapi/playlist/manipulate/tracks": #"{"code":200}"#
+            ])
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved)
+            XCTAssertTrue(store.likedIDs.contains(88001))
+            XCTAssertEqual(store.playlistTracks[900], [88001])
+
+            try await store.setLiked(songID: 88001, liked: false)
+
+            XCTAssertFalse(store.likedIDs.contains(88001))
+            XCTAssertEqual(store.playlistTracks[900], [])
+            let paths = NeteaseFavoriteRouteProtocol.state.withLock(\.paths)
+            XCTAssertEqual(Array(paths.suffix(2)), ["/eapi/radio/like", "/weapi/playlist/manipulate/tracks"])
+        }.value
+    }
+
+    func testUnlikingRiskControlledErrorDoesNotFallBackToPlaylistManipulateTracks() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseFavoriteRisk-\(UUID().uuidString)"))
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
+                "/eapi/song/like/get": #"{"code":200,"ids":[88001]}"#,
+                "/eapi/v6/playlist/detail": Self.favoriteTestDetailResponse,
+                "/eapi/radio/like": #"{"code":-460}"#,
+                "/weapi/playlist/manipulate/tracks": #"{"code":200}"#
+            ])
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved)
+
+            do {
+                try await store.setLiked(songID: 88001, liked: false)
+                XCTFail("Expected -460 error")
+            } catch let error as NeteaseAccountError {
+                XCTAssertEqual(error, .server(-460))
+            }
+
+            XCTAssertTrue(store.likedIDs.contains(88001))
+            let paths = NeteaseFavoriteRouteProtocol.state.withLock(\.paths)
+            XCTAssertFalse(paths.contains("/weapi/playlist/manipulate/tracks"))
+        }.value
+    }
+
+    func testUnlikingFallbackFailureRollsBackOptimisticState() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseFavoriteRollback-\(UUID().uuidString)"))
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
+                "/eapi/song/like/get": #"{"code":200,"ids":[88001]}"#,
+                "/eapi/v6/playlist/detail": Self.favoriteTestDetailResponse,
+                "/eapi/radio/like": #"{"code":400}"#,
+                "/weapi/playlist/manipulate/tracks": #"{"code":500}"#
+            ])
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved)
+
+            do {
+                try await store.setLiked(songID: 88001, liked: false)
+                XCTFail("Expected fallback failure to throw")
+            } catch let error as NeteaseAccountError {
+                XCTAssertEqual(error, .server(400))
+            }
+
+            XCTAssertTrue(store.likedIDs.contains(88001))
+            XCTAssertEqual(store.playlistTracks[900], [88001])
+        }.value
+    }
+
+    private static let favoriteTestPlaylistsResponse = """
+    {
+        "code": 200,
+        "more": false,
+        "playlist": [
+            {
+                "id": 900,
+                "name": "我喜欢的音乐",
+                "creator": { "userId": 1, "nickname": "Tester" },
+                "trackCount": 1,
+                "specialType": 5
+            }
+        ]
+    }
+    """
+
+    private static let favoriteTestDetailResponse = """
+    {
+        "code": 200,
+        "playlist": {
+            "id": 900,
+            "name": "我喜欢的音乐",
+            "creator": { "userId": 1, "nickname": "Tester" },
+            "trackCount": 1,
+            "specialType": 5,
+            "trackIds": [{ "id": 88001, "at": 1700000000000 }],
+            "tracks": [{ "id": 88001, "name": "纯云盘曲目", "ar": [], "al": { "id": 0, "name": null }, "dt": 180000 }]
+        }
+    }
+    """
+
     private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {
         let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         let hex = String(body.dropFirst("params=".count))
@@ -1586,6 +1713,38 @@ private final class NeteaseCaptureURLProtocol: URLProtocol, @unchecked Sendable 
             body = #"{"code":200,"data":{"blocks":[{"blockCode":"HOMEPAGE_BLOCK_PLAYLIST_RCMD","uiElement":{"subTitle":{"title":"推荐歌单"}},"creatives":[{"creativeId":"1","resources":[{"resourceType":"list","resourceId":"101","uiElement":{"mainTitle":{"title":"精选歌单"}}}]}]}],"hasMore":false}}"#
         } else {
             body = #"{"code":200,"data":{}}"#
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class NeteaseFavoriteRouteProtocol: URLProtocol, @unchecked Sendable {
+    struct State {
+        var routes: [String: String] = [:]
+        var paths: [String] = []
+    }
+    static let state = Mutex(State())
+
+    static func session(routes: [String: String]) -> URLSession {
+        state.withLock { $0 = State(routes: routes, paths: []) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NeteaseFavoriteRouteProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let body = Self.state.withLock { state -> String in
+            state.paths.append(path)
+            return state.routes[path] ?? #"{"code":200}"#
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

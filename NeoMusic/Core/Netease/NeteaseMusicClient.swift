@@ -273,6 +273,11 @@ final class NeteaseMusicClient: Sendable {
     @concurrent func setLiked(id: Int64, liked: Bool, credential: NeteaseCredential) async throws {
         _ = try await transport.request(path: "/api/radio/like", fields: ["alg": "itembased", "trackId": id, "like": liked, "time": "3"], credential: credential)
     }
+    @concurrent func setLikedInPlaylist(playlistID: Int64, songID: Int64, liked: Bool, credential: NeteaseCredential) async throws {
+        _ = try await transport.requestWeb(path: "/api/playlist/manipulate/tracks",
+            fields: ["pid": playlistID, "trackIds": "[\(songID)]", "op": liked ? "add" : "del", "imme": "true"],
+            credential: credential)
+    }
     @concurrent func reportPlaybackStart(songID: Int64, sourceID: Int64?, credential: NeteaseCredential) async throws {
         guard songID > 0 else { return }
         let resolvedSource = max(0, sourceID ?? 0)

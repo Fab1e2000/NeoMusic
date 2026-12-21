@@ -632,15 +632,37 @@ final class NeteaseMusicStore {
         try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
+    private static func shouldFallbackFavoriteToPlaylistWrite(after error: Error) -> Bool {
+        guard case .server(let code) = error as? NeteaseAccountError else { return false }
+        return code != -460
+    }
+
     private func writeFavorite(_ edit: FavoriteEdit, owner: Int64) async throws {
-        if let favorites = playlists.first(where: \.isFavorites) { try await restorePlaylist(id: favorites.id) }
+        let favorites = playlists.first(where: \.isFavorites)
+        if let favorites { try await restorePlaylist(id: favorites.id) }
         do {
             try await run { [client] in try await client.setLiked(id: edit.songID, liked: edit.liked, credential: $0) }
         } catch {
             let writeError = error
-            guard !Task.isCancelled, NeteaseAccountError.shouldReconcileWrite(after: error),
-                  let ids = try? await run({ [client] in try await client.likedIDs(userID: owner, credential: $0) }),
-                  ids.contains(edit.songID) == edit.liked else { throw writeError }
+            guard !Task.isCancelled else { throw writeError }
+            var finalError: Error = writeError
+            var succeeded = false
+            if let favorites, Self.shouldFallbackFavoriteToPlaylistWrite(after: writeError) {
+                do {
+                    try await run { [client] in
+                        try await client.setLikedInPlaylist(playlistID: favorites.id, songID: edit.songID, liked: edit.liked, credential: $0)
+                    }
+                    succeeded = true
+                } catch {
+                    if case NeteaseAccountError.authenticationRequired = error { throw error }
+                    finalError = error
+                }
+            }
+            if !succeeded {
+                guard !Task.isCancelled, NeteaseAccountError.shouldReconcileWrite(after: finalError),
+                      let ids = try? await run({ [client] in try await client.likedIDs(userID: owner, credential: $0) }),
+                      ids.contains(edit.songID) == edit.liked else { throw writeError }
+            }
         }
         if edit.liked, songs[edit.songID]?.unavailable != false,
            let favorites = playlists.first(where: \.isFavorites) {
