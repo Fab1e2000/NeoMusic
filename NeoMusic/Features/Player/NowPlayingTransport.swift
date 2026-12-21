@@ -80,18 +80,28 @@ extension NowPlayingModel {
 
     func reloadCurrentResource(onFailure: @escaping (String) -> Void = { _ in }) {
         guard hasCurrent else { return }
-        if resolvingResource, loadedEntry != currentEntryID, current.isOnline {
+        if resolvingResource, loadedEntry != currentEntryID, current.isOnline, !hasOfflineCurrentSong {
             resolveCurrent(at: elapsed)
             return
         }
         guard loadedEntry == currentEntryID else { return }
-        if current.isOnline {
+        if current.isOnline, !hasOfflineCurrentSong {
             if isAutoMixEnabled { clearNextPreparation() }
             resolveCurrent(at: elapsed, replacing: true, onReplacementFailure: onFailure)
-        } else if requestedNext?.needsNetwork == true {
-            clearNextPreparation()
-            prepareNext()
+        } else {
+            reloadPreparedNextResource()
         }
+    }
+
+    func reloadPreparedNextResource() {
+        guard hasCurrent, loadedEntry == currentEntryID,
+              requestedNext?.needsNetwork == true else { return }
+        if let audio {
+            if audio.isCrossfading || audio.autoMixHandoff != nil { return }
+            if audio.duration > 0, audio.duration - audio.elapsed <= 6 { return }
+        }
+        clearNextPreparation()
+        prepareNext()
     }
 
     func restoreOnlineIdentity(ownerID: String?) {

@@ -109,6 +109,9 @@ final class OnlineLibraryIntegration {
                 container.toasts.show(.error("音质切换失败，继续使用原音源。\(message)"))
             }
         }
+        music.onNetworkQualityChange = {
+            container.player.reloadPreparedNextResource()
+        }
         container.runtime.onLibraryRestored = { [weak self] in
             self?.publish()
         }

@@ -1,6 +1,45 @@
 import Foundation
 
 extension NeteaseMusicStore {
+    func applyMonitoredNetworkPath(isOffline offline: Bool, isCellular cellular: Bool?) {
+        updateOfflineStatus(offline)
+        guard !offline, let cellular else {
+            pendingNetworkTypeTask?.cancel()
+            pendingNetworkTypeTask = nil
+            pendingNetworkIsCellular = nil
+            return
+        }
+        if !hasResolvedInitialNetworkType {
+            updateNetworkType(isCellular: cellular)
+            return
+        }
+        if cellular == isCellular {
+            pendingNetworkTypeTask?.cancel()
+            pendingNetworkTypeTask = nil
+            pendingNetworkIsCellular = nil
+            return
+        }
+        if pendingNetworkIsCellular == cellular, pendingNetworkTypeTask != nil { return }
+        pendingNetworkTypeTask?.cancel()
+        pendingNetworkIsCellular = cellular
+        guard networkTypeDebounce > .zero else {
+            updateNetworkType(isCellular: cellular)
+            return
+        }
+        let delay = networkTypeDebounce
+        pendingNetworkTypeTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self,
+                  !self.isOffline,
+                  self.pendingNetworkIsCellular == cellular else { return }
+            self.updateNetworkType(isCellular: cellular)
+        }
+    }
+
     func stream(songID: Int64) async throws -> NeteaseMusicStream {
         let quality = playbackQuality
         return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }

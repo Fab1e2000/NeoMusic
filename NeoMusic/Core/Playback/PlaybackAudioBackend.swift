@@ -481,55 +481,67 @@ final class PlaybackAudioBackend {
         cancelFade()
         cancelGapless()
         discardAutoMix()
+        let initialNative = player.currentPlaybackTime
+        let initialPosition = max(0, (!isPlaying && initialNative.map { abs($0 - fallbackElapsed) < 0.05 } == true)
+            ? fallbackElapsed : (initialNative ?? fallbackElapsed))
         let candidate = StreamingPlaybackDeck(graph: graph)
-        candidate.load(url: resource.url, streamCache: resource.streamCache)
+        candidate.load(url: resource.url, position: initialPosition, streamCache: resource.streamCache)
         do {
             try await candidate.waitUntilReady()
+            guard expectedGeneration == self.generation, !Task.isCancelled else {
+                candidate.clear(); prepareAutoMix(); throw CancellationError()
+            }
+            if isPlaying, candidate.localNode == nil, let live = player.currentPlaybackTime,
+               live - (candidate.currentPlaybackTime ?? initialPosition) > 0.06 {
+                let dur = candidate.playbackDuration ?? player.playbackDuration ?? 0
+                candidate.seek(to: dur > 0 ? min(max(0, dur - 0.02), live + 0.03) : live + 0.03)
+                try await candidate.waitUntilReady()
+            }
+        } catch is CancellationError {
+            candidate.clear(); prepareAutoMix(); throw CancellationError()
         } catch {
             AppLogger.failure(AppLogger.playback, "backend.replacement.prepare", error: error)
-            candidate.clear()
-            prepareAutoMix()
-            throw error
+            candidate.clear(); prepareAutoMix(); throw error
         }
         guard expectedGeneration == self.generation, !Task.isCancelled else {
-            candidate.clear()
-            throw CancellationError()
+            candidate.clear(); prepareAutoMix(); throw CancellationError()
         }
+        let wasPlaying = isPlaying
         player.pause()
         let nativePosition = player.currentPlaybackTime
-        let position: Double = if !isPlaying, let nativePosition, abs(nativePosition - fallbackElapsed) < 0.05 {
+        let position: Double = if !wasPlaying, let nativePosition, abs(nativePosition - fallbackElapsed) < 0.05 {
             fallbackElapsed
         } else {
             nativePosition ?? fallbackElapsed
         }
-        cancelFade()
-        cancelGapless()
-        player.clear()
+        cancelFade(); cancelGapless(); player.clear()
         automaticPredecessor = nil
         self.generation = nextGeneration
         latestSequence = max(latestSequence, sequence)
         discardAutoMix()
         player = candidate
         currentResource = resource
-        requestedStartPosition = max(0, position)
+        let handoffPosition: Double
+        if candidate.localNode == nil, let ready = candidate.currentPlaybackTime,
+           ready >= initialPosition - 0.02, abs(ready - position) <= 0.08 {
+            handoffPosition = ready
+        } else {
+            player.seek(to: position)
+            handoffPosition = position
+        }
+        requestedStartPosition = max(0, handoffPosition)
         bindPlayer()
         prepareAutoMix()
-        player.seek(to: position)
 
         let swapSequence = latestSequence
-        let resume = await onSwapped(position)
+        let resume = await onSwapped(handoffPosition)
         guard self.generation == nextGeneration, player === candidate, !Task.isCancelled else {
             throw CancellationError()
         }
         if latestSequence == swapSequence {
             if resume { setRouteLossSuppressed(false) }
             isPlaying = resume
-            if resume {
-                player.play()
-            } else {
-                player.pause()
-                graph.pause()
-            }
+            if resume { player.play() } else { player.pause(); graph.pause() }
         }
         updateMonitorSchedule()
         try await candidate.waitUntilReady()

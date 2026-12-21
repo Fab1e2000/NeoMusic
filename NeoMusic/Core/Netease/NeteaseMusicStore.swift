@@ -52,6 +52,7 @@ final class NeteaseMusicStore {
     var sessionRevision: UUID { generation }
     @ObservationIgnored var onSessionInvalidated: (() -> Void)?
     @ObservationIgnored var onQualityChange: (() -> Void)?
+    @ObservationIgnored var onNetworkQualityChange: (() -> Void)?
     @ObservationIgnored let client: NeteaseMusicClient
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let directory: URL
@@ -80,10 +81,15 @@ final class NeteaseMusicStore {
     @ObservationIgnored var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
+    @ObservationIgnored let networkTypeDebounce: Duration
+    @ObservationIgnored var hasResolvedInitialNetworkType = false
+    @ObservationIgnored var pendingNetworkTypeTask: Task<Void, Never>?
+    @ObservationIgnored var pendingNetworkIsCellular: Bool?
 
     init(client: NeteaseMusicClient = NeteaseMusicClient(), directory: URL? = nil, defaults: UserDefaults = .standard,
-         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil) {
-        self.client = client; self.defaults = defaults
+         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil,
+         networkTypeDebounce: Duration = .seconds(3)) {
+        self.client = client; self.defaults = defaults; self.networkTypeDebounce = networkTypeDebounce
         let directory = directory ?? AppStoragePaths.neteaseMusicCache
         self.directory = directory
         pages = NeteasePageCache(directory: directory)
@@ -97,11 +103,14 @@ final class NeteaseMusicStore {
         wifiQuality = NeteaseMusicQuality(rawValue: defaults.string(forKey: AppDefaultsKey.neteaseWiFiQuality) ?? "") ?? .lossless
         cellularQuality = NeteaseMusicQuality(rawValue: defaults.string(forKey: AppDefaultsKey.neteaseCellularQuality) ?? "") ?? .high
         monitor.pathUpdateHandler = { [weak self] path in
-            let offline = path.status == .unsatisfied
-            let cellular = path.usesInterfaceType(.cellular)
+            let classification = Self.classifyNetworkPath(
+                status: path.status,
+                interfaceTypes: path.availableInterfaces.map(\.type),
+                usesWiFiOrWiredFallback: path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet),
+                usesCellularFallback: path.usesInterfaceType(.cellular)
+            )
             Task { @MainActor [weak self] in
-                self?.updateOfflineStatus(offline)
-                self?.updateNetworkType(isCellular: cellular)
+                self?.applyMonitoredNetworkPath(isOffline: classification.isOffline, isCellular: classification.isCellular)
             }
         }
         monitor.start(queue: DispatchQueue(label: "NeoMusic.NetworkQuality"))
@@ -111,6 +120,7 @@ final class NeteaseMusicStore {
     }
 
     isolated deinit {
+        pendingNetworkTypeTask?.cancel()
         monitor.cancel()
         nonCellularMonitor?.cancel()
     }
@@ -168,11 +178,33 @@ final class NeteaseMusicStore {
     }
 
     func updateNetworkType(isCellular cellular: Bool) {
+        pendingNetworkTypeTask?.cancel()
+        pendingNetworkTypeTask = nil
+        pendingNetworkIsCellular = nil
+        hasResolvedInitialNetworkType = true
         guard isCellular != cellular else { return }
         let previous = playbackQuality
         isCellular = cellular
         AppLogger.network.notice("network.state offline=\(self.isOffline) cellular=\(cellular)")
-        if playbackQuality != previous { onQualityChange?() }
+        if playbackQuality != previous { onNetworkQualityChange?() }
+    }
+
+    nonisolated static func classifyNetworkPath(
+        status: NWPath.Status,
+        interfaceTypes: [NWInterface.InterfaceType],
+        usesWiFiOrWiredFallback: Bool = false,
+        usesCellularFallback: Bool = false
+    ) -> (isOffline: Bool, isCellular: Bool?) {
+        let offline = status == .unsatisfied
+        guard status == .satisfied else { return (offline, nil) }
+        if let primaryPhysical = interfaceTypes.first(where: {
+            $0 == .wifi || $0 == .wiredEthernet || $0 == .cellular
+        }) {
+            return (false, primaryPhysical == .cellular)
+        }
+        if usesWiFiOrWiredFallback { return (false, false) }
+        if usesCellularFallback { return (false, true) }
+        return (false, nil)
     }
 
     func observeNonCellularPath(_ update: @escaping @MainActor @Sendable (Bool) -> Void) {

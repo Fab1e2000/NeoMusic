@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import NeoMusic
 
@@ -107,5 +108,73 @@ final class AuditAppPlayerTests: XCTestCase {
         XCTAssertEqual(finished.count, 1)
         XCTAssertEqual(finished.first?.endReason, .playend)
         XCTAssertEqual(finished.first?.playedSeconds, 180)
+    }
+
+    func testNetworkPathClassificationAndDebounceSuppressUnstableWiFiFlaps() async throws {
+        XCTAssertEqual(
+            NeteaseMusicStore.classifyNetworkPath(status: .satisfied, interfaceTypes: [.wifi, .cellular]).isCellular,
+            false
+        )
+        XCTAssertEqual(
+            NeteaseMusicStore.classifyNetworkPath(status: .satisfied, interfaceTypes: [.other, .wifi, .cellular]).isCellular,
+            false
+        )
+        XCTAssertEqual(
+            NeteaseMusicStore.classifyNetworkPath(status: .satisfied, interfaceTypes: [.cellular, .wifi]).isCellular,
+            true
+        )
+        let offline = NeteaseMusicStore.classifyNetworkPath(status: .unsatisfied, interfaceTypes: [])
+        XCTAssertTrue(offline.isOffline)
+        XCTAssertNil(offline.isCellular)
+
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let suiteName = "NeoMusicTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let store = NeteaseMusicStore(directory: dir, defaults: defaults, networkTypeDebounce: .milliseconds(80))
+        store.wifiQuality = .lossless
+        store.cellularQuality = .standard
+
+        var manualChanges = 0
+        var networkChanges = 0
+        store.onQualityChange = { manualChanges += 1 }
+        store.onNetworkQualityChange = { networkChanges += 1 }
+
+        // Initial network type resolves immediately without waiting for debounce.
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: false)
+        XCTAssertFalse(store.isCellular)
+        XCTAssertEqual(manualChanges, 0)
+        XCTAssertEqual(networkChanges, 0)
+
+        // Rapid Wi-Fi Assist flaps and brief offline drops do not trigger quality switches.
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: true)
+        try await Task.sleep(for: .milliseconds(25))
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: false)
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: true)
+        try await Task.sleep(for: .milliseconds(25))
+        store.applyMonitoredNetworkPath(isOffline: true, isCellular: nil)
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: false)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(store.isCellular)
+        XCTAssertEqual(manualChanges, 0)
+        XCTAssertEqual(networkChanges, 0)
+
+        // Sustained transition to cellular fires only onNetworkQualityChange, never onQualityChange.
+        store.applyMonitoredNetworkPath(isOffline: false, isCellular: true)
+        XCTAssertFalse(store.isCellular)
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertTrue(store.isCellular)
+        XCTAssertEqual(store.playbackQuality, .standard)
+        XCTAssertEqual(manualChanges, 0)
+        XCTAssertEqual(networkChanges, 1)
+
+        // Manual setting edit for the active network fires onQualityChange immediately.
+        store.cellularQuality = .high
+        XCTAssertEqual(manualChanges, 1)
+        XCTAssertEqual(networkChanges, 1)
     }
 }

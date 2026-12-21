@@ -1108,4 +1108,82 @@ import XCTest
         XCTAssertFalse(engine.isPlaying)
         XCTAssertFalse(engine.isLoading)
     }
+
+    func testNetworkQualitySwitchKeepsCurrentTrackUninterruptedAndRefreshesNextPreload() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, baseURL) = try await serveAudio(file)
+        defer { server.cancel() }
+
+        let songs = ["netease:12:1", "netease:12:2"].map {
+            LibrarySongItem(id: $0, title: $0, artist: "", album: "", albumArtist: "", trackNumber: 1, artwork: .missing)
+        }
+        let queueFile = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: queueFile) }
+
+        let activeQuality = Mutex("lossless")
+        var requests: [(String, String)] = []
+        model.configurePlayback(resolveResource: { id in
+            let quality = activeQuality.withLock { $0 }
+            requests.append((id, quality))
+            return PlaybackResource(
+                url: baseURL.appendingPathComponent("song-\(quality).wav"),
+                quality: quality
+            )
+        }, persistenceURL: queueFile)
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.repeatMode = .off
+        model.play(songs, from: "test", shuffled: false)
+
+        try await waitUntil { engine.isPlaybackConfirmed }
+        try await waitUntil { await engine.debugBackendState(prepared: true).isReady }
+        let activeBefore = await engine.debugBackendState()
+        let preparedBefore = await engine.debugBackendState(prepared: true)
+        XCTAssertEqual(model.actualQuality, "lossless")
+        XCTAssertEqual(requests.filter { $0.0 == songs[0].id }.count, 1)
+        XCTAssertEqual(requests.filter { $0.0 == songs[1].id }.map(\.1), ["lossless"])
+
+        // Automatic network quality change must keep Song 1 playing uninterrupted and re-prepare Song 2.
+        activeQuality.withLock { $0 = "standard" }
+        model.reloadPreparedNextResource()
+
+        try await waitUntil {
+            let preparedNow = await engine.debugBackendState(prepared: true)
+            return preparedNow.isReady && preparedNow.itemID != preparedBefore.itemID
+        }
+        let activeAfter = await engine.debugBackendState()
+        XCTAssertEqual(activeAfter.itemID, activeBefore.itemID, "Current playing track must not be reloaded")
+        XCTAssertEqual(requests.filter { $0.0 == songs[0].id }.count, 1)
+        XCTAssertEqual(model.actualQuality, "lossless")
+        XCTAssertEqual(requests.filter { $0.0 == songs[1].id }.map(\.1), ["lossless", "standard"])
+
+        model.skipForward()
+        try await waitUntil { model.currentIndex == 1 && engine.isPlaybackConfirmed }
+        XCTAssertEqual(model.actualQuality, "standard")
+    }
+
+    func testManualRemoteResourceReplacementBuffersDirectlyAtCurrentPosition() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, baseURL) = try await serveAudio(file)
+        defer { server.cancel() }
+
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+        let firstURL = baseURL.appendingPathComponent("lossless.wav")
+        let secondURL = baseURL.appendingPathComponent("hires.wav")
+
+        engine.load(url: firstURL, position: 3.25, autoplay: false)
+        try await waitUntil { !engine.isLoading }
+        let pausedBefore = await engine.debugBackendState()
+        try await engine.replaceResource(PlaybackResource(url: secondURL, quality: "hires"), shouldResume: { false })
+        try await waitUntil { !engine.isLoading }
+        let pausedAfter = await engine.debugBackendState()
+        XCTAssertNotEqual(pausedAfter.itemID, pausedBefore.itemID)
+        XCTAssertEqual(pausedAfter.seekCount, 0, "Paused remote replacement must load directly at target position without a second seek")
+        XCTAssertEqual(try XCTUnwrap(pausedAfter.currentPlaybackTime), 3.25, accuracy: 0.12)
+        XCTAssertNil(engine.error)
+    }
 }
