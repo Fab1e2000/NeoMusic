@@ -58,7 +58,7 @@ final class LibraryArtistPreferences {
     fileprivate static func localCredits(in field: String) -> [String] {
         field.components(separatedBy: " / ").compactMap { component in
             let credit = component.trimmingCharacters(in: .whitespacesAndNewlines)
-            return credit.isEmpty ? nil : credit
+            return credit.isEmpty || LibraryMetadataPlaceholder.isMissing(credit) ? nil : credit
         }
     }
 
@@ -251,7 +251,7 @@ enum LibraryArtistCatalog {
             var seenAlbums = Set<String>()
             let trackAlbums: [LibraryShelfItem] = groups.keys.sorted().compactMap { id in
                 let known = albumsByID[id]
-                guard known != nil || CatalogRouteIdentity.parseAlbumID(id) != nil else { return nil }
+                guard known != nil || (CatalogRouteIdentity.parseAlbumID(id) ?? 0) > 0 else { return nil }
                 let ordered = sortedGroups[id, default: []]
                 let addedOrder = ordered.lazy.map {
                     max($0.addedOrder, LibraryRecentAdditions.addedOrder(for: $0.favoriteAddedAt))

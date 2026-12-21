@@ -295,7 +295,9 @@ final class SongLibrary {
         let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(songs, updated)
         songs = updated
         if albumMetadataChanged {
-            albumIndex = LocalAlbumIndex(songs: updated.filter { $0.onlineAlbumID == nil })
+            albumIndex = LocalAlbumIndex(songs: updated.filter {
+                $0.onlineAlbumID == nil && !LibraryMetadataPlaceholder.isMissing($0.album)
+            })
         }
         return true
     }

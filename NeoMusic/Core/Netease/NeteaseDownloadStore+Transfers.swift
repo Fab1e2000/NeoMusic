@@ -122,14 +122,25 @@ extension NeteaseDownloadStore {
         guard Self.isDirectory(staging) else { throw NeteaseDownloadError.invalidFile }
         let recoveryCandidates = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
         defer { try? FileManager.default.removeItem(at: staging) }
-        let tags = DownloadedAudioTags.Metadata(title: song.title, artist: song.artist, album: song.album,
-            albumArtist: job.metadata.albumArtist, trackNumber: job.metadata.trackNumber, discNumber: job.metadata.discNumber,
+        let realTitle = NeteaseSongPayload.realText(song.title) ?? ""
+        let realArtist = NeteaseSongPayload.realText(song.artist) ?? ""
+        let realAlbum = NeteaseSongPayload.realText(song.album) ?? ""
+        let realAlbumArtist = NeteaseSongPayload.realText(job.metadata.albumArtist) ?? realArtist
+        let tags = DownloadedAudioTags.Metadata(title: realTitle, artist: realArtist, album: realAlbum,
+            albumArtist: realAlbumArtist, trackNumber: job.metadata.trackNumber, discNumber: job.metadata.discNumber,
             artwork: artwork, lyrics: lyricText)
         let prepared = try await process(file, type, tags, staging)
         try check(job.id, revision: revision)
-        let folder = "网易云/\(Self.component(song.album, fallback: "未知专辑")) [\(song.albumID ?? 0)]"
+        let folder: String
+        if let albumID = NeteaseSongPayload.validCatalogID(song.albumID) {
+            folder = "网易云/\(Self.component(realAlbum, fallback: "未知专辑")) [\(albumID)]"
+        } else if !realAlbum.isEmpty {
+            folder = "网易云/\(Self.component(realAlbum, fallback: "未知专辑")) [cloud]"
+        } else {
+            folder = "网易云/未归类单曲 [\(song.id)]"
+        }
         let filename = String(format: "%02d-%02d ", job.metadata.discNumber, job.metadata.trackNumber)
-            + Self.component(song.title, fallback: "歌曲") + " [\(song.id)]." + prepared.pathExtension
+            + Self.component(realTitle, fallback: "歌曲") + " [\(song.id)]." + prepared.pathExtension
         let relative = folder + "/" + filename
         let destination = try ownedFile(relative)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)

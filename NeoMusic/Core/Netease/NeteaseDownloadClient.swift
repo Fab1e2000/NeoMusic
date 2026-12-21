@@ -17,9 +17,9 @@ extension NeteaseMusicClient {
             guard let item = response.data, item.id == id, item.freeTrialInfo == nil,
                   let text = item.url, let url = Self.url(text), url.host != nil,
                   url.user == nil, url.password == nil,
-                  let type = item.type?.lowercased(), ["ncm", "mp3", "flac"].contains(type),
-                  let quality = item.level.flatMap(NeteaseMusicQuality.init(rawValue:)) else { continue }
-            return .init(url: url, type: type, quality: quality, size: item.size.flatMap { $0 > 0 ? $0 : nil })
+                  let type = item.type?.lowercased(), ["ncm", "mp3", "flac"].contains(type) else { continue }
+            let resolvedQuality = item.level.flatMap(NeteaseMusicQuality.init(rawValue:)) ?? candidate
+            return .init(url: url, type: type, quality: resolvedQuality, size: item.size.flatMap { $0 > 0 ? $0 : nil })
         }
         throw NeteaseDownloadError.unavailable
     }
@@ -64,7 +64,7 @@ extension NeteaseMusicClient {
             }
             for model in batchResults { songs[model.song.id] = model }
         }
-        let albumIDs = Array(Set(songs.values.compactMap { $0.song.albumID })).sorted()
+        let albumIDs = Array(Set(songs.values.compactMap { $0.song.albumID }.filter { $0 > 0 })).sorted()
         let albums = try await withThrowingTaskGroup(of: (Int64, NeteaseArtistAlbumDetail?).self) { group in
             var next = 0, result: [Int64: NeteaseArtistAlbumDetail] = [:]
             func add(_ id: Int64) {

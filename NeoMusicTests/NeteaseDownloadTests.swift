@@ -1185,6 +1185,57 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(index.jobs.isEmpty)
     }
 
+    @MainActor func testDownloadSourceFallsBackToRequestedQualityWhenCloudLevelIsMissing() async throws {
+        let client = client([
+            #"{"code":200,"data":{"id":88001,"url":"http://m7.music.126.net/cloud.mp3","type":"mp3","level":null,"size":4096}}"#
+        ])
+        let source = try await client.downloadSource(id: 88001, quality: .lossless, credential: saved().credential)
+        XCTAssertEqual(source.type, "mp3")
+        XCTAssertEqual(source.quality, .lossless)
+        XCTAssertEqual(source.size, 4096)
+    }
+
+    @MainActor func testCloudDownloadPlanningSkipsZeroAlbumIDAndStripsPlaceholderTags() async throws {
+        let client = client([
+            #"{"code":200,"songs":[{"id":88001,"name":"云盘无标签","ar":[{"id":0,"name":null}],"al":{"id":0,"name":null,"picUrl":null},"dt":60000}]}"#
+        ])
+        let planned = try await client.downloadSongs(ids: [88001], credential: saved().credential)
+        let item = try XCTUnwrap(planned.first)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock(\.paths), ["/eapi/v3/song/detail"])
+        XCTAssertNil(item.song.albumID)
+        XCTAssertNil(item.song.artists)
+
+        let root = try directory()
+        let jobID = UUID()
+        let transfers = root.appending(path: "Transfers", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: transfers, withIntermediateDirectories: true)
+        let stagedName = NeteaseDownloadStore.transferFilename(jobID)
+        let stagedData = Data("fLaC-cloud".utf8)
+        try stagedData.write(to: transfers.appending(path: stagedName))
+        let job = NeteaseDownloadJob(id: jobID, ownerID: 1, metadata: item, requestedQuality: .lossless,
+            actualQuality: .lossless, type: "flac", expectedSize: Int64(stagedData.count), stagedFilename: stagedName)
+        try persist(Saved(jobs: [job]), root: root)
+        let captured = Mutex<DownloadedAudioTags.Metadata?>(nil)
+        let store = store(root, responses: [#"{"code":200}"#]) { file, _, tags, staging in
+            captured.withLock { $0 = tags }
+            let output = staging.appending(path: "processed.flac")
+            try FileManager.default.copyItem(at: file, to: output)
+            return output
+        }
+        await store.activate(try saved())
+        await store.waitForProcessing()
+
+        let tags = try XCTUnwrap(captured.withLock { $0 })
+        XCTAssertEqual(tags.title, "云盘无标签")
+        XCTAssertEqual(tags.artist, "")
+        XCTAssertEqual(tags.album, "")
+        XCTAssertEqual(tags.albumArtist, "")
+        let relativePath = try XCTUnwrap(store.records[88001]?.relativePath)
+        XCTAssertTrue(relativePath.hasPrefix("网易云/未归类单曲 [88001]/"))
+        XCTAssertFalse(relativePath.contains("——"))
+        XCTAssertFalse(relativePath.contains("[0]"))
+    }
+
     func testOptionalArtworkCancellationCompletesWithoutHanging() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PendingDownloadProtocol.self]

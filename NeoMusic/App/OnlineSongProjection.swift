@@ -56,8 +56,8 @@ enum OnlineSongProjector {
             isFavorite: favorite.isFavorite,
             favoriteAddedAt: favorite.addedAt,
             unavailabilityReason: downloaded == nil ? (value.unavailable ? "暂无完整音源" : nil) : downloaded?.unavailabilityReason,
-            onlineAlbumID: value.albumID,
-            artistReferences: (value.artists ?? []).map {
+            onlineAlbumID: NeteaseSongPayload.validCatalogID(value.albumID),
+            artistReferences: (value.artists ?? []).filter { $0.id > 0 }.map {
                 .init(id: CatalogRouteIdentity.artistID($0.id), name: $0.name)
             },
             year: metadata?.year ?? local?.year

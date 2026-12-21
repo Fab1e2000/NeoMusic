@@ -282,11 +282,28 @@ extension NeteaseMusicStore {
                     playbackReports.remove(id: entry.id, ownerID: userID)
                 } catch {
                     AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
+                    if Self.shouldDropFailedPlaybackReport(after: error) {
+                        playbackReports.remove(id: entry.id, ownerID: userID)
+                        continue
+                    }
                     break
                 }
             }
         }
         playbackReportChain = task
+    }
+
+    private static func shouldDropFailedPlaybackReport(after error: Error) -> Bool {
+        switch error {
+        case NeteaseAccountError.server(let code):
+            return code != -460 && code != 429 && code < 500
+        case NeteaseAccountError.http(let status):
+            return (400..<500).contains(status) && status != 408 && status != 429
+        case let webError as NeteaseWebResponseError:
+            return webError.code != -460 && webError.code != 429 && webError.code < 500
+        default:
+            return false
+        }
     }
 
     private func enqueuePlaybackReport(ownerID: String,

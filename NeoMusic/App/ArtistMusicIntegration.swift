@@ -771,8 +771,17 @@ import Observation
     private func openSong(_ song: LibrarySongItem, artist: String?, album: Bool, open: @escaping (LibraryRoute) -> Void) {
         let downloadedID = container.catalog.downloadedOnlineSongID?(song.id)
         guard song.onlineOwnerID == owner.map(String.init) || downloadedID != nil else { return }
-        if album, let id = song.onlineAlbumID { open(.album("catalog:album:\(id)")); return }
-        if !album, let ref = song.artistReferences.first(where: { artist == nil || $0.name == artist }) { open(.artist(ref.id)); return }
+        if album, let id = song.onlineAlbumID, id > 0 { open(.album("catalog:album:\(id)")); return }
+        if !album {
+            if let artist, NeteaseSongPayload.isMissingPlaceholder(artist) { return }
+            if let ref = song.artistReferences.first(where: {
+                (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && (artist == nil || $0.name == artist)
+            }) {
+                open(.artist(ref.id))
+                return
+            }
+            if artist == nil, NeteaseSongPayload.realText(song.artist) == nil { return }
+        }
         guard let id = song.onlineSongID ?? downloadedID, let store else { return }
         let captured = owner
         let revision = store.sessionRevision
@@ -781,8 +790,10 @@ import Observation
                 let value = try await store.song(id: id)
                 guard captured == owner, revision == store.sessionRevision, !account.isLoggingOut else { return }
                 if album {
-                    if let albumID = value.albumID { open(.album("catalog:album:\(albumID)")) }
-                } else if let ref = value.artists?.first(where: { artist == nil || $0.name == artist || artist == song.artist }) { open(.artist("catalog:artist:\(ref.id)")) }
+                    if let albumID = value.albumID, albumID > 0 { open(.album("catalog:album:\(albumID)")) }
+                } else if let ref = value.artists?.first(where: { $0.id > 0 && (artist == nil || $0.name == artist || artist == song.artist) }) {
+                    open(.artist("catalog:artist:\(ref.id)"))
+                }
             } catch is CancellationError { } catch { container.toasts.show(.error(error.localizedDescription)) }
         }
     }

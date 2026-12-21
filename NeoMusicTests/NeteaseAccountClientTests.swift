@@ -1585,14 +1585,116 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(detail.songs[0].title, "repro_no_meta_test")
         XCTAssertEqual(detail.songs[0].artist, "——")
         XCTAssertEqual(detail.songs[0].album, "——")
+        XCTAssertNil(detail.songs[0].albumID)
+        XCTAssertNil(detail.songs[0].artists)
         XCTAssertEqual(detail.songs[0].duration, 0)
         XCTAssertEqual(detail.songs[0].discNumber, 1)
         XCTAssertEqual(detail.songs[1].title, "无标签云盘曲目")
         XCTAssertEqual(detail.songs[1].artist, "——")
         XCTAssertEqual(detail.songs[1].album, "——")
+        XCTAssertNil(detail.songs[1].albumID)
+        XCTAssertNil(detail.songs[1].artists)
         XCTAssertEqual(detail.songs[2].title, "正常歌曲")
         XCTAssertEqual(detail.songs[2].artist, "正常歌手")
         XCTAssertEqual(detail.songs[2].album, "正常专辑")
+        XCTAssertEqual(detail.songs[2].albumID, 2)
+        XCTAssertEqual(detail.songs[2].artists?.map(\.id), [1])
+    }
+
+    func testUnmatchedCloudSongWithArtistTextDropsZeroCatalogReferencesAndExcludesPlaceholderFromSummaries() throws {
+        let json = """
+        {
+            "id": 99001,
+            "name": "私有录音",
+            "ar": [{ "id": 0, "name": "独立乐队" }],
+            "al": { "id": 0, "name": "Demo合集", "picUrl": null },
+            "dt": 180000
+        }
+        """
+        let decoded = try JSONDecoder().decode(NeteaseSongPayload.Music.self, from: Data(json.utf8)).model
+        XCTAssertEqual(decoded.artist, "独立乐队")
+        XCTAssertEqual(decoded.album, "Demo合集")
+        XCTAssertNil(decoded.albumID)
+        XCTAssertNil(decoded.artists)
+
+        let untagged = NeteaseMusicSong(id: 99002, title: "未命名", artist: "——", album: "——", artworkURL: nil, duration: 0)
+        XCTAssertEqual(NeteaseHomeStore.uniqueArtistNames(from: [untagged, decoded]), ["独立乐队"])
+    }
+
+    func testPlaybackReportFlushDropsClientRejectedEntryWithoutBlockingSubsequentReports() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseReportDrop-\(UUID().uuidString)"))
+            let session = NeteaseReplySequenceProtocol.session([
+                #"{"code":400}"#,
+                #"{"code":200}"#
+            ])
+            defer { session.invalidateAndCancel() }
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved, refresh: false)
+            await store.playbackReportChain?.value
+
+            let now = Date()
+            store.playbackReports.append(NeteasePendingPlaybackReport(
+                id: UUID(), ownerID: 1, songID: 88001, sourceID: nil, sourceType: .list,
+                seconds: 60, endReason: .playend, downloaded: false, wifi: true, recordedAt: now
+            ), now: now)
+            store.playbackReports.append(NeteasePendingPlaybackReport(
+                id: UUID(), ownerID: 1, songID: 103, sourceID: 900, sourceType: .list,
+                seconds: 120, endReason: .playend, downloaded: false, wifi: true, recordedAt: now
+            ), now: now)
+            XCTAssertEqual(store.playbackReports.loadForFlush(ownerID: 1, now: now).map(\.songID), [88001, 103])
+
+            store.flushPendingPlaybackReports(now: now)
+            await store.playbackReportChain?.value
+
+            XCTAssertTrue(store.playbackReports.loadForFlush(ownerID: 1, now: now).isEmpty)
+            let paths = NeteaseReplySequenceProtocol.state.withLock(\.paths)
+            XCTAssertEqual(paths, ["/eapi/feedback/weblog", "/eapi/feedback/weblog"])
+        }.value
+    }
+
+    func testPlaybackReportFlushRetainsRiskControlledEntryForRetry() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseReportRisk-\(UUID().uuidString)"))
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/feedback/weblog": #"{"code":-460}"#
+            ])
+            defer { session.invalidateAndCancel() }
+            let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await store.activate(saved, refresh: false)
+            await store.playbackReportChain?.value
+
+            let now = Date()
+            store.playbackReports.append(NeteasePendingPlaybackReport(
+                id: UUID(), ownerID: 1, songID: 88001, sourceID: nil, sourceType: .list,
+                seconds: 60, endReason: .playend, downloaded: false, wifi: true, recordedAt: now
+            ), now: now)
+            store.playbackReports.append(NeteasePendingPlaybackReport(
+                id: UUID(), ownerID: 1, songID: 103, sourceID: 900, sourceType: .list,
+                seconds: 120, endReason: .playend, downloaded: false, wifi: true, recordedAt: now
+            ), now: now)
+
+            store.flushPendingPlaybackReports(now: now)
+            await store.playbackReportChain?.value
+
+            XCTAssertEqual(store.playbackReports.loadForFlush(ownerID: 1, now: now).map(\.songID), [88001, 103])
+            let paths = NeteaseFavoriteRouteProtocol.state.withLock(\.paths)
+            XCTAssertEqual(paths, ["/eapi/feedback/weblog"])
+        }.value
     }
 
     func testUnlikingUnmatchedCloudSongFallsBackToPlaylistManipulateTracks() async throws {

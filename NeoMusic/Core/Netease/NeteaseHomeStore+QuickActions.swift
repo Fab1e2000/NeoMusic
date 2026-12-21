@@ -182,11 +182,11 @@ extension NeteaseHomeStore {
         var names: [String] = []
         for song in songs.prefix(maxSongs) {
             let credits = (song.artists ?? [])
-                .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            let fallback = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            for name in credits.isEmpty ? [fallback] : credits {
-                if !name.isEmpty && !names.contains(name) {
+                .compactMap { NeteaseSongPayload.realText($0.name) }
+            let fallback = NeteaseSongPayload.realText(song.artist)
+            let candidates = credits.isEmpty ? (fallback.map { [$0] } ?? []) : credits
+            for name in candidates {
+                if !names.contains(name) {
                     names.append(name)
                     if names.count == maxNames { return names }
                 }

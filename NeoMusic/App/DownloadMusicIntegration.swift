@@ -300,7 +300,7 @@ final class DownloadMusicIntegration {
             }
             if NeteaseDownloadStore.isRegularFile(url) {
                 availableSongIDs.insert(record.songID)
-                if let albumID = record.song.albumID {
+                if let albumID = record.song.albumID, albumID > 0 {
                     let previous = albumsByID[albumID]
                     if previous == nil || previous.map({ ($0.downloadedAt, $0.songID) < (record.downloadedAt, record.songID) }) == true {
                         albumsByID[albumID] = record
@@ -553,7 +553,7 @@ final class DownloadMusicIntegration {
         if let ids = collectionIDs(route) { return ids }
         if let ids = localPlaylistIDs(route) { return ids }
         guard let key = collectionKey(route), let store = account.downloads else { return nil }
-        if key.hasPrefix("album:"), let id = Int64(key.dropFirst(6)) {
+        if key.hasPrefix("album:"), let id = Int64(key.dropFirst(6)), id > 0 {
             let ids = store.records.values.filter { $0.song.albumID == id }.map(\.songID)
             return ids.isEmpty ? nil : ids
         }

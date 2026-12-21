@@ -315,6 +315,7 @@ final class NeteaseArtistStore {
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
     func prepareArtistPlayback(id: Int64) async -> Bool {
+        guard id > 0 else { return false }
         let token = revision
         await restoreArtistPage(id: id)
         guard token == revision, isReady, !Task.isCancelled else { return false }
@@ -322,6 +323,7 @@ final class NeteaseArtistStore {
         return token == revision && !Task.isCancelled && details[id] != nil
     }
     func prepareAlbumPlayback(id: Int64) async -> Bool {
+        guard id > 0 else { return false }
         let token = revision
         await restoreAlbumPage(id: id)
         guard token == revision, isReady, !Task.isCancelled else { return false }
@@ -329,6 +331,7 @@ final class NeteaseArtistStore {
         return token == revision && !Task.isCancelled && albums[id] != nil
     }
     func loadArtistSongs(id: Int64, force: Bool = false) async {
+        guard id > 0 else { return }
         let requestedSession = revision
         await restoreArtistPage(id: id)
         guard requestedSession == revision, !Task.isCancelled else { return }
@@ -347,6 +350,7 @@ final class NeteaseArtistStore {
         }
     }
     func loadArtist(id: Int64, force: Bool = false) async {
+        guard id > 0 else { return }
         let requestedSession = revision
         await restoreArtistPage(id: id)
         guard requestedSession == revision, !Task.isCancelled else { return }
@@ -405,7 +409,7 @@ final class NeteaseArtistStore {
         }
     }
     func song(id: Int64) async throws -> NeteaseMusicSong {
-        if let song = resolvedSongs[id], song.albumID != nil, song.artists?.isEmpty == false { return song }
+        if let song = resolvedSongs[id], (song.albumID ?? 0) > 0, song.artists?.contains(where: { $0.id > 0 }) == true { return song }
         let token = revision, credential = credential
         await run("song:\(id)", token: token) { [self] in
             let value = try await client.songDetail(id: id, credential: credential)
@@ -417,6 +421,7 @@ final class NeteaseArtistStore {
         return result
     }
     func loadAlbum(id: Int64, force: Bool = false) async {
+        guard id > 0 else { return }
         let requestedSession = revision
         await restoreAlbumPage(id: id)
         guard requestedSession == revision, !Task.isCancelled else { return }

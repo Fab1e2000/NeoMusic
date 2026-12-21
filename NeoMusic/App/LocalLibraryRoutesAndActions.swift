@@ -32,20 +32,28 @@ extension AppContainer {
             },
             openArtist: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return }
-                if let ref = song.artistReferences.first { openRoute(.artist(ref.id)) }
-                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, nil, openRoute) }
+                if let ref = song.artistReferences.first(where: { (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 }) { openRoute(.artist(ref.id)) }
+                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil {
+                    guard NeteaseSongPayload.realText(song.artist) != nil else { return }
+                    self.catalog.openSongArtist?(song, nil, openRoute)
+                }
                 else if let route = self.localArtistRoutes(for: song).first?.route { openRoute(route) }
             }, artistNames: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return [] }
-                let refs = song.artistReferences.map(\.name)
+                let refs = song.artistReferences
+                    .filter { (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 }
+                    .map(\.name)
                 if !refs.isEmpty { return refs }
                 if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil {
-                    return song.artist.isEmpty ? [] : [song.artist]
+                    return NeteaseSongPayload.realText(song.artist).map { [$0] } ?? []
                 }
                 return self.localArtistRoutes(for: song).map(\.name)
             }, openNamedArtist: { id, name in
                 guard let song = self.playerNavigationSong(id: id) else { return }
-                if let ref = song.artistReferences.first(where: { $0.name == name }) { openRoute(.artist(ref.id)) }
+                guard NeteaseSongPayload.realText(name) != nil else { return }
+                if let ref = song.artistReferences.first(where: {
+                    (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && $0.name == name
+                }) { openRoute(.artist(ref.id)) }
                 else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, name, openRoute) }
                 else if let route = self.localArtistRoutes(for: song).first(where: { $0.name == name })?.route { openRoute(route) }
             }, prepareFavoriteFeedback: { LibraryHaptics.prepareSuccess() }, feedback: { LibraryHaptics.success() }, notify: { self.toasts.show(LibraryToast($0)) }, completesFavoriteSynchronously: { id in
@@ -297,13 +305,16 @@ extension AppContainer {
             playbackSource: { self.player.isPlaying ? self.player.sourceTitle : nil },
             albumPreview: songAlbumPreview,
             openAlbum: { song, open in
-                if song.onlineAlbumID != nil { open(.album(song.albumID)) }
+                if let albumID = song.onlineAlbumID, albumID > 0 { open(.album(song.albumID)) }
                 else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(song.id) != nil { self.catalog.openSongAlbum?(song, open) }
-                else { open(.album(song.albumID)) }
+                else if !LibraryMetadataPlaceholder.isMissing(song.album) { open(.album(song.albumID)) }
             },
             openArtist: { song, open in
-                if let ref = song.artistReferences.first { open(.artist(ref.id)) }
-                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(song.id) != nil { self.catalog.openSongArtist?(song, nil, open) }
+                if let ref = song.artistReferences.first(where: { (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 }) { open(.artist(ref.id)) }
+                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(song.id) != nil {
+                    guard NeteaseSongPayload.realText(song.artist) != nil else { return }
+                    self.catalog.openSongArtist?(song, nil, open)
+                }
             },
             notify: { self.toasts.show($0) },
             isAsynchronousFavorite: favoriteRequiresAccount
