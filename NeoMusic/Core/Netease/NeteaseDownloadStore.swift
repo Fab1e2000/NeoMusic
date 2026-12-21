@@ -10,7 +10,13 @@ final class NeteaseDownloadStore {
     var records: [Int64: NeteaseDownloadRecord] = [:] {
         didSet { recordSongIDsByPath = nil }
     }
+    struct DownloadedStorageSummary: Equatable, Sendable {
+        var songCount: Int = 0
+        var totalBytes: Int64 = 0
+    }
+
     var availableFileIDs: Set<Int64> = []
+    private(set) var downloadedStorage = DownloadedStorageSummary()
     var collections: [String: NeteaseDownloadCollection] = [:]
     var isRestored = false
     private(set) var storageRestoreError: String?
@@ -519,6 +525,40 @@ final class NeteaseDownloadStore {
         for id in returned { states[id] = .downloaded }
         onChange?()
         return true
+    }
+
+    func refreshDownloadedStorage() async {
+        await restore()
+        guard !Task.isCancelled else { return }
+        let snapshot = records
+        let summary = await Self.measureDownloadedStorage(records: snapshot, musicDirectory: musicDirectory)
+        guard !Task.isCancelled else { return }
+        downloadedStorage = summary
+    }
+
+    @concurrent private static func measureDownloadedStorage(records: [Int64: NeteaseDownloadRecord],
+                                                             musicDirectory: URL) async -> DownloadedStorageSummary {
+        let root = musicDirectory.standardizedFileURL
+        var songCount = 0
+        var totalBytes: Int64 = 0
+        for record in records.values {
+            if Task.isCancelled { return DownloadedStorageSummary() }
+            guard let audioURL = try? ownedFile(record.relativePath, root: root),
+                  Self.isRegularFile(audioURL) else { continue }
+            songCount += 1
+            if let values = try? audioURL.resourceValues(forKeys: [.fileSizeKey]),
+               let size = values.fileSize {
+                totalBytes += Int64(size)
+            }
+            if let lyricPath = Self.indexedLyricsPath(record),
+               let lyricURL = try? ownedFile(lyricPath, root: root),
+               Self.isRegularFile(lyricURL),
+               let values = try? lyricURL.resourceValues(forKeys: [.fileSizeKey]),
+               let size = values.fileSize {
+                totalBytes += Int64(size)
+            }
+        }
+        return DownloadedStorageSummary(songCount: songCount, totalBytes: totalBytes)
     }
 
     @concurrent private static func availableSongIDs(records: [Int64: NeteaseDownloadRecord],

@@ -35,7 +35,7 @@ struct MusicQualitySettingsPage: View {
                     .accessibilityIdentifier("quality.actual")
             }
         }
-        .navigationTitle("音质")
+        .navigationTitle("音质与音效")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("quality.page")
     }
