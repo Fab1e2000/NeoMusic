@@ -69,15 +69,17 @@ extension NowPlayingModel {
             )
             return
         }
-        finishReportingSession(completed: false, uptime: uptime)
+        finishReportingSession(reason: .ui, uptime: uptime)
         let reportedSong = historySong()
         let baselineElapsed = reportingLoadPosition
         let baselineUptime = min(reportingLoadUptime, uptime)
+        let isDownloaded = loadedResourceURL?.isFileURL == true
         var session = ActiveReportingSession(
             generation: playbackGeneration,
             entryID: entry,
             song: reportedSong,
             collection: activeCollection,
+            isDownloaded: isDownloaded,
             accumulatedSeconds: 0,
             lastObservedElapsed: baselineElapsed,
             lastSampleUptime: baselineUptime,
@@ -91,6 +93,7 @@ extension NowPlayingModel {
             session.lastSampleUptime = uptime
         }
         activeReportingSession = session
+        clearReportingDraftIfNeeded()
         onPlaybackConfirmed?(reportedSong, activeCollection)
     }
 
@@ -112,6 +115,7 @@ extension NowPlayingModel {
         }
 
         if isActivelyPlaying {
+            clearReportingDraftIfNeeded()
             if session.isSegmentActive {
                 accumulateContinuousDelta(into: &session, observedElapsed: observed, uptime: uptime)
             } else {
@@ -130,10 +134,49 @@ extension NowPlayingModel {
         activeReportingSession = session
     }
 
-    func finishReportingSession(
-        completed: Bool,
+    func snapshotReportingDraftForBackground(
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
+        guard !isPlaying else {
+            clearReportingDraftIfNeeded()
+            return
+        }
+        guard var session = activeReportingSession else {
+            clearReportingDraftIfNeeded()
+            return
+        }
+        let matchesCurrent = session.generation == playbackGeneration && session.entryID == currentEntryID
+        if matchesCurrent, session.isSegmentActive, session.awaitingSeekTarget == nil {
+            accumulateContinuousDelta(
+                into: &session,
+                observedElapsed: max(0, liveElapsed),
+                uptime: uptime
+            )
+            session.isSegmentActive = false
+            activeReportingSession = session
+        }
+        let trackDuration = max(session.song.duration, matchesCurrent ? Int(duration.rounded()) : 0)
+        let raw = Int(max(0, session.accumulatedSeconds).rounded(.towardZero))
+        let playedSeconds = trackDuration > 0 ? min(raw, trackDuration) : raw
+        guard playedSeconds >= 3 else {
+            clearReportingDraftIfNeeded()
+            return
+        }
+        hasPublishedReportingDraft = true
+        onReportingDraftChanged?(PlaybackReportingEvent(
+            song: session.song,
+            collection: session.collection,
+            playedSeconds: playedSeconds,
+            endReason: .interrupt,
+            isDownloaded: session.isDownloaded
+        ))
+    }
+
+    func finishReportingSession(
+        reason: PlaybackReportingEndReason,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        clearReportingDraftIfNeeded()
         guard var session = activeReportingSession else { return }
         activeReportingSession = nil
         let matchesCurrent = session.generation == playbackGeneration && session.entryID == currentEntryID
@@ -146,6 +189,7 @@ extension NowPlayingModel {
         }
         let trackDuration = max(session.song.duration, matchesCurrent ? Int(duration.rounded()) : 0)
         let accumulated = max(0, session.accumulatedSeconds)
+        let completed = reason == .playend
         let playedSeconds: Int
         if completed {
             let raw = max(1, Int(accumulated.rounded()))
@@ -159,8 +203,15 @@ extension NowPlayingModel {
             song: session.song,
             collection: session.collection,
             playedSeconds: playedSeconds,
-            completed: completed
+            endReason: reason,
+            isDownloaded: session.isDownloaded
         ))
+    }
+
+    private func clearReportingDraftIfNeeded() {
+        guard hasPublishedReportingDraft else { return }
+        hasPublishedReportingDraft = false
+        onReportingDraftChanged?(nil)
     }
 
     private func accumulateContinuousDelta(

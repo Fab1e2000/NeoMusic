@@ -133,7 +133,35 @@ final class OnlineLibraryIntegration {
         container.player.onPlaybackFinished = { [weak account, weak container, weak music] event in
             guard let account, let container, let music,
                   let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else { return }
-            music.recordPlaybackDuration(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID, seconds: event.playedSeconds)
+            music.recordPlaybackDuration(
+                ownerID: target.ownerID,
+                songID: target.songID,
+                sourceID: target.sourceID,
+                sourceType: target.sourceType,
+                seconds: event.playedSeconds,
+                endReason: Self.neteaseEndReason(event.endReason),
+                downloaded: event.isDownloaded
+            )
+        }
+        container.player.onReportingDraftChanged = { [weak account, weak container, weak music] event in
+            guard let music else { return }
+            guard let event else {
+                music.clearPlaybackReportDraft()
+                return
+            }
+            guard let account, let container,
+                  let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else {
+                music.clearPlaybackReportDraft()
+                return
+            }
+            music.savePlaybackReportDraft(
+                ownerID: target.ownerID,
+                songID: target.songID,
+                sourceID: target.sourceID,
+                sourceType: target.sourceType,
+                seconds: event.playedSeconds,
+                downloaded: event.isDownloaded
+            )
         }
         container.songLibrary.onlineFavoriteAction = { [weak account, weak music, toasts = container.toasts] id, liked in
             guard let account, let music, let parts = OnlineSongIdentity.parse(id),
@@ -364,10 +392,18 @@ final class OnlineLibraryIntegration {
         }
     }
 
+    private static func neteaseEndReason(_ reason: NowPlayingModel.PlaybackReportingEndReason) -> NeteasePlaybackReportEndReason {
+        switch reason {
+        case .playend: .playend
+        case .ui: .ui
+        case .interrupt: .interrupt
+        }
+    }
+
     private static func resolveReportingTarget(_ song: LibrarySongItem,
                                                collection: PlaybackCollectionReference?,
                                                account: NeteaseAccount,
-                                               container: AppContainer) -> (ownerID: String, songID: Int64, sourceID: Int64?)? {
+                                               container: AppContainer) -> (ownerID: String, songID: Int64, sourceID: Int64?, sourceType: NeteasePlaybackReportSource)? {
         let activeOwner = account.profile.map { String($0.userID) }
         let ownerID: String
         let songID: Int64
@@ -388,8 +424,16 @@ final class OnlineLibraryIntegration {
             if let tail = collection.id.split(separator: ":").last, let parsed = Int64(tail), parsed > 0 { return parsed }
             return nil
         }()
-        let sourceID = playlistSourceID ?? song.onlineAlbumID
-        return (ownerID, songID, sourceID)
+        if let playlistSourceID {
+            return (ownerID, songID, playlistSourceID, .list)
+        }
+        if collection?.kind == .daily || collection?.kind == .favorites {
+            return (ownerID, songID, song.onlineAlbumID, .list)
+        }
+        if let albumID = song.onlineAlbumID, albumID > 0 {
+            return (ownerID, songID, albumID, .album)
+        }
+        return (ownerID, songID, nil, .list)
     }
 
     static func playlistID(_ id: String, music: NeteaseMusicStore) -> Int64? {

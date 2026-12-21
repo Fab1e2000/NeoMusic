@@ -154,15 +154,24 @@ final class NowPlayingModel {
     var pendingPlay: PendingPlay?
     var onCollectionPlaybackStarted: ((PlaybackCollectionReference) -> Void)?
 
+    enum PlaybackReportingEndReason: String, Codable, Equatable, Sendable {
+        case playend
+        case ui
+        case interrupt
+    }
+
     struct PlaybackReportingEvent: Equatable {
         let song: LibrarySongItem
         let collection: PlaybackCollectionReference?
         let playedSeconds: Int
-        let completed: Bool
+        let endReason: PlaybackReportingEndReason
+        let isDownloaded: Bool
+        var completed: Bool { endReason == .playend }
     }
 
     @ObservationIgnored var onPlaybackConfirmed: ((LibrarySongItem, PlaybackCollectionReference?) -> Void)?
     @ObservationIgnored var onPlaybackFinished: ((PlaybackReportingEvent) -> Void)?
+    @ObservationIgnored var onReportingDraftChanged: ((PlaybackReportingEvent?) -> Void)?
     var queueContinues: Bool { continuation != nil }
     var replenishQueue: ((_ continuation: PlaybackQueueContinuation, _ shouldAdvance: Bool, _ playbackEnded: Bool) -> Void)?
     var recommendationOwner: ((LibrarySongItem) -> String?)?
@@ -187,6 +196,7 @@ final class NowPlayingModel {
         let entryID: UUID
         let song: LibrarySongItem
         let collection: PlaybackCollectionReference?
+        let isDownloaded: Bool
         var accumulatedSeconds: Double
         var lastObservedElapsed: Double
         var lastSampleUptime: TimeInterval
@@ -195,6 +205,7 @@ final class NowPlayingModel {
     }
 
     @ObservationIgnored var activeReportingSession: ActiveReportingSession?
+    @ObservationIgnored var hasPublishedReportingDraft = false
     @ObservationIgnored var reportingLoadPosition: Double = 0
     @ObservationIgnored var reportingLoadUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
 
@@ -372,7 +383,7 @@ final class NowPlayingModel {
     func select(_ index: Int, at position: Double = 0) {
         guard occurrences.indices.contains(index) else { return }
         if index != currentIndex {
-            finishReportingSession(completed: false)
+            finishReportingSession(reason: .ui)
         }
         if position == 0, index != currentIndex, hasCurrent,
            loadedEntry == occurrences[currentIndex].id, preparedEntry == occurrences[index].id,
@@ -412,7 +423,7 @@ final class NowPlayingModel {
     }
 
     func clearQueue() {
-        finishReportingSession(completed: false)
+        finishReportingSession(reason: .interrupt)
         pendingPlay = nil
         stopAutomaticContinuation()
         continuation = nil
@@ -533,7 +544,7 @@ final class NowPlayingModel {
               collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil,
               sourceOwnerID: String? = nil) {
         guard !songs.isEmpty else { return }
-        finishReportingSession(completed: false)
+        finishReportingSession(reason: .ui)
         pendingPlay = nil
         stopAutomaticContinuation()
         pendingCollection = collection
@@ -562,7 +573,7 @@ final class NowPlayingModel {
               collection: PlaybackCollectionReference? = nil, continuation: PlaybackQueueContinuation? = nil,
               sourceOwnerID: String? = nil) {
         guard songs.indices.contains(index) else { return }
-        finishReportingSession(completed: false)
+        finishReportingSession(reason: .ui)
         pendingPlay = nil
         stopAutomaticContinuation()
         pendingCollection = collection

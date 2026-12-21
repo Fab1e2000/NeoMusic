@@ -138,7 +138,7 @@ extension NowPlayingModel {
             sourceTitleAwaitingIdentity = false
         }
         if let activeOwner = activeReportingSession?.song.onlineOwnerID, activeOwner != ownerID {
-            finishReportingSession(completed: false)
+            finishReportingSession(reason: .interrupt)
         }
         if let owner = pendingCollection?.ownerID, owner != ownerID { pendingCollection = nil }
         if let owner = activeCollection?.ownerID, owner != ownerID { activeCollection = nil }
@@ -362,7 +362,7 @@ extension NowPlayingModel {
         }
         engine.onFinished = { [weak self] in
             guard let self else { return }
-            self.finishReportingSession(completed: true)
+            self.finishReportingSession(reason: .playend)
             if self.repeatMode == .one {
                 self.playbackGeneration &+= 1
                 self.isPlaying = true
@@ -392,7 +392,7 @@ extension NowPlayingModel {
             let matchesPrepared = preparedEntry == resourceEntry
             let matchesIntended = intendedNextEntry == resourceEntry
             guard matchesPrepared || matchesIntended else {
-                finishReportingSession(completed: true)
+                finishReportingSession(reason: .playend)
                 preparedEntry = nil
                 requestedNext = nil
                 if let intendedNextIndex {
@@ -422,7 +422,7 @@ extension NowPlayingModel {
             resourceTask = nil
             resolvingResource = false
         }
-        finishReportingSession(completed: true)
+        finishReportingSession(reason: .playend)
         let outgoing = current
         let metadata = preparedResourceMetadata
         preparedEntry = nil

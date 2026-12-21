@@ -301,17 +301,26 @@ final class NeteaseMusicClient: Sendable {
             retryTLS: true
         )
     }
-    @concurrent func reportPlaybackDuration(songID: Int64, sourceID: Int64?, seconds: Int, wifi: Bool, credential: NeteaseCredential) async throws {
+    @concurrent func reportPlaybackDuration(
+        songID: Int64,
+        sourceID: Int64?,
+        sourceType: NeteasePlaybackReportSource = .list,
+        seconds: Int,
+        endReason: NeteasePlaybackReportEndReason = .playend,
+        downloaded: Bool = false,
+        wifi: Bool,
+        credential: NeteaseCredential
+    ) async throws {
         guard songID > 0, seconds > 0 else { return }
         let resolvedSource = max(0, sourceID ?? 0)
         var payload: [String: Any] = [
-            "download": 0,
-            "end": "playend",
+            "download": downloaded ? 1 : 0,
+            "end": endReason.rawValue,
             "id": String(songID),
             "time": String(seconds),
             "type": "song",
             "wifi": wifi ? 1 : 0,
-            "source": "list",
+            "source": sourceType.rawValue,
             "mainsite": "1",
             "mainsiteWeb": "1",
             "content": "id=\(resolvedSource)"

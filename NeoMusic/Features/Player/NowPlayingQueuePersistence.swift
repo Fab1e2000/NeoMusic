@@ -345,7 +345,7 @@ extension NowPlayingModel {
     }
 
     func shutdownPlayback() {
-        finishReportingSession(completed: false)
+        finishReportingSession(reason: .interrupt)
         cancelPlaybackRetry()
         pendingRecommendation = nil
         recommendationTask?.cancel(); recommendationTask = nil

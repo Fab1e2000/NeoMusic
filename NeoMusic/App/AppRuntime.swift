@@ -185,6 +185,7 @@ final class AppRuntime {
             needsForegroundRefresh = true
             foregroundResumeTask?.cancel()
             foregroundResumeTask = nil
+            container.player.snapshotReportingDraftForBackground()
             container.player.saveQueueForBackground()
             container.playlistLibrary.saveForBackground()
             NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: true)
@@ -193,6 +194,7 @@ final class AppRuntime {
         }
         if phase == .active, needsForegroundRefresh, container.runtime.isInitialPresentationReady {
             needsForegroundRefresh = false
+            account.music?.flushPendingPlaybackReports()
             retryCurrentPlaybackArtwork()
             foregroundResumeTask?.cancel()
             foregroundResumeTask = Task { [weak self] in

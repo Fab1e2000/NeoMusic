@@ -197,12 +197,96 @@ extension NeteaseMusicStore {
         }
     }
 
-    func recordPlaybackDuration(ownerID: String, songID: Int64, sourceID: Int64?, seconds: Int) {
-        guard !isOffline, songID > 0, seconds > 0, let userID, String(userID) == ownerID, let credential else { return }
-        let overWiFi = !isCellular
-        enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
-            try await client.reportPlaybackDuration(songID: songID, sourceID: sourceID, seconds: seconds, wifi: overWiFi, credential: activeCredential)
+    func recordPlaybackDuration(
+        ownerID: String,
+        songID: Int64,
+        sourceID: Int64?,
+        sourceType: NeteasePlaybackReportSource = .list,
+        seconds: Int,
+        endReason: NeteasePlaybackReportEndReason = .playend,
+        downloaded: Bool = false,
+        recordedAt: Date = Date()
+    ) {
+        guard songID > 0, seconds > 0, let userID, String(userID) == ownerID, credential != nil else { return }
+        let entry = NeteasePendingPlaybackReport(
+            id: UUID(),
+            ownerID: userID,
+            songID: songID,
+            sourceID: sourceID,
+            sourceType: sourceType,
+            seconds: seconds,
+            endReason: endReason,
+            downloaded: downloaded,
+            wifi: !isCellular,
+            recordedAt: recordedAt
+        )
+        playbackReports.append(entry, now: recordedAt)
+        if !isOffline {
+            flushPendingPlaybackReports(now: recordedAt)
         }
+    }
+
+    func savePlaybackReportDraft(
+        ownerID: String,
+        songID: Int64,
+        sourceID: Int64?,
+        sourceType: NeteasePlaybackReportSource,
+        seconds: Int,
+        downloaded: Bool,
+        recordedAt: Date = Date()
+    ) {
+        guard songID > 0, seconds > 0, let userID, String(userID) == ownerID, credential != nil else { return }
+        let draft = NeteasePendingPlaybackReport(
+            id: UUID(),
+            ownerID: userID,
+            songID: songID,
+            sourceID: sourceID,
+            sourceType: sourceType,
+            seconds: seconds,
+            endReason: .interrupt,
+            downloaded: downloaded,
+            wifi: !isCellular,
+            recordedAt: recordedAt
+        )
+        playbackReports.saveDraft(draft, ownerID: userID, now: recordedAt)
+    }
+
+    func clearPlaybackReportDraft() {
+        guard let userID else { return }
+        playbackReports.saveDraft(nil, ownerID: userID)
+    }
+
+    func flushPendingPlaybackReports(promoteDraft: Bool = false, now: Date = Date()) {
+        guard !isOffline, let userID, let credential else { return }
+        let revision = generation
+        let previous = playbackReportChain
+        let task = sessionScope.task { [self] in
+            await previous?.value
+            guard !Task.isCancelled, generation == revision, !isOffline,
+                  self.userID == userID, self.credential == credential else { return }
+            let entries = playbackReports.loadForFlush(ownerID: userID, promoteDraft: promoteDraft, now: now)
+            for entry in entries {
+                guard !Task.isCancelled, generation == revision, !isOffline,
+                      self.userID == userID, self.credential == credential else { break }
+                do {
+                    try await client.reportPlaybackDuration(
+                        songID: entry.songID,
+                        sourceID: entry.sourceID,
+                        sourceType: entry.sourceType,
+                        seconds: entry.seconds,
+                        endReason: entry.endReason,
+                        downloaded: entry.downloaded,
+                        wifi: entry.wifi,
+                        credential: credential
+                    )
+                    playbackReports.remove(id: entry.id, ownerID: userID)
+                } catch {
+                    AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
+                    break
+                }
+            }
+        }
+        playbackReportChain = task
     }
 
     private func enqueuePlaybackReport(ownerID: String,

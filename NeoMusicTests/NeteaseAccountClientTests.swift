@@ -972,6 +972,73 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(secondJSON["sourceId"] as? String, "24381616")
         XCTAssertEqual(secondJSON["time"] as? String, "215")
         XCTAssertEqual(secondJSON["wifi"] as? Int, 1)
+        XCTAssertEqual(secondJSON["download"] as? Int, 0)
+        XCTAssertEqual(secondJSON["source"] as? String, "list")
+
+        try await client.reportPlaybackDuration(
+            songID: 186017,
+            sourceID: 9988,
+            sourceType: .album,
+            seconds: 42,
+            endReason: .ui,
+            downloaded: true,
+            wifi: false,
+            credential: credential
+        )
+        let allRequests = NeteaseCaptureURLProtocol.captured.withLock { $0 }
+        XCTAssertEqual(allRequests.count, 3)
+        let thirdPayload = try decodeEAPIPayload(allRequests[2])
+        let thirdLogsString = try XCTUnwrap(thirdPayload["logs"] as? String)
+        let thirdLogs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(thirdLogsString.utf8)) as? [[String: Any]])
+        let thirdJSON = try XCTUnwrap(thirdLogs.first?["json"] as? [String: Any])
+        XCTAssertEqual(thirdJSON["end"] as? String, "ui")
+        XCTAssertEqual(thirdJSON["source"] as? String, "album")
+        XCTAssertEqual(thirdJSON["sourceId"] as? String, "9988")
+        XCTAssertEqual(thirdJSON["download"] as? Int, 1)
+        XCTAssertEqual(thirdJSON["wifi"] as? Int, 0)
+    }
+
+    func testPlaybackReportStorePersistsOfflineQueuePromotesDraftAndPrunesExpired() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = NeteasePlaybackReportStore(directory: directory)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expired = NeteasePendingPlaybackReport(
+            id: UUID(), ownerID: 42, songID: 1, sourceID: 10, sourceType: .list,
+            seconds: 60, endReason: .playend, downloaded: true, wifi: false,
+            recordedAt: now.addingTimeInterval(-(NeteasePlaybackReportStore.retentionInterval + 60))
+        )
+        let fresh = NeteasePendingPlaybackReport(
+            id: UUID(), ownerID: 42, songID: 2, sourceID: 20, sourceType: .album,
+            seconds: 95, endReason: .ui, downloaded: true, wifi: false,
+            recordedAt: now.addingTimeInterval(-3600)
+        )
+        let draft = NeteasePendingPlaybackReport(
+            id: UUID(), ownerID: 42, songID: 3, sourceID: 30, sourceType: .list,
+            seconds: 48, endReason: .interrupt, downloaded: false, wifi: true,
+            recordedAt: now.addingTimeInterval(-120)
+        )
+
+        store.append(expired, now: now.addingTimeInterval(-(NeteasePlaybackReportStore.retentionInterval + 60)))
+        store.append(fresh, now: now)
+        store.saveDraft(draft, ownerID: 42, now: now)
+
+        // Normal flush does not promote an active draft.
+        let withoutDraft = store.loadForFlush(ownerID: 42, promoteDraft: false, now: now)
+        XCTAssertEqual(withoutDraft.map(\.songID), [2])
+
+        // Startup flush promotes the killed-session draft after pruning expired entries.
+        let withDraft = store.loadForFlush(ownerID: 42, promoteDraft: true, now: now)
+        XCTAssertEqual(withDraft.map(\.songID), [2, 3])
+        XCTAssertEqual(withDraft.last?.endReason, .interrupt)
+
+        store.remove(id: fresh.id, ownerID: 42, now: now)
+        XCTAssertEqual(store.loadForFlush(ownerID: 42, promoteDraft: false, now: now).map(\.songID), [3])
+
+        store.removeAll(ownerID: 42)
+        XCTAssertTrue(store.loadForFlush(ownerID: 42, promoteDraft: true, now: now).isEmpty)
     }
 
     func testHomeFeedSendsInitOnInitialLoadAndPullOnlyWhenShufflingLoadedRecommendFeed() async throws {

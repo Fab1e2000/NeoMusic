@@ -58,6 +58,7 @@ final class NeteaseMusicStore {
     @ObservationIgnored let autoMixFiles: NeteaseAutoMixFiles
     let streamCache: OnlineAudioCacheStore
     @ObservationIgnored let pages: NeteasePageCache
+    @ObservationIgnored let playbackReports: NeteasePlaybackReportStore
     @ObservationIgnored let artworkLoader: ScopedArtworkLoader
     @ObservationIgnored let cacheWriter: KeyedPageCacheWriter
     var artworkCache: NeteaseArtworkCache { artworkLoader.cache }
@@ -86,6 +87,8 @@ final class NeteaseMusicStore {
         let directory = directory ?? AppStoragePaths.neteaseMusicCache
         self.directory = directory
         pages = NeteasePageCache(directory: directory)
+        let reportsDirectory = directory.appendingPathComponent("PlaybackReports", isDirectory: true)
+        playbackReports = NeteasePlaybackReportStore(directory: self.directory == AppStoragePaths.neteaseMusicCache ? AppStoragePaths.neteasePlaybackReports : reportsDirectory)
         autoMixFiles = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("AutoMix", isDirectory: true))
         streamCache = OnlineAudioCacheStore(directory: directory.appendingPathComponent("StreamCache", isDirectory: true), defaults: defaults)
         let artwork = artworkCache ?? artworkSession.map { NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: $0) } ?? .shared
@@ -97,10 +100,7 @@ final class NeteaseMusicStore {
             let offline = path.status == .unsatisfied
             let cellular = path.usesInterfaceType(.cellular)
             Task { @MainActor [weak self] in
-                if self?.isOffline != offline {
-                    self?.isOffline = offline
-                    self?.onChange?()
-                }
+                self?.updateOfflineStatus(offline)
                 self?.updateNetworkType(isCellular: cellular)
             }
         }
@@ -152,8 +152,18 @@ final class NeteaseMusicStore {
             restored = true
             if backfillFavoritesPreview { saveSummary() }
             onChange?()
+            _ = playbackReports.loadForFlush(ownerID: session.profile.userID, promoteDraft: true)
+            flushPendingPlaybackReports()
         }
         if refresh { await self.refresh() }
+    }
+
+    func updateOfflineStatus(_ offline: Bool) {
+        guard isOffline != offline else { return }
+        let cameOnline = isOffline && !offline
+        isOffline = offline
+        onChange?()
+        if cameOnline { flushPendingPlaybackReports() }
     }
 
     func updateNetworkType(isCellular cellular: Bool) {
@@ -206,6 +216,7 @@ final class NeteaseMusicStore {
         if let priorOwner {
             autoMixFiles.remove(owner: priorOwner)
             streamCache.remove(owner: priorOwner)
+            playbackReports.removeAll(ownerID: priorOwner)
         }
         guard generation == revision else { return revision }
         confirmedLikes = []; confirmedLikeDates = [:]; hasCompleteLikes = false; individuallyKnownLikes = []
