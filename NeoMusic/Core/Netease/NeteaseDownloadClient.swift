@@ -27,7 +27,7 @@ extension NeteaseMusicClient {
     @concurrent func downloadSongs(ids: [Int64], credential: NeteaseCredential,
         onAuthenticationRequired: (@MainActor @Sendable () -> Void)? = nil) async throws -> [NeteaseDownloadSong] {
         typealias Item = NeteaseSongPayload.Download
-        struct Response: Decodable { let songs: [Item] }
+        struct Response: Decodable { let songs: NeteaseSongPayload.LossyList<Item>? }
         var unique = Set<Int64>(), ordered: [Int64] = []
         for id in ids where unique.insert(id).inserted { ordered.append(id) }
         var songs: [Int64: NeteaseDownloadSong] = Dictionary(minimumCapacity: ordered.count)
@@ -38,7 +38,7 @@ extension NeteaseMusicClient {
                 let batch = ordered[range]
                 let data = try JSONSerialization.data(withJSONObject: batch.map { ["id": $0] })
                 let response: Response = try await read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
-                for item in response.songs where unique.contains(item.id) { songs[item.id] = item.model }
+                for item in response.songs?.items ?? [] where unique.contains(item.id) { songs[item.id] = item.model }
             }
         } else {
             let uniqueIDs = unique
@@ -52,7 +52,7 @@ extension NeteaseMusicClient {
                         try Task.checkCancellation()
                         let data = try JSONSerialization.data(withJSONObject: slice.map { ["id": $0] })
                         let response: Response = try await self.read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
-                        return response.songs.compactMap { uniqueIDs.contains($0.id) ? $0.model : nil }
+                        return (response.songs?.items ?? []).compactMap { uniqueIDs.contains($0.id) ? $0.model : nil }
                     }
                 }
                 for _ in 0..<min(3, ranges.count) { submit(ranges[next]); next += 1 }

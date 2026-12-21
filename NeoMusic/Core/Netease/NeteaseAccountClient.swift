@@ -198,8 +198,8 @@ final class NeteaseAccountClient: Sendable {
     @concurrent func request(path: String, fields: [String: any Sendable] = [:], credential: NeteaseCredential?, profile: EAPIProfile = .account, retryTLS: Bool = false) async throws -> Data {
         let data = try await responseData(path: path, fields: fields, credential: credential, profile: profile, retryTLS: retryTLS)
         do { _ = try JSONDecoder().decode(CheckedResponse<EmptyResponse>.self, from: data) }
-        catch is DecodingError {
-            AppLogger.account.error("transport.response.decode_failed")
+        catch let error as DecodingError {
+            AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
             throw NeteaseAccountError.invalidResponse
         }
         return data
@@ -209,12 +209,30 @@ final class NeteaseAccountClient: Sendable {
         let data = try await responseData(path: path, fields: fields, credential: credential, profile: profile, retryTLS: retryTLS)
         let response: Response
         do { response = try JSONDecoder().decode(CheckedResponse<Response>.self, from: data).value }
-        catch is DecodingError {
-            AppLogger.account.error("transport.response.decode_failed")
+        catch let error as DecodingError {
+            AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
             throw NeteaseAccountError.invalidResponse
         }
         try Task.checkCancellation()
         return response
+    }
+
+    private nonisolated static func decodeErrorSummary(_ error: DecodingError) -> String {
+        func formatPath(_ path: [CodingKey]) -> String {
+            path.isEmpty ? "<root>" : path.map { $0.intValue.map { "[\($0)]" } ?? $0.stringValue }.joined(separator: ".")
+        }
+        switch error {
+        case .keyNotFound(let key, let context):
+            return "keyNotFound(\(formatPath(context.codingPath + [key])))"
+        case .valueNotFound(_, let context):
+            return "valueNotFound(\(formatPath(context.codingPath)))"
+        case .typeMismatch(_, let context):
+            return "typeMismatch(\(formatPath(context.codingPath)))"
+        case .dataCorrupted(let context):
+            return "dataCorrupted(\(formatPath(context.codingPath)))"
+        @unknown default:
+            return "unknown"
+        }
     }
 
     private func responseData(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, profile: EAPIProfile, retryTLS: Bool) async throws -> Data {

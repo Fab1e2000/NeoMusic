@@ -30,7 +30,7 @@ final class NeteaseMusicClient: Sendable {
         let detail = NeteasePlaylistDetail(playlist: response.playlist.model, songs: [], addedTimes: dates,
                                            trackIDs: ids.map(\.id), loadedTrackCount: 0)
         return try await load(detail, through: min(max(trackLimit ?? ids.count, 0), ids.count),
-                              prefetched: prefetched.filter { !$0.unavailable } + (response.playlist.tracks ?? []).map(\.model),
+                              prefetched: prefetched.filter { !$0.unavailable } + (response.playlist.tracks?.items ?? []).map(\.model),
                               credential: credential)
     }
     @concurrent func loadMore(_ detail: NeteasePlaylistDetail, credential: NeteaseCredential?, limit: Int = 100) async throws -> NeteasePlaylistDetail {
@@ -75,11 +75,11 @@ final class NeteaseMusicClient: Sendable {
     }
 
     @concurrent func songs(ids: [Int64], credential: NeteaseCredential?) async throws -> [NeteaseMusicSong] {
-        struct Response: Decodable { let songs: [Song] }
+        struct Response: Decodable { let songs: NeteaseSongPayload.LossyList<Song>? }
         try Task.checkCancellation()
         let data = try JSONSerialization.data(withJSONObject: ids.map { ["id": $0] })
         let response: Response = try await read("/api/v3/song/detail", ["c": String(decoding: data, as: UTF8.self)], credential)
-        return response.songs.map(\.model)
+        return (response.songs?.items ?? []).map(\.model)
     }
 
     @concurrent func homeRecommendations(credential: NeteaseCredential?) async throws -> [NeteaseMusicPlaylist] {
@@ -378,11 +378,11 @@ final class NeteaseMusicClient: Sendable {
         return parts.url
     }
     private struct Playlist: Decodable {
-        struct Creator: Decodable { let userId: Int64; let nickname: String }
+        struct Creator: Decodable { let userId: Int64?; let nickname: String? }
         struct Track: Decodable { let id: Int64; let at: Double? }
-        let id: Int64; let name: String; let creator: Creator; let coverImgUrl: String?; let trackCount: Int; let specialType: Int?; let subscribed: Bool?; let trackIds: [Track]?; let tracks: [Song]?; let createTime: Double?; let updateTime: Double?
+        let id: Int64; let name: String?; let creator: Creator?; let coverImgUrl: String?; let trackCount: Int?; let specialType: Int?; let subscribed: Bool?; let trackIds: [Track]?; let tracks: NeteaseSongPayload.LossyList<Song>?; let createTime: Double?; let updateTime: Double?
         let description: String?; let updateFrequency: String?; let privacy: Int?; let coverImgId: Int64?
-        var model: NeteaseMusicPlaylist { .init(id: id, title: name, creator: creator.nickname, creatorID: creator.userId, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }, description: description, updateFrequency: updateFrequency, privacy: privacy, specialType: specialType, coverID: coverImgId) }
+        var model: NeteaseMusicPlaylist { .init(id: id, title: name ?? "", creator: creator?.nickname ?? "", creatorID: creator?.userId ?? 0, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount ?? 0, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }, description: description, updateFrequency: updateFrequency, privacy: privacy, specialType: specialType, coverID: coverImgId) }
     }
     typealias Song = NeteaseSongPayload.Music
 }

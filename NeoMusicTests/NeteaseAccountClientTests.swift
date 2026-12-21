@@ -1455,6 +1455,79 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(interestSection.items.map(\.title), ["80年代怀旧老歌精选"])
     }
 
+    func testPlaylistDetailToleratesCloudDiskMissingFieldsAndMalformedEntries() async throws {
+        let playlistResponse = """
+        {
+            "code": 200,
+            "playlist": {
+                "id": 457585183,
+                "name": "喜爱歌曲",
+                "creator": { "userId": 328183782, "nickname": "老假三" },
+                "trackCount": 3,
+                "specialType": 5,
+                "trackIds": [
+                    { "id": 101, "at": 1700000000000 },
+                    { "id": 102, "at": 1700000001000 },
+                    { "id": 103, "at": 1700000002000 }
+                ],
+                "tracks": [
+                    {
+                        "id": 101,
+                        "name": "repro_no_meta_test",
+                        "ar": [{ "id": 0, "name": null }],
+                        "al": { "id": 0, "name": null, "picUrl": null },
+                        "dt": null,
+                        "cd": 1
+                    },
+                    { "name": "missing-id" },
+                    null
+                ]
+            }
+        }
+        """
+        let songsResponse = """
+        {
+            "code": 200,
+            "songs": [
+                {
+                    "id": 102,
+                    "name": "无标签云盘曲目",
+                    "ar": null,
+                    "al": null,
+                    "dt": 12000
+                },
+                { "id": "corrupted" },
+                {
+                    "id": 103,
+                    "name": "正常歌曲",
+                    "ar": [{ "id": 1, "name": "正常歌手" }],
+                    "al": { "id": 2, "name": "正常专辑", "picUrl": "http://p1.music.126.net/ok.jpg" },
+                    "dt": 215000
+                }
+            ]
+        }
+        """
+        let transport = NeteaseAccountClient(
+            session: NeteaseReplySequenceProtocol.session([playlistResponse, songsResponse]),
+            deviceID: "FIXEDDEVICE12345678901234567890123456"
+        )
+        let client = NeteaseMusicClient(transport: transport)
+        let detail = try await client.detail(id: 457585183, credential: nil)
+
+        XCTAssertEqual(detail.songs.map(\.id), [101, 102, 103])
+        XCTAssertEqual(detail.songs[0].title, "repro_no_meta_test")
+        XCTAssertEqual(detail.songs[0].artist, "——")
+        XCTAssertEqual(detail.songs[0].album, "——")
+        XCTAssertEqual(detail.songs[0].duration, 0)
+        XCTAssertEqual(detail.songs[0].discNumber, 1)
+        XCTAssertEqual(detail.songs[1].title, "无标签云盘曲目")
+        XCTAssertEqual(detail.songs[1].artist, "——")
+        XCTAssertEqual(detail.songs[1].album, "——")
+        XCTAssertEqual(detail.songs[2].title, "正常歌曲")
+        XCTAssertEqual(detail.songs[2].artist, "正常歌手")
+        XCTAssertEqual(detail.songs[2].album, "正常专辑")
+    }
+
     private func decodeEAPIPayload(_ request: URLRequest) throws -> [String: Any] {
         let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         let hex = String(body.dropFirst("params=".count))
