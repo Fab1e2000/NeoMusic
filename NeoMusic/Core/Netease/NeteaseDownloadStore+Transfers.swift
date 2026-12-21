@@ -97,7 +97,7 @@ extension NeteaseDownloadStore {
             if cancelled {
                 set(.queued, for: job.metadata.song.id); pump(); return
             }
-            AppLogger.download.error("download.transfer.failed")
+            AppLogger.download.error("download.transfer.failed song_id=\(job.metadata.song.id)")
             fail(id, message: message); pump()
         }
     }
@@ -204,6 +204,7 @@ extension NeteaseDownloadStore {
         cleanupTransfer(job)
         if !availableFileIDs.contains(song.id) { availableFileIDs.insert(song.id) }
         set(.downloaded, for: song.id)
+        AppLogger.download.notice("download.completed song_id=\(song.id) quality=\(actual.rawValue, privacy: .public)")
         if let onFileCommitted { onFileCommitted(relative) } else { onRecordsChanged?() }
     }
 

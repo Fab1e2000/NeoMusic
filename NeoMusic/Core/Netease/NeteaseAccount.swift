@@ -402,6 +402,7 @@ final class NeteaseAccount {
     func completeLogin(credential: NeteaseCredential) async throws {
         if let logoutTask { try await logoutTask.value }
         try Task.checkCancellation()
+        AppLogger.account.notice("action.account.login.begin")
         let id = UUID()
         let previousLogin = loginTask
         previousLogin?.cancel()
@@ -452,6 +453,7 @@ final class NeteaseAccount {
                 hasRestored = true
                 validationState = .valid
                 error = nil
+                AppLogger.account.notice("action.account.login.success")
                 refreshAvatar()
                 await activateContent(saved, refresh: false)
                 try checkLogin(id)
@@ -494,6 +496,7 @@ final class NeteaseAccount {
 
     func logout() async throws {
         if let logoutTask { try await logoutTask.value; return }
+        AppLogger.account.notice("action.account.logout.begin")
         let id = UUID()
         logoutID = id
         credentialRevision += 1
@@ -538,6 +541,7 @@ final class NeteaseAccount {
                 hasRestored = true
                 validationState = .signedOut
                 error = nil
+                AppLogger.account.notice("action.account.logout.success")
             } catch {
                 await activateContent(session, refresh: false)
                 if validationState == .validating { validationState = .unverified }

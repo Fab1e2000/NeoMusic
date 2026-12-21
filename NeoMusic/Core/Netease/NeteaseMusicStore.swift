@@ -162,6 +162,7 @@ final class NeteaseMusicStore {
         guard isOffline != offline else { return }
         let cameOnline = isOffline && !offline
         isOffline = offline
+        AppLogger.network.notice("network.state offline=\(offline) cellular=\(self.isCellular)")
         onChange?()
         if cameOnline { flushPendingPlaybackReports() }
     }
@@ -170,6 +171,7 @@ final class NeteaseMusicStore {
         guard isCellular != cellular else { return }
         let previous = playbackQuality
         isCellular = cellular
+        AppLogger.network.notice("network.state offline=\(self.isOffline) cellular=\(cellular)")
         if playbackQuality != previous { onQualityChange?() }
     }
 
@@ -254,6 +256,9 @@ final class NeteaseMusicStore {
             if !force || existingForced { return }
         }
         if !force, let refreshedAt, Date().timeIntervalSince(refreshedAt) < 300 { return }
+        if force {
+            AppLogger.library.notice("action.library.refresh force=true")
+        }
         let task = sessionScope.task { [self] in
             let interval = PerformanceDiagnostics.begin("MusicRefresh")
             defer { PerformanceDiagnostics.end("MusicRefresh", interval) }
@@ -589,6 +594,7 @@ final class NeteaseMusicStore {
         guard generation == revision, !Task.isCancelled else { return }
         let confirmed = fetched?.first { $0.id == id && $0.isSubscribed == true }
         applyPlaylistSubscriptionUpdate(id: id, subscribed: subscribed, fetched: fetched, confirmed: confirmed, readVersion: readVersion)
+        AppLogger.library.notice("action.playlist.subscribe.ok playlist_id=\(id) subscribed=\(subscribed)")
     }
 
     private func applyPlaylistSubscriptionUpdate(id: Int64, subscribed: Bool, fetched: [NeteaseMusicPlaylist]?,
@@ -653,8 +659,10 @@ final class NeteaseMusicStore {
             }
             if failure == nil {
                 commitFavorite(edit)
+                AppLogger.library.notice("action.favorite.ok song_id=\(songID) liked=\(liked)")
             } else {
                 publishFavorites()
+                if let failure { AppLogger.failure(AppLogger.library, "action.favorite.fail", error: failure) }
             }
             onChange?()
             guard latest else { throw CancellationError() }
@@ -683,6 +691,7 @@ final class NeteaseMusicStore {
             var finalError: Error = writeError
             var succeeded = false
             if let favorites, Self.shouldFallbackFavoriteToPlaylistWrite(after: writeError) {
+                AppLogger.library.notice("action.favorite.fallback song_id=\(edit.songID) playlist_id=\(favorites.id)")
                 do {
                     try await run { [client] in
                         try await client.setLikedInPlaylist(playlistID: favorites.id, songID: edit.songID, liked: edit.liked, credential: $0)

@@ -5,7 +5,19 @@ import Foundation
 import Security
 
 final class NeteaseAccountClient: Sendable {
-    enum EAPIProfile: Sendable { case account, playback, search, clientLog, recommend }
+    enum EAPIProfile: Sendable {
+        case account, playback, search, clientLog, recommend
+
+        var diagnosticName: String {
+            switch self {
+            case .account: "account"
+            case .playback: "playback"
+            case .search: "search"
+            case .clientLog: "client_log"
+            case .recommend: "recommend"
+            }
+        }
+    }
     private let session: URLSession
     let deviceID: String
     private let sessionCookies = SessionCookies()
@@ -51,34 +63,42 @@ final class NeteaseAccountClient: Sendable {
 
     @concurrent func profile(credential: NeteaseCredential) async throws -> NeteaseProfile {
         try Task.checkCancellation()
-        let request = try prepareEAPIRequest(credential: credential)
-        let data: Data
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let path = "/api/w/nuser/account/get"
         do {
-            data = try await validatedData(for: request, retryTLS: true)
-        } catch let error as URLError {
-            if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
-            throw NeteaseAccountError.network(error.code)
+            let request = try prepareEAPIRequest(credential: credential)
+            let data: Data
+            do {
+                data = try await validatedData(for: request, retryTLS: true)
+            } catch let error as URLError {
+                if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
+                throw NeteaseAccountError.network(error.code)
+            }
+            let envelope: AccountResponse
+            do { envelope = try JSONDecoder().decode(AccountResponse.self, from: data) }
+            catch {
+                AppLogger.account.error("transport.profile.decode_failed")
+                throw Self.decodingFallbackError(from: data)
+            }
+            try Self.validateCode(envelope.code) { NeteaseAccountError.server(envelope.code) }
+            if envelope.isExplicitlySignedOut { throw NeteaseAccountError.authenticationRequired }
+            guard let profile = envelope.profile else { throw NeteaseAccountError.invalidResponse }
+            guard profile.userId > 0, !profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw NeteaseAccountError.invalidResponse
+            }
+            let avatarURL = profile.avatarUrl.flatMap { value -> URL? in
+                guard var components = URLComponents(string: value),
+                      ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+                      let host = components.host, !host.isEmpty else { return nil }
+                components.scheme = "https"
+                return components.url
+            }
+            Self.logAPIOutcome(channel: "eapi", profile: EAPIProfile.account.diagnosticName, path: path, startedAt: startedAt)
+            return NeteaseProfile(userID: profile.userId, nickname: profile.nickname, avatarURL: avatarURL)
+        } catch {
+            Self.logAPIOutcome(channel: "eapi", profile: EAPIProfile.account.diagnosticName, path: path, startedAt: startedAt, error: error)
+            throw error
         }
-        let envelope: AccountResponse
-        do { envelope = try JSONDecoder().decode(AccountResponse.self, from: data) }
-        catch {
-            AppLogger.account.error("transport.profile.decode_failed")
-            throw Self.decodingFallbackError(from: data)
-        }
-        try Self.validateCode(envelope.code) { NeteaseAccountError.server(envelope.code) }
-        if envelope.isExplicitlySignedOut { throw NeteaseAccountError.authenticationRequired }
-        guard let profile = envelope.profile else { throw NeteaseAccountError.invalidResponse }
-        guard profile.userId > 0, !profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw NeteaseAccountError.invalidResponse
-        }
-        let avatarURL = profile.avatarUrl.flatMap { value -> URL? in
-            guard var components = URLComponents(string: value),
-                  ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
-                  let host = components.host, !host.isEmpty else { return nil }
-            components.scheme = "https"
-            return components.url
-        }
-        return NeteaseProfile(userID: profile.userId, nickname: profile.nickname, avatarURL: avatarURL)
     }
 
     func makeRequest(credential: NeteaseCredential?, path: String = "/api/w/nuser/account/get", fields: [String: any Sendable] = [:], profile: EAPIProfile = .account) throws -> URLRequest {
@@ -196,25 +216,86 @@ final class NeteaseAccountClient: Sendable {
     }
 
     @concurrent func request(path: String, fields: [String: any Sendable] = [:], credential: NeteaseCredential?, profile: EAPIProfile = .account, retryTLS: Bool = false) async throws -> Data {
-        let data = try await responseData(path: path, fields: fields, credential: credential, profile: profile, retryTLS: retryTLS)
-        do { _ = try JSONDecoder().decode(CheckedResponse<EmptyResponse>.self, from: data) }
-        catch let error as DecodingError {
-            AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
-            throw Self.decodingFallbackError(from: data)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            let data = try await responseData(path: path, fields: fields, credential: credential, profile: profile, retryTLS: retryTLS)
+            do { _ = try JSONDecoder().decode(CheckedResponse<EmptyResponse>.self, from: data) }
+            catch let error as DecodingError {
+                AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
+                throw Self.decodingFallbackError(from: data)
+            }
+            Self.logAPIOutcome(channel: "eapi", profile: profile.diagnosticName, path: path, startedAt: startedAt)
+            return data
+        } catch {
+            Self.logAPIOutcome(channel: "eapi", profile: profile.diagnosticName, path: path, startedAt: startedAt, error: error)
+            throw error
         }
-        return data
     }
 
     @concurrent func decoded<Response: Decodable & Sendable>(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, profile: EAPIProfile = .account, retryTLS: Bool = false) async throws -> Response {
-        let data = try await responseData(path: path, fields: fields, credential: credential, profile: profile, retryTLS: retryTLS)
-        let response: Response
-        do { response = try JSONDecoder().decode(CheckedResponse<Response>.self, from: data).value }
-        catch let error as DecodingError {
-            AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
-            throw Self.decodingFallbackError(from: data)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            let data = try await responseData(path: path, fields: fields, credential: credential, profile: profile, retryTLS: retryTLS)
+            let response: Response
+            do { response = try JSONDecoder().decode(CheckedResponse<Response>.self, from: data).value }
+            catch let error as DecodingError {
+                AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
+                throw Self.decodingFallbackError(from: data)
+            }
+            try Task.checkCancellation()
+            Self.logAPIOutcome(channel: "eapi", profile: profile.diagnosticName, path: path, startedAt: startedAt)
+            return response
+        } catch {
+            Self.logAPIOutcome(channel: "eapi", profile: profile.diagnosticName, path: path, startedAt: startedAt, error: error)
+            throw error
         }
-        try Task.checkCancellation()
-        return response
+    }
+
+    private nonisolated static func logAPIOutcome(channel: String, profile: String?, path: String,
+                                                  startedAt: TimeInterval, attempts: Int = 1,
+                                                  error: (any Error)? = nil) {
+        if let error, error is CancellationError || (error as? URLError)?.code == .cancelled {
+            return
+        }
+        let elapsedMs = max(0, Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000))
+        let profileTag = profile ?? "web"
+        if let error {
+            let summary = diagnosticErrorSummary(error)
+            AppLogger.network.error("api.fail channel=\(channel, privacy: .public) profile=\(profileTag, privacy: .public) path=\(path, privacy: .public) ms=\(elapsedMs) attempts=\(attempts) error=\(summary, privacy: .public)")
+        } else if attempts > 1 {
+            AppLogger.network.notice("api.ok channel=\(channel, privacy: .public) profile=\(profileTag, privacy: .public) path=\(path, privacy: .public) ms=\(elapsedMs) attempts=\(attempts)")
+        } else {
+            AppLogger.network.notice("api.ok channel=\(channel, privacy: .public) profile=\(profileTag, privacy: .public) path=\(path, privacy: .public) ms=\(elapsedMs)")
+        }
+    }
+
+    private nonisolated static func diagnosticErrorSummary(_ error: any Error) -> String {
+        switch error {
+        case NeteaseAccountError.authenticationRequired:
+            return "auth_required"
+        case NeteaseAccountError.http(let status):
+            return "http(\(status))"
+        case NeteaseAccountError.emptyResponse(let status):
+            return "empty(\(status))"
+        case NeteaseAccountError.server(let code):
+            return "server(\(code))"
+        case NeteaseAccountError.network(let code):
+            return "network(\(code.rawValue))"
+        case NeteaseAccountError.invalidResponse:
+            return "invalid_response"
+        case NeteaseAccountError.requestEncoding:
+            return "request_encoding"
+        case NeteaseAccountError.keychain(let status):
+            return "keychain(\(status))"
+        case let webError as NeteaseWebResponseError:
+            return "web(\(webError.code))"
+        case let urlError as URLError:
+            return "network(\(urlError.code.rawValue))"
+        case is DecodingError:
+            return "decoding"
+        default:
+            return "other(\((error as NSError).code))"
+        }
     }
 
     private nonisolated static func decodingFallbackError(from data: Data, statusCode: Int = 200, requiresAuthenticationFor301: Bool = true) -> Error {
@@ -536,10 +617,17 @@ final class NeteaseAccountClient: Sendable {
         return PreparedRequest(request: request, authenticated: credential != nil, cookieStorage: storage, sessionCookie: cookie)
     }
     @concurrent func requestWeb(path: String, fields: [String: any Sendable], credential: NeteaseCredential?, retryTLS: Bool = false, retryEmptyResponse: Bool = true) async throws -> Data {
+        let startedAt = ProcessInfo.processInfo.systemUptime
         let attempts = retryEmptyResponse ? 3 : 1
         for attempt in 0..<attempts {
             try Task.checkCancellation()
-            let request = try prepareWebRequest(path: path, fields: fields, credential: credential)
+            let request: PreparedRequest
+            do {
+                request = try prepareWebRequest(path: path, fields: fields, credential: credential)
+            } catch {
+                Self.logAPIOutcome(channel: "weapi", profile: nil, path: path, startedAt: startedAt, attempts: attempt + 1, error: error)
+                throw error
+            }
             do {
                 let data = try await validatedData(for: request, retryTLS: retryTLS)
                 do { _ = try JSONDecoder().decode(CheckedWebResponse.self, from: data) }
@@ -547,15 +635,24 @@ final class NeteaseAccountClient: Sendable {
                     AppLogger.account.error("transport.response.decode_failed path=\(path, privacy: .public) detail=\(Self.decodeErrorSummary(error), privacy: .public)")
                     throw Self.decodingFallbackError(from: data, requiresAuthenticationFor301: false)
                 }
+                Self.logAPIOutcome(channel: "weapi", profile: nil, path: path, startedAt: startedAt, attempts: attempt + 1)
                 return data
             } catch NeteaseAccountError.emptyResponse(let status) {
                 guard attempt + 1 < attempts else {
-                    throw NeteaseAccountError.emptyResponse(status)
+                    let failure = NeteaseAccountError.emptyResponse(status)
+                    Self.logAPIOutcome(channel: "weapi", profile: nil, path: path, startedAt: startedAt, attempts: attempt + 1, error: failure)
+                    throw failure
                 }
+                AppLogger.network.notice("api.retry channel=weapi path=\(path, privacy: .public) attempt=\(attempt + 1) reason=empty(\(status))")
                 try await Task.sleep(for: .milliseconds(180 * (attempt + 1)))
+            } catch {
+                Self.logAPIOutcome(channel: "weapi", profile: nil, path: path, startedAt: startedAt, attempts: attempt + 1, error: error)
+                throw error
             }
         }
-        throw NeteaseAccountError.invalidResponse
+        let failure = NeteaseAccountError.invalidResponse
+        Self.logAPIOutcome(channel: "weapi", profile: nil, path: path, startedAt: startedAt, attempts: attempts, error: failure)
+        throw failure
     }
 
     private struct CheckedWebResponse: Decodable {

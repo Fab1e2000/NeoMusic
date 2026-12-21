@@ -143,6 +143,7 @@ extension NeteaseMusicStore {
         apply(.init(playlist: item, songs: [], addedTimes: [:], trackIDs: [], loadedTrackCount: 0))
         saveSummary()
         onChange?()
+        AppLogger.library.notice("action.playlist.create.ok playlist_id=\(id) public=\(isPublic)")
         return id
     }
 
@@ -172,7 +173,9 @@ extension NeteaseMusicStore {
             listWriteRevision = UUID()
             saveSummary()
             onChange?()
+            AppLogger.library.notice("action.playlist.edit.ok playlist_id=\(id) kind=\(change.diagnosticKind, privacy: .public)")
         } catch {
+            AppLogger.failure(AppLogger.library, "action.playlist.edit.fail", error: error)
             guard revision == generation, !Task.isCancelled else { throw CancellationError() }
             if let fresh = try? await run({ [client] in try await client.detail(id: id, credential: $0, trackLimit: 100) }),
                generation == revision {

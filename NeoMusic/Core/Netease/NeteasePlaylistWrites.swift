@@ -44,6 +44,18 @@ enum NeteaseTrackChange: Sendable {
 enum NeteasePlaylistChange: Sendable {
     case confirmCreation(isPublic: Bool)
     case name(String), description(String), cover(Data), publish, tracks(NeteaseTrackChange), delete
+
+    var diagnosticKind: String {
+        switch self {
+        case .confirmCreation: "confirm_creation"
+        case .name: "name"
+        case .description: "description"
+        case .cover: "cover"
+        case .publish: "publish"
+        case .tracks: "tracks"
+        case .delete: "delete"
+        }
+    }
 }
 
 extension NeteaseMusicClient {

@@ -218,11 +218,24 @@ extension NowPlayingModel {
         message == "音乐文件不可用" ? "文件已移除或不可用" : nil
     }
 
+    static func diagnosticTrackTag(_ song: LibrarySongItem) -> String {
+        if let parsed = OnlineSongIdentity.parseOwnerAndSong(song.id), parsed.songID > 0 {
+            return "online song_id=\(parsed.songID)"
+        }
+        if let colon = song.id.lastIndex(of: ":"),
+           let songID = Int64(song.id[song.id.index(after: colon)...]),
+           songID > 0 {
+            return "guest song_id=\(songID)"
+        }
+        return "local"
+    }
+
     func resolveCurrent(at position: Double, replacing: Bool = false, requiringDownloadedFile: Bool = false,
                         resetRetries: Bool = true,
                         onReplacementFailure: ((String) -> Void)? = nil) {
         guard hasCurrent, let resolveResource else { return }
-        AppLogger.playback.notice("player.resource.request online=\(self.current.onlineOwnerID != nil) replacing=\(replacing) resume=\(position > 0) target=\(position)")
+        let trackTag = Self.diagnosticTrackTag(current)
+        AppLogger.playback.notice("player.resource.request track=\(trackTag, privacy: .public) replacing=\(replacing) resume=\(position > 0) target=\(Int(position))")
         cancelPlaybackRetry(resetCount: resetRetries)
         clearNextPreparation()
         if offlineSong?(current.id) == nil, let owner = current.onlineOwnerID,
@@ -287,7 +300,7 @@ extension NowPlayingModel {
                         self.ensureAudioEngine().load(resource: resource, position: resume, autoplay: autoplay)
                         self.configuringAudio = false
                     }
-                    AppLogger.playback.notice("player.resource.ready replacing=\(replacing) resume=\(resume > 0)")
+                    AppLogger.playback.notice("player.resource.ready track=\(trackTag, privacy: .public) replacing=\(replacing) resume=\(resume > 0)")
                     self.resolvingResource = false
                     self.actualQuality = resource.quality
                     self.resourceTask = nil
@@ -323,7 +336,7 @@ extension NowPlayingModel {
                               self.occurrences[self.currentIndex].id == entry else { return }
                         continue
                     }
-                    AppLogger.playback.notice("player.resource.failed")
+                    AppLogger.playback.error("player.resource.failed track=\(trackTag, privacy: .public) code=\((error as NSError).code)")
                     self.resolvingResource = false; self.resourceTask = nil
                     if !replacing { self.isPlaying = false; self.loadedEntry = nil }
                     if replacementSwapped {
@@ -609,6 +622,7 @@ extension NowPlayingModel {
         guard position.isFinite else { return }
         lastAutoMixHandoff = nil
         let target = max(0, position)
+        AppLogger.playback.notice("action.playback.seek target=\(Int(target))")
         recordReportingSeek(to: target)
         storedElapsed = target
         audio?.seek(to: target, source: source)

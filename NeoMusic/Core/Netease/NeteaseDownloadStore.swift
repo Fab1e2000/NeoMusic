@@ -207,6 +207,11 @@ final class NeteaseDownloadStore {
 
     func enqueue(songIDs: [Int64], forLocalPlaylist: Bool = false) async throws {
         let ids = Array(Set(songIDs)).sorted()
+        if ids.count == 1, let songID = ids.first {
+            AppLogger.download.notice("action.download.enqueue kind=song song_id=\(songID)")
+        } else {
+            AppLogger.download.notice("action.download.enqueue kind=songs count=\(ids.count)")
+        }
         try await plan(key: Self.songPlanKey(ids, forLocalPlaylist: forLocalPlaylist), isSongSelection: !forLocalPlaylist) { saved in
             let values = try await self.downloadSongs(ids: ids, credential: saved.credential)
             return (values, nil)
@@ -225,6 +230,7 @@ final class NeteaseDownloadStore {
     }
 
     func enqueueAlbum(id: Int64) async throws {
+        AppLogger.download.notice("action.download.enqueue kind=album album_id=\(id)")
         try await plan(key: "album:\(id)") { saved in
             let detail = try await self.client.albumDetail(id: id, credential: saved.credential)
             var values = try await self.downloadSongs(ids: detail.songs.map(\.id), credential: saved.credential)
@@ -238,6 +244,7 @@ final class NeteaseDownloadStore {
     }
 
     func enqueuePlaylist(id: Int64) async throws {
+        AppLogger.download.notice("action.download.enqueue kind=playlist playlist_id=\(id)")
         try await plan(key: "playlist:\(id)") { saved in
             let detail = try await self.client.detail(id: id, credential: saved.credential, trackLimit: 0)
             let values = try await self.downloadSongs(ids: detail.orderedTrackIDs, credential: saved.credential)
@@ -434,6 +441,7 @@ final class NeteaseDownloadStore {
     /// Removes downloaded files. Records are kept as provenance so library and queue references
     /// can be remapped to their online identity; availability is derived from the file itself.
     func remove(songIDs: [Int64]) async throws {
+        AppLogger.download.notice("action.download.remove count=\(songIDs.count)")
         await stop(songIDs: songIDs)
         var removedFiles: [URL] = []
         defer {

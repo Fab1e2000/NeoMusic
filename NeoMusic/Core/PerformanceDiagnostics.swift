@@ -11,6 +11,7 @@ enum AppLogger {
     static let library = Logger(subsystem: subsystem, category: "Library")
     static let download = Logger(subsystem: subsystem, category: "Download")
     static let account = Logger(subsystem: subsystem, category: "Account")
+    static let network = Logger(subsystem: subsystem, category: "Network")
     static let navigation = Logger(subsystem: subsystem, category: "Navigation")
     static let ui = Logger(subsystem: subsystem, category: "UI")
 

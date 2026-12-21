@@ -527,6 +527,11 @@ final class NeteaseArtistStore {
         }
         try check(token)
         if let error = errors[key] { throw NSError(domain: "NeteaseArtist", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+        if artist {
+            AppLogger.library.notice("action.artist.subscribe.ok artist_id=\(id) subscribed=\(subscribed)")
+        } else {
+            AppLogger.library.notice("action.album.subscribe.ok album_id=\(id) subscribed=\(subscribed)")
+        }
     }
     func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }

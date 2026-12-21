@@ -323,6 +323,7 @@ final class NowPlayingModel {
     func togglePlayback() {
         guard hasCurrent else { return }
         isPlaying.toggle()
+        AppLogger.playback.notice("action.playback.toggle playing=\(self.isPlaying) track=\(Self.diagnosticTrackTag(self.current), privacy: .public)")
         if isPlaying {
             if loadedEntry == occurrences[currentIndex].id, audio?.error == nil, !retryingPlayback {
                 audio?.play()
@@ -343,6 +344,7 @@ final class NowPlayingModel {
 
     func retryCurrentPlayback() {
         guard hasCurrent else { errorMessage = nil; return }
+        AppLogger.playback.notice("action.playback.retry track=\(Self.diagnosticTrackTag(self.current), privacy: .public)")
         errorMessage = nil
         isPlaying = true
         startCurrent(at: elapsed)
@@ -350,6 +352,7 @@ final class NowPlayingModel {
 
     func skipForward() {
         guard canSkipForward else { return }
+        AppLogger.playback.notice("action.playback.skip dir=forward")
         guard next != nil else {
             if let tailContinuation { replenish(tailContinuation, true, false); return }
             if repeatMode == .all && hasCurrent { select(0) }
@@ -360,6 +363,7 @@ final class NowPlayingModel {
     }
 
     func skipBackward() {
+        AppLogger.playback.notice("action.playback.skip dir=backward restart=\(self.liveElapsed > 3)")
         if liveElapsed > 3 {
             seek(to: 0, source: .previous)
             return
@@ -382,6 +386,7 @@ final class NowPlayingModel {
 
     func select(_ index: Int, at position: Double = 0) {
         guard occurrences.indices.contains(index) else { return }
+        AppLogger.playback.notice("action.playback.select index=\(index) track=\(Self.diagnosticTrackTag(self.occurrences[index].song), privacy: .public)")
         if index != currentIndex {
             finishReportingSession(reason: .ui)
         }
@@ -423,6 +428,7 @@ final class NowPlayingModel {
     }
 
     func clearQueue() {
+        AppLogger.playback.notice("action.playback.clear_queue")
         finishReportingSession(reason: .interrupt)
         pendingPlay = nil
         stopAutomaticContinuation()
@@ -598,6 +604,7 @@ final class NowPlayingModel {
     }
 
     private func startQueue(continuation: PlaybackQueueContinuation?) {
+        AppLogger.playback.notice("action.playback.start count=\(self.occurrences.count) index=\(self.currentIndex) shuffled=\(self.isShuffled) track=\(Self.diagnosticTrackTag(self.current), privacy: .public)")
         self.continuation = continuation
         if continuation?.kind == .recommendations {
             hasRecommendationBatch = true

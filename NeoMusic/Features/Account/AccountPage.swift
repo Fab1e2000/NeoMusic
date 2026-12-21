@@ -80,10 +80,12 @@ struct AccountPage: View {
                         }
                     }
                     .accessibilityIdentifier("account.checkUpdates")
+                    AccountDiagnosticsExportRow(account: account)
+                } footer: {
+                    Text("导出最近 15 分钟的脱敏诊断日志用于排查问题，不包含登录凭证、手机号或歌名等隐私信息。")
                 }
                 #if DEBUG
                 Section {
-                    AccountDiagnosticsExportRow()
                     AccountHomeBlocksProbeRow(account: account)
                 }
                 #endif
@@ -137,8 +139,27 @@ struct AccountPage: View {
         }
         .presentationSizing(.page)
         .modifier(MusicQualityFeedback(isVisible: path.contains(.quality)))
+        .onAppear {
+            AppLogger.navigation.notice("nav.account.open")
+        }
+        .onChange(of: path) { _, current in
+            let destination = current.last.map(Self.diagnosticRouteName) ?? "root"
+            AppLogger.navigation.notice("nav.account.route page=\(destination, privacy: .public)")
+        }
         .onChange(of: account.profile?.userID) { previous, current in
             if previous != nil, current == nil { path.removeAll() }
+        }
+    }
+
+    private static func diagnosticRouteName(_ route: AccountRoute) -> String {
+        switch route {
+        case .settings: "settings"
+        case .login: "login"
+        case .quality: "quality"
+        case .cache: "cache"
+        case .tabs: "tabs"
+        case .developerMessage: "developer_message"
+        case .checkUpdates: "check_updates"
         }
     }
 
@@ -149,51 +170,158 @@ struct AccountPage: View {
     }
 }
 
-#if DEBUG
 private struct AccountDiagnosticsExportRow: View {
-    private struct Report: Transferable {
-        let data: Data
-
-        static var transferRepresentation: some TransferRepresentation {
-            DataRepresentation(exportedContentType: .plainText) { $0.data }
-        }
-    }
-
+    let account: NeteaseAccount
     @State private var isCollecting = false
-    @State private var presentExporter = false
+    @State private var isPresentingShareSheet = false
     @State private var exportFailed = false
-    @State private var report: Report?
+    @State private var shareSource = DiagnosticsShareSource()
 
     var body: some View {
-        Button("导出诊断日志", systemImage: "doc.badge.arrow.up") {
+        Button {
             isCollecting = true
+        } label: {
+            HStack {
+                Text("导出诊断日志")
+                    .foregroundStyle(.primary)
+                Spacer()
+                if isCollecting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
         }
-        .disabled(isCollecting || presentExporter)
+        .background { DiagnosticsShareAnchor(source: shareSource) }
+        .disabled(isCollecting || isPresentingShareSheet)
+        .accessibilityIdentifier("account.exportDiagnostics")
         .task(id: isCollecting) {
             guard isCollecting else { return }
             defer { isCollecting = false }
+            let environment = makeEnvironment()
             do {
-                let text = try await DiagnosticsLogExporter.report()
-                try Task.checkCancellation()
-                report = Report(data: Data(text.utf8))
-                presentExporter = true
+                let fileURL = try await DiagnosticsLogExporter.writeTemporaryReport(environment: environment)
+                if Task.isCancelled {
+                    DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
+                    return
+                }
+                isPresentingShareSheet = true
+                let presented = shareSource.share(fileURL) {
+                    DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
+                    isPresentingShareSheet = false
+                }
+                if !presented {
+                    DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
+                    isPresentingShareSheet = false
+                    exportFailed = true
+                }
             } catch is CancellationError {
             } catch {
                 exportFailed = true
             }
         }
-        .fileExporter(isPresented: $presentExporter, item: report, contentTypes: [.plainText],
-                      defaultFilename: "NeoMusic-Diagnostics.txt") { result in
-            report = nil
-            if case .failure = result { exportFailed = true }
-        } onCancellation: {
-            report = nil
-        }
         .alert("无法导出诊断日志", isPresented: $exportFailed) {
             Button("好", role: .cancel) {}
         }
     }
+
+    private func makeEnvironment() -> DiagnosticsLogExporter.Environment {
+        let rawBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let buildNumber = rawBuild.isEmpty ? "unknown" : rawBuild
+        #if DEBUG
+        let buildConfiguration = "debug"
+        #else
+        let buildConfiguration = "release"
+        #endif
+        let device = UIDevice.current
+        let idiom: String = switch device.userInterfaceIdiom {
+        case .phone: "phone"
+        case .pad: "pad"
+        default: "other"
+        }
+        let networkStatus: String = if let music = account.music {
+            music.isOffline ? "offline" : (music.isCellular ? "cellular" : "wifi")
+        } else {
+            "unknown"
+        }
+        let accountState: String = switch account.validationState {
+        case .signedOut: "signed_out"
+        case .validating: "validating"
+        case .valid: "signed_in"
+        case .unverified: "unverified"
+        case .requiresLogin: "requires_login"
+        }
+        return DiagnosticsLogExporter.Environment(
+            appVersion: Bundle.main.neoMusicShortVersion,
+            buildNumber: buildNumber,
+            buildConfiguration: buildConfiguration,
+            osVersion: "\(device.systemName) \(device.systemVersion)",
+            deviceModel: DiagnosticsLogExporter.Environment.hardwareModel(),
+            deviceIdiom: idiom,
+            networkStatus: networkStatus,
+            accountState: accountState,
+            wifiQuality: account.music?.wifiQuality.rawValue,
+            cellularQuality: account.music?.cellularQuality.rawValue,
+            downloadQuality: account.downloads?.quality.rawValue,
+            downloadAllowsCellular: account.downloads?.allowsCellular,
+            immersiveMode: UserDefaults.standard.bool(forKey: AppDefaultsKey.immersiveModeEnabled),
+            autoMixEnabled: UserDefaults.standard.bool(forKey: AppDefaultsKey.autoMixEnabled)
+        )
+    }
 }
+
+@MainActor
+private final class DiagnosticsShareSource {
+    weak var view: UIView?
+
+    func share(_ fileURL: URL, onDismiss: @escaping @MainActor () -> Void) -> Bool {
+        guard let view, let presenter = Self.topPresenter(for: view),
+              presenter.presentedViewController == nil else { return false }
+        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        activity.completionWithItemsHandler = { _, _, _, _ in
+            Task { @MainActor in onDismiss() }
+        }
+        if let popover = activity.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = view.bounds
+            popover.permittedArrowDirections = [.up, .down]
+        }
+        presenter.present(activity, animated: true)
+        return true
+    }
+
+    private static func topPresenter(for view: UIView) -> UIViewController? {
+        var responder: UIResponder? = view
+        while let current = responder {
+            if let controller = current as? UIViewController {
+                var top = controller
+                while let presented = top.presentedViewController, !presented.isBeingDismissed {
+                    top = presented
+                }
+                return top
+            }
+            responder = current.next
+        }
+        return nil
+    }
+}
+
+private struct DiagnosticsShareAnchor: UIViewRepresentable {
+    let source: DiagnosticsShareSource
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        source.view = view
+    }
+}
+
+#if DEBUG
 
 private struct AccountHomeBlocksProbeRow: View {
     let account: NeteaseAccount
