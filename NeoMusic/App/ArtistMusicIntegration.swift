@@ -394,12 +394,17 @@ import Observation
                     artwork: artwork(value.artworkURL), artworkURL: url, favorite: favorite)
             }
     }
+    static func isSingleOrEPRelease(_ type: String) -> Bool {
+        let normalized = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "single" || normalized == "ep" || normalized == "ep/single"
+    }
+
     func artistDetail(_ id: Int64) -> ArtistDetail? { state("artist:\(id)").artist }
     private func makeArtistDetail(_ id: Int64) -> ArtistDetail? {
         guard store?.userID == owner, let value = store?.details[id] else { return nil }
         let releases = store?.releases[id] ?? []
-        let singles = releases.filter { ["Single", "EP"].contains($0.type) }
-        let albums = releases.filter { $0.type == "专辑" || $0.type == "Album" }
+        let singles = releases.filter { Self.isSingleOrEPRelease($0.type) }
+        let albums = releases.filter { !Self.isSingleOrEPRelease($0.type) }
         var latest = releases.first.map(albumItem)
         if let first = releases.first { latest?.subtitle = "\(first.trackCount) 首歌曲" }
         var detail = ArtistDetail(name: value.artist.name, artwork: artwork(value.artist.artworkURL), isFavorite: subscribedArtistIDs.contains(id), albums: albums.map(releaseItem), id: "catalog:artist:\(id)", biography: value.biography, songs: value.songs.map(songItem), singles: singles.map(releaseItem), similar: (store?.similar[id] ?? []).map(artistItem), latest: latest, latestCaption: Self.albumReleaseDateText(releases.first?.publishTime), shareURL: value.artist.shareURL)

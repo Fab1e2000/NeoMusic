@@ -512,9 +512,11 @@ extension NowPlayingModel {
             let nextSong = next.map { occurrences[$0].song }
             let nextURL = nextSong.flatMap { resolveURL?($0.id) }
             let consecutive = nextSong.map { hasCurrent && Self.isConsecutiveAlbumPair(current, $0) } ?? false
+            let disablesAutoMix = repeatMode == .one || (hasCurrent && nextEntry == currentEntryID)
             preparedResourceMetadata = nextURL.map { ($0, nil) }
             audio.prepareNext(url: nextURL, songID: nextSong?.id, entryID: nextEntry,
-                              prefersGaplessTransition: consecutive)
+                              prefersGaplessTransition: consecutive,
+                              disablesAutoMix: disablesAutoMix)
             return
         }
         guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
@@ -524,6 +526,7 @@ extension NowPlayingModel {
         }
         let song = occurrences[next].song
         let consecutiveAlbumPair = Self.isConsecutiveAlbumPair(current, song)
+        let disablesAutoMix = repeatMode == .one || occurrences[next].id == currentEntryID
         let needsNetwork = song.isOnline && offlineSong?(song.id) == nil
         if needsNetwork {
             guard hasResolvedOnlineIdentity, let owner = song.onlineOwnerID, owner == resolvedOnlineOwnerID,
@@ -547,6 +550,7 @@ extension NowPlayingModel {
             resource.songID = target.songID
             resource.entryID = target.entry
             resource.prefersGaplessTransition = consecutiveAlbumPair
+            resource.disablesAutoMix = disablesAutoMix
             self.preparedEntry = target.entry
             self.preparedResourceMetadata = (resource.url, resource.quality)
             audio.prepareNext(resource: resource)
@@ -688,6 +692,7 @@ extension NowPlayingModel {
         preparedEntry = nextEntry
         let nextURL = nextSong.flatMap { resolveURL($0.id) }
         let consecutiveAlbumPair = nextSong.map { Self.isConsecutiveAlbumPair(current, $0) } ?? false
+        let disablesAutoMix = repeatMode == .one || nextEntry == currentEntryID
         preparedResourceMetadata = nextURL.map { ($0, nil) }
         ensureAudioEngine().load(
             url: url,
@@ -697,6 +702,7 @@ extension NowPlayingModel {
             entryID: currentEntry,
             nextEntryID: nextEntry,
             nextPrefersGaplessTransition: consecutiveAlbumPair,
+            nextDisablesAutoMix: disablesAutoMix,
             position: position,
             autoplay: autoplay
         )

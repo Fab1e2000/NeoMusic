@@ -104,72 +104,177 @@ extension NeteaseMusicClient {
     }
 
     /// Builds a continuous station queue for a Similar Artists hero card by interleaving
-    /// the seed artists' signature tracks and expanding with related artists when needed.
+    /// the seed artists' signature tracks and expanding with related artists.
     @concurrent func similarArtistStationSongs(
         artistIDs: [Int64],
-        credential: NeteaseCredential?
+        credential: NeteaseCredential?,
+        limit: Int = 20
     ) async throws -> [NeteaseMusicSong] {
-        var seenIDs = Set<Int64>()
-        let uniqueSeedIDs = artistIDs.filter { $0 > 0 && seenIDs.insert($0).inserted }
+        var seenArtistIDs = Set<Int64>()
+        let uniqueSeedIDs = artistIDs.filter { $0 > 0 && seenArtistIDs.insert($0).inserted }
         guard !uniqueSeedIDs.isEmpty else { throw NeteaseHomeActionError.emptySongs }
 
+        let boundedLimit = max(1, limit)
         let primaryIDs = Array(uniqueSeedIDs.prefix(3))
-        let seedTracksByArtist = await fetchHotSongsByArtist(ids: primaryIDs, credential: credential)
+        let relatedSeedIDs = Array(primaryIDs.prefix(2))
 
-        var orderedBuckets: [[NeteaseMusicSong]] = primaryIDs.compactMap { id in
-            guard let tracks = seedTracksByArtist[id], !tracks.isEmpty else { return nil }
-            return tracks
+        async let seedTracksTask = fetchHotSongsByArtist(ids: primaryIDs, credential: credential)
+        async let relatedArtistsTask = fetchSimilarArtistsByArtist(ids: relatedSeedIDs, credential: credential)
+        let (seedTracksByArtist, relatedBySeed) = await (seedTracksTask, relatedArtistsTask)
+        try Task.checkCancellation()
+
+        var anySucceeded = false
+        var firstError: Error?
+        var orderedBuckets: [[NeteaseMusicSong]] = []
+        for id in primaryIDs {
+            guard let outcome = seedTracksByArtist[id] else { continue }
+            switch outcome {
+            case .success(let tracks):
+                anySucceeded = true
+                if !tracks.isEmpty { orderedBuckets.append(tracks) }
+            case .failure(let error):
+                if Self.shouldRethrowStationError(error) { throw error }
+                if firstError == nil { firstError = error }
+            }
         }
 
-        if let firstArtistID = primaryIDs.first {
-            let related = (try? await similarArtists(id: firstArtistID, credential: credential)) ?? []
-            let extraIDs = related.map(\.id).filter { $0 > 0 && seenIDs.insert($0).inserted }.prefix(2)
-            if !extraIDs.isEmpty {
-                let extraTracksByArtist = await fetchHotSongsByArtist(ids: Array(extraIDs), credential: credential)
-                for id in extraIDs {
-                    if let tracks = extraTracksByArtist[id], !tracks.isEmpty {
-                        orderedBuckets.append(tracks)
-                    }
+        var relatedLists: [[Int64]] = []
+        for id in relatedSeedIDs {
+            guard let outcome = relatedBySeed[id] else { continue }
+            switch outcome {
+            case .success(let artists):
+                anySucceeded = true
+                relatedLists.append(artists.map(\.id))
+            case .failure(let error):
+                if Self.shouldRethrowStationError(error) { throw error }
+                if firstError == nil { firstError = error }
+            }
+        }
+
+        let maxRelatedArtists = max(2, 5 - primaryIDs.count)
+        let extraIDs = Array(
+            Self.interleaveArtistIDs(relatedLists, excluding: seenArtistIDs).prefix(maxRelatedArtists)
+        )
+        if !extraIDs.isEmpty {
+            let extraTracksByArtist = await fetchHotSongsByArtist(ids: extraIDs, credential: credential)
+            try Task.checkCancellation()
+            for id in extraIDs {
+                guard let outcome = extraTracksByArtist[id] else { continue }
+                switch outcome {
+                case .success(let tracks):
+                    anySucceeded = true
+                    if !tracks.isEmpty { orderedBuckets.append(tracks) }
+                case .failure(let error):
+                    if Self.shouldRethrowStationError(error) { throw error }
+                    if firstError == nil { firstError = error }
                 }
             }
         }
 
         var station: [NeteaseMusicSong] = []
         var seenSongs = Set<Int64>()
-        let maxPerArtist = 15
-        for round in 0..<maxPerArtist {
-            for bucket in orderedBuckets {
-                guard round < bucket.count else { continue }
-                let song = bucket[round]
-                guard song.id > 0, !song.unavailable, seenSongs.insert(song.id).inserted else { continue }
-                station.append(song)
-                if station.count >= 45 { break }
+        var cursors = Array(repeating: 0, count: orderedBuckets.count)
+        var progressed = true
+        while progressed && station.count < boundedLimit {
+            progressed = false
+            for bucketIndex in orderedBuckets.indices {
+                let bucket = orderedBuckets[bucketIndex]
+                while cursors[bucketIndex] < bucket.count {
+                    let song = bucket[cursors[bucketIndex]]
+                    cursors[bucketIndex] += 1
+                    guard song.id > 0, !song.unavailable, seenSongs.insert(song.id).inserted else { continue }
+                    station.append(song)
+                    progressed = true
+                    break
+                }
+                if station.count >= boundedLimit { break }
             }
-            if station.count >= 45 { break }
         }
 
-        guard !station.isEmpty else { throw NeteaseHomeActionError.emptySongs }
-        return station
+        if !station.isEmpty { return station }
+        if !anySucceeded, let firstError { throw firstError }
+        throw NeteaseHomeActionError.emptySongs
     }
 
-    @concurrent private func fetchHotSongsByArtist(
+    @concurrent func fetchHotSongsByArtist(
         ids: [Int64],
         credential: NeteaseCredential?
-    ) async -> [Int64: [NeteaseMusicSong]] {
-        await withTaskGroup(of: (Int64, [NeteaseMusicSong]).self) { group in
+    ) async -> [Int64: Result<[NeteaseMusicSong], Error>] {
+        guard !ids.isEmpty else { return [:] }
+        return await withTaskGroup(of: (Int64, Result<[NeteaseMusicSong], Error>).self) { group in
             for id in ids {
                 group.addTask {
-                    let detail = try? await self.artistDetail(id: id, credential: credential)
-                    let valid = (detail?.songs ?? []).filter { $0.id > 0 && !$0.unavailable }
-                    return (id, valid)
+                    do {
+                        let detail = try await self.artistDetail(id: id, credential: credential)
+                        let valid = detail.songs.filter { $0.id > 0 && !$0.unavailable }
+                        return (id, .success(valid))
+                    } catch {
+                        return (id, .failure(error))
+                    }
                 }
             }
-            var result: [Int64: [NeteaseMusicSong]] = [:]
-            for await (id, songs) in group {
-                result[id] = songs
+            var result: [Int64: Result<[NeteaseMusicSong], Error>] = [:]
+            for await (id, outcome) in group {
+                result[id] = outcome
             }
             return result
         }
+    }
+
+    @concurrent func fetchSimilarArtistsByArtist(
+        ids: [Int64],
+        credential: NeteaseCredential?
+    ) async -> [Int64: Result<[NeteaseArtistReference], Error>] {
+        guard !ids.isEmpty else { return [:] }
+        return await withTaskGroup(of: (Int64, Result<[NeteaseArtistReference], Error>).self) { group in
+            for id in ids {
+                group.addTask {
+                    do {
+                        let artists = try await self.similarArtists(id: id, credential: credential)
+                        return (id, .success(artists))
+                    } catch {
+                        return (id, .failure(error))
+                    }
+                }
+            }
+            var result: [Int64: Result<[NeteaseArtistReference], Error>] = [:]
+            for await (id, outcome) in group {
+                result[id] = outcome
+            }
+            return result
+        }
+    }
+
+    nonisolated static func interleaveArtistIDs(
+        _ lists: [[Int64]],
+        excluding: Set<Int64> = []
+    ) -> [Int64] {
+        var seen = excluding
+        var result: [Int64] = []
+        var cursors = Array(repeating: 0, count: lists.count)
+        var progressed = true
+        while progressed {
+            progressed = false
+            for listIndex in lists.indices {
+                let list = lists[listIndex]
+                while cursors[listIndex] < list.count {
+                    let id = list[cursors[listIndex]]
+                    cursors[listIndex] += 1
+                    guard id > 0, seen.insert(id).inserted else { continue }
+                    result.append(id)
+                    progressed = true
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func shouldRethrowStationError(_ error: Error) -> Bool {
+        Task.isCancelled
+            || error is CancellationError
+            || (error as? URLError)?.code == .cancelled
+            || error as? NeteaseAccountError == .authenticationRequired
     }
 
     private nonisolated static func recommendPageFields(

@@ -44,6 +44,7 @@ final class AppRuntime {
         if container.playbackAccountID != currentOwner {
             container.playbackAccountID = currentOwner
         }
+        onlineLibrary.syncAccountWriter()
     }
 
     private func observeAccountSessionIfNeeded() {

@@ -105,7 +105,14 @@ final class NowPlayingModel {
         didSet {
             if !applyingState {
                 if repeatMode != .off { stopAutomaticContinuation() }
+                if isRoamingContinuation, repeatMode == .all {
+                    repeatMode = .off
+                    return
+                }
                 prepareNext()
+                if oldValue == .one, repeatMode == .off, let continuation, isRoamingContinuation {
+                    replenish(continuation, false, false)
+                }
             }
             updateRemoteCommandAvailability()
             saveQueue()
@@ -149,7 +156,14 @@ final class NowPlayingModel {
         }
         set { savedSourceTitle = newValue }
     }
-    var continuation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
+    var continuation: PlaybackQueueContinuation? {
+        didSet {
+            if !applyingState, isRoamingContinuation, repeatMode == .all {
+                repeatMode = .off
+            }
+            updateRemoteCommandAvailability()
+        }
+    }
     var userQueuedIDs: Set<UUID> = []
     var pendingPlay: PendingPlay?
     var onCollectionPlaybackStarted: ((PlaybackCollectionReference) -> Void)?
@@ -181,6 +195,7 @@ final class NowPlayingModel {
     var canAutomaticallyContinue: Bool { hasCurrent && recommendationOwner?(current) != nil }
     var pendingRecommendation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
     var isAutomaticContinuationEnabled: Bool { pendingRecommendation != nil || continuation?.kind == .recommendations }
+    var isRoamingContinuation: Bool { continuation?.isRoaming == true && !isAutomaticContinuationEnabled }
     var hasRecommendationBatch = false
     var suspended: [QueueOccurrence] = [] { didSet { cachedQueueContent = nil } }
     var recommendedEntries = Set<UUID>()
@@ -657,6 +672,10 @@ final class NowPlayingModel {
     }
 
     func cycleRepeat() {
+        if isRoamingContinuation {
+            repeatMode = repeatMode == .one ? .off : .one
+            return
+        }
         repeatMode = switch repeatMode {
         case .off: .all
         case .all: .one

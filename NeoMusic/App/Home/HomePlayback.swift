@@ -574,6 +574,45 @@ extension HomeMusicIntegration {
         return relayIDs
     }
 
+    private func similarRelayArtistIDs(for continuation: PlaybackQueueContinuation) -> [Int64] {
+        let occurrences = player.occurrences
+        guard !occurrences.isEmpty else { return [] }
+        let maxRelayArtists = 8
+        var seen = Set(continuation.sourceIDs ?? [])
+        var relayIDs: [Int64] = []
+
+        func appendArtists(at index: Int) {
+            guard relayIDs.count < maxRelayArtists else { return }
+            let song = occurrences[index].song
+            guard let parsed = OnlineSongIdentity.parseOwnerAndSong(song.id),
+                  parsed.ownerID == continuation.ownerID,
+                  parsed.songID > 0 else { return }
+            for ref in song.artistReferences {
+                guard let artistID = CatalogRouteIdentity.parseArtistID(ref.id),
+                      artistID > 0,
+                      seen.insert(artistID).inserted else { continue }
+                relayIDs.append(artistID)
+                if relayIDs.count == maxRelayArtists { return }
+            }
+        }
+
+        let pivot = min(player.currentIndex, occurrences.count - 1)
+        if pivot >= 0 {
+            for index in stride(from: pivot, through: 0, by: -1) {
+                appendArtists(at: index)
+                if relayIDs.count == maxRelayArtists { return relayIDs }
+            }
+        }
+        let tailStart = max(pivot + 1, 0)
+        if tailStart < occurrences.count {
+            for index in tailStart..<occurrences.count {
+                appendArtists(at: index)
+                if relayIDs.count == maxRelayArtists { return relayIDs }
+            }
+        }
+        return relayIDs
+    }
+
     private func fillRoaming(continuation: PlaybackQueueContinuation, generation: UUID) async {
         var scheduleNext = false
         defer {
@@ -596,7 +635,13 @@ extension HomeMusicIntegration {
             switch continuation.kind {
             case .similarArtistRoaming:
                 if let ids = continuation.sourceIDs, !ids.isEmpty {
-                    songs = try await home.nextSimilarRoamingSongs(sourceType: .artist, sourceIDs: ids, excluding: excludedSongIDs)
+                    let relayArtistIDs = similarRelayArtistIDs(for: continuation)
+                    songs = try await home.nextSimilarRoamingSongs(
+                        sourceType: .artist,
+                        sourceIDs: ids,
+                        relaySeedIDs: relayArtistIDs,
+                        excluding: excludedSongIDs
+                    )
                 } else {
                     songs = try await home.nextRoamingSongs()
                 }

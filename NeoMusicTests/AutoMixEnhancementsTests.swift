@@ -275,4 +275,92 @@ final class AutoMixEnhancementsTests: XCTestCase {
     func testNeteaseAutoMixAnalysisCacheVersionMatchesV3() {
         XCTAssertEqual(NeteaseAutoMixFiles.analysisDirectoryName, "BeatNet-4934cc9-v3")
     }
+
+    @MainActor
+    func testAutoMixSkipsSelfRepeatAndSameSongTransitions() async throws {
+        actor PlanCounter {
+            var count = 0
+            func record() { count += 1 }
+        }
+        let counter = PlanCounter()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audioA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 6)
+        let audioB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 6)
+
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            await counter.record()
+            return AutoMixTransitionPlan(
+                kind: .fallback,
+                outgoingStartTime: 4,
+                incomingStartTime: 0,
+                duration: 2,
+                outgoingEndPlaybackRate: 1,
+                incomingStartPlaybackRate: 1
+            )
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let trackA = LibrarySongItem(id: "song-a", title: "A", artist: "Artist", album: "Album",
+                                     albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        let model = NowPlayingModel(queue: [trackA], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let savedAutoMixEnabled = model.isAutoMixEnabled
+        defer {
+            model.isAutoMixEnabled = savedAutoMixEnabled
+            model.shutdownPlayback()
+            engine.shutdown()
+        }
+
+        model.isAutoMixEnabled = true
+        model.repeatMode = .one
+        model.configurePlayback(resolveURL: { $0 == "song-a" ? audioA : audioB },
+                                persistenceURL: root.appendingPathComponent("queue.json"))
+
+        func waitForStatus(_ expected: String) async throws {
+            for _ in 0..<100 {
+                if engine.autoMixStatus == expected { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("Expected autoMixStatus '\(expected)', got '\(engine.autoMixStatus ?? "nil")'")
+        }
+
+        // Case 1: Repeat One skips AutoMix planning and reports single-loop status.
+        model.startCurrent()
+        try await waitForStatus("单曲循环时不使用 AutoMix，将完整播放并重头开始。")
+        let afterRepeatOne = await counter.count
+        XCTAssertEqual(afterRepeatOne, 0)
+
+        // Case 2: Consecutive duplicate entries of the same song (different entryIDs) skip AutoMix planning.
+        engine.load(
+            url: audioA,
+            nextURL: audioA,
+            songID: "song-a",
+            nextSongID: "song-a",
+            entryID: UUID(),
+            nextEntryID: UUID(),
+            nextDisablesAutoMix: false,
+            autoplay: false
+        )
+        try await waitForStatus("相同曲目连续播放，使用常规衔接。")
+        let afterDuplicateSong = await counter.count
+        XCTAssertEqual(afterDuplicateSong, 0)
+
+        // Case 3: Distinct songs still invoke AutoMix planning normally.
+        engine.load(
+            url: audioA,
+            nextURL: audioB,
+            songID: "song-a",
+            nextSongID: "song-b",
+            entryID: UUID(),
+            nextEntryID: UUID(),
+            nextDisablesAutoMix: false,
+            autoplay: false
+        )
+        for _ in 0..<100 {
+            if await counter.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterDistinctSongs = await counter.count
+        XCTAssertEqual(afterDistinctSongs, 1)
+        await model.flushQueuePersistence()
+    }
 }

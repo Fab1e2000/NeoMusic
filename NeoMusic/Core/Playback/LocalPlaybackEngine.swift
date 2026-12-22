@@ -14,6 +14,7 @@ struct PlaybackResource: Sendable {
     var autoMixSource: AutoMixRemoteSource? = nil
     var streamCache: OnlineStreamCachePlan? = nil
     var prefersGaplessTransition: Bool = false
+    var disablesAutoMix: Bool = false
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }
@@ -333,11 +334,13 @@ struct PlaybackResource: Sendable {
 
     func load(url: URL, nextURL: URL? = nil, songID: String? = nil, nextSongID: String? = nil,
               entryID: UUID? = nil, nextEntryID: UUID? = nil, nextPrefersGaplessTransition: Bool = false,
+              nextDisablesAutoMix: Bool = false,
               position: Double = 0, autoplay: Bool = false) {
         load(resource: PlaybackResource(url: url, songID: songID, entryID: entryID),
              next: nextURL.map {
                  PlaybackResource(url: $0, songID: nextSongID, entryID: nextEntryID,
-                                  prefersGaplessTransition: nextPrefersGaplessTransition)
+                                  prefersGaplessTransition: nextPrefersGaplessTransition,
+                                  disablesAutoMix: nextDisablesAutoMix)
              }, position: position, autoplay: autoplay)
     }
 
@@ -364,10 +367,11 @@ struct PlaybackResource: Sendable {
     }
 
     func prepareNext(url: URL?, expiresAt: Date? = nil, songID: String? = nil, entryID: UUID? = nil,
-                     prefersGaplessTransition: Bool = false) {
+                     prefersGaplessTransition: Bool = false, disablesAutoMix: Bool = false) {
         prepareNext(resource: url.map {
             PlaybackResource(url: $0, expiresAt: expiresAt, songID: songID, entryID: entryID,
-                             prefersGaplessTransition: prefersGaplessTransition)
+                             prefersGaplessTransition: prefersGaplessTransition,
+                             disablesAutoMix: disablesAutoMix)
         })
     }
 

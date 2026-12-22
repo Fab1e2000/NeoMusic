@@ -1232,6 +1232,52 @@ final class NeteaseAccountTests: XCTestCase {
         XCTAssertEqual(validations, 1)
         XCTAssertEqual(account.validationState, .valid)
     }
+
+    func testOnlineLibraryIntegrationSyncsAccountWriterWithSessionState() async throws {
+        let storage = AccountTestStorage()
+        let account = makeAccount(storage) { _ in
+            if let error = storage.validationError { throw error }
+            return self.first
+        }
+        let container = AppContainer()
+        let integration = OnlineLibraryIntegration(account: account, container: container)
+
+        // Signed out: accountWriter is nil so local playlist creation works without NetEase login.
+        XCTAssertNil(container.playlistLibrary.accountWriter)
+        let created = container.playlistLibrary.createPlaylist(named: "本地歌单", artwork: .playlist, in: nil)
+        XCTAssertNotNil(created)
+        XCTAssertEqual(created?.title, "本地歌单")
+        XCTAssertTrue(container.playlistLibrary.playlists.contains { $0.id == created?.id })
+
+        // Signing in restores accountWriter.
+        try await account.completeLogin(credential: credential("valid"))
+        integration.syncAccountWriter()
+        XCTAssertTrue(container.playlistLibrary.accountWriter as AnyObject === integration)
+
+        // Expired session (.requiresLogin) clears accountWriter.
+        storage.validationError = NeteaseAccountError.authenticationRequired
+        await account.recheckAuthentication()
+        integration.syncAccountWriter()
+        XCTAssertEqual(account.validationState, .requiresLogin)
+        XCTAssertNil(container.playlistLibrary.accountWriter)
+
+        // Cached offline session (.unverified) keeps accountWriter attached.
+        storage.validationError = nil
+        storage.saved = NeteaseSavedSession(profile: first, credential: try credential("saved"))
+        let cachedAccount = makeAccount(storage) { _ in self.first }
+        let cachedContainer = AppContainer()
+        let cachedIntegration = OnlineLibraryIntegration(account: cachedAccount, container: cachedContainer)
+        XCTAssertNil(cachedContainer.playlistLibrary.accountWriter)
+        await cachedAccount.restoreCachedContent()
+        cachedIntegration.syncAccountWriter()
+        XCTAssertEqual(cachedAccount.validationState, .unverified)
+        XCTAssertTrue(cachedContainer.playlistLibrary.accountWriter as AnyObject === cachedIntegration)
+
+        // Logout clears accountWriter.
+        try await cachedAccount.logout()
+        cachedIntegration.syncAccountWriter()
+        XCTAssertNil(cachedContainer.playlistLibrary.accountWriter)
+    }
 }
 
 @MainActor

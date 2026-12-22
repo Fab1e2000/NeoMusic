@@ -1059,6 +1059,55 @@ final class PlaybackTests: XCTestCase {
         model.skipBackward()
         XCTAssertEqual(model.currentIndex, 0)
     }
+
+    func testRoamingStationsSkipRepeatAllAndNormalizeRepeatMode() async {
+        let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+
+        let roamingKinds: [PlaybackQueueContinuation.Kind?] = [nil, .similarArtistRoaming, .similarSongRoaming]
+        for kind in roamingKinds {
+            model.play([song("finite")], from: "Album", shuffled: false)
+            model.repeatMode = .all
+            XCTAssertEqual(model.repeatMode, .all)
+
+            let continuation = PlaybackQueueContinuation(ownerID: "42", kind: kind, sourceIDs: kind == nil ? nil : [101])
+            var replenishCalls: [(PlaybackQueueContinuation, Bool, Bool)] = []
+            model.replenishQueue = { identity, advance, ended in
+                replenishCalls.append((identity, advance, ended))
+            }
+
+            model.play([song("netease:42:1"), song("netease:42:2")], from: "漫游", shuffled: false, continuation: continuation)
+            XCTAssertTrue(model.isRoamingContinuation)
+            XCTAssertEqual(model.repeatMode, .off, "Entering roaming must normalize Repeat All to Off")
+
+            model.cycleRepeat()
+            XCTAssertEqual(model.repeatMode, .one, "Roaming cycleRepeat must skip Repeat All and enter Repeat One")
+
+            replenishCalls.removeAll()
+            model.cycleRepeat()
+            XCTAssertEqual(model.repeatMode, .off, "Roaming cycleRepeat must return directly from Repeat One to Off")
+            XCTAssertEqual(replenishCalls.count, 1, "Exiting Repeat One in roaming should proactively trigger replenishment")
+            XCTAssertEqual(replenishCalls.first?.0, continuation)
+            XCTAssertEqual(replenishCalls.first?.1, false)
+            XCTAssertEqual(replenishCalls.first?.2, false)
+
+            model.repeatMode = .all
+            XCTAssertEqual(model.repeatMode, .off, "Assigning Repeat All directly while roaming must normalize to Off")
+        }
+
+        // Heart Mode / automatic recommendations must keep Repeat All stopping continuation.
+        model.play([song("seed"), song("original")], from: "Playlist", shuffled: false)
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in [self.song("rec-1")] }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        XCTAssertTrue(model.isAutomaticContinuationEnabled)
+        XCTAssertFalse(model.isRoamingContinuation)
+        XCTAssertEqual(model.continuation?.kind, .recommendations)
+        model.cycleRepeat()
+        XCTAssertFalse(model.isAutomaticContinuationEnabled)
+        XCTAssertEqual(model.repeatMode, .all)
+    }
 }
 
 private final class ArtworkRequestBox: @unchecked Sendable {

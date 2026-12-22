@@ -702,4 +702,48 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertNil(model.queuePersistenceError)
         XCTAssertEqual(model.errorMessage, "Existing playback error")
     }
+
+    func testRestoringRoamingQueueNormalizesRepeatAllToOff() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("queue.json")
+        let track = song("netease:42:1")
+
+        let roamingKinds: [PlaybackQueueContinuation.Kind?] = [nil, .similarArtistRoaming, .similarSongRoaming]
+        for kind in roamingKinds {
+            let continuation = PlaybackQueueContinuation(ownerID: "42", kind: kind, sourceIDs: kind == nil ? nil : [10])
+            let saved = NowPlayingModel.SavedQueue(
+                ids: [track.id],
+                index: 0,
+                elapsed: 12,
+                repeatMode: .all,
+                shuffled: false,
+                source: "漫游",
+                continuation: continuation
+            )
+            let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+            defer { restored.shutdownPlayback() }
+            restored.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+            XCTAssertTrue(restored.restoreQueue(songs: [track], restoredState: .success(saved)))
+            XCTAssertEqual(restored.continuation, continuation)
+            XCTAssertTrue(restored.isRoamingContinuation)
+            XCTAssertEqual(restored.repeatMode, .off)
+        }
+
+        let finiteSaved = NowPlayingModel.SavedQueue(
+            ids: ["local"],
+            index: 0,
+            elapsed: 5,
+            repeatMode: .all,
+            shuffled: false,
+            source: "Album",
+            continuation: nil
+        )
+        let finiteRestored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { finiteRestored.shutdownPlayback() }
+        finiteRestored.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
+        XCTAssertTrue(finiteRestored.restoreQueue(songs: [song("local")], restoredState: .success(finiteSaved)))
+        XCTAssertFalse(finiteRestored.isRoamingContinuation)
+        XCTAssertEqual(finiteRestored.repeatMode, .all)
+    }
 }

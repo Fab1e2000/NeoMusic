@@ -2642,6 +2642,304 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         }
     }
 
+    func testPerformSimilarArtistStationUsesArtistHotSongsAndSimiArtistWithoutRadioGet() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let artistDetailJSON: @Sendable (Int64, [Int64]) -> String = { artistID, songIDs in
+            let songs = songIDs.map { id in
+                #"{"id":\#(id),"name":"Song \#(id)","ar":[{"id":\#(artistID),"name":"Artist \#(artistID)"}],"al":{"id":10,"name":"Album 1"},"dt":180000}"#
+            }.joined(separator: ",")
+            return #"{"code":200,"artist":{"id":\#(artistID),"name":"Artist \#(artistID)"},"hotSongs":[\#(songs)]}"#
+        }
+        let simiArtistJSON: @Sendable ([Int64]) -> String = { artistIDs in
+            let artists = artistIDs.map { id in
+                #"{"id":\#(id),"name":"Artist \#(id)"}"#
+            }.joined(separator: ",")
+            return #"{"code":200,"artists":[\#(artists)]}"#
+        }
+        let fmJSON: @Sendable ([Int64]) -> String = { ids in
+            let items = ids.map { id in
+                #"{"id":\#(id),"name":"Song \#(id)","duration":180000,"artists":[{"id":1,"name":"Artist 1"}],"album":{"id":10,"name":"Album 1"}}"#
+            }.joined(separator: ",")
+            return #"{"code":200,"data":[\#(items)]}"#
+        }
+
+        // Case 1: Signed-in station interleaves seed artist hot songs + /api/discovery/simiArtist hot songs, capped at 20, NEVER calls /radio/get
+        do {
+            let hotMap: [Int64: [Int64]] = [
+                10: [1001, 1002, 1003, 1004, 1005],
+                20: [2001, 2002, 2003, 2004, 2005],
+                30: [3001, 3002, 3003, 3004, 3005],
+                40: [4001, 4002, 4003, 4004, 4005],
+                50: [5001, 5002, 5003, 5004, 5005]
+            ]
+            let simiMap: [Int64: [Int64]] = [
+                10: [30, 40],
+                20: [40, 50]
+            ]
+            let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+                let path = request.url?.path ?? ""
+                if path.hasPrefix("/eapi/v1/artist/"),
+                   let id = Int64(path.dropFirst("/eapi/v1/artist/".count)) {
+                    return artistDetailJSON(id, hotMap[id] ?? [])
+                }
+                if path == "/eapi/discovery/simiArtist",
+                   let payload = try? Self.decodeEAPIPayloadStatic(request),
+                   let artistID = (payload["artistid"] as? NSNumber)?.int64Value {
+                    return simiArtistJSON(simiMap[artistID] ?? [])
+                }
+                return #"{"code":500}"#
+            }
+            defer { urlSession.invalidateAndCancel() }
+            let client = NeteaseMusicClient(
+                transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            )
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-signed-in"))
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "fixture-session")
+            )
+            await store.activate(saved, refresh: false)
+
+            let songs = try await store.performSimilarArtistStation(cardID: "artist-card-1", artistIDs: [10, 20])
+            XCTAssertEqual(songs.count, 20)
+            XCTAssertEqual(
+                Array(songs.prefix(10).map(\.id)),
+                [1001, 2001, 3001, 4001, 5001, 1002, 2002, 3002, 4002, 5002]
+            )
+
+            let captured = NeteaseCapturedHandlerProtocol.state.withLock(\.requests)
+            XCTAssertFalse(captured.contains { $0.url?.path == "/eapi/v1/radio/get" })
+            let artistPaths = Set(captured.compactMap { $0.url?.path }.filter { $0.hasPrefix("/eapi/v1/artist/") })
+            XCTAssertEqual(artistPaths, ["/eapi/v1/artist/10", "/eapi/v1/artist/20", "/eapi/v1/artist/30", "/eapi/v1/artist/40", "/eapi/v1/artist/50"])
+            let simiIDs = Set(captured.compactMap { request -> Int64? in
+                guard request.url?.path == "/eapi/discovery/simiArtist",
+                      let payload = try? decodeEAPIPayload(request) else { return nil }
+                return (payload["artistid"] as? NSNumber)?.int64Value
+            })
+            XCTAssertEqual(simiIDs, [10, 20])
+        }
+
+        // Case 2: Only falls back to /eapi/v1/radio/get when artist station returns 0 songs and signed in
+        do {
+            let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+                let path = request.url?.path ?? ""
+                if path.hasPrefix("/eapi/v1/artist/"),
+                   let id = Int64(path.dropFirst("/eapi/v1/artist/".count)) {
+                    return artistDetailJSON(id, [])
+                }
+                if path == "/eapi/discovery/simiArtist" {
+                    return simiArtistJSON([])
+                }
+                if path == "/eapi/v1/radio/get" {
+                    return fmJSON([9001, 9002])
+                }
+                return #"{"code":500}"#
+            }
+            defer { urlSession.invalidateAndCancel() }
+            let client = NeteaseMusicClient(
+                transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            )
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-fallback"))
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "fixture-session")
+            )
+            await store.activate(saved, refresh: false)
+
+            let songs = try await store.performSimilarArtistStation(cardID: "artist-card-empty", artistIDs: [99])
+            XCTAssertEqual(songs.map(\.id), [9001, 9002])
+            let captured = NeteaseCapturedHandlerProtocol.state.withLock(\.requests)
+            XCTAssertTrue(captured.contains { $0.url?.path == "/eapi/v1/artist/99" })
+            XCTAssertTrue(captured.contains { $0.url?.path == "/eapi/discovery/simiArtist" })
+            XCTAssertTrue(captured.contains { $0.url?.path == "/eapi/v1/radio/get" })
+        }
+    }
+
+    func testNextSimilarRoamingSongsForArtistExpandsViaSimiArtistAndRelaySeedsWithoutRadioGet() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let artistDetailJSON: @Sendable (Int64, [Int64]) -> String = { artistID, songIDs in
+            let songs = songIDs.map { id in
+                #"{"id":\#(id),"name":"Song \#(id)","ar":[{"id":\#(artistID),"name":"Artist \#(artistID)"}],"al":{"id":10,"name":"Album 1"},"dt":180000}"#
+            }.joined(separator: ",")
+            return #"{"code":200,"artist":{"id":\#(artistID),"name":"Artist \#(artistID)"},"hotSongs":[\#(songs)]}"#
+        }
+        let simiArtistJSON: @Sendable ([Int64]) -> String = { artistIDs in
+            let artists = artistIDs.map { id in
+                #"{"id":\#(id),"name":"Artist \#(id)"}"#
+            }.joined(separator: ",")
+            return #"{"code":200,"artists":[\#(artists)]}"#
+        }
+
+        // Case 1: Expands relay + source artists via /api/discovery/simiArtist, prioritizes novel artists, interleaves, caps at 12, never calls /radio/get
+        do {
+            let simiMap: [Int64: [Int64]] = [
+                201: [101, 301, 302],
+                202: [201, 303]
+            ]
+            let hotMap: [Int64: [Int64]] = [
+                301: Array<Int64>(3101...3106),
+                302: Array<Int64>(3201...3206),
+                303: Array<Int64>(3301...3306),
+                101: [1101, 1102]
+            ]
+            let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+                let path = request.url?.path ?? ""
+                if path == "/eapi/discovery/simiArtist",
+                   let payload = try? Self.decodeEAPIPayloadStatic(request),
+                   let artistID = (payload["artistid"] as? NSNumber)?.int64Value {
+                    return simiArtistJSON(simiMap[artistID] ?? [])
+                }
+                if path.hasPrefix("/eapi/v1/artist/"),
+                   let id = Int64(path.dropFirst("/eapi/v1/artist/".count)) {
+                    return artistDetailJSON(id, hotMap[id] ?? [])
+                }
+                return #"{"code":500}"#
+            }
+            defer { urlSession.invalidateAndCancel() }
+            let client = NeteaseMusicClient(
+                transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            )
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-relay"))
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "fixture-session")
+            )
+            await store.activate(saved, refresh: false)
+
+            let nextSongs = try await store.nextSimilarRoamingSongs(
+                sourceType: .artist,
+                sourceIDs: [101],
+                relaySeedIDs: [201, 202],
+                excluding: [3101, 1101]
+            )
+            XCTAssertEqual(nextSongs.count, 12)
+            XCTAssertFalse(nextSongs.contains { $0.id == 3101 || $0.id == 1101 })
+            XCTAssertEqual(Array(nextSongs.prefix(4).map(\.id)), [3102, 3301, 3201, 1102])
+
+            let captured = NeteaseCapturedHandlerProtocol.state.withLock(\.requests)
+            XCTAssertFalse(captured.contains { $0.url?.path == "/eapi/v1/radio/get" })
+            XCTAssertTrue(captured.contains { $0.url?.path == "/eapi/discovery/simiArtist" })
+            XCTAssertTrue(captured.contains { $0.url?.path == "/eapi/v1/artist/301" })
+            XCTAssertTrue(captured.contains { $0.url?.path == "/eapi/v1/artist/303" })
+        }
+
+        // Case 2: Similar artists only return excluded songs -> falls back to remaining parent artist hot songs without /radio/get
+        do {
+            let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+                let path = request.url?.path ?? ""
+                if path == "/eapi/discovery/simiArtist" {
+                    return simiArtistJSON([301])
+                }
+                if path == "/eapi/v1/artist/301" {
+                    return artistDetailJSON(301, [1001])
+                }
+                if path == "/eapi/v1/artist/101" {
+                    return artistDetailJSON(101, [1001, 1002, 1003])
+                }
+                return #"{"code":500}"#
+            }
+            defer { urlSession.invalidateAndCancel() }
+            let client = NeteaseMusicClient(
+                transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            )
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-parent-fallback"))
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "fixture-session")
+            )
+            await store.activate(saved, refresh: false)
+
+            let nextSongs = try await store.nextSimilarRoamingSongs(
+                sourceType: .artist,
+                sourceIDs: [101],
+                relaySeedIDs: [],
+                excluding: [1001]
+            )
+            XCTAssertEqual(nextSongs.map(\.id), [1002, 1003])
+            let captured = NeteaseCapturedHandlerProtocol.state.withLock(\.requests)
+            XCTAssertFalse(captured.contains { $0.url?.path == "/eapi/v1/radio/get" })
+        }
+    }
+
+    func testArtistDiscographyRoutesSinglesAndEPsSeparatelyFromAlbumsAndCompilations() async throws {
+        // Direct classification checks
+        XCTAssertTrue(ArtistMusicIntegration.isSingleOrEPRelease("Single"))
+        XCTAssertTrue(ArtistMusicIntegration.isSingleOrEPRelease("EP"))
+        XCTAssertTrue(ArtistMusicIntegration.isSingleOrEPRelease("EP/Single"))
+        XCTAssertTrue(ArtistMusicIntegration.isSingleOrEPRelease("  ep/single "))
+        XCTAssertFalse(ArtistMusicIntegration.isSingleOrEPRelease("专辑"))
+        XCTAssertFalse(ArtistMusicIntegration.isSingleOrEPRelease("Album"))
+        XCTAssertFalse(ArtistMusicIntegration.isSingleOrEPRelease("精选集"))
+        XCTAssertFalse(ArtistMusicIntegration.isSingleOrEPRelease("合集"))
+        XCTAssertFalse(ArtistMusicIntegration.isSingleOrEPRelease(""))
+
+        // End-to-end ArtistMusicIntegration.artistDetail(_:) routing check
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+            let path = request.url?.path ?? ""
+            if path == "/eapi/v1/artist/500" {
+                return #"{"code":200,"artist":{"id":500,"name":"Test Artist"},"hotSongs":[{"id":1,"name":"Track 1","ar":[{"id":500,"name":"Test Artist"}],"al":{"id":10,"name":"Main Album"},"dt":180000}]}"#
+            }
+            if path == "/eapi/artist/albums/500" {
+                return """
+                {
+                  "code": 200,
+                  "more": false,
+                  "hotAlbums": [
+                    {"id": 101, "name": "Studio Album", "type": "专辑", "size": 12, "publishTime": 1700000000000},
+                    {"id": 102, "name": "Best Of Collection", "type": "精选集", "size": 20, "publishTime": 1690000000000},
+                    {"id": 103, "name": "Live Recording", "type": "Live", "size": 10, "publishTime": 1680000000000},
+                    {"id": 104, "name": "Hit Single", "type": "Single", "size": 1, "publishTime": 1670000000000},
+                    {"id": 105, "name": "Mini EP", "type": "EP", "size": 4, "publishTime": 1660000000000},
+                    {"id": 106, "name": "Combo Single", "type": "EP/Single", "size": 2, "publishTime": 1650000000000}
+                  ]
+                }
+                """
+            }
+            if path == "/eapi/artist/introduction" {
+                return #"{"code":200,"briefDesc":"Bio","introduction":[]}"#
+            }
+            if path == "/eapi/discovery/simiArtist" {
+                return #"{"code":200,"artists":[]}"#
+            }
+            return #"{"code":200}"#
+        }
+        defer { urlSession.invalidateAndCancel() }
+
+        let client = NeteaseMusicClient(
+            transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        )
+        let artistStore = NeteaseArtistStore(client: client, directory: directory)
+        let account = NeteaseAccount(
+            readSession: { nil },
+            saveSession: { _ in },
+            deleteSession: {},
+            validateCredential: { _ in NeteaseProfile(userID: 1, nickname: "User", avatarURL: nil) },
+            cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() },
+            clearAvatarCache: {},
+            artists: artistStore
+        )
+        let container = AppContainer()
+        let integration = ArtistMusicIntegration(account: account, container: container)
+        integration.connect()
+        await artistStore.activate(nil, refresh: false)
+        await artistStore.loadArtist(id: 500, force: true)
+
+        let detail = try XCTUnwrap(integration.artistDetail(500))
+        XCTAssertEqual(detail.singles.map(\.title), ["Hit Single", "Mini EP", "Combo Single"])
+        XCTAssertEqual(detail.albums.map(\.title), ["Studio Album", "Best Of Collection", "Live Recording"])
+    }
+
     private static let favoriteTestPlaylistsResponse = """
     {
         "code": 200,

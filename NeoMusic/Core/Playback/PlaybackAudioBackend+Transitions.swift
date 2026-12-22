@@ -29,9 +29,31 @@ extension PlaybackAudioBackend {
         autoMixStatus = nil
     }
 
+    private var isSelfRepeatPrepared: Bool {
+        guard let outgoing = currentResource, let next = preparedResource else { return false }
+        return isSelfRepeatTransition(outgoing: outgoing, next: next)
+    }
+
+    private func isSelfRepeatTransition(outgoing: PlaybackResource, next: PlaybackResource) -> Bool {
+        if next.disablesAutoMix { return true }
+        if let a = outgoing.songID, let b = next.songID, a == b { return true }
+        if let a = outgoing.entryID, let b = next.entryID, a == b { return true }
+        return false
+    }
+
     func prepareAutoMix() {
-        guard graph.autoMixEnabled, let outgoing = currentResource, let next = preparedResource,
-              let a = outgoing.songID, let b = next.songID else { return }
+        guard graph.autoMixEnabled, let outgoing = currentResource, let next = preparedResource else { return }
+        if isSelfRepeatTransition(outgoing: outgoing, next: next) {
+            discardAutoMix()
+            let isSingleLoop = next.disablesAutoMix
+                || (outgoing.entryID != nil && outgoing.entryID == next.entryID)
+            autoMixStatus = isSingleLoop
+                ? "单曲循环时不使用 AutoMix，将完整播放并重头开始。"
+                : "相同曲目连续播放，使用常规衔接。"
+            emitSnapshot(force: true)
+            return
+        }
+        guard let a = outgoing.songID, let b = next.songID else { return }
         if next.prefersGaplessTransition {
             autoMixStatus = "同专辑连续曲目，使用无缝衔接。"
             emitSnapshot(force: true)
@@ -221,7 +243,8 @@ extension PlaybackAudioBackend {
             }
             return
         }
-        guard (!crossfadeEnabled || preparedResource?.prefersGaplessTransition == true), isPlaying, !player.isLoading,
+        guard (!crossfadeEnabled || preparedResource?.prefersGaplessTransition == true || isSelfRepeatPrepared),
+              isPlaying, !player.isLoading,
               preparedResource?.isValid == true, incoming.isReadyForHandoff() else { return }
         let remaining: Double?
         if let exactRemaining = player.exactRemainingTime {
@@ -243,7 +266,8 @@ extension PlaybackAudioBackend {
     }
 
     func updateFade(elapsed: Double?, duration: Double?) {
-        guard crossfadeEnabled, preparedResource?.prefersGaplessTransition != true, isPlaying, !player.isLoading,
+        guard crossfadeEnabled, preparedResource?.prefersGaplessTransition != true, !isSelfRepeatPrepared,
+              isPlaying, !player.isLoading,
               let elapsed, let duration,
               duration > 3,
               (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
