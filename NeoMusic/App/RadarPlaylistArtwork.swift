@@ -249,7 +249,7 @@ enum RadarPlaylistBackdrops {
 }
 
 enum RadarPlaylistArtworkStore {
-    private static let cacheVersion = "v3"
+    private static let cacheVersion = "v4"
     static let deferredIDPrefix = "radar-card:"
     private static let verifiedThemes = Mutex<Set<RadarPlaylistTheme>>([])
     @MainActor private static var inFlightCardTasks: [RadarPlaylistTheme: Task<URL, Never>] = [:]
