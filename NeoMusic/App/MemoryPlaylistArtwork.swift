@@ -155,7 +155,7 @@ private struct HomeMemoryPlaylistCard: View {
 
     private var cardArtworkSurface: some View {
         ZStack {
-            ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false)
+            ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false, fillsSlot: true)
                 .environment(\.nativeArtworkSurfaceEnabled, false)
 
             // Soft top & bottom scrims keep Apple-style Replay typography legible over bright gradients.

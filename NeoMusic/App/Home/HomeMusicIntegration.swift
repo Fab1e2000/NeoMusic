@@ -48,6 +48,8 @@ import SwiftUI
         case feedPlayback(FeedPlaybackSelection)
         case quickAction(HomeQuickAction)
         case similarSeed(songID: Int64, title: String)
+        case similarArtists(cardID: String, artistIDs: [Int64], stationTitle: String)
+        case similarSongs(cardID: String, songIDs: [Int64], stationTitle: String)
     }
 
     struct Pending {
@@ -176,6 +178,7 @@ import SwiftUI
     @ObservationIgnored private var projectedLikedAt: [Int64: Date] = [:]
     @ObservationIgnored private var cachedSongIndices: [String: Int] = [:]
     @ObservationIgnored private var hasConnectedPublish = false
+    @ObservationIgnored private var pendingGuestRefreshAfterLogout = false
     @ObservationIgnored private var scheduledPublishTask: Task<Void, Never>?
     @ObservationIgnored private let projectionCache = OnlineSongProjectionCache()
     private let artworkBatcher = ArtworkUpdateBatcher()
@@ -203,8 +206,12 @@ import SwiftUI
         model.refresh = { [weak self] in
             guard let self, let home = self.account.home, home.userID == self.effectiveOwnerID else { return }
             self.model.isLoading = true
+            defer {
+                let currentHome = self.account.home
+                let matches = currentHome?.userID == self.effectiveOwnerID
+                self.model.isLoading = matches && (currentHome?.refreshingSources.contains(.feed) == true)
+            }
             await home.refresh()
-            self.model.isLoading = false
         }
         model.retryIssue = { [weak self] id in
             guard let self, let source = NeteaseHomeStore.RetrySource(rawValue: id),
@@ -597,6 +604,9 @@ import SwiftUI
         scheduledPublishTask?.cancel()
         scheduledPublishTask = nil
         let currentOwner = effectiveOwnerID.map(String.init)
+        if account.isLoggingOut {
+            pendingGuestRefreshAfterLogout = true
+        }
         if owner != currentOwner {
             if player.continuation?.ownerID != currentOwner { player.stopAutomaticContinuation() }
             roamingGeneration = UUID()
@@ -608,6 +618,12 @@ import SwiftUI
             heroStationSessions = [:]
             if owner != nil {
                 cancelPendingNavigationActions()
+                if currentOwner == nil && (account.isLoggingOut || account.validationState == .signedOut) {
+                    pendingGuestRefreshAfterLogout = true
+                }
+            }
+            if currentOwner != nil {
+                pendingGuestRefreshAfterLogout = false
             }
             model.quickActionRoute = nil
             model.quickActionPreview = nil
@@ -629,10 +645,11 @@ import SwiftUI
             }
             loaded = [:]
             cachedSongs = []
+            cachedSongIndices.removeAll()
+            container.songLibrary.replaceExternalSongs([])
             artworkSongIndex.removeAll()
             projectionCache.removeAll()
             projectedCatalog = nil
-            cachedSongIndices.removeAll()
             artworkBatcher.cancel()
             cachedSongsPublishTask?.cancel()
             cachedSongsPublishTask = nil
@@ -645,6 +662,18 @@ import SwiftUI
                         guard let self, self.effectiveOwnerID == nil, home.sessionRevision == revision else { return }
                         await home.refresh(force: false)
                     }
+                }
+            }
+        }
+        if currentOwner == nil, !account.isLoggingOut, pendingGuestRefreshAfterLogout,
+           account.validationState == .signedOut, let home = account.home, home.userID == nil {
+            pendingGuestRefreshAfterLogout = false
+            if home.feed == nil {
+                let revision = home.sessionRevision
+                Task { [weak self] in
+                    guard let self, self.effectiveOwnerID == nil, !self.account.isLoggingOut,
+                          home.sessionRevision == revision else { return }
+                    await home.refresh(force: false)
                 }
             }
         }
@@ -682,6 +711,18 @@ import SwiftUI
             pendingAction = nil
             if LibraryNetworkAccess.allowOnlineAction() {
                 runSimilarHeroPlayback(seedSongID: songID, seedTitle: title)
+            }
+        case .similarArtists(let cardID, let artistIDs, let stationTitle):
+            guard authenticatedOwnerID != nil else { return }
+            pendingAction = nil
+            if LibraryNetworkAccess.allowOnlineAction() {
+                runSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
+            }
+        case .similarSongs(let cardID, let songIDs, let stationTitle):
+            guard authenticatedOwnerID != nil else { return }
+            pendingAction = nil
+            if LibraryNetworkAccess.allowOnlineAction() {
+                runSimilarSongsPlayback(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
             }
         case .feedPlayback(let selection):
             guard let userID = authenticatedOwnerID else { return }

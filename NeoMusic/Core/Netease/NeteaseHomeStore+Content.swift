@@ -88,7 +88,7 @@ extension NeteaseHomeStore {
             save(snapshot, key: "daily:" + date)
             PerformanceDiagnostics.event("NetworkContentReady"); onChange?()
             requestDisplayedArtwork()
-            requestArtwork(songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), demand: .prefetch)
+            requestArtwork(songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), notifyCached: false, demand: .prefetch)
         } catch is CancellationError {} catch {
             sessionScope.report(error, revision: revision, signedIn: true)
             if sessionScope.isCurrent(revision) { dailyError = error.localizedDescription; onChange?() }
@@ -118,7 +118,7 @@ extension NeteaseHomeStore {
             save(snapshot, key: "style-daily:" + date)
             onChange?()
             requestDisplayedArtwork()
-            requestArtwork(fetched.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), demand: .prefetch)
+            requestArtwork(fetched.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), notifyCached: false, demand: .prefetch)
         } catch is CancellationError {} catch {
             sessionScope.report(error, revision: revision, signedIn: true)
             if sessionScope.isCurrent(revision) {
@@ -200,7 +200,7 @@ extension NeteaseHomeStore {
             rebuildSongCatalog()
             save(snapshot, key: "style-daily:" + date)
             onChange?()
-            requestArtwork(fetched.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), demand: .prefetch)
+            requestArtwork(fetched.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), notifyCached: false, demand: .prefetch)
             return snapshot
         } catch {
             sessionScope.report(error, revision: revision, signedIn: true)
@@ -475,7 +475,7 @@ extension NeteaseHomeStore {
             rebuildSongCatalog()
             save(value, key: "playlist:\(id)")
             if publish { onDetailChange?(id) }
-            if preloadArtwork { requestArtwork([value.playlist.artworkURL].compactMap { $0 } + value.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), demand: .prefetch) }
+            if preloadArtwork { requestArtwork([value.playlist.artworkURL].compactMap { $0 } + value.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL), notifyCached: false, demand: .prefetch) }
             return value
         }
         detailTasks[id] = task
@@ -494,11 +494,11 @@ extension NeteaseHomeStore {
             + memoryDetailURLs
             + displayFeedBlocks.flatMap { $0.resources.compactMap(\.artworkURL) }
             + NeteaseHomeQuickAction.allCases.compactMap { quickActionArtwork($0) }
-        requestArtwork(urls, demand: .prefetch)
+        requestArtwork(urls, notifyCached: false, demand: .prefetch)
     }
 
-    func requestArtwork(_ urls: [URL], demand: NeteaseArtworkCache.Demand = .standard) {
-        artworkLoader.request(urls, demand: demand)
+    func requestArtwork(_ urls: [URL], notifyCached: Bool = true, demand: NeteaseArtworkCache.Demand = .standard) {
+        artworkLoader.request(urls, notifyCached: notifyCached, demand: demand)
     }
 
     var canRequestQueueArtwork: Bool { restored && userID != nil }

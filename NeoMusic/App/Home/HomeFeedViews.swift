@@ -8,7 +8,13 @@ struct NeoMusicHomeFeedView: View {
     let heroModel: HomeHeroDeckModel
     @Environment(\.openLibraryRoute) private var openRoute
     @Environment(\.horizontalSizeClass) private var sizeClass
+    private struct HeroDeckSnapshot: Equatable {
+        let usesHeroItems: Bool
+        let ids: [String]
+    }
+
     @State private var heroScrollID: String?
+    @State private var isPullRefreshing = false
     @State private var quickActionSource: (() -> UIView?)?
     @State private var artworkSources = LibraryArtworkSources()
 
@@ -84,9 +90,14 @@ struct NeoMusicHomeFeedView: View {
                                         prepareNavigation: model.prepareNavigation
                                     )
                                     .id(entry.id)
+                                #if DEBUG
                                 case .placeholder(let card):
                                     HomeHeroPlaceholderHeroCard(card: card)
                                         .id(entry.id)
+                                #else
+                                case .placeholder:
+                                    EmptyView()
+                                #endif
                                 }
                             }
                         }
@@ -97,12 +108,21 @@ struct NeoMusicHomeFeedView: View {
                     .scrollIndicators(.hidden)
                     .scrollClipDisabled()
                     .scrollPosition(id: $heroScrollID, anchor: .leading)
-                    .onChange(of: displayedHeroItems.map(\.id), initial: true) { _, ids in
-                        guard let firstID = ids.first else {
+                    .onChange(
+                        of: HeroDeckSnapshot(
+                            usesHeroItems: !heroModel.items.isEmpty,
+                            ids: displayedHeroItems.map(\.id)
+                        ),
+                        initial: true
+                    ) { previous, current in
+                        guard let firstID = current.ids.first else {
                             heroScrollID = nil
                             return
                         }
-                        if heroScrollID == nil || !ids.contains(where: { $0 == heroScrollID }) {
+                        let switchedDeckSource = !previous.ids.isEmpty && previous.usesHeroItems != current.usesHeroItems
+                        let wasAtLeading = heroScrollID == nil || heroScrollID == previous.ids.first
+                        let leadingChanged = !previous.ids.isEmpty && previous.ids.first != firstID
+                        if wasAtLeading || switchedDeckSource || leadingChanged || !current.ids.contains(where: { $0 == heroScrollID }) {
                             heroScrollID = firstID
                         }
                     }
@@ -120,32 +140,30 @@ struct NeoMusicHomeFeedView: View {
                             sources: artworkSources,
                             prepareNavigation: model.prepareNavigation
                         )
-                    } else if let placeholder = heroModel.placeholderSections[section.id] {
-                        HomePlaceholderShelf(section: placeholder)
                     } else {
-                        let issue = model.feedIssues.first { $0.sectionID == section.id }
-                        NeoMusicHomeContentShelf(
-                            section: section,
-                            issue: issue,
-                            ownerID: model.navigationOwnerID,
-                            sources: artworkSources,
-                            feedSongsByID: heroModel.feedSongsByID,
-                            roamingStates: heroModel.similarArtistStates,
-                            prepareNavigation: model.prepareNavigation,
-                            retry: { if let issue { await model.retryIssue(issue.id) } }
-                        ) { item in
-                            model.play(section.id, item.id)
+                        #if DEBUG
+                        if let placeholder = heroModel.placeholderSections[section.id] {
+                            HomePlaceholderShelf(section: placeholder)
+                        } else {
+                            contentShelf(for: section)
                         }
+                        #else
+                        contentShelf(for: section)
+                        #endif
                     }
                 }
-                if model.isLoading && model.sections.isEmpty {
+                if model.isLoading && !isPullRefreshing && model.sections.isEmpty {
                     ProgressView().frame(maxWidth: .infinity).padding()
                 }
             }
             .padding(.top, 15)
             .padding(.bottom, isRegular ? 88 : 24)
         }
-        .refreshable { await model.refresh() }
+        .refreshable {
+            isPullRefreshing = true
+            defer { isPullRefreshing = false }
+            await model.refresh()
+        }
         .environment(\.songMenuActions, heroModel.songMenuActions)
         .onChange(of: model.quickActionRoute, initial: true) { _, route in
             guard let route else { return }
@@ -164,8 +182,25 @@ struct NeoMusicHomeFeedView: View {
         .libraryHomeNavigation(title: "主页")
         .toolbar { AccountToolbar() }
     }
+
+    private func contentShelf(for section: HomeContentSection) -> some View {
+        let issue = model.feedIssues.first { $0.sectionID == section.id }
+        return NeoMusicHomeContentShelf(
+            section: section,
+            issue: issue,
+            ownerID: model.navigationOwnerID,
+            sources: artworkSources,
+            feedSongsByID: heroModel.feedSongsByID,
+            roamingStates: heroModel.similarArtistStates,
+            prepareNavigation: model.prepareNavigation,
+            retry: { if let issue { await model.retryIssue(issue.id) } }
+        ) { item in
+            model.play(section.id, item.id)
+        }
+    }
 }
 
+#if DEBUG
 private struct HomePlaceholderShelf: View {
     let section: HomePlaceholderSection
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -230,6 +265,7 @@ private struct HomePlaceholderShelf: View {
         }
     }
 }
+#endif
 
 private struct HomeSongRowGroup: Identifiable {
     let id: String
@@ -483,7 +519,7 @@ private struct NeoMusicHomeCoverCard: View {
                         sourceID: sourceID,
                         cornerRadius: DesignTokens.Radius.card
                     ) {
-                        ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false)
+                        ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false, fillsSlot: true)
                             .environment(\.nativeArtworkSurfaceEnabled, false)
                     }
                     .frame(width: coverSize, height: coverSize)

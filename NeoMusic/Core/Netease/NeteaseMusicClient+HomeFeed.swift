@@ -30,35 +30,47 @@ extension NeteaseMusicClient {
                 algDemoteOrder: pageIndex == 1 ? algDemoteOrder : nil,
                 callbackParameters: callbackParameters
             )
-            let raw = try await transport.request(
-                path: "/api/link/page/rcmd/resource/show",
-                fields: fields,
-                credential: credential,
-                profile: .recommend,
-                retryTLS: true
-            )
-            try Task.checkCancellation()
-            let parsed = try NeteaseRecommendPageParser.parsePage(from: raw)
-            if allHeroCards.isEmpty { allHeroCards = parsed.heroCards }
-            for block in parsed.blocks where !allBlocks.contains(where: { $0.contentIdentity == block.contentIdentity }) {
-                allBlocks.append(block)
+            do {
+                let raw = try await transport.request(
+                    path: "/api/link/page/rcmd/resource/show",
+                    fields: fields,
+                    credential: credential,
+                    profile: .recommend,
+                    retryTLS: true
+                )
+                try Task.checkCancellation()
+                let parsed = try NeteaseRecommendPageParser.parsePage(from: raw)
+                if allHeroCards.isEmpty { allHeroCards = parsed.heroCards }
+                for block in parsed.blocks where !allBlocks.contains(where: { $0.contentIdentity == block.contentIdentity }) {
+                    allBlocks.append(block)
+                }
+                for pos in parsed.rawPositionCodes where !loadedPositions.contains(pos) {
+                    loadedPositions.append(pos)
+                }
+                if let demote = parsed.algDemoteBlockCodeOrderList, !demote.isEmpty {
+                    algDemoteOrder = demote
+                }
+                guard parsed.hasMore,
+                      let nextCursor = parsed.nextCursor,
+                      !nextCursor.isEmpty,
+                      nextCursor != cursor,
+                      seenCursors.insert(nextCursor).inserted else {
+                    break
+                }
+                cursor = nextCursor
+                blockCodeOrderList = parsed.blockCodeOrderList
+                callbackParameters = parsed.callbackParameters ?? ""
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if error as? NeteaseAccountError == .authenticationRequired {
+                    throw error
+                }
+                if pageIndex > 1 && (!allHeroCards.isEmpty || !allBlocks.isEmpty) {
+                    break
+                }
+                throw error
             }
-            for pos in parsed.rawPositionCodes where !loadedPositions.contains(pos) {
-                loadedPositions.append(pos)
-            }
-            if let demote = parsed.algDemoteBlockCodeOrderList, !demote.isEmpty {
-                algDemoteOrder = demote
-            }
-            guard parsed.hasMore,
-                  let nextCursor = parsed.nextCursor,
-                  !nextCursor.isEmpty,
-                  nextCursor != cursor,
-                  seenCursors.insert(nextCursor).inserted else {
-                break
-            }
-            cursor = nextCursor
-            blockCodeOrderList = parsed.blockCodeOrderList
-            callbackParameters = parsed.callbackParameters ?? ""
         }
 
         // Batch-enrich recommended songs and song-seeded roaming cards with full metadata in batches of up to 100.

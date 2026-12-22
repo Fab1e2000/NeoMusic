@@ -207,15 +207,17 @@ nonisolated extension NeteaseRecommendPageParser {
         let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let eyebrow = rawTitle.isEmpty ? NeteaseMemoryPlaylist.defaultEyebrow : rawTitle
 
-        var year: Int?
+        var year: Int? = NeteaseMemoryPlaylist.extractYear(from: rawTitle)
         var month: Int?
-        var isAnnual = false
-        var rawPlaylistTitle: String?
+        var isAnnual = rawTitle.contains("年度") || rawTitle.contains("年报")
+        var rawPlaylistTitle: String? = (rawTitle.contains("月歌单") || rawTitle.contains("年度报告")) ? rawTitle : nil
         var artistsText: String?
 
         let yearKeys = ["year", "yearText", "yearStr", "reportYear", "memoryYear"]
         let monthKeys = ["month", "monthNum", "monthText", "monthStr", "monthEn", "enMonth", "monthName"]
-        let dateTextKeys = ["date", "dateText", "timeText", "time", "specialText", "badge", "label", "mainTitle", "playlistName", "name", "singleLineTitle", "subTitle"]
+        let explicitDateKeys = ["date", "dateText", "timeText", "time", "badge", "label"]
+        let titleKeys = ["specialText", "mainTitle", "playlistName", "name"]
+        let subtitleKeys = ["singleLineTitle", "subTitle"]
         let artistKeys = ["subTitle", "singleLineTitle", "desc", "description", "artistNames", "artistsText", "bottomText"]
 
         for dict in containers {
@@ -231,32 +233,12 @@ nonisolated extension NeteaseRecommendPageParser {
                     }
                 }
             }
-            if month == nil {
-                for key in monthKeys {
-                    if let num = int64Value(dict[key]), (1...12).contains(Int(num)) {
-                        month = Int(num)
-                        break
-                    }
-                    if let str = dict[key] as? String {
-                        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let exact = Int(trimmed), (1...12).contains(exact) {
-                            month = exact
-                            break
-                        }
-                        if let parsed = NeteaseMemoryPlaylist.extractMonth(from: trimmed) {
-                            month = parsed
-                            break
-                        }
-                    }
-                }
-            }
             if let coverText = dict["coverText"] as? [String] {
                 let joined = coverText.joined(separator: " ")
                 if year == nil { year = NeteaseMemoryPlaylist.extractYear(from: joined) }
-                if month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: joined) }
                 if joined.contains("年度") || joined.contains("年报") { isAnnual = true }
             }
-            for key in dateTextKeys {
+            for key in explicitDateKeys + titleKeys + subtitleKeys {
                 guard let str = dict[key] as? String else { continue }
                 let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
@@ -264,7 +246,6 @@ nonisolated extension NeteaseRecommendPageParser {
                     rawPlaylistTitle = trimmed
                 }
                 if year == nil { year = NeteaseMemoryPlaylist.extractYear(from: trimmed) }
-                if month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: trimmed) }
                 if trimmed.contains("年度") || trimmed.contains("年报") { isAnnual = true }
             }
             if artistsText == nil {
@@ -293,9 +274,57 @@ nonisolated extension NeteaseRecommendPageParser {
             }
         }
 
+        if !isAnnual {
+            for dict in containers where month == nil {
+                for key in monthKeys {
+                    if let num = int64Value(dict[key]), (1...12).contains(Int(num)) {
+                        month = Int(num)
+                        break
+                    }
+                    if let str = dict[key] as? String {
+                        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let exact = Int(trimmed), (1...12).contains(exact) {
+                            month = exact
+                            break
+                        }
+                        if let parsed = NeteaseMemoryPlaylist.extractMonth(from: trimmed, allowEnglish: true) {
+                            month = parsed
+                            break
+                        }
+                    }
+                }
+            }
+            for dict in containers where month == nil {
+                if let coverText = dict["coverText"] as? [String] {
+                    let joined = coverText.joined(separator: " ")
+                    month = NeteaseMemoryPlaylist.extractMonth(from: joined, allowEnglish: true)
+                }
+                if month == nil {
+                    for key in explicitDateKeys {
+                        guard let str = dict[key] as? String else { continue }
+                        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let parsed = NeteaseMemoryPlaylist.extractMonth(from: trimmed, allowEnglish: true) {
+                            month = parsed
+                            break
+                        }
+                    }
+                }
+            }
+            for dict in containers where month == nil {
+                for key in titleKeys + subtitleKeys {
+                    guard let str = dict[key] as? String else { continue }
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let parsed = NeteaseMemoryPlaylist.extractMonth(from: trimmed, allowEnglish: false) {
+                        month = parsed
+                        break
+                    }
+                }
+            }
+        }
+
         if let action = item["action"] as? String, !action.isEmpty {
             if year == nil { year = NeteaseMemoryPlaylist.extractYear(from: action) }
-            if month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: action) }
+            if !isAnnual, month == nil { month = NeteaseMemoryPlaylist.extractMonth(from: action, allowEnglish: false) }
         }
         if !isAnnual, month == nil, year != nil {
             isAnnual = true
@@ -455,7 +484,12 @@ nonisolated extension NeteaseRecommendPageParser {
             return []
         }
 
-        append(parseAnyIDs(item["resourceId"]))
+        let rawType = (item["resourceType"] as? String ?? "").lowercased()
+        let isPlaylistTyped = ["playlist", "list", "toplist"].contains(rawType)
+
+        if !isPlaylistTyped {
+            append(parseAnyIDs(item["resourceId"]))
+        }
         for key in ["songIds", "sourceIds", "songId", "musicId"] {
             append(parseAnyIDs(item[key]))
         }
@@ -478,6 +512,10 @@ nonisolated extension NeteaseRecommendPageParser {
             }
         }
 
+        if isPlaylistTyped, result.isEmpty {
+            append(parseAnyIDs(item["resourceId"]))
+        }
+
         if result.isEmpty {
             append(parseAnyIDs(item["coverId"]))
         }
@@ -487,13 +525,17 @@ nonisolated extension NeteaseRecommendPageParser {
     private static func extractIDsFromAction(_ action: String) -> [Int64] {
         var result: [Int64] = []
         var seen = Set<Int64>()
-        let candidateKeys: Set<String> = ["sourceids", "songids", "songid", "musicid", "id", "targetid"]
+        let preferredKeys: Set<String> = ["sourceids", "songids", "songid", "musicid"]
+        let fallbackKeys: Set<String> = ["id", "targetid"]
         if let components = URLComponents(string: action), let queryItems = components.queryItems {
-            for query in queryItems where candidateKeys.contains(query.name.lowercased()) {
-                guard let value = query.value?.removingPercentEncoding ?? query.value else { continue }
-                for id in NeteaseHomeFeed.parseNumericIDList(from: value) where id > 0 && seen.insert(id).inserted {
-                    result.append(id)
+            for keySet in [preferredKeys, fallbackKeys] {
+                for query in queryItems where keySet.contains(query.name.lowercased()) {
+                    guard let value = query.value?.removingPercentEncoding ?? query.value else { continue }
+                    for id in NeteaseHomeFeed.parseNumericIDList(from: value) where id > 0 && seen.insert(id).inserted {
+                        result.append(id)
+                    }
                 }
+                if !result.isEmpty { break }
             }
         }
         return result

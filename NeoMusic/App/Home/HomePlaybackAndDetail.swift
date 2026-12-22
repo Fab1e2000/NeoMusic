@@ -702,6 +702,7 @@ private struct StyleDailyTagSwitcherMenu: View {
                         } else {
                             ForEach(fallbackTags) { tag in
                                 Button {
+                                    guard !selectedIDs.contains(tag.tagID) else { return }
                                     onSelectTag(tag)
                                 } label: {
                                     Label(tag.tagName, systemImage: "checkmark")

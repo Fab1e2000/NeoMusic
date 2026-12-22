@@ -164,6 +164,9 @@ extension HomeMusicIntegration {
            active.key == key,
            active.queueGeneration == player.queueGeneration,
            player.hasCurrent {
+            cancelPendingPlayback()
+            model.quickActionRoute = nil
+            model.quickActionPreview = nil
             syncActiveHeroStationProgress()
             if !player.isPlaying {
                 player.togglePlayback()
@@ -207,13 +210,24 @@ extension HomeMusicIntegration {
         guard !artistIDs.isEmpty else { return }
         LibraryHaptics.lightImpact()
         let stationKey = similarArtistStationKey(cardID: cardID)
-        if tryHandleExistingHeroStation(key: stationKey) { return }
+        if authenticatedOwnerID != nil, tryHandleExistingHeroStation(key: stationKey) { return }
         guard LibraryNetworkAccess.allowOnlineAction() else { return }
         cancelPendingPlayback()
         model.quickActionRoute = nil
         model.quickActionPreview = nil
-        guard let home = account.home, home.userID == effectiveOwnerID else { return }
-        let revision = home.sessionRevision, userID = effectiveOwnerID
+        if authenticatedOwnerID == nil {
+            pendingAction = .similarArtists(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
+            if effectiveOwnerID == nil { showsLogin = true }
+            return
+        }
+        runSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
+    }
+
+    func runSimilarArtistsPlayback(cardID: String, artistIDs: [Int64], stationTitle: String) {
+        let stationKey = similarArtistStationKey(cardID: cardID)
+        if tryHandleExistingHeroStation(key: stationKey) { return }
+        guard let home = account.home, let userID = authenticatedOwnerID, home.userID == userID else { return }
+        let revision = home.sessionRevision
         let playbackID = playbackRevision
         playbackTask = Task { [weak self] in
             defer {
@@ -227,9 +241,7 @@ extension HomeMusicIntegration {
                       home.userID == userID else { return }
                 if !songs.isEmpty {
                     let sourceTitle = stationTitle.isEmpty ? "相似艺人" : stationTitle
-                    let continuation = userID.map {
-                        PlaybackQueueContinuation(ownerID: String($0), kind: .similarArtistRoaming, sourceIDs: artistIDs)
-                    }
+                    let continuation = PlaybackQueueContinuation(ownerID: String(userID), kind: .similarArtistRoaming, sourceIDs: artistIDs)
                     self.player.requestPlay(
                         songs.map(self.mapSong),
                         from: sourceTitle,
@@ -243,9 +255,7 @@ extension HomeMusicIntegration {
                                 sourceTitle: sourceTitle,
                                 continuation: continuation
                             )
-                            if let continuation {
-                                self.beginRoamingContinuation(continuation)
-                            }
+                            self.beginRoamingContinuation(continuation)
                         }
                     )
                 }
@@ -265,13 +275,24 @@ extension HomeMusicIntegration {
         }
         LibraryHaptics.lightImpact()
         let stationKey = similarSongStationKey(cardID: cardID)
-        if tryHandleExistingHeroStation(key: stationKey) { return }
+        if authenticatedOwnerID != nil, tryHandleExistingHeroStation(key: stationKey) { return }
         guard LibraryNetworkAccess.allowOnlineAction() else { return }
         cancelPendingPlayback()
         model.quickActionRoute = nil
         model.quickActionPreview = nil
-        guard let home = account.home, home.userID == effectiveOwnerID else { return }
-        let revision = home.sessionRevision, userID = effectiveOwnerID
+        if authenticatedOwnerID == nil {
+            pendingAction = .similarSongs(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
+            if effectiveOwnerID == nil { showsLogin = true }
+            return
+        }
+        runSimilarSongsPlayback(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
+    }
+
+    func runSimilarSongsPlayback(cardID: String, songIDs: [Int64], stationTitle: String) {
+        let stationKey = similarSongStationKey(cardID: cardID)
+        if tryHandleExistingHeroStation(key: stationKey) { return }
+        guard let home = account.home, let userID = authenticatedOwnerID, home.userID == userID else { return }
+        let revision = home.sessionRevision
         let playbackID = playbackRevision
         playbackTask = Task { [weak self] in
             defer {
@@ -285,9 +306,7 @@ extension HomeMusicIntegration {
                       home.userID == userID else { return }
                 if !songs.isEmpty {
                     let sourceTitle = stationTitle.isEmpty ? "相似歌曲" : stationTitle
-                    let continuation = userID.map {
-                        PlaybackQueueContinuation(ownerID: String($0), kind: .similarSongRoaming, sourceIDs: songIDs)
-                    }
+                    let continuation = PlaybackQueueContinuation(ownerID: String(userID), kind: .similarSongRoaming, sourceIDs: songIDs)
                     self.player.requestPlay(
                         songs.map(self.mapSong),
                         from: sourceTitle,
@@ -301,9 +320,7 @@ extension HomeMusicIntegration {
                                 sourceTitle: sourceTitle,
                                 continuation: continuation
                             )
-                            if let continuation {
-                                self.beginRoamingContinuation(continuation)
-                            }
+                            self.beginRoamingContinuation(continuation)
                         }
                     )
                 }
@@ -374,7 +391,8 @@ extension HomeMusicIntegration {
     }
 
     func allowsQuickAction(_ action: HomeQuickAction) -> Bool {
-        if account.home?.canOpenCachedQuickAction(action.neteaseAction) == true { return true }
+        if account.home?.userID == effectiveOwnerID,
+           account.home?.canOpenCachedQuickAction(action.neteaseAction) == true { return true }
         return LibraryNetworkAccess.allowOnlineAction()
     }
 
@@ -390,7 +408,10 @@ extension HomeMusicIntegration {
         cancelPendingPlayback()
         model.quickActionRoute = nil
         model.quickActionPreview = nil
-        if action != .hotSongs && authenticatedOwnerID == nil {
+        let canOpenCachedSignedIn = effectiveOwnerID != nil
+            && account.home?.userID == effectiveOwnerID
+            && account.home?.canOpenCachedQuickAction(action.neteaseAction) == true
+        if action != .hotSongs && authenticatedOwnerID == nil && !canOpenCachedSignedIn {
             pendingAction = .quickAction(action)
             if effectiveOwnerID == nil { showsLogin = true }
             return
@@ -520,6 +541,39 @@ extension HomeMusicIntegration {
         roamingFill = Task { [weak self] in await self?.fillRoaming(continuation: continuation, generation: generation) }
     }
 
+    private func similarRelaySeedIDs(for continuation: PlaybackQueueContinuation) -> [Int64] {
+        let occurrences = player.occurrences
+        guard !occurrences.isEmpty else { return [] }
+        let maxRelaySeeds = 8
+        var seen = Set(continuation.sourceIDs ?? [])
+        var relayIDs: [Int64] = []
+
+        func appendIfValid(at index: Int) {
+            guard relayIDs.count < maxRelaySeeds else { return }
+            guard let parsed = OnlineSongIdentity.parseOwnerAndSong(occurrences[index].song.id),
+                  parsed.ownerID == continuation.ownerID,
+                  parsed.songID > 0,
+                  seen.insert(parsed.songID).inserted else { return }
+            relayIDs.append(parsed.songID)
+        }
+
+        let pivot = min(player.currentIndex, occurrences.count - 1)
+        if pivot >= 0 {
+            for index in stride(from: pivot, through: 0, by: -1) {
+                appendIfValid(at: index)
+                if relayIDs.count == maxRelaySeeds { return relayIDs }
+            }
+        }
+        let tailStart = max(pivot + 1, 0)
+        if tailStart < occurrences.count {
+            for index in tailStart..<occurrences.count {
+                appendIfValid(at: index)
+                if relayIDs.count == maxRelaySeeds { return relayIDs }
+            }
+        }
+        return relayIDs
+    }
+
     private func fillRoaming(continuation: PlaybackQueueContinuation, generation: UUID) async {
         var scheduleNext = false
         defer {
@@ -530,20 +584,31 @@ extension HomeMusicIntegration {
         }
         guard let home = account.home, player.continuation == continuation,
               continuation.ownerID == owner else { roamingAdvance = false; return }
-        let known = Set(player.occurrences.map(\.song.id))
         let revision = home.sessionRevision
+        let excludedSongIDs = Set(player.occurrences.compactMap { occurrence -> Int64? in
+            guard let parsed = OnlineSongIdentity.parseOwnerAndSong(occurrence.song.id),
+                  parsed.ownerID == continuation.ownerID,
+                  parsed.songID > 0 else { return nil }
+            return parsed.songID
+        })
         do {
             let songs: [NeteaseMusicSong]
             switch continuation.kind {
             case .similarArtistRoaming:
                 if let ids = continuation.sourceIDs, !ids.isEmpty {
-                    songs = try await home.nextSimilarRoamingSongs(sourceType: .artist, sourceIDs: ids)
+                    songs = try await home.nextSimilarRoamingSongs(sourceType: .artist, sourceIDs: ids, excluding: excludedSongIDs)
                 } else {
                     songs = try await home.nextRoamingSongs()
                 }
             case .similarSongRoaming:
                 if let ids = continuation.sourceIDs, !ids.isEmpty {
-                    songs = try await home.nextSimilarRoamingSongs(sourceType: .song, sourceIDs: ids)
+                    let relaySeedIDs = similarRelaySeedIDs(for: continuation)
+                    songs = try await home.nextSimilarRoamingSongs(
+                        sourceType: .song,
+                        sourceIDs: ids,
+                        relaySeedIDs: relaySeedIDs,
+                        excluding: excludedSongIDs
+                    )
                 } else {
                     songs = try await home.nextRoamingSongs()
                 }
@@ -558,6 +623,7 @@ extension HomeMusicIntegration {
                 roamingPlaybackEnded = false
                 return
             }
+            let known = Set(player.occurrences.map(\.song.id))
             let mapped = songs.map(mapSong).filter { !known.contains($0.id) }
             let advance = roamingAdvance && player.next == nil
             let ended = roamingPlaybackEnded
@@ -586,6 +652,9 @@ extension HomeMusicIntegration {
                 roamingPlaybackEnded = false
             }
             if advance && ended { player.isPlaying = false }
+            if advance, !(error is CancellationError), !Task.isCancelled {
+                self.container.toasts.show(.error(error.localizedDescription))
+            }
         }
     }
 }

@@ -60,6 +60,8 @@ extension HomeMusicIntegration {
     func publishFeed() {
         let home = account.home
         let matches = home?.userID == effectiveOwnerID
+        let loading = matches && (home?.refreshingSources.contains(.feed) == true)
+        if model.isLoading != loading { model.isLoading = loading }
         let displayBlocks = home?.displayFeedBlocks ?? []
         let displayFeed = home != nil ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
         let issues = matches ? Self.feedIssues(home) : []
@@ -77,7 +79,11 @@ extension HomeMusicIntegration {
         if sessionChanged || model.sections != sections { model.sections = sections }
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
         feedArtwork = [:]
+        #if DEBUG
         var nextPlaceholders: [String: HomePlaceholderSection] = [:]
+        #else
+        let nextPlaceholders: [String: HomePlaceholderSection] = [:]
+        #endif
         var nextMemories: [String: HomeMemorySection] = [:]
         var memoryRemotes: [Int64: URL] = [:]
         var nextFeedSongs: [String: LibrarySongItem] = [:]
@@ -133,6 +139,7 @@ extension HomeMusicIntegration {
                         )
                     }
                 } else if entry.shelfKind == .placeholder {
+                    #if DEBUG
                     let placeholderItems = block.resources.filter(\.isDisplayable).map { res in
                         HomePlaceholderItem(
                             id: res.id,
@@ -147,6 +154,7 @@ extension HomeMusicIntegration {
                             items: placeholderItems
                         )
                     }
+                    #endif
                 }
             }
             if sessionChanged || heroDeckModel.memorySections != nextMemories {
@@ -224,8 +232,12 @@ extension HomeMusicIntegration {
             var seen = Set<String>()
 
             if shelfKind == .placeholder {
+                #if DEBUG
                 guard block.resources.contains(where: \.isDisplayable) else { return nil }
                 return .init(id: sectionID, title: NeteaseBrandText.display(block.title), kind: .covers, items: [])
+                #else
+                return nil
+                #endif
             }
 
             if shelfKind == .songs {
@@ -395,7 +407,7 @@ extension HomeMusicIntegration {
         return FeedPlaybackSelection(
             songs: songs,
             index: index,
-            title: block.title,
+            title: NeteaseBrandText.display(block.title),
             givesFeedback: block.category == .newSongs
         )
     }
@@ -678,12 +690,14 @@ extension HomeMusicIntegration {
                             mixedDeck.append(.coverCard(coverCard))
                         }
                     } else {
+                        #if DEBUG
                         mixedDeck.append(.placeholder(.init(
                             id: card.id,
                             eyebrow: NeteaseBrandText.display(card.eyebrow),
                             title: NeteaseBrandText.display(NeteasePlaylistTitle.stripListeningDotPrefix(card.title)),
                             subtitle: NeteaseBrandText.display(card.subtitle)
                         )))
+                        #endif
                     }
                 case .similarArtist:
                     let artists = card.artists ?? []
@@ -719,12 +733,14 @@ extension HomeMusicIntegration {
                             portraits: portraits
                         )))
                     } else {
+                        #if DEBUG
                         mixedDeck.append(.placeholder(.init(
                             id: card.id,
-                            eyebrow: card.eyebrow,
-                            title: card.title,
-                            subtitle: card.subtitle
+                            eyebrow: NeteaseBrandText.display(card.eyebrow),
+                            title: NeteaseBrandText.display(NeteasePlaylistTitle.stripListeningDotPrefix(card.title)),
+                            subtitle: NeteaseBrandText.display(card.subtitle)
                         )))
+                        #endif
                     }
                 case .similarSong:
                     let songIDs = card.parsedResourceIDs
@@ -742,12 +758,14 @@ extension HomeMusicIntegration {
                     }
                     mixedDeck.append(.similarSongs(similarCard))
                 case .placeholder:
+                    #if DEBUG
                     mixedDeck.append(.placeholder(.init(
                         id: card.id,
                         eyebrow: NeteaseBrandText.display(card.eyebrow),
                         title: NeteaseBrandText.display(NeteasePlaylistTitle.stripListeningDotPrefix(card.title)),
                         subtitle: NeteaseBrandText.display(card.subtitle)
                     )))
+                    #endif
                 }
             }
         } else {
