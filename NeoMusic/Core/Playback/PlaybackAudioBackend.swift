@@ -710,8 +710,18 @@ final class PlaybackAudioBackend {
         cancelGapless()
         discardAutoMix()
         if enabled {
-            if player.itemID != nil { player.attachAutoMixIfNeeded() }
-            if incoming.itemID != nil { incoming.attachAutoMixIfNeeded() }
+            let playerNeeds = player.itemID != nil && player.needsAutoMixAttachment
+            let incomingNeeds = incoming.itemID != nil && incoming.needsAutoMixAttachment
+            if playerNeeds || incomingNeeds {
+                if player.itemID != nil { player.suspendForGraphReconfiguration() }
+                if incoming.itemID != nil { incoming.suspendForGraphReconfiguration() }
+                graph.stopForReconfiguration()
+                if playerNeeds { player.attachAutoMixWhileStopped() }
+                if incomingNeeds { incoming.attachAutoMixWhileStopped() }
+                graph.engine.prepare()
+                if player.itemID != nil { player.resumeAfterGraphReconfiguration() }
+                if incoming.itemID != nil { incoming.resumeAfterGraphReconfiguration() }
+            }
         }
         prepareAutoMix()
         updateMonitorSchedule()

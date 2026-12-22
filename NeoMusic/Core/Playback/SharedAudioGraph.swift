@@ -153,8 +153,11 @@
     func hotAttachAutoMix(_ player: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects {
         guard player.engine === engine else { throw AutoMixAnalysisError.graphUnavailable }
         if let existing = currentEffects(for: player) { return existing }
+        let wasRunning = engine.isRunning
+        if wasRunning { stopForReconfiguration() }
         try ensureAutoMixSlots()
         guard let index = slots.firstIndex(where: { $0.player == nil }) else {
+            if wasRunning { try? startIfNeeded() }
             throw AutoMixAnalysisError.graphUnavailable
         }
         do {
@@ -171,11 +174,14 @@
             } catch {
                 AppLogger.failure(AppLogger.playback, "automix.graph_restore", error: error)
             }
+            if wasRunning { try? startIfNeeded() }
             throw error
         }
         slots[index].player = player
         slots[index].format = format
         slots[index].effects.prepareForReuse(volume: volume)
+        engine.prepare()
+        if wasRunning { try startIfNeeded() }
         return slots[index].effects
     }
 
@@ -279,6 +285,13 @@
         if engine.isRunning {
             engine.pause()
         }
+    }
+
+    func stopForReconfiguration() {
+        if engine.isRunning {
+            engine.stop()
+        }
+        invalidateOutputTap()
     }
 
     func stop() {

@@ -363,4 +363,69 @@ final class AutoMixEnhancementsTests: XCTestCase {
         XCTAssertEqual(afterDistinctSongs, 1)
         await model.flushQueuePersistence()
     }
+
+    @MainActor
+    func testEnablingAutoMixMidPlaybackDoesNotInterruptOrError() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audioA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 6)
+        let audioB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 6)
+
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = false
+        engine.load(
+            url: audioA,
+            nextURL: audioB,
+            songID: "song-a",
+            nextSongID: "song-b",
+            entryID: UUID(),
+            nextEntryID: UUID(),
+            autoplay: true
+        )
+        for _ in 0..<100 where !engine.isPlaying && engine.error == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.error, "Before toggle error: \(engine.error ?? "")")
+        XCTAssertTrue(engine.isPlaying, "Should be playing before AutoMix toggle")
+
+        // Toggle AutoMix ON mid-playback (same as Queue AutoMix button)
+        engine.crossfadeEnabled = false
+        engine.autoMixEnabled = true
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(engine.error, "After enabling AutoMix mid-playback error: \(engine.error ?? "")")
+        XCTAssertTrue(engine.isPlaying, "Should keep playing after enabling AutoMix mid-playback")
+
+        // Toggle AutoMix OFF and back ON
+        engine.autoMixEnabled = false
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(engine.error, "After disabling AutoMix error: \(engine.error ?? "")")
+        XCTAssertTrue(engine.isPlaying, "Should keep playing after disabling AutoMix")
+
+        engine.autoMixEnabled = true
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(engine.error, "After re-enabling AutoMix error: \(engine.error ?? "")")
+        XCTAssertTrue(engine.isPlaying, "Should keep playing after re-enabling AutoMix")
+
+        // Load a fresh track while AutoMix is OFF (attached directly to mainMixerNode), then enable AutoMix mid-playback.
+        engine.autoMixEnabled = false
+        engine.load(
+            url: audioB,
+            nextURL: audioA,
+            songID: "song-b",
+            nextSongID: "song-a",
+            entryID: UUID(),
+            nextEntryID: UUID(),
+            autoplay: true
+        )
+        for _ in 0..<100 where !engine.isPlaying && engine.error == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(engine.error)
+        XCTAssertTrue(engine.isPlaying)
+        engine.autoMixEnabled = true
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(engine.error, "After enabling AutoMix on fresh track error: \(engine.error ?? "")")
+        XCTAssertTrue(engine.isPlaying, "Should keep playing after enabling AutoMix on fresh track")
+    }
 }

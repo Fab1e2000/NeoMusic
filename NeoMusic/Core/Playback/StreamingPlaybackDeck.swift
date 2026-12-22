@@ -334,10 +334,23 @@ import Foundation
         }
     }
 
-    func attachAutoMixIfNeeded() {
+    var needsAutoMixAttachment: Bool {
+        if let localNode { return localNode.needsAutoMixAttachment }
+        return streamEffects == nil && sourceNode != nil && audio != nil
+    }
+
+    func suspendForGraphReconfiguration() {
+        if let localNode {
+            localNode.suspendForGraphReconfiguration()
+            return
+        }
+        renderGate?.deactivate()
+    }
+
+    func attachAutoMixWhileStopped() {
         guard graph.autoMixEnabled else { return }
         if let localNode {
-            localNode.attachAutoMixIfNeeded()
+            localNode.attachAutoMixWhileStopped()
             return
         }
         guard streamEffects == nil, let sourceNode, let audio else { return }
@@ -346,8 +359,6 @@ import Foundation
             standardFormatWithSampleRate: renderFormat.sampleRate,
             channels: renderFormat.channelCount
         ) ?? renderFormat
-        let shouldRender = wantsPlayback
-        renderGate?.deactivate()
         do {
             let attached = try graph.hotAttachAutoMix(sourceNode, format: nodeFormat, volume: volume)
             streamEffects = attached
@@ -356,9 +367,25 @@ import Foundation
             AppLogger.failure(AppLogger.playback, "automix.hot_attach.stream", error: error)
             sourceNode.volume = volume
         }
-        if shouldRender, startGraph() {
+    }
+
+    func resumeAfterGraphReconfiguration() {
+        if let localNode {
+            localNode.resumeAfterGraphReconfiguration()
+            return
+        }
+        if wantsPlayback, audio != nil, startGraph() {
             renderGate?.activate(startHostTime: 0)
         }
+    }
+
+    func attachAutoMixIfNeeded() {
+        guard graph.autoMixEnabled, needsAutoMixAttachment else { return }
+        suspendForGraphReconfiguration()
+        graph.stopForReconfiguration()
+        attachAutoMixWhileStopped()
+        graph.engine.prepare()
+        resumeAfterGraphReconfiguration()
     }
 
     func matchesLocalFile(standardizedPaths: Set<String>) -> Bool {
