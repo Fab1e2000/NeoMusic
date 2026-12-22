@@ -1489,11 +1489,27 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(block.resources[1].memoryMeta?.isAnnual, true)
     }
 
-    func testNonRadarSectionRetainsRadarPlaylistsAndDeduplicatesHeroIDs() throws {
+    func testNonRadarSectionRetainsRadarPlaylistsEvenWhenPresentInRadarSection() throws {
         let json: [String: Any] = [
             "code": 200,
             "data": [
                 "blocks": [
+                    [
+                        "positionCode": "PAGE_RECOMMEND_RADAR",
+                        "dslData": [
+                            "home_radar": [
+                                "title": "你的雷达歌单",
+                                "resources": [
+                                    [
+                                        "resourceType": "playList",
+                                        "resourceId": "9002",
+                                        "title": "今天从《暗闇》听起",
+                                        "resourceExtInfo": ["coverText": ["私人", "雷达"]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
                     [
                         "positionCode": "PAGE_RECOMMEND_REAL_TIME_INTEREST_RCMD",
                         "dslData": [
@@ -1553,23 +1569,94 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             playlistCreator: { id in id == 9004 ? "云音乐私人雷达" : nil },
             artwork: { _ in .playlist }
         )
+        let radarSection = try XCTUnwrap(sections.first(where: { $0.title == "你的雷达歌单" }))
+        XCTAssertEqual(radarSection.items.map(\.title), ["私人雷达"])
         let interestSection = try XCTUnwrap(sections.first(where: { $0.title == "试试这些？你可能感兴趣的" }))
         XCTAssertEqual(
             interestSection.items.map(\.title),
             ["怀旧精选", "今天从《暗闇》听起", "反复聆听", "今天从《夜航星》听起", "80年代怀旧老歌精选"]
         )
+    }
 
-        let dedupedSections = HomeMusicIntegration.feedSections(
-            NeteaseHomeFeed(blocks: parsed.blocks, hasMore: false, cursor: nil),
-            knownRadarPlaylistIDs: [9002],
-            playlistCreator: { id in id == 9004 ? "云音乐私人雷达" : nil },
-            artwork: { _ in .playlist }
+    func testMusicFMListParsesCoverCardsEnrichesMissingArtworkAndResolvesRoamingStation() throws {
+        let json: [String: Any] = [
+            "code": 200,
+            "data": [
+                "blocks": [
+                    [
+                        "positionCode": "PAGE_RECOMMEND_MUSIC_FM_LIST",
+                        "dslData": [
+                            "blockResource": [
+                                "title": "从你喜欢的歌曲开始漫游",
+                                "resources": [
+                                    [
+                                        "resourceType": "similarSong",
+                                        "resourceId": "[\"101\",\"102\",\"103\"]",
+                                        "title": "唤晚风",
+                                        "subTitle": "唤晚风、花开距离、千金胧梦",
+                                        "coverImg": "http://p1.music.126.net/huanwanfeng.jpg?param=300y300"
+                                    ],
+                                    [
+                                        "resourceType": "song",
+                                        "resourceId": "201",
+                                        "title": "情绪未响应",
+                                        "subTitle": "情绪未响应、丑橘、想和你"
+                                    ],
+                                    [
+                                        "resourceType": "fm",
+                                        "resourceId": "fm_custom",
+                                        "title": "永久に",
+                                        "subTitle": "永久に、星空",
+                                        "action": "orpheus://radio?mode=SIMILAR&sourceIds=%5B301%2C302%5D"
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                "hasMore": false,
+                "cursor": "1"
+            ]
+        ]
+
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let parsed = try NeteaseRecommendPageParser.parsePage(from: data)
+        XCTAssertEqual(parsed.blocks.count, 1)
+        let rawBlock = parsed.blocks[0]
+        XCTAssertEqual(rawBlock.title, "从你喜欢的歌曲开始漫游")
+        XCTAssertEqual(rawBlock.shelfKind, .covers)
+        XCTAssertEqual(rawBlock.resources.count, 3)
+        XCTAssertEqual(rawBlock.resources[0].resolvedSeedSongIDs, [101, 102, 103])
+        XCTAssertEqual(rawBlock.resources[0].artworkURL?.absoluteString, "https://p1.music.126.net/huanwanfeng.jpg")
+        XCTAssertEqual(rawBlock.resources[1].resolvedSeedSongIDs, [201])
+        XCTAssertNil(rawBlock.resources[1].artworkURL)
+        XCTAssertEqual(rawBlock.resources[2].resolvedSeedSongIDs, [301, 302])
+
+        let enrichedSong = NeteaseMusicSong(
+            id: 201,
+            title: "情绪未响应",
+            artist: "示例歌手",
+            album: "示例专辑",
+            artworkURL: URL(string: "https://p1.music.126.net/qingxu.jpg"),
+            duration: 210
         )
-        let dedupedInterest = try XCTUnwrap(dedupedSections.first(where: { $0.title == "试试这些？你可能感兴趣的" }))
-        XCTAssertEqual(
-            dedupedInterest.items.map(\.title),
-            ["怀旧精选", "反复聆听", "今天从《夜航星》听起", "80年代怀旧老歌精选"]
-        )
+        let enrichedBlocks = NeteaseRecommendPageParser.enrichSongs(in: parsed.blocks, lookup: [201: enrichedSong])
+        XCTAssertEqual(enrichedBlocks[0].resources[1].artworkURL?.absoluteString, "https://p1.music.126.net/qingxu.jpg")
+        XCTAssertEqual(enrichedBlocks[0].resources[1].song?.id, 201)
+
+        let feed = NeteaseHomeFeed(blocks: enrichedBlocks, hasMore: false, cursor: nil)
+        let sections = HomeMusicIntegration.feedSections(feed, ownerID: "7", artwork: { _ in .playlist })
+        XCTAssertEqual(sections.count, 1)
+        XCTAssertEqual(sections[0].title, "从你喜欢的歌曲开始漫游")
+        XCTAssertEqual(sections[0].kind, .covers)
+        XCTAssertEqual(sections[0].items.map(\.title), ["唤晚风", "情绪未响应", "永久に"])
+        XCTAssertEqual(sections[0].items.map(\.subtitle), ["唤晚风、花开距离、千金胧梦", "情绪未响应、丑橘、想和你", "永久に、星空"])
+        XCTAssertEqual(sections[0].items.map(\.action), [.playSong, .playSong, .playSong])
+
+        let station = try XCTUnwrap(HomeMusicIntegration.feedRoamingStation(feed, section: sections[0].id, item: sections[0].items[0].id))
+        XCTAssertEqual(station.kind, .similarSong)
+        XCTAssertEqual(station.seedIDs, [101, 102, 103])
+        XCTAssertEqual(station.title, "从「唤晚风」漫游")
     }
 
     func testPlaylistDetailToleratesCloudDiskMissingFieldsAndMalformedEntries() async throws {

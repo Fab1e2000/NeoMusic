@@ -140,6 +140,19 @@ extension HomeMusicIntegration {
                 break
             }
         }
+        if let home {
+            for entry in Self.expandedSectionBlocks(home.displayFeedBlocks) {
+                for resource in entry.block.resources {
+                    let type = resource.resourceType?.lowercased() ?? ""
+                    let cardID = Self.feedRoamingCardID(sectionID: entry.sectionID, itemID: resource.id)
+                    if type == "similarsong" {
+                        validKeys.insert(similarSongStationKey(cardID: cardID))
+                    } else if type == "similarartist" {
+                        validKeys.insert(similarArtistStationKey(cardID: cardID))
+                    }
+                }
+            }
+        }
         if let active = activeHeroStation, active.queueGeneration == player.queueGeneration {
             validKeys.insert(active.key)
         }

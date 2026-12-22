@@ -3,6 +3,22 @@ import FrontAMPages
 import SwiftUI
 
 extension HomeMusicIntegration {
+    struct FeedRoamingStation: Equatable {
+        enum Kind: Equatable {
+            case similarSong
+            case similarArtist
+        }
+
+        let cardID: String
+        let kind: Kind
+        let seedIDs: [Int64]
+        let title: String
+    }
+
+    static func feedRoamingCardID(sectionID: String, itemID: String) -> String {
+        "feed:\(sectionID):\(itemID)"
+    }
+
     struct ExpandedFeedBlock {
         let block: NeteaseHomeFeed.Block
         let shelfKind: NeteaseHomeShelfKind
@@ -47,38 +63,23 @@ extension HomeMusicIntegration {
         let displayBlocks = home?.displayFeedBlocks ?? []
         let displayFeed = home != nil ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
         let issues = matches ? Self.feedIssues(home) : []
-        var heroRadarIDs = Set<Int64>()
-        if matches, let home {
-            for card in home.heroCards where card.kind == .playlist {
-                if let playlistID = Int64(card.resourceID), playlistID > 0,
-                   RadarPlaylistTheme.heroTheme(
-                       playlistID: playlistID,
-                       cardTitle: card.title,
-                       cardEyebrow: card.eyebrow,
-                       detailTitle: home.cachedDetail(id: playlistID)?.playlist.title,
-                       detailCreator: home.cachedDetail(id: playlistID)?.playlist.creator,
-                       category: home.officialPlaylistCategory(id: playlistID)
-                   ) != nil {
-                    heroRadarIDs.insert(playlistID)
-                }
-            }
-        }
         let sections = Self.feedSections(
             matches ? displayFeed : nil,
             issues: issues,
             ownerID: owner,
-            knownRadarPlaylistIDs: heroRadarIDs,
             playlistCreator: { home?.cachedDetail(id: $0)?.playlist.creator },
             playlistDetail: { home?.cachedDetail(id: $0) },
             artwork: { self.artwork($0) },
             playlistArtwork: { self.feedPlaylistArtwork(id: $0, fallback: $1, home: home) }
         )
         let session = matches ? home?.sessionRevision : nil
-        if feedPlaylistCovers.session != session || model.sections != sections { model.sections = sections }
+        let sessionChanged = feedPlaylistCovers.session != session
+        if sessionChanged || model.sections != sections { model.sections = sections }
         feedPlaylistCovers = HomeFeedPlaylistCovers(session: session)
         feedArtwork = [:]
         var nextPlaceholders: [String: HomePlaceholderSection] = [:]
         var nextMemories: [String: HomeMemorySection] = [:]
+        var memoryRemotes: [Int64: URL] = [:]
         var nextFeedSongs: [String: LibrarySongItem] = [:]
         let expandedEntries = Self.expandedSectionBlocks(displayBlocks)
         for entry in expandedEntries {
@@ -115,15 +116,14 @@ extension HomeMusicIntegration {
                             updateCaption: nil
                         )
                         let remote = cached?.playlist.artworkURL ?? res.artworkURL
-                        let item = HomeMemoryCardItem(
+                        if let remote { memoryRemotes[id] = remote }
+                        return HomeMemoryCardItem(
                             id: res.id,
                             playlistID: id,
                             descriptor: descriptor,
                             artwork: feedPlaylistArtwork(id: id, fallback: remote, home: home),
                             route: .playlist("home:playlist:\(id)")
                         )
-                        feedPlaylistCovers.register(item.$artwork, playlist: id, remote: remote)
-                        return item
                     }
                     if !memoryItems.isEmpty {
                         nextMemories[uniqueID] = HomeMemorySection(
@@ -147,6 +147,16 @@ extension HomeMusicIntegration {
                             items: placeholderItems
                         )
                     }
+                }
+            }
+            if sessionChanged || heroDeckModel.memorySections != nextMemories {
+                heroDeckModel.memorySections = nextMemories
+            }
+            for section in heroDeckModel.memorySections.values {
+                for item in section.items {
+                    let remote = memoryRemotes[item.playlistID]
+                        ?? home.cachedDetail(id: item.playlistID)?.playlist.artworkURL
+                    feedPlaylistCovers.register(item.$artwork, playlist: item.playlistID, remote: remote)
                 }
             }
             let sectionsByID = Dictionary(model.sections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -175,9 +185,8 @@ extension HomeMusicIntegration {
                     }
                 }
             }
-        }
-        if heroDeckModel.memorySections != nextMemories {
-            heroDeckModel.memorySections = nextMemories
+        } else if !heroDeckModel.memorySections.isEmpty {
+            heroDeckModel.memorySections = [:]
         }
         if heroDeckModel.placeholderSections != nextPlaceholders {
             heroDeckModel.placeholderSections = nextPlaceholders
@@ -203,17 +212,10 @@ extension HomeMusicIntegration {
     }
 
     static func feedSections(_ feed: NeteaseHomeFeed?, issues: [HomeFeedIssue] = [], ownerID: String? = nil,
-                             knownRadarPlaylistIDs: Set<Int64> = [],
                              playlistCreator: (Int64) -> String? = { _ in nil },
                              playlistDetail: (Int64) -> NeteasePlaylistDetail? = { _ in nil },
                              artwork: (URL?) -> Artwork, playlistArtwork: ((Int64, URL?) -> Artwork)? = nil) -> [HomeContentSection] {
         let expandedEntries = expandedSectionBlocks(feed?.blocks ?? [])
-        var radarPlaylistIDs = knownRadarPlaylistIDs
-        for entry in expandedEntries where entry.block.category == .radarPlaylists {
-            for resource in entry.block.resources {
-                if let id = resource.numericID, id > 0 { radarPlaylistIDs.insert(id) }
-            }
-        }
         return expandedEntries.compactMap { entry in
             let block = entry.block
             let shelfKind = entry.shelfKind
@@ -261,9 +263,32 @@ extension HomeMusicIntegration {
                 let group = creative.creativeId ?? resources.first?.id
                 return resources.compactMap { resource -> HomeContentItem? in
                     guard resource.isSupportedMusicResource, !seen.contains(resource.id),
-                          let id = resource.numericID, !resource.title.isEmpty else { return nil }
+                          !resource.title.isEmpty else { return nil }
                     switch resource.resourceType?.lowercased() {
+                    case "similarsong":
+                        guard !resource.resolvedSeedSongIDs.isEmpty else { return nil }
+                        seen.insert(resource.id)
+                        let subtitle = NeteaseBrandText.display(resource.uiElement?.subTitle?.title ?? resource.song?.artist ?? "")
+                        return .init(
+                            id: resource.id,
+                            title: NeteaseBrandText.display(resource.title),
+                            subtitle: subtitle,
+                            artwork: artwork(resource.artworkURL),
+                            action: .playSong
+                        )
+                    case "similarartist":
+                        guard !resource.resolvedSeedSongIDs.isEmpty else { return nil }
+                        seen.insert(resource.id)
+                        let subtitle = NeteaseBrandText.display(resource.uiElement?.subTitle?.title ?? "")
+                        return .init(
+                            id: resource.id,
+                            title: NeteaseBrandText.display(resource.title),
+                            subtitle: subtitle,
+                            artwork: artwork(resource.artworkURL),
+                            action: .playSong
+                        )
                     case "album":
+                        guard let id = resource.numericID else { return nil }
                         seen.insert(resource.id)
                         return .init(
                             id: resource.id,
@@ -273,6 +298,7 @@ extension HomeMusicIntegration {
                             action: .navigate(.album("catalog:album:\(id)"))
                         )
                     case "artist":
+                        guard let id = resource.numericID else { return nil }
                         seen.insert(resource.id)
                         return .init(
                             id: resource.id,
@@ -282,11 +308,9 @@ extension HomeMusicIntegration {
                             action: .navigate(.artist("catalog:artist:\(id)"))
                         )
                     case "list", "playlist":
+                        guard let id = resource.numericID else { return nil }
                         let cached = playlistDetail(id)
                         let creator = cached?.playlist.creator ?? playlistCreator(id) ?? resource.uiElement?.subTitle?.title ?? ""
-                        if category != .radarPlaylists, radarPlaylistIDs.contains(id) {
-                            return nil
-                        }
                         seen.insert(resource.id)
                         if block.blockCode == NeteaseMemoryPlaylist.blockCode {
                             let artistsFallback = cached.map { NeteaseHomeStore.uniqueArtistNames(from: $0.songs, maxSongs: 20, maxNames: 6) } ?? []
@@ -376,9 +400,45 @@ extension HomeMusicIntegration {
         )
     }
 
+    static func feedRoamingStation(_ feed: NeteaseHomeFeed?, section: String, item: String) -> FeedRoamingStation? {
+        let expandedEntries = expandedSectionBlocks(feed?.blocks ?? [])
+        let matchedEntry = expandedEntries.first { $0.sectionID == section }
+            ?? expandedEntries.first {
+                $0.block.id == section && ($0.block.creatives ?? []).contains { ($0.resources ?? []).contains { $0.id == item } }
+            }
+        guard let entry = matchedEntry,
+              let resource = entry.block.resources.first(where: { $0.id == item }) else {
+            return nil
+        }
+        let type = resource.resourceType?.lowercased() ?? ""
+        let seedIDs = resource.resolvedSeedSongIDs
+        guard !seedIDs.isEmpty else { return nil }
+        let cardID = feedRoamingCardID(sectionID: entry.sectionID, itemID: resource.id)
+        let rawTitle = NeteaseBrandText.display(resource.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch type {
+        case "similarsong":
+            let stationTitle = rawTitle.isEmpty ? "相似歌曲" : (rawTitle.contains("漫游") ? rawTitle : "从「\(rawTitle)」漫游")
+            return FeedRoamingStation(cardID: cardID, kind: .similarSong, seedIDs: seedIDs, title: stationTitle)
+        case "similarartist":
+            let stationTitle = rawTitle.isEmpty ? "相似艺人" : rawTitle
+            return FeedRoamingStation(cardID: cardID, kind: .similarArtist, seedIDs: seedIDs, title: stationTitle)
+        default:
+            return nil
+        }
+    }
+
     func playFeed(section: String, item: String) {
         guard let home = account.home, home.userID == effectiveOwnerID else { return }
         let feed = NeteaseHomeFeed(blocks: home.displayFeedBlocks, hasMore: nil, cursor: nil)
+        if let station = Self.feedRoamingStation(feed, section: section, item: item) {
+            switch station.kind {
+            case .similarSong:
+                requestSimilarSongsPlayback(cardID: station.cardID, songIDs: station.seedIDs, stationTitle: station.title)
+            case .similarArtist:
+                requestSimilarArtistsPlayback(cardID: station.cardID, artistIDs: station.seedIDs, stationTitle: station.title)
+            }
+            return
+        }
         guard let selection = Self.feedPlayback(feed, section: section, item: item) else { return }
         cancelPendingPlayback()
         if LibraryNetworkAccess.isOffline, owner == nil {
@@ -758,9 +818,9 @@ extension HomeMusicIntegration {
             }
         }
 
-        heroPlaylistCovers = nextHeroPlaylistCovers
-        heroArtwork = nextHeroArtwork
-        if heroDeckModel.items != mixedDeck {
+        if heroPlaylistCovers.session != session || heroDeckModel.items != mixedDeck {
+            heroPlaylistCovers = nextHeroPlaylistCovers
+            heroArtwork = nextHeroArtwork
             heroDeckModel.items = mixedDeck
         }
         pruneHeroStationSessions(for: mixedDeck, home: matches ? home : nil)

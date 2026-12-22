@@ -489,7 +489,9 @@ extension NeteaseHomeStore {
             + heroReleaseCandidates.compactMap(\.resource.artworkURL)
             + heroFeaturedPlaylists.compactMap(\.artworkURL)
             + [fallbackSimilarSeedSong?.artworkURL].compactMap { $0 }
+        let memoryDetailURLs = memoryPlaylistIDs.compactMap { cachedDetail(id: $0)?.playlist.artworkURL }
         let urls = heroURLs
+            + memoryDetailURLs
             + displayFeedBlocks.flatMap { $0.resources.compactMap(\.artworkURL) }
             + NeteaseHomeQuickAction.allCases.compactMap { quickActionArtwork($0) }
         requestArtwork(urls, demand: .prefetch)

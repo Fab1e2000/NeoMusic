@@ -61,10 +61,18 @@ extension NeteaseMusicClient {
             callbackParameters = parsed.callbackParameters ?? ""
         }
 
-        // Batch-enrich recommended songs with full metadata (duration, album, artists) in batches of up to 100.
+        // Batch-enrich recommended songs and song-seeded roaming cards with full metadata in batches of up to 100.
         var seenSongIDs = Set<Int64>()
-        let songIDs = allBlocks
-            .flatMap { $0.resources.compactMap(\.song?.id) }
+        let songIDs: [Int64] = allBlocks
+            .flatMap { block -> [Int64] in
+                block.resources.compactMap { resource in
+                    if let songID = resource.song?.id { return songID }
+                    if resource.resourceType?.lowercased() == "similarsong" {
+                        return resource.resolvedSeedSongIDs.first
+                    }
+                    return nil
+                }
+            }
             .filter { $0 > 0 && seenSongIDs.insert($0).inserted }
         var enriched = [NeteaseMusicSong]()
         for offset in stride(from: 0, to: songIDs.count, by: 100) {

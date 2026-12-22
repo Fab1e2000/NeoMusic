@@ -32,25 +32,29 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         var seedSong: NeteaseMusicSong? = nil
 
         var parsedResourceIDs: [Int64] {
-            let trimmed = resourceID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return [] }
-            if let data = trimmed.data(using: .utf8),
-               let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                var seen = Set<Int64>()
-                return array.compactMap { value -> Int64? in
-                    if let n = value as? Int64 { return n }
-                    if let n = value as? Int { return Int64(n) }
-                    if let s = value as? String { return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                    return nil
-                }.filter { $0 > 0 && seen.insert($0).inserted }
-            }
-            var seen = Set<Int64>()
-            return trimmed
-                .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                .split(separator: ",")
-                .compactMap { Int64($0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\"'")))) }
-                .filter { $0 > 0 && seen.insert($0).inserted }
+            NeteaseHomeFeed.parseNumericIDList(from: resourceID)
         }
+    }
+
+    nonisolated static func parseNumericIDList(from raw: String?) -> [Int64] {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return [] }
+        if let data = trimmed.data(using: .utf8),
+           let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+            var seen = Set<Int64>()
+            return array.compactMap { value -> Int64? in
+                if let n = value as? Int64 { return n }
+                if let n = value as? Int { return Int64(n) }
+                if let s = value as? String { return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                return nil
+            }.filter { $0 > 0 && seen.insert($0).inserted }
+        }
+        var seen = Set<Int64>()
+        return trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .split(separator: ",")
+            .compactMap { Int64($0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\"'")))) }
+            .filter { $0 > 0 && seen.insert($0).inserted }
     }
 
     var blocks: [Block]
@@ -95,9 +99,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             "COMMENT", "LIVE", "KSONG", "AD_", "GAME", "SURVEY", "FANS_GROUP"
         ]
 
-        private static let placeholderBlockCodes: Set<String> = [
-            "PAGE_RECOMMEND_MUSIC_FM_LIST"
-        ]
+        private static let placeholderBlockCodes: Set<String> = []
 
         var kind: BlockKind? {
             switch blockCode {
@@ -170,7 +172,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
                 let type = resource.resourceType?.lowercased() ?? ""
                 if type == "song" {
                     if resource.song != nil { songCount += 1 }
-                } else if ["list", "playlist", "album", "artist"].contains(type) {
+                } else if ["list", "playlist", "album", "artist", "similarsong", "similarartist"].contains(type) {
                     coverCount += 1
                 } else if type == "placeholder" {
                     placeholderCount += 1
@@ -274,39 +276,50 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
         let uiElement: Element?
         let song: NeteaseMusicSong?
         var memoryMeta: NeteaseMemoryPlaylistMeta? = nil
+        var seedSongIDs: [Int64]? = nil
         var id: String {
             let type = resourceType?.lowercased() ?? ""
             return (type == "playlist" ? "list" : type) + "/" + (resourceID ?? song.map { String($0.id) } ?? "")
         }
         var isDisplayable: Bool { !title.isEmpty && (resourceType?.lowercased() != "song" || song != nil) }
         var numericID: Int64? { resourceID.flatMap(Int64.init) }
+        var resolvedSeedSongIDs: [Int64] {
+            if let seedSongIDs, !seedSongIDs.isEmpty {
+                return seedSongIDs
+            }
+            return NeteaseHomeFeed.parseNumericIDList(from: resourceID)
+        }
         var isSupportedMusicResource: Bool {
             let type = resourceType?.lowercased() ?? ""
             if type == "placeholder" {
                 return !(resourceID ?? "").isEmpty && !title.isEmpty
+            }
+            if type == "similarsong" || type == "similarartist" {
+                return !resolvedSeedSongIDs.isEmpty && !title.isEmpty
             }
             guard let numericID, numericID > 0 else { return false }
             return ["song", "list", "playlist", "album", "artist"].contains(type)
         }
         var title: String { uiElement?.mainTitle?.title ?? song?.title ?? "" }
         var artworkURL: URL? { NeteaseMusicClient.url(uiElement?.image?.imageUrl) ?? song?.artworkURL }
-        enum CodingKeys: String, CodingKey { case resourceType, resourceId, uiElement, resourceExtInfo, song, memoryMeta }
+        enum CodingKeys: String, CodingKey { case resourceType, resourceId, uiElement, resourceExtInfo, song, memoryMeta, seedSongIDs }
         private typealias FeedSong = NeteaseSongPayload.Home
         private struct Extra: Decodable {
             let songData: FeedSong?
             let song: FeedSong?
         }
         init(song: NeteaseMusicSong) {
-            resourceType = "song"; resourceID = String(song.id); uiElement = nil; self.song = song; self.memoryMeta = nil
+            resourceType = "song"; resourceID = String(song.id); uiElement = nil; self.song = song; self.memoryMeta = nil; self.seedSongIDs = nil
         }
-        init(resourceType: String?, resourceID: String?, uiElement: Element?, song: NeteaseMusicSong?, memoryMeta: NeteaseMemoryPlaylistMeta? = nil) {
+        init(resourceType: String?, resourceID: String?, uiElement: Element?, song: NeteaseMusicSong?, memoryMeta: NeteaseMemoryPlaylistMeta? = nil, seedSongIDs: [Int64]? = nil) {
             self.resourceType = resourceType
             self.resourceID = resourceID
             self.uiElement = uiElement
             self.song = song
             self.memoryMeta = memoryMeta
+            self.seedSongIDs = seedSongIDs
         }
-        init(resourceType: String, resourceID: String, title: String, subtitle: String?, image: String?, song: NeteaseMusicSong? = nil, memoryMeta: NeteaseMemoryPlaylistMeta? = nil) {
+        init(resourceType: String, resourceID: String, title: String, subtitle: String?, image: String?, song: NeteaseMusicSong? = nil, memoryMeta: NeteaseMemoryPlaylistMeta? = nil, seedSongIDs: [Int64]? = nil) {
             self.resourceType = resourceType
             self.resourceID = resourceID
             self.uiElement = .init(
@@ -316,6 +329,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             )
             self.song = song
             self.memoryMeta = memoryMeta
+            self.seedSongIDs = seedSongIDs
         }
         func replacingImage(_ imageURL: String?) -> Resource {
             let updatedElement = Element(
@@ -328,7 +342,18 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
                 resourceID: resourceID,
                 uiElement: updatedElement,
                 song: song,
-                memoryMeta: memoryMeta
+                memoryMeta: memoryMeta,
+                seedSongIDs: seedSongIDs
+            )
+        }
+        func attachingSong(_ enrichedSong: NeteaseMusicSong) -> Resource {
+            Resource(
+                resourceType: resourceType,
+                resourceID: resourceID,
+                uiElement: uiElement,
+                song: enrichedSong,
+                memoryMeta: memoryMeta,
+                seedSongIDs: seedSongIDs
             )
         }
         init(from decoder: any Decoder) throws {
@@ -339,6 +364,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             let extra = try? c.decode(Extra.self, forKey: .resourceExtInfo)
             song = (try? c.decode(NeteaseMusicSong.self, forKey: .song)) ?? extra?.songData?.model ?? extra?.song?.model
             memoryMeta = try c.decodeIfPresent(NeteaseMemoryPlaylistMeta.self, forKey: .memoryMeta)
+            seedSongIDs = try c.decodeIfPresent([Int64].self, forKey: .seedSongIDs)
         }
         func encode(to encoder: any Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -347,6 +373,7 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
             try c.encodeIfPresent(uiElement, forKey: .uiElement)
             try c.encodeIfPresent(song, forKey: .song)
             try c.encodeIfPresent(memoryMeta, forKey: .memoryMeta)
+            try c.encodeIfPresent(seedSongIDs, forKey: .seedSongIDs)
         }
     }
     func merging(_ page: Self) -> Self {

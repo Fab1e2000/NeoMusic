@@ -212,12 +212,17 @@ extension NeteaseHomeStore {
         return Self.shanghaiCalendar.dateInterval(of: .day, for: date)?.end
     }
 
-    func refreshQuickActionCovers(force: Bool) async {
-        async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
+    func refreshFeedPreviewCovers(revision: UUID, force: Bool) async {
+        guard revision == generation, !Task.isCancelled else { return }
         async let radar: Void = refreshQuickActionPreview(id: heroRadarPlaylistID, trackLimit: 18, force: force)
         async let memories: Void = refreshMemoryPlaylistPreviews(force: force)
+        _ = await (radar, memories)
+    }
+
+    func refreshChartPreviewCovers(force: Bool) async {
+        async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
         async let chartCovers: Void = refreshChartFirstSongCovers(force: force)
-        _ = await (hot, radar, memories, chartCovers)
+        _ = await (hot, chartCovers)
     }
 
     private func refreshChartFirstSongCovers(force: Bool) async {
@@ -280,6 +285,9 @@ extension NeteaseHomeStore {
             }
             try Task.checkCancellation()
             guard revision == generation else { return }
+            if let coverURL = resolvedPlaylistArtworkURL(id: id) {
+                requestArtwork([coverURL], demand: .standard)
+            }
             onChange?()
             requestDisplayedArtwork()
         } catch {

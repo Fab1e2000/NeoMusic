@@ -438,11 +438,12 @@ import Observation
             async let followed: Void = refreshSource(.followedReleases, credential: credential, revision: revision, force: force)
             async let roaming: Void = refreshRoaming(force: force)
             await feed
+            async let feedPreviews: Void = refreshFeedPreviewCovers(revision: revision, force: force)
             await charts
             if revision == generation, !Task.isCancelled {
-                await refreshQuickActionCovers(force: force)
+                await refreshChartPreviewCovers(force: force)
             }
-            _ = await (daily, styleDaily, styleConfigs, followed, roaming)
+            _ = await (feedPreviews, daily, styleDaily, styleConfigs, followed, roaming)
             if revision == generation, refreshID == id {
                 refreshTask = nil; refreshID = nil
                 if !Task.isCancelled, dailyError == nil, feedError == nil,

@@ -130,6 +130,7 @@ struct NeoMusicHomeFeedView: View {
                             ownerID: model.navigationOwnerID,
                             sources: artworkSources,
                             feedSongsByID: heroModel.feedSongsByID,
+                            roamingStates: heroModel.similarArtistStates,
                             prepareNavigation: model.prepareNavigation,
                             retry: { if let issue { await model.retryIssue(issue.id) } }
                         ) { item in
@@ -241,6 +242,7 @@ private struct NeoMusicHomeContentShelf: View {
     let ownerID: String?
     let sources: LibraryArtworkSources
     var feedSongsByID: [String: LibrarySongItem] = [:]
+    var roamingStates: [String: HomeQuickActionState] = [:]
     let prepareNavigation: (LibraryNavigationPreview) -> Void
     let retry: () async -> Void
     let play: (HomeContentItem) -> Void
@@ -318,9 +320,11 @@ private struct NeoMusicHomeContentShelf: View {
                     }
                 } else {
                     ForEach(section.items) { item in
+                        let roamingCardID = HomeMusicIntegration.feedRoamingCardID(sectionID: section.id, itemID: item.id)
                         NeoMusicHomeCoverCard(
                             item: item,
                             large: section.kind == .hero,
+                            isLoading: roamingStates[roamingCardID] == .loading,
                             ownerID: ownerID,
                             sources: sources,
                             sourceID: "\(ownerID ?? "public"):\(section.id):\(item.id)",
@@ -424,6 +428,7 @@ private struct NeoMusicHomeSongRow: View {
 private struct NeoMusicHomeCoverCard: View {
     let item: HomeContentItem
     let large: Bool
+    var isLoading: Bool = false
     let ownerID: String?
     let sources: LibraryArtworkSources
     let sourceID: String
@@ -484,6 +489,16 @@ private struct NeoMusicHomeCoverCard: View {
                     .frame(width: coverSize, height: coverSize)
                     .clipShape(.rect(cornerRadius: DesignTokens.Radius.card))
                     .overlay {
+                        if isLoading {
+                            ZStack {
+                                Color.black.opacity(0.32)
+                                ProgressView()
+                                    .tint(.white)
+                            }
+                            .clipShape(.rect(cornerRadius: DesignTokens.Radius.card))
+                        }
+                    }
+                    .overlay {
                         RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
                             .strokeBorder(.black.opacity(0.10), lineWidth: 1 / displayScale)
                     }
@@ -504,7 +519,9 @@ private struct NeoMusicHomeCoverCard: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .disabled(isLoading)
             .accessibilityLabel(item.subtitle.isEmpty ? item.title : "\(item.title)，\(item.subtitle)")
+            .accessibilityValue(isLoading ? "正在准备播放" : "")
             .accessibilityIdentifier("home.item.\(item.id)")
         }
     }
