@@ -243,7 +243,7 @@ extension PlaybackAudioBackend {
             }
             return
         }
-        guard (!crossfadeEnabled || preparedResource?.prefersGaplessTransition == true || isSelfRepeatPrepared),
+        guard (!(crossfadeEnabled && !graph.autoMixEnabled) || preparedResource?.prefersGaplessTransition == true || isSelfRepeatPrepared),
               isPlaying, !player.isLoading,
               preparedResource?.isValid == true, incoming.isReadyForHandoff() else { return }
         let remaining: Double?
@@ -266,7 +266,7 @@ extension PlaybackAudioBackend {
     }
 
     func updateFade(elapsed: Double?, duration: Double?) {
-        guard crossfadeEnabled, preparedResource?.prefersGaplessTransition != true, !isSelfRepeatPrepared,
+        guard crossfadeEnabled, !graph.autoMixEnabled, preparedResource?.prefersGaplessTransition != true, !isSelfRepeatPrepared,
               isPlaying, !player.isLoading,
               let elapsed, let duration,
               duration > 3,

@@ -131,7 +131,10 @@ import SwiftUI
     private var connected = false
     var activeRoute: String?
     var activePageID: UUID?
-    var pendingAction: PendingHomeAction?
+    @ObservationIgnored private var pendingPlaybackToken: NowPlayingModel.PlaybackToken?
+    var pendingAction: PendingHomeAction? {
+        didSet { pendingPlaybackToken = pendingAction == nil ? nil : player.playbackToken }
+    }
     var playbackTask: Task<Void, Never>?
     var playbackRevision = UUID()
     var loaded: [String: LoadedCollection] = [:]
@@ -199,6 +202,15 @@ import SwiftUI
         self.player = player ?? container.player
     }
 
+    func connect(into bridge: inout OnlineBridge) {
+        bridge.playSimilarSongs = { [weak self] song in
+            self?.playSimilarSongs(for: song)
+        }
+        bridge.supportsSimilarSongs = { [weak self] song in
+            self?.onlineSongIDForSimilar(song) != nil
+        }
+    }
+
     func connect() {
         guard !connected else { return }
         connected = true
@@ -233,19 +245,19 @@ import SwiftUI
         player.recommendationOwner = { [weak self] song in
             guard let self, let home = account.home, let user = effectiveOwnerID,
                   self.owner == String(user), !account.isLoggingOut, home.userID == user, home.canRequestHeartRecommendations,
-                  Self.currentOnlineSongID(song, owner: String(user)) != nil else { return nil }
+                  self.resolvedOnlineSongID(song, owner: String(user)) != nil else { return nil }
             return String(user)
         }
         player.fetchRecommendations = { [weak self] song in
             guard let self, let home = account.home, let owner = player.recommendationOwner?(song),
-                  let seed = Self.currentOnlineSongID(song, owner: owner) else { throw CancellationError() }
+                  let seed = self.resolvedOnlineSongID(song, owner: owner) else { throw CancellationError() }
             let revision = home.sessionRevision
             let songs = try await home.heartRecommendations(seedID: seed)
             try Task.checkCancellation()
             guard account.home === home, revision == home.sessionRevision, player.recommendationOwner?(song) == owner else {
                 throw CancellationError()
             }
-            return songs.map(mapSong)
+            return songs.filter { $0.id != seed }.map(mapSong)
         }
         player.onRecommendationsQueued = { [weak self] in self?.publish() }
         player.onRecommendationUnavailable = { [weak container] in
@@ -698,6 +710,10 @@ import SwiftUI
     }
 
     func resumePendingActions() {
+        if let pendingPlaybackToken, pendingPlaybackToken != player.playbackToken {
+            pendingAction = nil
+            return
+        }
         switch pendingAction {
         case .collection:
             resumePendingPlayback()

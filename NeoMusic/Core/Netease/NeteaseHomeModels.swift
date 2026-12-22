@@ -76,7 +76,6 @@ enum NeteaseMemoryPlaylist {
     static let blockCode = "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST"
     static let creatorName = "云村听歌足迹"
     static let defaultEyebrow = "你的足迹"
-    static let defaultMonthlyUpdateCaption = "每月3号更新"
 
     enum Period: Equatable, Sendable {
         case monthly(year: Int?, month: Int)
@@ -307,9 +306,7 @@ enum NeteaseMemoryPlaylist {
 
         let cadence: String? = {
             let explicit = updateFrequency?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !explicit.isEmpty { return explicit }
-            if case .monthly = period { return defaultMonthlyUpdateCaption }
-            return nil
+            return explicit.isEmpty ? nil : explicit
         }()
 
         let updateCaption: String? = {
@@ -331,8 +328,14 @@ enum NeteaseMemoryPlaylist {
                 return trimmedDescription
             }
             if let cadence { return cadence }
-            if case .annual(let year) = period { return "\(year)年度听歌足迹" }
-            return nil
+            switch period {
+            case .monthly(let year, let month):
+                return year.map { "\($0)年\(month)月听歌足迹" } ?? "月度听歌足迹"
+            case .annual(let year):
+                return "\(year)年度听歌足迹"
+            case .footprint:
+                return nil
+            }
         }()
 
         return Descriptor(

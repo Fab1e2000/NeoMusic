@@ -20,11 +20,12 @@ import FrontAMPlayer
     }
     var isLoading: Bool { model.isLoading }
     var issue: String? { model.errorMessage }
-    var isCrossfadeEnabled: Bool { model.isCrossfadeEnabled }
+    var isCrossfadeEnabled: Bool { model.isAutoMixEnabled }
     var canAutomaticallyContinue: Bool { model.canAutomaticallyContinue }
     var isAutomaticContinuationEnabled: Bool { model.isAutomaticContinuationEnabled }
     var automaticContinuationDescription: String {
-        model.playbackSourceTitle.flatMap { $0.isEmpty ? nil : "来自\($0)" } ?? "接下来播放的歌曲"
+        let source = model.isAutomaticContinuationEnabled ? "心动模式" : model.playbackSourceTitle
+        return source.flatMap { $0.isEmpty ? nil : "来自\($0)" } ?? "接下来播放的歌曲"
     }
     var currentQueueIndex: Int { model.currentIndex }
     var playbackGeneration: UInt64 { model.playbackGeneration }
@@ -220,7 +221,7 @@ import FrontAMPlayer
     }
     func toggleShuffle() { model.isShuffled.toggle() }
     func cycleRepeatMode() { model.cycleRepeat() }
-    func toggleCrossfade() { model.toggleCrossfade() }
+    func toggleCrossfade() { model.isAutoMixEnabled.toggle() }
     func toggleAutomaticContinuation() { model.toggleAutomaticContinuation() }
     func moveUpcomingQueueItems(fromOffsets source: IndexSet, toOffset destination: Int) {
         model.reorderUpcoming(indices: upcomingQueueEntries.map(\.queueIndex), fromOffsets: source, toOffset: destination)

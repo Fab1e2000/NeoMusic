@@ -40,7 +40,7 @@ extension NowPlayingModel {
         if previous != queue || previousUnavailable != unavailableIDs { saveQueue() }
     }
 
-    var hasOfflineCurrentSong: Bool { hasCurrent && offlineSongIDs.contains(current.id) }
+    var hasOfflineCurrentSong: Bool { hasCurrent && (offlineSongIDs.contains(current.id) || isPlayingDownloadedResource) }
 
     func remapSongReferences(_ replacements: [String: LibrarySongItem]) {
         let replacements = replacements.filter { $0.key != $0.value.id }
@@ -294,11 +294,14 @@ extension NowPlayingModel {
                     if replacing {
                         let replacementQuality = resource.quality
                         let replacementURL = resource.url
+                        let replacementIsDownloaded = resource.isDownloaded
                         try await self.ensureAudioEngine().replaceResource(resource, onSwapped: {
                             replacementSwapped = true
                             if self.resourceRevision == revision, self.currentEntryID == entry {
                                 self.actualQuality = replacementQuality
+                                self.isPlayingDownloadedResource = replacementIsDownloaded
                                 self.loadedResourceURL = replacementURL
+                                self.loadedAudioFileURL = replacementURL.isFileURL ? replacementURL : nil
                             }
                         }, shouldResume: { self.isPlaying })
                         guard self.resourceRevision == revision, !Task.isCancelled else { return }
@@ -306,6 +309,8 @@ extension NowPlayingModel {
                         self.configuringAudio = true
                         self.loadedEntry = entry
                         self.loadedResourceURL = resource.url
+                        self.loadedAudioFileURL = resource.url.isFileURL ? resource.url : nil
+                        self.isPlayingDownloadedResource = resource.isDownloaded
                         self.noteReportingTrackLoad(position: resume)
                         self.ensureAudioEngine().load(resource: resource, position: resume, autoplay: autoplay)
                         self.configuringAudio = false
@@ -313,6 +318,8 @@ extension NowPlayingModel {
                     AppLogger.playback.notice("player.resource.ready track=\(trackTag, privacy: .public) replacing=\(replacing) resume=\(resume > 0)")
                     self.resolvingResource = false
                     self.actualQuality = resource.quality
+                    self.isPlayingDownloadedResource = resource.isDownloaded
+                    self.loadedAudioFileURL = resource.url.isFileURL ? resource.url : nil
                     self.resourceTask = nil
                     self.syncTransport(); self.saveQueue()
                     return
@@ -376,7 +383,7 @@ extension NowPlayingModel {
         let engine = makeAudioEngine()
         engine.autoMixThreshold = autoMixThreshold
         engine.autoMixEnabled = isAutoMixEnabled
-        engine.crossfadeEnabled = isCrossfadeEnabled
+        engine.crossfadeEnabled = false
         audio = engine
         engine.onStateChange = { [weak self] in self?.syncTransport() }
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
@@ -457,8 +464,11 @@ extension NowPlayingModel {
         history.carryRecording(for: entry, to: playbackGeneration)
         noteReportingTrackLoad(position: 0)
         loadedEntry = entry
-        loadedResourceURL = advancedResource?.url ?? metadata?.url
+        let promotedURL = advancedResource?.url ?? metadata?.url
+        loadedResourceURL = promotedURL
+        loadedAudioFileURL = promotedURL?.isFileURL == true ? promotedURL : nil
         actualQuality = advancedResource?.quality ?? metadata?.quality
+        isPlayingDownloadedResource = advancedResource?.isDownloaded ?? metadata?.isDownloaded ?? false
         cancelPlaybackRetry()
         errorMessage = nil
         syncTransport()
@@ -513,7 +523,7 @@ extension NowPlayingModel {
             let nextURL = nextSong.flatMap { resolveURL?($0.id) }
             let consecutive = nextSong.map { hasCurrent && Self.isConsecutiveAlbumPair(current, $0) } ?? false
             let disablesAutoMix = repeatMode == .one || (hasCurrent && nextEntry == currentEntryID)
-            preparedResourceMetadata = nextURL.map { ($0, nil) }
+            preparedResourceMetadata = nextURL.map { ($0, nil, false) }
             audio.prepareNext(url: nextURL, songID: nextSong?.id, entryID: nextEntry,
                               prefersGaplessTransition: consecutive,
                               disablesAutoMix: disablesAutoMix)
@@ -552,7 +562,7 @@ extension NowPlayingModel {
             resource.prefersGaplessTransition = consecutiveAlbumPair
             resource.disablesAutoMix = disablesAutoMix
             self.preparedEntry = target.entry
-            self.preparedResourceMetadata = (resource.url, resource.quality)
+            self.preparedResourceMetadata = (resource.url, resource.quality, resource.isDownloaded)
             audio.prepareNext(resource: resource)
         }
     }
@@ -685,6 +695,8 @@ extension NowPlayingModel {
         let currentEntry = occurrences[currentIndex].id
         loadedEntry = currentEntry
         loadedResourceURL = url
+        loadedAudioFileURL = url.isFileURL ? url : nil
+        isPlayingDownloadedResource = false
         noteReportingTrackLoad(position: max(0, position))
         let next = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? $0 : nil }
         let nextEntry = next.map { occurrences[$0].id }
@@ -693,7 +705,7 @@ extension NowPlayingModel {
         let nextURL = nextSong.flatMap { resolveURL($0.id) }
         let consecutiveAlbumPair = nextSong.map { Self.isConsecutiveAlbumPair(current, $0) } ?? false
         let disablesAutoMix = repeatMode == .one || nextEntry == currentEntryID
-        preparedResourceMetadata = nextURL.map { ($0, nil) }
+        preparedResourceMetadata = nextURL.map { ($0, nil, false) }
         ensureAudioEngine().load(
             url: url,
             nextURL: nextURL,

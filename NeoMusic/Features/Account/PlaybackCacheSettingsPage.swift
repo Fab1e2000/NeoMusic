@@ -11,18 +11,15 @@ struct PlaybackCacheSettingsPage: View {
                 LabeledContent("已用缓存", value: formattedCacheUsage)
                     .accessibilityIdentifier("cache.usage")
 
-                Picker(selection: $cache.limit) {
-                    ForEach(OnlineAudioCacheLimit.allCases, id: \.self) { option in
-                        Text(option.title).tag(option)
-                    }
+                NavigationLink {
+                    CacheLimitSelectionPage(cache: cache)
                 } label: {
-                    Text("自动清理上限")
+                    LabeledContent("缓存上限", value: cache.limit.title)
                 }
-                .pickerStyle(.navigationLink)
                 .accessibilityIdentifier("cache.limit")
 
                 if cache.limit.isEnabled {
-                    Toggle("允许蜂窝网络缓存", isOn: $cache.allowsCellular)
+                    Toggle("蜂窝网络提前预缓存", isOn: $cache.allowsCellular)
                         .accessibilityIdentifier("cache.cellular")
                 }
 
@@ -51,9 +48,9 @@ struct PlaybackCacheSettingsPage: View {
                     LabeledContent("已下载曲目", value: "\(downloads.downloadedStorage.songCount) 首")
                         .accessibilityIdentifier("storage.downloads.count")
                 } header: {
-                    Text("已下载歌曲")
+                    Text("云音乐已下载")
                 } footer: {
-                    Text("已下载的歌曲与歌词永久保存在本地，独立于在线播放缓存，不会随清理缓存而删除；如需管理请前往资料库「已下载」。")
+                    Text("仅统计通过网易云音乐下载的歌曲与歌词，不包含手动放入「音乐」文件夹的本地音频；已下载内容独立于在线播放缓存，不会随清理缓存而删除，如需管理请前往资料库「已下载」。")
                 }
             }
         }
@@ -79,7 +76,7 @@ struct PlaybackCacheSettingsPage: View {
         if !cache.limit.isEnabled {
             return "已关闭自动缓存。播放在线歌曲时不会在本地保留临时缓存副本，不影响已下载的歌曲。"
         }
-        return "播放在线歌曲时自动在本地保留临时缓存，以加快拖动进度与再次播放；超出上限后会自动清理最久未播放的缓存。"
+        return "播放在线歌曲时自动在本地保留临时缓存，以加快拖动进度与再次播放，超出上限后会自动清理最久未播放的缓存。关闭「蜂窝网络提前预缓存」时，移动网络下不会提前预缓存整首歌曲，但完整听完的歌曲仍会在不消耗额外流量的前提下保留本地缓存。"
     }
 
     private var formattedCacheUsage: String {
@@ -88,5 +85,68 @@ struct PlaybackCacheSettingsPage: View {
 
     private func formattedDownloadUsage(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+private struct CacheLimitSelectionPage: View {
+    @Bindable var cache: OnlineAudioCacheStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var checkingUsage = false
+    @State private var confirmsDisableCache = false
+
+    var body: some View {
+        Form {
+            ForEach(OnlineAudioCacheLimit.allCases, id: \.self) { option in
+                Button {
+                    select(option)
+                } label: {
+                    HStack {
+                        Text(option.title)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if cache.limit == option {
+                            Image(systemName: "checkmark")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                    .contentShape(.rect)
+                }
+                .accessibilityAddTraits(cache.limit == option ? .isSelected : [])
+            }
+        }
+        .disabled(checkingUsage)
+        .task(id: checkingUsage) {
+            guard checkingUsage else { return }
+            let needsConfirmation = await cache.needsDisableConfirmation()
+            guard !Task.isCancelled else { return }
+            checkingUsage = false
+            if needsConfirmation {
+                confirmsDisableCache = true
+            } else {
+                cache.limit = .disabled
+                dismiss()
+            }
+        }
+        .navigationTitle("缓存上限")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("关闭缓存并清除现有缓存？", isPresented: $confirmsDisableCache) {
+            Button("关闭并清除", role: .destructive) {
+                cache.limit = .disabled
+                dismiss()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("关闭自动缓存后，将同时清除当前已保存的在线播放临时缓存，不会影响已下载的歌曲。")
+        }
+    }
+
+    private func select(_ option: OnlineAudioCacheLimit) {
+        if option == .disabled, cache.limit.isEnabled {
+            checkingUsage = true
+        } else {
+            cache.limit = option
+            dismiss()
+        }
     }
 }

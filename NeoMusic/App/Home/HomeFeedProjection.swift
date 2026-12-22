@@ -489,7 +489,7 @@ extension HomeMusicIntegration {
     private func resolveSimilarHeroSeed(home: NeteaseHomeStore?) -> ResolvedSimilarSeed? {
         guard let home, let owner, home.userID == effectiveOwnerID, effectiveOwnerID != nil else { return nil }
         if player.hasCurrent,
-           let currentID = Self.currentOnlineSongID(player.current, owner: owner),
+           let currentID = resolvedOnlineSongID(player.current, owner: owner),
            !player.current.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let remote = player.current.artwork.loadID.flatMap {
                 DeferredArtworkRoute.remote($0, session: home.sessionRevision, domain: .home)
@@ -545,16 +545,25 @@ extension HomeMusicIntegration {
             ?? feedPlaylistArtwork(id: playlistID, fallback: resource.artworkURL, home: home)
         let cleanCreator = NeteaseBrandText.display(creator)
         let subtitle: String
-        if radar != nil {
-            subtitle = "每日更新 · 发现与你合拍的旋律"
+        if let radar {
+            let caption = RadarPlaylistArtworkStore.updateCaption(
+                for: radar, frequency: home.cachedDetail(id: playlistID)?.playlist.updateFrequency
+            )
+            subtitle = caption + (radar == .weeklyPicks ? " · 为你精选的好歌" : " · 发现与你合拍的旋律")
         } else if !cleanCreator.isEmpty && cleanCreator != "NeoMusic 官方歌单" {
             subtitle = cleanCreator
         } else {
             subtitle = "为你精选的歌单"
         }
+        let eyebrow: String
+        if let radar {
+            eyebrow = radar.isDerivativePlaylist ? "个性歌单" : "你的音乐雷达"
+        } else {
+            eyebrow = "精选歌单"
+        }
         let card = HomeFeaturedCoverCardItem(
             id: "playlist:\(playlistID)",
-            eyebrow: radar != nil ? "你的音乐雷达" : "精选歌单",
+            eyebrow: eyebrow,
             title: cleanTitle,
             subtitle: subtitle,
             artwork: cover,
@@ -594,8 +603,9 @@ extension HomeMusicIntegration {
             let artists = home.styleDailyArtistNames
             let styleSubtitle: String
             if !tag.isEmpty && !artists.isEmpty {
-                let credits = HeroArtistCreditsFormatter.fitForCurrentTrait(artists)
-                styleSubtitle = credits.isEmpty ? "当前曲风 · \(tag)" : "\(tag) · \(credits)"
+                let prefix = "\(tag) · "
+                let credits = HeroArtistCreditsFormatter.fitForCurrentTrait(artists, prefix: prefix)
+                styleSubtitle = credits.isEmpty ? "当前曲风 · \(tag)" : "\(prefix)\(credits)"
             } else if !tag.isEmpty {
                 styleSubtitle = "当前曲风 · \(tag)"
             } else if !artists.isEmpty {

@@ -386,14 +386,29 @@ struct HomeRadarPlaylistHeroCard: View {
             subtitle: credits,
             titleLineLimit: 1,
             brandColor: card.theme.brandRGB.color,
+            showsBrandDropShadow: card.theme.needsDarkTextScrim,
             trailingInset: 14,
             zoomSource: .init(sources: sources, sourceID: sourceID),
             action: openDetail
         ) {
-            RadarHeroWaveBackdrop(
-                theme: card.theme,
-                isActive: coverVisible && scenePhase != .background
-            )
+            ZStack(alignment: .bottom) {
+                RadarHeroWaveBackdrop(
+                    theme: card.theme,
+                    isActive: coverVisible && scenePhase != .background
+                )
+                if card.theme.needsDarkTextScrim {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.45),
+                            .init(color: .black.opacity(0.28), location: 0.74),
+                            .init(color: .black.opacity(0.46), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
         }
         .onScrollVisibilityChange(threshold: 0.01) { coverVisible = $0 }
         .accessibilityLabel(card.title)

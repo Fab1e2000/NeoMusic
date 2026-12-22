@@ -15,6 +15,7 @@ struct PlaybackResource: Sendable {
     var streamCache: OnlineStreamCachePlan? = nil
     var prefersGaplessTransition: Bool = false
     var disablesAutoMix: Bool = false
+    var isDownloaded: Bool = false
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }

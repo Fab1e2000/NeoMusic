@@ -165,6 +165,7 @@ enum HeroArtistCreditsFormatter {
     static let defaultWidth: CGFloat = HomeMetrics.heroWidth - DesignTokens.Spacing.heroCardInset - 14 - 6
 
     private struct CacheKey: Hashable {
+        let prefix: String
         let names: [String]
         let widthTenths: Int
         let maxLines: Int
@@ -177,6 +178,7 @@ enum HeroArtistCreditsFormatter {
 
     static func fit(
         _ names: [String],
+        prefix: String = "",
         maxWidth: CGFloat = defaultWidth,
         maxLines: Int = 3,
         font: UIFont = .preferredFont(forTextStyle: .footnote),
@@ -185,6 +187,7 @@ enum HeroArtistCreditsFormatter {
         let cleaned = names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !cleaned.isEmpty, maxWidth > 0, maxLines > 0 else { return "" }
         let key = CacheKey(
+            prefix: prefix,
             names: cleaned,
             widthTenths: Int((maxWidth * 10).rounded()),
             maxLines: maxLines,
@@ -195,26 +198,31 @@ enum HeroArtistCreditsFormatter {
         if let hit = cache[key] { return hit }
         let full = cleaned.joined(separator: "、")
         let result: String
-        if lineCount(of: full, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+        if lineCount(of: prefix + full, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
             result = full
         } else {
             var best: String?
             for count in 1..<cleaned.count {
                 let candidate = cleaned.prefix(count).joined(separator: "、") + overflowSuffix
-                if lineCount(of: candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+                if lineCount(of: prefix + candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
                     best = candidate
                 } else {
                     break
                 }
             }
-            result = best ?? (cleaned[0] + overflowSuffix)
+            result = best ?? ""
         }
         if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
         cache[key] = result
         return result
     }
 
-    static func fitForCurrentTrait(_ names: [String], maxLines: Int? = nil, maxWidth: CGFloat = defaultWidth) -> String {
+    static func fitForCurrentTrait(
+        _ names: [String],
+        prefix: String = "",
+        maxLines: Int? = nil,
+        maxWidth: CGFloat = defaultWidth
+    ) -> String {
         let traits = UITraitCollection.current
         let isAccessibility = traits.preferredContentSizeCategory.isAccessibilityCategory
         let font = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits)
@@ -223,6 +231,7 @@ enum HeroArtistCreditsFormatter {
         let resolvedLines = maxLines ?? (isAccessibility ? 2 : 3)
         return fit(
             names,
+            prefix: prefix,
             maxWidth: maxWidth,
             maxLines: resolvedLines,
             font: font,

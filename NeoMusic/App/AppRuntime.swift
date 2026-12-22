@@ -88,6 +88,7 @@ final class AppRuntime {
             var bridge = OnlineBridge()
             downloads.connect(into: &bridge)
             onlineLibrary.connect(into: &bridge)
+            home.connect(into: &bridge)
             container.installOnlineBridge(bridge)
             search.connect()
             home.connect()

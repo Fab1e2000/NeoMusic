@@ -37,7 +37,7 @@ enum OnlineAudioCacheLimit: Int, CaseIterable, Codable, Sendable, Hashable {
 
     var title: String {
         switch self {
-        case .disabled: "关闭"
+        case .disabled: "关闭缓存"
         case .mb256: "256 MB"
         case .mb512: "512 MB"
         case .gb1: "1 GB"
@@ -228,12 +228,20 @@ final class OnlineAudioCacheStore {
         )
     }
 
+    func needsDisableConfirmation() async -> Bool {
+        guard limit.isEnabled else { return false }
+        let owner = currentOwner
+        await refreshUsage()
+        return owner != currentOwner || cachedBytes > 0
+    }
+
     func refreshUsage() async {
         if let pending = storageTask {
             await pending.value
         }
         let targetDir = currentOwner.map(audioDirectory) ?? root
         let bytes = await Self.directorySize(targetDir)
+        guard targetDir == (currentOwner.map(audioDirectory) ?? root) else { return }
         cachedBytes = bytes
     }
 

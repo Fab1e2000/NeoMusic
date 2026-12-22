@@ -61,8 +61,29 @@ extension AppContainer {
                 return !self.favoriteRequiresAccount(song)
             }, audioQuality: { id in
                 guard self.player.hasCurrent, self.player.current.id == id else { return nil }
-                if !self.player.current.isOnline {
-                    return PlayerAudioQuality.localFile(self.runtime.root.appending(path: id))
+                let downloadedPath = self.songLibrary.downloadedFileID?(id)
+                let isDownloaded = self.player.displaysDownloadedQuality(fileExists: downloadedPath != nil)
+                if isDownloaded || !self.player.current.isOnline {
+                    let fileURL: URL? = if self.player.isPlayingDownloadedResource, let loadedURL = self.player.loadedAudioFileURL {
+                        loadedURL
+                    } else if let downloadedPath {
+                        self.runtime.root.appending(path: downloadedPath)
+                    } else if !self.player.current.isOnline {
+                        self.runtime.root.appending(path: id)
+                    } else {
+                        nil
+                    }
+                    let qualityTitle = self.player.actualQuality.flatMap { NeteaseMusicQuality(rawValue: $0)?.title }
+                    let detail = isDownloaded ? (qualityTitle.map { "已下载 · \($0)" } ?? "已下载") : nil
+                    if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail) {
+                        return localQuality
+                    }
+                    if isDownloaded {
+                        return PlayerAudioQuality(title: qualityTitle ?? "已下载",
+                                                  detail: qualityTitle != nil ? "已下载" : nil,
+                                                  kind: .localFile)
+                    }
+                    return nil
                 }
                 guard let value = self.player.actualQuality,
                       let quality = NeteaseMusicQuality(rawValue: value) else { return nil }
@@ -73,7 +94,20 @@ extension AppContainer {
                     case .hiRes: .hiRes
                 }
                 return PlayerAudioQuality(title: quality.title, kind: kind)
-            }, openAudioQualitySettings: openAudioQualitySettings)
+            }, openAudioQualitySettings: openAudioQualitySettings, playSimilar: { track in
+                guard let song = self.playerSimilarSong(id: track.id) else { return }
+                self.playSimilarSongs?(song)
+            }, canPlaySimilar: { track in
+                guard let song = self.playerSimilarSong(id: track.id) else { return false }
+                return self.supportsSimilarSongs?(song) == true
+            })
+    }
+
+    private func playerSimilarSong(id: String) -> LibrarySongItem? {
+        if let song = playerNavigationSong(id: id) { return song }
+        if let queued = player.occurrences.first(where: { $0.song.id == id })?.song { return queued }
+        if let historical = player.playbackHistory.first(where: { $0.song.id == id })?.song { return historical }
+        return nil
     }
 
     private func collection(_ route: LibraryRoute) -> (title: String, songs: [LibrarySongItem])? {
@@ -317,7 +351,9 @@ extension AppContainer {
                 }
             },
             notify: { self.toasts.show($0) },
-            isAsynchronousFavorite: favoriteRequiresAccount
+            isAsynchronousFavorite: favoriteRequiresAccount,
+            playSimilar: { self.playSimilarSongs?($0) },
+            supportsSimilarSongs: { self.supportsSimilarSongs?($0) == true }
         )
     }
 

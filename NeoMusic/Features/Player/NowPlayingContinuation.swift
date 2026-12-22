@@ -3,7 +3,7 @@ import Foundation
 extension NowPlayingModel {
     func toggleAutomaticContinuation() {
         if isAutomaticContinuationEnabled { stopAutomaticContinuation(); return }
-        guard hasCurrent, let owner = recommendationOwner?(current), fetchRecommendations != nil else { return }
+        guard !recommendationsOffline(), !isRoamingContinuation, hasCurrent, let owner = recommendationOwner?(current), fetchRecommendations != nil else { return }
         pendingRecommendation = PlaybackQueueContinuation(ownerID: owner, kind: .recommendations)
         requestRecommendations()
     }
@@ -53,11 +53,23 @@ extension NowPlayingModel {
         requestRecommendations()
     }
 
+    private func finishOfflineRecommendation() {
+        recommendationTask = nil
+        if pendingRecommendation != nil { stopAutomaticContinuation() }
+        if endedWaitingForRecommendations { isPlaying = false }
+        advanceAfterRecommendations = nil
+        endedWaitingForRecommendations = false
+    }
+
     private func requestRecommendations() {
         guard hasCurrent, let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
         let seed = current
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
+            guard self?.recommendationsOffline() == false else {
+                self?.finishOfflineRecommendation()
+                return
+            }
             let batch: [LibrarySongItem]?
             let wasCancelled: Bool
             do {

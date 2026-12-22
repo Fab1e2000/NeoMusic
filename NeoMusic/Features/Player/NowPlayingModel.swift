@@ -73,6 +73,17 @@ final class NowPlayingModel {
     private(set) var queueRevision: UInt64 = 0
     var playbackGeneration: UInt64 = 0
     var queueGeneration: UInt64 = 0
+
+    struct PlaybackToken: Equatable {
+        let queue: UInt64
+        let playback: UInt64
+        let intent: UInt64
+    }
+
+    @ObservationIgnored private var playbackIntent: UInt64 = 0
+    var playbackToken: PlaybackToken {
+        PlaybackToken(queue: queueGeneration, playback: playbackGeneration, intent: playbackIntent)
+    }
     var currentIndex: Int { didSet { updateRemoteCommandAvailability(); if !applyingState { onWidgetStateChange?() } } }
     var originalOrder: [UUID] = []
     var applyingState = false
@@ -192,7 +203,11 @@ final class NowPlayingModel {
     var fetchRecommendations: (@MainActor (LibrarySongItem) async throws -> [LibrarySongItem])?
     var onRecommendationsQueued: (() -> Void)?
     @ObservationIgnored var onRecommendationUnavailable: (() -> Void)?
-    var canAutomaticallyContinue: Bool { hasCurrent && recommendationOwner?(current) != nil }
+    var recommendationsOffline: () -> Bool = { LibraryNetworkAccess.isOffline }
+    var canAutomaticallyContinue: Bool {
+        isAutomaticContinuationEnabled || (hasCurrent && !isRoamingContinuation && !recommendationsOffline()
+            && recommendationOwner?(current) != nil)
+    }
     var pendingRecommendation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
     var isAutomaticContinuationEnabled: Bool { pendingRecommendation != nil || continuation?.kind == .recommendations }
     var isRoamingContinuation: Bool { continuation?.isRoaming == true && !isAutomaticContinuationEnabled }
@@ -299,6 +314,7 @@ final class NowPlayingModel {
     var isAutoMixEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.autoMixEnabled) {
         didSet {
             UserDefaults.standard.set(isAutoMixEnabled, forKey: AppDefaultsKey.autoMixEnabled)
+            audio?.crossfadeEnabled = false
             audio?.autoMixEnabled = isAutoMixEnabled
         }
     }
@@ -317,8 +333,8 @@ final class NowPlayingModel {
     }
     var autoMixStatus: String? { audio?.autoMixStatus }
 
-    var isCrossfadeEnabled = false
-    func toggleCrossfade() { isCrossfadeEnabled.toggle(); audio?.crossfadeEnabled = isCrossfadeEnabled; saveQueue() }
+    var isCrossfadeEnabled: Bool { isAutoMixEnabled }
+    func toggleCrossfade() { isAutoMixEnabled.toggle() }
 
     var previous: LibrarySongItem? { occurrences.indices.contains(currentIndex - 1) ? occurrences[currentIndex - 1].song : nil }
     var next: LibrarySongItem? { occurrences.indices.contains(currentIndex + 1) ? occurrences[currentIndex + 1].song : nil }
@@ -337,6 +353,7 @@ final class NowPlayingModel {
 
     func togglePlayback() {
         guard hasCurrent else { return }
+        playbackIntent &+= 1
         isPlaying.toggle()
         AppLogger.playback.notice("action.playback.toggle playing=\(self.isPlaying) track=\(Self.diagnosticTrackTag(self.current), privacy: .public)")
         if isPlaying {
@@ -360,12 +377,14 @@ final class NowPlayingModel {
     func retryCurrentPlayback() {
         guard hasCurrent else { errorMessage = nil; return }
         AppLogger.playback.notice("action.playback.retry track=\(Self.diagnosticTrackTag(self.current), privacy: .public)")
+        playbackIntent &+= 1
         errorMessage = nil
         isPlaying = true
         startCurrent(at: elapsed)
     }
 
     func skipForward() {
+        playbackIntent &+= 1
         guard canSkipForward else { return }
         AppLogger.playback.notice("action.playback.skip dir=forward")
         guard next != nil else {
@@ -378,6 +397,7 @@ final class NowPlayingModel {
     }
 
     func skipBackward() {
+        playbackIntent &+= 1
         AppLogger.playback.notice("action.playback.skip dir=backward restart=\(self.liveElapsed > 3)")
         if liveElapsed > 3 {
             seek(to: 0, source: .previous)
@@ -463,6 +483,8 @@ final class NowPlayingModel {
         loadedEntry = nil
         preparedEntry = nil
         actualQuality = nil
+        isPlayingDownloadedResource = false
+        loadedAudioFileURL = nil
         errorMessage = nil
         lastAutoMixHandoff = nil
         applyingState = true
@@ -511,8 +533,24 @@ final class NowPlayingModel {
                     givesFeedback: givesFeedback)
     }
 
+    func requestSimilarStation(_ songs: [LibrarySongItem], seedID: Int64, currentSongID: Int64?,
+                               from source: String, continuation: PlaybackQueueContinuation,
+                               requestedAt token: PlaybackToken, onStarted: @escaping () -> Void) {
+        guard playbackToken == token else { return }
+        if hasCurrent && currentSongID == seedID {
+            let similar = songs.filter { $0.onlineSongID != seedID }
+            guard !similar.isEmpty else { return }
+            requestPlay(PendingPlay(songs: [current] + similar, source: source, shuffled: false, startingIndex: 1,
+                                    continuation: continuation, onStarted: onStarted), givesFeedback: false)
+            return
+        }
+        requestPlay(PendingPlay(songs: songs, source: source, shuffled: false, continuation: continuation,
+                                onStarted: onStarted), givesFeedback: false)
+    }
+
     private func requestPlay(_ request: PendingPlay, givesFeedback: Bool) {
         guard !request.songs.isEmpty else { return }
+        playbackIntent &+= 1
         var selection = request
         if LibraryNetworkAccess.isOffline {
             let indices = request.songs.indices.filter { canPlayOffline(request.songs[$0]) }
@@ -691,10 +729,28 @@ final class NowPlayingModel {
     @ObservationIgnored var lastPublishedEntryID: UUID?
     @ObservationIgnored var bufferingPublishTask: Task<Void, Never>?
     @ObservationIgnored var bufferingPublishGracePeriod: Duration = .milliseconds(400)
-    var loadedEntry: UUID? { didSet { loadedResourceURL = nil } }
+    var loadedEntry: UUID? {
+        didSet {
+            loadedResourceURL = nil
+            loadedAudioFileURL = nil
+            isPlayingDownloadedResource = false
+        }
+    }
     @ObservationIgnored var loadedResourceURL: URL?
+    var loadedAudioFileURL: URL?
+    var isPlayingDownloadedResource = false
+    func displaysDownloadedQuality(fileExists: Bool = false) -> Bool {
+        if loadedEntry != nil || loadedAudioFileURL != nil { return isPlayingDownloadedResource }
+        return hasOfflineCurrentSong || fileExists
+    }
+
+    var loadedAudioFileFormat: String? {
+        guard let ext = loadedAudioFileURL?.pathExtension.lowercased(),
+              ["mp3", "wav", "flac", "aac", "alac", "aiff", "aif", "m4a"].contains(ext) else { return nil }
+        return ext == "aif" ? "AIFF" : ext.uppercased()
+    }
     @ObservationIgnored var preparedEntry: UUID? { didSet { preparedResourceMetadata = nil } }
-    @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?)?
+    @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool)?
     @ObservationIgnored var configuringAudio = false
     @ObservationIgnored var lastSavedPlaybackTime = Date.distantPast
     @ObservationIgnored var resolveResource: (@MainActor (String) async throws -> PlaybackResource)?

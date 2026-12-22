@@ -73,7 +73,7 @@ final class DownloadMusicIntegration {
         }
         runtime.configureOfflineResolver { [weak self] id in
             guard let self, let songID = self.songID(id), let url = store.resource(songID: songID) else { return nil }
-            return PlaybackResource(url: url, quality: store.records[songID]?.quality.rawValue)
+            return PlaybackResource(url: url, quality: store.records[songID]?.quality.rawValue, isDownloaded: true)
         }
         container.player.configureOfflineSongs(historySong: { [weak self] id, playedURL in
             guard let self, let songID = self.songID(id), let record = store.records[songID],

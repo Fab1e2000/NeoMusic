@@ -907,6 +907,10 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         await account.restoreCachedContent()
         await account.restoreHomeCachedContent()
 
+        let radar = NeteaseMusicPlaylist(id: 501, title: "私人雷达", creator: "云音乐私人雷达", creatorID: 1,
+                                         artworkURL: nil, trackCount: 0, isFavorites: false, updateFrequency: "每周五更新")
+        homeStore.setDetail(.init(playlist: radar, songs: [], addedTimes: [:]), id: 501)
+
         let firstPlaying = LibrarySongItem(
             id: "netease:9:901",
             title: "束花线",
@@ -940,6 +944,11 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             "cover:playlist:501",
             "quick:hotSongs"
         ])
+        if case .coverCard(let radarCard) = fallbackDeck[5] {
+            XCTAssertEqual(radarCard.subtitle, "每周五更新 · 发现与你合拍的旋律")
+        } else {
+            XCTFail("Expected fallback radar card")
+        }
         if case .coverCard(let releaseCard) = fallbackDeck[1] {
             XCTAssertEqual(releaseCard.eyebrow, "最新发行")
             XCTAssertEqual(releaseCard.title, "NEW ROMANCER")
@@ -968,6 +977,19 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         } else {
             XCTFail("Expected live similar-song hero card to track current online song")
         }
+
+        livePlayer.isPlaying = true
+        let entry = livePlayer.currentEntryID
+        let key = "similarSong:902"
+        let response = [makeSong(902, title: "before light"), makeSong(903, title: "Next"), makeSong(904, title: "Later")]
+        liveIntegration.applySimilarStation(response, songIDs: [902], stationKey: key,
+                                            stationTitle: "", requestedAt: livePlayer.playbackToken)
+        XCTAssertEqual(livePlayer.currentEntryID, entry)
+        XCTAssertEqual(livePlayer.upcoming.compactMap(\.onlineSongID), [903, 904])
+        XCTAssertEqual(liveIntegration.activeHeroStation?.key, key)
+        XCTAssertEqual(liveIntegration.activeHeroStation?.queueGeneration, livePlayer.queueGeneration)
+        XCTAssertEqual(liveIntegration.heroStationSessions[key]?.sourceTitle, "相似歌曲")
+        XCTAssertEqual(liveIntegration.heroStationSessions[key]?.continuation, livePlayer.continuation)
     }
 
     func testPlaybackReportingSendsStartPlayAndDurationLogsToClientLog() async throws {
@@ -1418,8 +1440,22 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(monthly?.primaryBadge, "08")
         XCTAssertEqual(monthly?.monthAbbreviation, "Aug")
         XCTAssertEqual(monthly?.byline, "2026年 · 云村听歌足迹")
-        XCTAssertEqual(monthly?.updateCaption, "8月听歌5时12分 · 每月3号更新")
+        XCTAssertEqual(monthly?.updateCaption, "8月听歌5时12分")
         XCTAssertEqual(monthly?.artistsText, "nerdneko、ヰ世界情緒、V.A.")
+
+        let monthlyWithServerFrequency = NeteaseMemoryPlaylist.parseDescriptor(
+            rawTitle: "2026年 | 八月歌单",
+            creator: "云村听歌足迹",
+            description: "8月听歌5时12分，基于你的月度听歌数据生成专属歌单",
+            updateFrequency: "每月3号更新"
+        )
+        XCTAssertEqual(monthlyWithServerFrequency?.updateCaption, "8月听歌5时12分 · 每月3号更新")
+
+        let historicalMonthlyFallback = NeteaseMemoryPlaylist.parseDescriptor(
+            rawTitle: "2025年 | 八月歌单",
+            creator: "云村听歌足迹"
+        )
+        XCTAssertEqual(historicalMonthlyFallback?.updateCaption, "2025年8月听歌足迹")
 
         let annual = NeteaseMemoryPlaylist.parseDescriptor(
             rawTitle: "2024年度报告歌单",
@@ -1431,6 +1467,72 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertEqual(annual?.primaryBadge, "2024")
         XCTAssertEqual(annual?.byline, "云村听歌足迹")
         XCTAssertEqual(annual?.updateCaption, "2024年度听歌足迹")
+    }
+
+    @MainActor
+    func testRadarDerivativeBylineCadenceContrastAndStyleDailyCreditsPrefix() {
+        XCTAssertEqual(RadarPlaylistArtworkStore.updateCaption(for: .weeklyPicks, frequency: " 每周五更新 "), "每周五更新")
+        XCTAssertEqual(RadarPlaylistArtworkStore.updateCaption(for: .privateRadar, frequency: "  "), "每日更新")
+        XCTAssertEqual(HeroArtistCreditsFormatter.fit(["超长歌手名称", "另一位"], prefix: "摇滚 · ", maxWidth: 10, maxLines: 1), "")
+        XCTAssertTrue(RadarPlaylistTheme.weeklyPicks.isDerivativePlaylist)
+        XCTAssertTrue(RadarPlaylistTheme.youthEcho.isDerivativePlaylist)
+        XCTAssertFalse(RadarPlaylistTheme.privateRadar.isDerivativePlaylist)
+
+        let weeklyStyle = RadarPlaylistArtworkStore.detailStyle(
+            for: .weeklyPicks,
+            nickname: "小明",
+            creator: "云音乐官方歌单",
+            updateFrequency: nil
+        )
+        XCTAssertEqual(weeklyStyle.byline, "NeoMusic 官方歌单")
+        XCTAssertEqual(weeklyStyle.updateCaption, "每周更新")
+
+        let derivativeFallback = RadarPlaylistArtworkStore.detailStyle(
+            for: .youthEcho,
+            nickname: "小明",
+            creator: nil,
+            updateFrequency: "每周五更新"
+        )
+        XCTAssertEqual(derivativeFallback.byline, "NeoMusic 个性歌单")
+        XCTAssertEqual(derivativeFallback.updateCaption, "每周五更新")
+
+        let radarStyle = RadarPlaylistArtworkStore.detailStyle(
+            for: .privateRadar,
+            nickname: "小明",
+            creator: "云音乐私人雷达",
+            updateFrequency: nil
+        )
+        XCTAssertEqual(radarStyle.byline, "小明 的私人雷达")
+        XCTAssertEqual(radarStyle.updateCaption, "每日更新")
+
+        for theme in RadarPlaylistTheme.allCases {
+            XCTAssertEqual(theme.needsDarkTextScrim, theme.paperRGB.perceivedLuminance > 0.55)
+        }
+        XCTAssertTrue(RadarPlaylistTheme.nostalgiaRadar.needsDarkTextScrim)
+        XCTAssertTrue(RadarPlaylistTheme.weeklyPicks.needsDarkTextScrim)
+        XCTAssertFalse(RadarPlaylistTheme.vipRadar.needsDarkTextScrim)
+        XCTAssertFalse(RadarPlaylistTheme.privateRadar.needsDarkTextScrim)
+
+        let artists = ["米津玄师", "宇多田光", "椎名林檎", "藤井风", "坂本龙一", "久石让"]
+        let font = UIFont.systemFont(ofSize: 13)
+        let withoutPrefix = HeroArtistCreditsFormatter.fit(
+            artists,
+            prefix: "",
+            maxWidth: 220,
+            maxLines: 1,
+            font: font,
+            lineSpacing: 2
+        )
+        let withPrefix = HeroArtistCreditsFormatter.fit(
+            artists,
+            prefix: "电子摇滚流行 · ",
+            maxWidth: 220,
+            maxLines: 1,
+            font: font,
+            lineSpacing: 2
+        )
+        XCTAssertTrue(withPrefix.hasSuffix(HeroArtistCreditsFormatter.overflowSuffix))
+        XCTAssertLessThan(withPrefix.count, withoutPrefix.count)
     }
 
     func testRecommendPageParsesMonthYearMemoryPlaylists() throws {

@@ -41,7 +41,22 @@ struct MusicQualitySettingsPage: View {
     }
 
     private var actualQuality: String {
-        guard let value = (playback as? NowPlayingModel)?.actualQuality else { return "未在播放在线歌曲" }
+        Self.actualQuality(for: playback as? NowPlayingModel)
+    }
+
+    static func actualQuality(for model: NowPlayingModel?) -> String {
+        guard let model, model.hasCurrent else { return "未在播放在线歌曲" }
+        if model.displaysDownloadedQuality() {
+            if let value = model.actualQuality {
+                let title = NeteaseMusicQuality(rawValue: value)?.title ?? value
+                return "已下载（\(title)）"
+            }
+            if let format = model.loadedAudioFileFormat {
+                return "已下载（\(format)）"
+            }
+            return "已下载"
+        }
+        guard model.current.isOnline, let value = model.actualQuality else { return "未在播放在线歌曲" }
         return NeteaseMusicQuality(rawValue: value)?.title ?? value
     }
 

@@ -367,7 +367,7 @@ final class PlaybackAudioBackend {
     func setCrossfadeEnabled(_ enabled: Bool, sequence: UInt64) {
         latestSequence = max(latestSequence, sequence)
         crossfadeEnabled = enabled
-        if mixStartHostTime != nil { return }
+        if graph.autoMixEnabled || mixStartHostTime != nil { return }
         if !enabled {
             cancelFade()
         } else {
@@ -655,7 +655,9 @@ final class PlaybackAudioBackend {
         var elapsed = player.currentPlaybackTime
         var duration = player.playbackDuration
         if !updateAutoMix(elapsed: elapsed, duration: duration) {
-            updateFade(elapsed: elapsed, duration: duration)
+            if !graph.autoMixEnabled {
+                updateFade(elapsed: elapsed, duration: duration)
+            }
             updateGapless(elapsed: elapsed, duration: duration)
         }
         if player !== monitoredDeck {
@@ -703,6 +705,7 @@ final class PlaybackAudioBackend {
         latestSequence = max(latestSequence, sequence)
         guard graph.autoMixEnabled != enabled else { return }
         graph.autoMixEnabled = enabled
+        if enabled { crossfadeEnabled = false }
         cancelFade()
         cancelGapless()
         discardAutoMix()

@@ -55,9 +55,16 @@ struct NeoMusicHomeFeedView: View {
                                     }
                                     .id(entry.id)
                                 case .coverCard(let card):
+                                    let fallbackSimilarState: HomeQuickActionState = {
+                                        if case .playSimilar(let seedSongID, _) = card.action, seedSongID > 0 {
+                                            let cardID = HomeMusicIntegration.fallbackSimilarCardID(seedSongID: seedSongID)
+                                            return heroModel.similarArtistStates[cardID] ?? .idle
+                                        }
+                                        return model.quickActionStates[.similarSongs] ?? .idle
+                                    }()
                                     HomeFeaturedCoverHeroCard(
                                         card: card,
-                                        similarState: model.quickActionStates[.similarSongs] ?? .idle,
+                                        similarState: fallbackSimilarState,
                                         ownerID: model.navigationOwnerID,
                                         sources: artworkSources,
                                         sourceID: "\(model.navigationOwnerID ?? "public"):hero:\(card.id)",

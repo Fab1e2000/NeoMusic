@@ -376,6 +376,13 @@ final class QueuePersistenceTests: XCTestCase {
     }
 
     func testRapidChangesPersistLatestSnapshotAndRestoreQueueOccurrences() async throws {
+        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
+        defer {
+            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
+            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
+        }
+        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("queue.json")
@@ -405,7 +412,7 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(saved.elapsed, 42.5)
         XCTAssertEqual(saved.repeatMode, .one)
         XCTAssertTrue(saved.shuffled)
-        XCTAssertEqual(saved.crossfadeEnabled, true)
+        XCTAssertEqual(saved.crossfadeEnabled, false)
         XCTAssertEqual(saved.source, "Saved collection")
         XCTAssertNil(model.errorMessage)
 
@@ -419,6 +426,7 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(restored.elapsed, 42.5)
         XCTAssertEqual(restored.repeatMode, .one)
         XCTAssertTrue(restored.isShuffled)
+        XCTAssertTrue(restored.isAutoMixEnabled)
         XCTAssertTrue(restored.isCrossfadeEnabled)
         XCTAssertTrue(restored.hasUserQueuedUpcoming)
         XCTAssertEqual(restored.sourceTitle, "Saved collection")
