@@ -165,12 +165,11 @@ actor AutoMixAnalysisCache {
                 }
                 if var job = pending[key] {
                     job.waiters[waiter] = continuation
-                    job.task.escalatePriority(to: Task.currentPriority)
                     pending[key] = job
                     return
                 }
                 let token = UUID()
-                let task = Task {
+                let task = Task(priority: .utility) {
                     let result: Result<AnalyzedSong, Error>
                     do {
                         let analyzed = try await analyzeAndCache(url, lease: lease, key: key, file: file, token: token)
