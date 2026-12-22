@@ -25,13 +25,14 @@ struct LibraryAppTabs<Library: View>: View {
     var onSidebarVisibilityChange: ((Bool) -> Void)? = nil
     @Environment(NeteaseAccount.self) private var account
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.songPlaybackIndicatorsActive) private var songPlaybackIndicatorsActive
     @State private var fallbackNavigations = AppTabNavigationRegistry(initialTabs: [])
     @State private var emptyHome = HomeContentModel()
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     var body: some View {
-        let _ = horizontalSizeClass
+        let _ = (horizontalSizeClass, songPlaybackIndicatorsActive)
         let order = storesOrder
             ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
             : tabOrder
