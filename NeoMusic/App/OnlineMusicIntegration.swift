@@ -57,7 +57,22 @@ final class OnlineLibraryIntegration {
     init(account: NeteaseAccount, container: AppContainer) {
         self.account = account
         self.container = container
-        container.playlistLibrary.accountWriter = self
+        syncAccountWriter()
+    }
+
+    func syncAccountWriter() {
+        let isSignedIn: Bool
+        if account.isLoggingOut {
+            isSignedIn = false
+        } else if let owner = account.sessionOwnerID ?? account.profile?.userID {
+            isSignedIn = account.music.map { $0.userID == owner } ?? true
+        } else {
+            isSignedIn = false
+        }
+        let target: (any AccountPlaylistWriting)? = isSignedIn ? self : nil
+        if (container.playlistLibrary.accountWriter as AnyObject?) !== (target as AnyObject?) {
+            container.playlistLibrary.accountWriter = target
+        }
     }
 
     func connect(into bridge: inout OnlineBridge) {
@@ -84,6 +99,7 @@ final class OnlineLibraryIntegration {
         }
         music.onChange = { [weak self] in
             guard let self, let music = self.account.music else { return }
+            self.syncAccountWriter()
             if self.published == nil && music.songs.count <= 250 { self.publish() } else { self.schedulePublish() }
         }
         music.onArtworkChange = { [weak self] in self?.scheduleArtworkPublish($0) }
@@ -99,6 +115,7 @@ final class OnlineLibraryIntegration {
             self?.knownFileToRemote.removeAll()
             self?.projectionCache.removeAll()
             self?.defaultDraft = AccountPlaylistDraft()
+            self?.syncAccountWriter()
             container.player.invalidateOnlinePlayback(ownerID: nil)
             container.songLibrary.replaceOnline([])
             container.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
@@ -484,6 +501,7 @@ final class OnlineLibraryIntegration {
     }
 
     private func runOffMainPublish(generation: Int, music: NeteaseMusicStore?) async {
+        syncAccountWriter()
         guard container.runtime.isInitialLibraryReady else { return }
         guard let music else { return }
         if container.playlistLibrary.onlineStatus != music.error { container.playlistLibrary.onlineStatus = music.error }
@@ -516,6 +534,7 @@ final class OnlineLibraryIntegration {
     }
 
     func publish() {
+        syncAccountWriter()
         publishTask?.cancel()
         publishTask = nil
         publishGeneration &+= 1
@@ -543,6 +562,7 @@ final class OnlineLibraryIntegration {
     }
 
     private func applySignedOutState() {
+        syncAccountWriter()
         var notifiedChange = false
         defer { if notifiedChange { onPublication?() } }
         if published != nil || projectionCache.count > 0 { notifiedChange = true }

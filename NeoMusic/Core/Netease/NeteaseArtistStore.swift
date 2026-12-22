@@ -24,6 +24,20 @@ final class NeteaseArtistStore {
     private(set) var subscribedAlbums: [NeteaseArtistAlbum] = [] {
         didSet { albumCreditPortraitIndex = nil }
     }
+    private(set) var unhydratedSubscribedArtistIDs: Set<Int64> = []
+    private(set) var unhydratedSubscribedAlbumIDs: Set<Int64> = []
+    var subscribedArtistIDs: Set<Int64> {
+        Set(subscribedArtists.map(\.id)).union(unhydratedSubscribedArtistIDs)
+    }
+    var subscribedAlbumIDs: Set<Int64> {
+        Set(subscribedAlbums.map(\.id)).union(unhydratedSubscribedAlbumIDs)
+    }
+    func isArtistSubscribed(_ id: Int64) -> Bool {
+        subscribedArtists.contains { $0.id == id } || unhydratedSubscribedArtistIDs.contains(id)
+    }
+    func isAlbumSubscribed(_ id: Int64) -> Bool {
+        subscribedAlbums.contains { $0.id == id } || unhydratedSubscribedAlbumIDs.contains(id)
+    }
     @ObservationIgnored private var subscribedArtistPortraitIndex: [Int64: URL]?
     @ObservationIgnored private var albumCreditPortraitIndex: [Int64: URL]?
     @ObservationIgnored private var portraitArtistIDsByURL: [URL: Set<Int64>]?
@@ -137,10 +151,15 @@ final class NeteaseArtistStore {
             let subscriptions = try? await pageCache.load(Subscriptions.self, scope: scope, key: "subscriptions")
             guard token == revision, !Task.isCancelled else { return }
             if let subscriptions {
-                subscribedArtists = subscriptions.artists; subscribedAlbums = subscriptions.albums
+                let validArtists = subscriptions.artists.filter { Self.hasDisplayName($0.name) }
+                let validAlbums = subscriptions.albums.filter { Self.hasDisplayName($0.title) }
+                subscribedArtists = validArtists; subscribedAlbums = validAlbums
                 albumAdditions = subscriptions.albumAdditions ?? AlbumLibraryAdditions(baselineRecorded: true)
                 refreshedAt.merge(subscriptions.refreshedAt) { _, new in new }
-                if subscriptions.albums.contains(where: { $0.artists == nil }) {
+                if validArtists.count != subscriptions.artists.count {
+                    refreshedAt.removeValue(forKey: "subscriptions:artists")
+                }
+                if validAlbums.count != subscriptions.albums.count || validAlbums.contains(where: { $0.artists == nil }) {
                     refreshedAt.removeValue(forKey: "subscriptions:albums")
                 }
             }
@@ -171,7 +190,7 @@ final class NeteaseArtistStore {
         for waiters in consumers.values { for waiter in waiters.values { waiter.resume() } }
         tasks.removeAll(); restoringPages.removeAll(); restoredPages.removeAll()
         resolvedSongs = [:]; songSources = [:]; songOwners = [:]; biographies = [:]; refreshedAt = [:]
-        details = [:]; releases = [:]; similar = [:]; albums = [:]; subscribedArtists = []; subscribedAlbums = []; albumAdditions = AlbumLibraryAdditions(); errors = [:]
+        details = [:]; releases = [:]; similar = [:]; albums = [:]; subscribedArtists = []; subscribedAlbums = []; unhydratedSubscribedArtistIDs = []; unhydratedSubscribedAlbumIDs = []; albumAdditions = AlbumLibraryAdditions(); errors = [:]
         subscriptionWriteVersion = 0; confirmedArtistWrites = [:]; confirmedAlbumWrites = [:]
         publish(.reset)
         await sessionScope.cancelAndDrain(pending).value
@@ -179,7 +198,9 @@ final class NeteaseArtistStore {
     }
     private func publish(_ change: Change) { onContentChange?(change); onChange?() }
     private func fresh(_ key: String) -> Bool {
-        errors[key] == nil && refreshedAt[key].map { Date().timeIntervalSince($0) < 300 } == true
+        if key == "subscriptions:artists", !unhydratedSubscribedArtistIDs.isEmpty { return false }
+        if key == "subscriptions:albums", !unhydratedSubscribedAlbumIDs.isEmpty { return false }
+        return errors[key] == nil && refreshedAt[key].map { Date().timeIntervalSince($0) < 300 } == true
     }
     private func run(_ key: String, token: UUID, operation: @escaping @MainActor () async throws -> Change?) async {
         guard token == revision, isReady, !Task.isCancelled else { return }
@@ -238,6 +259,7 @@ final class NeteaseArtistStore {
             let ids = Self.changedArtistIDs(subscribedArtists, value)
             let changed = subscribedArtists != value
             if changed { subscribedArtists = value }
+            unhydratedSubscribedArtistIDs.subtract(value.map(\.id))
             recordKnownPortraits(value, token: token)
             cacheArtwork(value.prefix(6).compactMap(\.artworkURL), token: token)
             return changed ? .subscribedArtists(ids) : nil
@@ -255,6 +277,7 @@ final class NeteaseArtistStore {
             albumAdditions.observe(previous: previous, current: value.map(\.id), now: Date())
             let changed = !Self.sameAlbums(subscribedAlbums, value)
             if changed { subscribedAlbums = value }
+            unhydratedSubscribedAlbumIDs.subtract(value.map(\.id))
             cacheArtwork(value.prefix(6).compactMap(\.artworkURL), token: token)
             return changed ? .subscribedAlbums(ids) : nil
         }
@@ -469,22 +492,40 @@ final class NeteaseArtistStore {
                     subscriptionWriteVersion += 1
                     confirmedArtistWrites[id] = subscriptionWriteVersion
                     subscribedArtists = value
+                    unhydratedSubscribedArtistIDs.subtract(value.map(\.id))
+                    if !subscribed { unhydratedSubscribedArtistIDs.remove(id) }
                     recordKnownPortraits(value, token: token)
                     return .subscribedArtists(ids)
                 }
-                let previous = subscribedArtists
-                var updated = subscribedArtists
                 if subscribed {
-                    if !updated.contains(where: { $0.id == id }) {
-                        let known = details[id]?.artist
-                            ?? similar.values.lazy.flatMap { $0 }.first(where: { $0.id == id })
-                            ?? albums.values.lazy.compactMap(\.album.artists).flatMap { $0 }.first(where: { $0.id == id })
-                            ?? NeteaseArtistReference(id: id, name: "")
-                        updated.insert(known, at: 0)
+                    if !subscribedArtists.contains(where: { $0.id == id }) {
+                        if let known = try await resolveArtistMetadata(id: id, credential: credential, token: token) {
+                            let previous = subscribedArtists
+                            var updated = previous
+                            if !updated.contains(where: { $0.id == id }) {
+                                updated.insert(known, at: 0)
+                            }
+                            unhydratedSubscribedArtistIDs.remove(id)
+                            subscriptionWriteVersion += 1
+                            confirmedArtistWrites[id] = subscriptionWriteVersion
+                            subscribedArtists = updated
+                            recordKnownPortraits(updated, token: token)
+                            cacheArtwork([known.artworkURL].compactMap { $0 }, token: token)
+                            return .subscribedArtists(Self.changedArtistIDs(previous, updated).union([id]))
+                        }
+                        unhydratedSubscribedArtistIDs.insert(id)
+                        refreshedAt.removeValue(forKey: "subscriptions:artists")
+                        return .subscribedArtists([id])
                     }
-                } else {
-                    updated.removeAll { $0.id == id }
+                    unhydratedSubscribedArtistIDs.remove(id)
+                    subscriptionWriteVersion += 1
+                    confirmedArtistWrites[id] = subscriptionWriteVersion
+                    return .subscribedArtists([id])
                 }
+                let previous = subscribedArtists
+                var updated = previous
+                updated.removeAll { $0.id == id }
+                unhydratedSubscribedArtistIDs.remove(id)
                 subscriptionWriteVersion += 1
                 confirmedArtistWrites[id] = subscriptionWriteVersion
                 subscribedArtists = updated
@@ -503,22 +544,43 @@ final class NeteaseArtistStore {
                 subscriptionWriteVersion += 1
                 confirmedAlbumWrites[id] = subscriptionWriteVersion
                 subscribedAlbums = value
+                unhydratedSubscribedAlbumIDs.subtract(value.map(\.id))
+                if !subscribed { unhydratedSubscribedAlbumIDs.remove(id) }
                 return .subscribedAlbums(ids)
             }
-            let previous = subscribedAlbums
-            var updated = subscribedAlbums
-            if subscribed {
-                if !updated.contains(where: { $0.id == id }) {
-                    let known = albums[id]?.album
-                        ?? releases.values.lazy.flatMap { $0 }.first(where: { $0.id == id })
-                        ?? NeteaseArtistAlbum(id: id, title: "", artist: "", artworkURL: nil, publishTime: nil, type: "", trackCount: 0)
-                    updated.insert(known, at: 0)
-                }
-            } else {
-                updated.removeAll { $0.id == id }
-            }
             let now = Date()
-            if subscribed { albumAdditions.stamp(id, at: now) }
+            if subscribed {
+                if !subscribedAlbums.contains(where: { $0.id == id }) {
+                    if let known = try await resolveAlbumMetadata(id: id, credential: credential, token: token) {
+                        let previous = subscribedAlbums
+                        var updated = previous
+                        if !updated.contains(where: { $0.id == id }) {
+                            updated.insert(known, at: 0)
+                        }
+                        unhydratedSubscribedAlbumIDs.remove(id)
+                        albumAdditions.stamp(id, at: now)
+                        albumAdditions.observe(previous: previous.map(\.id), current: updated.map(\.id), now: now)
+                        subscriptionWriteVersion += 1
+                        confirmedAlbumWrites[id] = subscriptionWriteVersion
+                        subscribedAlbums = updated
+                        cacheArtwork([known.artworkURL].compactMap { $0 }, token: token)
+                        return .subscribedAlbums(Self.changedAlbumIDs(previous, updated).union([id]))
+                    }
+                    unhydratedSubscribedAlbumIDs.insert(id)
+                    albumAdditions.stamp(id, at: now)
+                    refreshedAt.removeValue(forKey: "subscriptions:albums")
+                    return .subscribedAlbums([id])
+                }
+                unhydratedSubscribedAlbumIDs.remove(id)
+                albumAdditions.stamp(id, at: now)
+                subscriptionWriteVersion += 1
+                confirmedAlbumWrites[id] = subscriptionWriteVersion
+                return .subscribedAlbums([id])
+            }
+            let previous = subscribedAlbums
+            var updated = previous
+            updated.removeAll { $0.id == id }
+            unhydratedSubscribedAlbumIDs.remove(id)
             albumAdditions.observe(previous: previous.map(\.id), current: updated.map(\.id), now: now)
             subscriptionWriteVersion += 1
             confirmedAlbumWrites[id] = subscriptionWriteVersion
@@ -532,6 +594,65 @@ final class NeteaseArtistStore {
         } else {
             AppLogger.library.notice("action.album.subscribe.ok album_id=\(id) subscribed=\(subscribed)")
         }
+    }
+
+    private static func hasDisplayName(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func cachedArtistMetadata(id: Int64) -> NeteaseArtistReference? {
+        if let artist = details[id]?.artist, Self.hasDisplayName(artist.name) { return artist }
+        if let artist = similar.values.lazy.flatMap({ $0 }).first(where: { $0.id == id && Self.hasDisplayName($0.name) }) { return artist }
+        if let artist = albums.values.lazy.compactMap(\.album.artists).flatMap({ $0 }).first(where: { $0.id == id && Self.hasDisplayName($0.name) }) { return artist }
+        if let artist = releases.values.lazy.flatMap({ $0 }).compactMap(\.artists).flatMap({ $0 }).first(where: { $0.id == id && Self.hasDisplayName($0.name) }) { return artist }
+        if let artist = resolvedSongs.values.lazy.compactMap(\.artists).flatMap({ $0 }).first(where: { $0.id == id && Self.hasDisplayName($0.name) }) { return artist }
+        return nil
+    }
+
+    private func resolveArtistMetadata(id: Int64, credential: NeteaseCredential, token: UUID) async throws -> NeteaseArtistReference? {
+        if let cached = cachedArtistMetadata(id: id) { return cached }
+        if let page = try? await pageCache.load(ArtistPage.self, scope: scope, key: "artist:\(id)") {
+            try check(token)
+            if let artist = page.detail?.artist, artist.id == id, Self.hasDisplayName(artist.name) { return artist }
+        }
+        try check(token)
+        if let detail = try? await client.artistDetail(id: id, credential: credential) {
+            try check(token)
+            if detail.artist.id == id, Self.hasDisplayName(detail.artist.name) { return detail.artist }
+        }
+        try check(token)
+        if let fetched = try? await client.subscribedArtists(credential: credential) {
+            try check(token)
+            if let artist = fetched.first(where: { $0.id == id && Self.hasDisplayName($0.name) }) { return artist }
+        }
+        try check(token)
+        return nil
+    }
+
+    private func cachedAlbumMetadata(id: Int64) -> NeteaseArtistAlbum? {
+        if let album = albums[id]?.album, Self.hasDisplayName(album.title) { return album }
+        if let album = releases.values.lazy.flatMap({ $0 }).first(where: { $0.id == id && Self.hasDisplayName($0.title) }) { return album }
+        return nil
+    }
+
+    private func resolveAlbumMetadata(id: Int64, credential: NeteaseCredential, token: UUID) async throws -> NeteaseArtistAlbum? {
+        if let cached = cachedAlbumMetadata(id: id) { return cached }
+        if let page = try? await pageCache.load(AlbumPage.self, scope: scope, key: "album:\(id)") {
+            try check(token)
+            if page.detail.album.id == id, Self.hasDisplayName(page.detail.album.title) { return page.detail.album }
+        }
+        try check(token)
+        if let detail = try? await client.albumDetail(id: id, credential: credential) {
+            try check(token)
+            if detail.album.id == id, Self.hasDisplayName(detail.album.title) { return detail.album }
+        }
+        try check(token)
+        if let fetched = try? await client.subscribedAlbums(credential: credential) {
+            try check(token)
+            if let album = fetched.first(where: { $0.id == id && Self.hasDisplayName($0.title) }) { return album }
+        }
+        try check(token)
+        return nil
     }
     func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }

@@ -89,11 +89,12 @@ enum RadarPlaylistArtworkRenderer {
     private static func drawBadge(in cg: CGContext, color: UIColor) {
         cg.saveGState()
         cg.translateBy(x: 944, y: 46)
-        cg.scaleBy(x: 1.08, y: 1.0)
-        let font = UIFont.systemFont(ofSize: 40, weight: .bold)
+        cg.scaleBy(x: 1.2, y: 1.0)
+        let font = UIFont.systemFont(ofSize: 40, weight: .heavy)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: color
+            .foregroundColor: color,
+            .kern: CGFloat(-40.0 / 15.0 * 0.5)
         ]
         let text = "NeoMusic" as NSString
         let textSize = text.size(withAttributes: attrs)

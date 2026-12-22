@@ -76,7 +76,6 @@ enum NeteaseMemoryPlaylist {
     static let blockCode = "PAGE_RECOMMEND_MONTH_YEAR_PLAYLIST"
     static let creatorName = "云村听歌足迹"
     static let defaultEyebrow = "你的足迹"
-    static let defaultMonthlyUpdateCaption = "每月3号更新"
 
     enum Period: Equatable, Sendable {
         case monthly(year: Int?, month: Int)
@@ -221,33 +220,40 @@ enum NeteaseMemoryPlaylist {
         var parsedAnnual = false
 
         for candidate in sourceCandidates {
-            if parsedYear == nil { parsedYear = extractYear(from: candidate) }
-            if parsedMonth == nil { parsedMonth = extractMonth(from: candidate) }
             if candidate.contains("年度") || candidate.contains("年报") { parsedAnnual = true }
+            if parsedYear == nil { parsedYear = extractYear(from: candidate) }
+        }
+        if !parsedAnnual {
+            for candidate in sourceCandidates {
+                if parsedMonth == nil { parsedMonth = extractMonth(from: candidate) }
+            }
         }
 
         if parsedYear == nil { parsedYear = meta?.year }
-        if parsedMonth == nil { parsedMonth = meta?.month }
-        if !parsedAnnual, meta?.isAnnual == true { parsedAnnual = true }
+        if !parsedAnnual, parsedMonth == nil, meta?.isAnnual == true { parsedAnnual = true }
+        if !parsedAnnual, parsedMonth == nil { parsedMonth = meta?.month }
 
         let trimmedDescription = (description ?? "")
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if parsedMonth == nil, !trimmedDescription.isEmpty {
-            parsedMonth = extractMonth(from: trimmedDescription)
-        }
         if parsedYear == nil, !trimmedDescription.isEmpty {
             parsedYear = extractYear(from: trimmedDescription)
         }
-        if !parsedAnnual, parsedMonth == nil, trimmedDescription.contains("年度") {
+        if !parsedAnnual, parsedMonth == nil, !trimmedDescription.isEmpty,
+           trimmedDescription.contains("年度") || trimmedDescription.contains("年报") {
             parsedAnnual = true
+        }
+        if !parsedAnnual, parsedMonth == nil, !trimmedDescription.isEmpty {
+            parsedMonth = extractMonth(from: trimmedDescription, allowEnglish: false)
         }
 
         let period: Period
-        if let month = parsedMonth, (1...12).contains(month) {
+        if parsedAnnual, let year = parsedYear {
+            period = .annual(year: year)
+        } else if let month = parsedMonth, (1...12).contains(month) {
             period = .monthly(year: parsedYear, month: month)
-        } else if let year = parsedYear, (parsedAnnual || matchesBlock || matchesCreator || matchesTitlePattern) {
+        } else if let year = parsedYear, (matchesBlock || matchesCreator || matchesTitlePattern) {
             period = .annual(year: year)
         } else {
             period = .footprint
@@ -300,9 +306,7 @@ enum NeteaseMemoryPlaylist {
 
         let cadence: String? = {
             let explicit = updateFrequency?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !explicit.isEmpty { return explicit }
-            if case .monthly = period { return defaultMonthlyUpdateCaption }
-            return nil
+            return explicit.isEmpty ? nil : explicit
         }()
 
         let updateCaption: String? = {
@@ -324,8 +328,14 @@ enum NeteaseMemoryPlaylist {
                 return trimmedDescription
             }
             if let cadence { return cadence }
-            if case .annual(let year) = period { return "\(year)年度听歌足迹" }
-            return nil
+            switch period {
+            case .monthly(let year, let month):
+                return year.map { "\($0)年\(month)月听歌足迹" } ?? "月度听歌足迹"
+            case .annual(let year):
+                return "\(year)年度听歌足迹"
+            case .footprint:
+                return nil
+            }
         }()
 
         return Descriptor(
@@ -377,7 +387,7 @@ enum NeteaseMemoryPlaylist {
         return nil
     }
 
-    static func extractMonth(from text: String) -> Int? {
+    static func extractMonth(from text: String, allowEnglish: Bool = true) -> Int? {
         guard !text.isEmpty else { return nil }
         for (token, number) in chineseMonths {
             if text.contains("\(token)月") {
@@ -398,8 +408,9 @@ enum NeteaseMemoryPlaylist {
            (1...12).contains(value) {
             return value
         }
+        guard allowEnglish, !text.contains("://") else { return nil }
         let lowered = text.lowercased()
-        let words = lowered.split { !$0.isLetter }
+        let words = lowered.split { !$0.isLetter && !$0.isNumber }
         for word in words {
             if word == "may", words.count > 1, extractYear(from: text) == nil { continue }
             if let match = englishMonths.first(where: { $0.0 == word }) {

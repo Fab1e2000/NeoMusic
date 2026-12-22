@@ -210,11 +210,15 @@ extension HomeMusicIntegration {
         collection.playLater = { [weak self] _ in self?.withCollectionSongs(id) { [weak self] in self?.player.appendLater($0); container.toasts.show(.addedToQueue) } }
         let featuredByline: String? = if case .daily = routeIdentity { profileByline } else { nil }
         let fallbackRadarTheme: RadarPlaylistTheme?
+        let fallbackRadarCreator: String?
+        let fallbackRadarUpdateFrequency: String?
         let fallbackMemoryDescriptor: NeteaseMemoryPlaylist.Descriptor?
         if case .homePlaylist(let number) = routeIdentity {
+            let cached = account.home?.cachedDetail(id: number)
             fallbackRadarTheme = radarTheme(for: number)
+            fallbackRadarCreator = cached?.playlist.creator
+            fallbackRadarUpdateFrequency = cached?.playlist.updateFrequency
             if fallbackRadarTheme == nil, let home = account.home {
-                let cached = home.cachedDetail(id: number)
                 let memoryResource = home.memoryResource(id: number)
                 fallbackMemoryDescriptor = NeteaseMemoryPlaylist.parseDescriptor(
                     rawTitle: cached?.playlist.title ?? memoryResource?.title ?? "",
@@ -230,6 +234,8 @@ extension HomeMusicIntegration {
             }
         } else {
             fallbackRadarTheme = nil
+            fallbackRadarCreator = nil
+            fallbackRadarUpdateFrequency = nil
             fallbackMemoryDescriptor = nil
         }
         let isDaily = if case .daily = routeIdentity { true } else { false }
@@ -254,6 +260,8 @@ extension HomeMusicIntegration {
             fallbackTheme: fallbackRadarTheme,
             fallbackMemory: fallbackMemoryDescriptor,
             nickname: account.profile?.nickname,
+            fallbackCreator: fallbackRadarCreator,
+            fallbackUpdateFrequency: fallbackRadarUpdateFrequency,
             disabled: isDaily
         ) {
             HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
@@ -281,6 +289,12 @@ extension HomeMusicIntegration {
         songs.removeFromFavorites = { [weak self] song in
             self?.setOnlineLiked(song, liked: false)
         }
+        songs.playSimilar = { [weak self] song in
+            self?.playSimilarSongs(for: song)
+        }
+        songs.supportsSimilarSongs = { [weak self] song in
+            self?.onlineSongIDForSimilar(song) != nil
+        }
         return songs
     }
 
@@ -298,6 +312,12 @@ extension HomeMusicIntegration {
             setOnlineLiked(song, liked: !container.resolvingFavorite(song).isFavorite)
         }
         songs.removeFromFavorites = { [weak self] song in self?.setOnlineLiked(song, liked: false) }
+        songs.playSimilar = { [weak self] song in
+            self?.playSimilarSongs(for: song)
+        }
+        songs.supportsSimilarSongs = { [weak self] song in
+            self?.onlineSongIDForSimilar(song) != nil
+        }
         return songs
     }
 
@@ -542,6 +562,7 @@ extension HomeMusicIntegration {
         let owner = String(userID)
         pendingAction = nil
         let revision = playbackRevision
+        let token = player.playbackToken
         playbackTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.playbackRevision == revision { self.playbackTask = nil } }
@@ -551,12 +572,12 @@ extension HomeMusicIntegration {
                 } else if self.loaded[request.route] == nil || self.detailLibrary.onlineHasMore.contains(request.route) {
                     try await self.load(request.route, complete: true)
                 }
-                guard !Task.isCancelled, revision == self.playbackRevision, self.detailLoadSession == session,
+                guard !Task.isCancelled, revision == self.playbackRevision, self.player.playbackToken == token, self.detailLoadSession == session,
                       self.authenticatedOwnerID == userID, self.activeRoute == request.route,
                       self.activePageID == request.pageID else { return }
                 self.playLoadedCollection(request, owner: owner, givesFeedback: false)
             } catch is CancellationError {} catch {
-                guard !Task.isCancelled, revision == self.playbackRevision, self.detailLoadSession == session else { return }
+                guard !Task.isCancelled, revision == self.playbackRevision, self.player.playbackToken == token, self.detailLoadSession == session else { return }
                 container.toasts.show(.error(error.localizedDescription))
             }
         }
@@ -702,6 +723,7 @@ private struct StyleDailyTagSwitcherMenu: View {
                         } else {
                             ForEach(fallbackTags) { tag in
                                 Button {
+                                    guard !selectedIDs.contains(tag.tagID) else { return }
                                     onSelectTag(tag)
                                 } label: {
                                     Label(tag.tagName, systemImage: "checkmark")

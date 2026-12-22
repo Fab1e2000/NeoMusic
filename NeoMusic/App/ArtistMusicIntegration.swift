@@ -210,8 +210,8 @@ import Observation
         }
     }
     private func publishSubscribedArtists(changedIDs: Set<Int64>? = nil) {
-        let values = store?.subscribedArtists ?? []
-        subscribedArtistIDs = Set(values.map(\.id))
+        let values = (store?.subscribedArtists ?? []).filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        subscribedArtistIDs = store?.subscribedArtistIDs ?? Set(values.map(\.id))
         let existing = Dictionary(container.catalog.artists.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { value in
             if changedIDs?.contains(value.id) == false, let item = existing["catalog:artist:\(value.id)"] { return item }
@@ -221,8 +221,8 @@ import Observation
         container.catalog.artistOwnerID = owner.map(String.init)
     }
     private func publishSubscribedAlbums(changedIDs: Set<Int64>? = nil) {
-        let values = store?.subscribedAlbums ?? []
-        subscribedAlbumIDs = Set(values.map(\.id))
+        let values = (store?.subscribedAlbums ?? []).filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        subscribedAlbumIDs = store?.subscribedAlbumIDs ?? Set(values.map(\.id))
         let existing = Dictionary(container.catalog.albums.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let items = values.map { value in
             if changedIDs?.contains(value.id) == false, let item = existing["catalog:album:\(value.id)"] { return item }
@@ -394,12 +394,17 @@ import Observation
                     artwork: artwork(value.artworkURL), artworkURL: url, favorite: favorite)
             }
     }
+    static func isSingleOrEPRelease(_ type: String) -> Bool {
+        let normalized = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "single" || normalized == "ep" || normalized == "ep/single"
+    }
+
     func artistDetail(_ id: Int64) -> ArtistDetail? { state("artist:\(id)").artist }
     private func makeArtistDetail(_ id: Int64) -> ArtistDetail? {
         guard store?.userID == owner, let value = store?.details[id] else { return nil }
         let releases = store?.releases[id] ?? []
-        let singles = releases.filter { ["Single", "EP"].contains($0.type) }
-        let albums = releases.filter { $0.type == "专辑" || $0.type == "Album" }
+        let singles = releases.filter { Self.isSingleOrEPRelease($0.type) }
+        let albums = releases.filter { !Self.isSingleOrEPRelease($0.type) }
         var latest = releases.first.map(albumItem)
         if let first = releases.first { latest?.subtitle = "\(first.trackCount) 首歌曲" }
         var detail = ArtistDetail(name: value.artist.name, artwork: artwork(value.artist.artworkURL), isFavorite: subscribedArtistIDs.contains(id), albums: albums.map(releaseItem), id: "catalog:artist:\(id)", biography: value.biography, songs: value.songs.map(songItem), singles: singles.map(releaseItem), similar: (store?.similar[id] ?? []).map(artistItem), latest: latest, latestCaption: Self.albumReleaseDateText(releases.first?.publishTime), shareURL: value.artist.shareURL)
@@ -621,8 +626,8 @@ import Observation
         }
         guard let id = Self.number(route), let store else { return }
         let current = route.isCatalogAlbum
-            ? store.subscribedAlbums.contains { $0.id == id }
-            : store.subscribedArtists.contains { $0.id == id }
+            ? store.isAlbumSubscribed(id)
+            : store.isArtistSubscribed(id)
         setSubscribed(route, subscribed: !current)
     }
 
@@ -647,8 +652,8 @@ import Observation
         let capturedOwner = owner
         let revision = store.sessionRevision
         let current = route.isCatalogAlbum
-            ? store.subscribedAlbums.contains { $0.id == id }
-            : store.subscribedArtists.contains { $0.id == id }
+            ? store.isAlbumSubscribed(id)
+            : store.isArtistSubscribed(id)
         guard current != subscribed else { return nil }
         LibraryHaptics.success()
         return Task {

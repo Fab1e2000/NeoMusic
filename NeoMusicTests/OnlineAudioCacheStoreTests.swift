@@ -21,6 +21,25 @@ final class OnlineAudioCacheStoreTests: XCTestCase {
         )
     }
 
+    func testDisableMeasuresExistingDiskCacheBeforeDeciding() async throws {
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let file = dir.appendingPathComponent("song.flac")
+        try Data([1, 2, 3]).write(to: file)
+        let store = OnlineAudioCacheStore(directory: dir, defaults: defaults)
+        XCTAssertEqual(store.cachedBytes, 0)
+        let confirm = await store.needsDisableConfirmation()
+        XCTAssertTrue(confirm)
+        XCTAssertEqual(store.cachedBytes, 3)
+        XCTAssertTrue(store.limit.isEnabled)
+        try FileManager.default.removeItem(at: file)
+        let empty = await store.needsDisableConfirmation()
+        XCTAssertFalse(empty)
+    }
+
     func testPreferencesPersistLimitAndCellularPolicy() {
         let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -193,6 +212,7 @@ final class OnlineAudioCacheStoreTests: XCTestCase {
 
     func testCacheLimitsMatchDecimalFileDisplayUnits() {
         XCTAssertEqual(OnlineAudioCacheLimit.disabled.byteLimit, 0)
+        XCTAssertEqual(OnlineAudioCacheLimit.disabled.title, "关闭缓存")
         XCTAssertEqual(OnlineAudioCacheLimit.mb256.byteLimit, 256_000_000)
         XCTAssertEqual(OnlineAudioCacheLimit.mb512.byteLimit, 512_000_000)
         XCTAssertEqual(OnlineAudioCacheLimit.gb1.byteLimit, 1_000_000_000)

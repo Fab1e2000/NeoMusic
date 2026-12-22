@@ -212,12 +212,17 @@ extension NeteaseHomeStore {
         return Self.shanghaiCalendar.dateInterval(of: .day, for: date)?.end
     }
 
-    func refreshQuickActionCovers(force: Bool) async {
-        async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
+    func refreshFeedPreviewCovers(revision: UUID, force: Bool) async {
+        guard revision == generation, !Task.isCancelled else { return }
         async let radar: Void = refreshQuickActionPreview(id: heroRadarPlaylistID, trackLimit: 18, force: force)
         async let memories: Void = refreshMemoryPlaylistPreviews(force: force)
+        _ = await (radar, memories)
+    }
+
+    func refreshChartPreviewCovers(force: Bool) async {
+        async let hot: Void = refreshQuickActionPreview(id: hotChart?.numericID, trackLimit: 12, force: force)
         async let chartCovers: Void = refreshChartFirstSongCovers(force: force)
-        _ = await (hot, radar, memories, chartCovers)
+        _ = await (hot, chartCovers)
     }
 
     private func refreshChartFirstSongCovers(force: Bool) async {
@@ -280,8 +285,10 @@ extension NeteaseHomeStore {
             }
             try Task.checkCancellation()
             guard revision == generation else { return }
+            if let coverURL = resolvedPlaylistArtworkURL(id: id) {
+                requestArtwork([coverURL], notifyCached: false, demand: .standard)
+            }
             onChange?()
-            requestDisplayedArtwork()
         } catch {
             sessionScope.report(error, revision: revision, signedIn: credential != nil)
         }
@@ -295,10 +302,19 @@ extension NeteaseHomeStore {
 
     private func prepareRoaming(refresh: Bool = false) async throws -> RoamingCache {
         try Task.checkCancellation()
-        if let roamingTask {
-            let value = try await roamingTask.value
-            try Task.checkCancellation()
-            return value
+        while let pending = roamingTask {
+            do {
+                let value = try await withTaskCancellationHandler {
+                    try await pending.value
+                } onCancel: {
+                    pending.cancel()
+                }
+                try Task.checkCancellation()
+                return value
+            } catch is CancellationError {
+                try Task.checkCancellation()
+                if !pending.isCancelled { throw CancellationError() }
+            }
         }
         if !refresh, let roamingCache, !roamingCache.consumed { return roamingCache }
         guard let credential else { throw NeteaseHomeActionError.loginRequired }
@@ -317,7 +333,9 @@ extension NeteaseHomeStore {
                 save(value, key: "home-roaming")
                 rebuildSongCatalog()
                 onChange?()
-                requestDisplayedArtwork()
+                if let coverURL = value.songs.first?.artworkURL {
+                    requestArtwork([coverURL], notifyCached: false, demand: .prefetch)
+                }
                 return value
             } catch {
                 sessionScope.report(error, revision: revision, signedIn: true)
@@ -325,23 +343,27 @@ extension NeteaseHomeStore {
             }
         }
         roamingTask = task
-        let value = try await task.value
+        let value = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
         try Task.checkCancellation()
         return value
     }
 
     var canRequestHeartRecommendations: Bool {
-        userID != nil && credential != nil && (likedPlaylistID ?? 0) > 0
+        userID != nil && credential != nil && (heroHeartPlaylistID ?? 0) > 0
     }
 
     func heartRecommendations(seedID: Int64) async throws -> [NeteaseMusicSong] {
-        guard let credential, let playlistID = likedPlaylistID, playlistID > 0, seedID > 0 else {
+        guard let credential, let playlistID = heroHeartPlaylistID, playlistID > 0, seedID > 0 else {
             throw NeteaseHomeActionError.noFavoritePlaylist
         }
         let songs = try await continuationBatch { [client] in
             try await client.intelligenceModeSongs(playlistID: playlistID, seedSongID: seedID, credential: credential)
         }
-        guard likedPlaylistID == playlistID else { throw CancellationError() }
+        guard heroHeartPlaylistID == playlistID else { throw CancellationError() }
         actionSongs = songs
         rebuildSongCatalog()
         return songs
@@ -531,21 +553,30 @@ extension NeteaseHomeStore {
         let task: Task<[NeteaseMusicSong], Error> = sessionScope.throwingTask { [self] in
             defer { if generation == revision { similarArtistTasks[cardID] = nil } }
             do {
-                let songs: [NeteaseMusicSong]
-                if let credential {
-                    let roaming = try await client.similarRoamingFM(
-                        sourceType: .artist,
-                        sourceIDs: artistIDs,
-                        credential: credential,
-                        limit: 9
-                    )
-                    if !roaming.isEmpty {
-                        songs = roaming
-                    } else {
-                        songs = try await client.similarArtistStationSongs(artistIDs: artistIDs, credential: credential)
+                var songs: [NeteaseMusicSong] = []
+                var stationError: Error?
+                do {
+                    songs = try await client.similarArtistStationSongs(artistIDs: artistIDs, credential: credential)
+                } catch NeteaseHomeActionError.emptySongs {
+                    songs = []
+                } catch {
+                    if generation != revision { throw CancellationError() }
+                    if Self.shouldRethrowSimilarSongError(error) { throw error }
+                    stationError = error
+                }
+                try Task.checkCancellation()
+                guard generation == revision else { throw CancellationError() }
+                if songs.isEmpty {
+                    if let credential {
+                        songs = try await client.similarRoamingFM(
+                            sourceType: .artist,
+                            sourceIDs: artistIDs,
+                            credential: credential,
+                            limit: 9
+                        )
+                    } else if let stationError {
+                        throw stationError
                     }
-                } else {
-                    songs = try await client.similarArtistStationSongs(artistIDs: artistIDs, credential: nil)
                 }
                 try Task.checkCancellation()
                 guard generation == revision else { throw CancellationError() }
@@ -572,6 +603,66 @@ extension NeteaseHomeStore {
         return try result.get()
     }
 
+    private static func interleaveSimilarSongBuckets(
+        _ buckets: [[NeteaseMusicSong]],
+        excluding: Set<Int64> = [],
+        limit: Int? = nil
+    ) -> [NeteaseMusicSong] {
+        var seen = excluding
+        var result: [NeteaseMusicSong] = []
+        var cursors = Array(repeating: 0, count: buckets.count)
+        var progressed = true
+        while progressed {
+            progressed = false
+            for bucketIndex in buckets.indices {
+                let bucket = buckets[bucketIndex]
+                while cursors[bucketIndex] < bucket.count {
+                    let song = bucket[cursors[bucketIndex]]
+                    cursors[bucketIndex] += 1
+                    guard song.id > 0, !song.unavailable, seen.insert(song.id).inserted else { continue }
+                    result.append(song)
+                    progressed = true
+                    if let limit, result.count >= limit { return result }
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func fetchSimilarSongBuckets(
+        parentIDs: [Int64],
+        client: NeteaseMusicClient,
+        credential: NeteaseCredential?,
+        limit: Int = 10
+    ) async -> [Result<[NeteaseMusicSong], Error>] {
+        guard !parentIDs.isEmpty else { return [] }
+        var ordered = Array<Result<[NeteaseMusicSong], Error>?>(repeating: nil, count: parentIDs.count)
+        await withTaskGroup(of: (Int, Result<[NeteaseMusicSong], Error>).self) { group in
+            for (index, parentID) in parentIDs.enumerated() {
+                group.addTask {
+                    do {
+                        let songs = try await client.similarSongs(id: parentID, credential: credential, limit: limit)
+                        return (index, .success(songs))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            for await (index, result) in group {
+                ordered[index] = result
+            }
+        }
+        return ordered.compactMap { $0 }
+    }
+
+    private static func shouldRethrowSimilarSongError(_ error: Error) -> Bool {
+        Task.isCancelled
+            || error is CancellationError
+            || (error as? URLError)?.code == .cancelled
+            || error as? NeteaseAccountError == .authenticationRequired
+    }
+
     func performSimilarSongStation(cardID: String, songIDs: [Int64]) async throws -> [NeteaseMusicSong] {
         try Task.checkCancellation()
         let revision = generation, credential = credential
@@ -586,46 +677,108 @@ extension NeteaseHomeStore {
         let task: Task<[NeteaseMusicSong], Error> = sessionScope.throwingTask { [self] in
             defer { if generation == revision { similarArtistTasks[cardID] = nil } }
             do {
-                let firstSeedID = songIDs.first
-                let cachedSeed: NeteaseMusicSong? = firstSeedID.flatMap { id in
-                    if let song = referencedSongs[id] ?? likedSongs[id] ?? songCatalog.first(where: { $0.id == id }), !song.unavailable {
-                        return song
+                var seenSeedIDs = Set<Int64>()
+                let uniqueSeedIDs = songIDs.filter { $0 > 0 && seenSeedIDs.insert($0).inserted }
+                let primarySeedIDs = Array(uniqueSeedIDs.prefix(3))
+
+                var cachedSeeds: [Int64: NeteaseMusicSong] = [:]
+                for id in primarySeedIDs {
+                    if let song = referencedSongs[id] ?? likedSongs[id] ?? songCatalog.first(where: { $0.id == id }),
+                       !song.unavailable {
+                        cachedSeeds[id] = song
                     }
-                    return nil
                 }
-                async let fetchedSeedTask: NeteaseMusicSong? = {
-                    if let cachedSeed { return cachedSeed }
-                    guard let firstSeedID, firstSeedID > 0 else { return nil }
-                    return try? await client.songs(ids: [firstSeedID], credential: credential).first(where: { $0.id == firstSeedID && !$0.unavailable })
+                let missingSeedIDs = primarySeedIDs.filter { cachedSeeds[$0] == nil }
+
+                async let fetchedSeedDetailsTask: [NeteaseMusicSong] = { [client, credential] in
+                    guard !missingSeedIDs.isEmpty else { return [] }
+                    return (try? await client.songs(ids: missingSeedIDs, credential: credential)) ?? []
                 }()
+                async let hop1ResultsTask = Self.fetchSimilarSongBuckets(
+                    parentIDs: primarySeedIDs,
+                    client: client,
+                    credential: credential,
+                    limit: 10
+                )
 
-                let roamingSongs: [NeteaseMusicSong]
-                if let credential {
-                    let roaming = try await client.similarRoamingFM(
-                        sourceType: .song,
-                        sourceIDs: songIDs,
-                        credential: credential,
-                        limit: 9
-                    )
-                    if !roaming.isEmpty {
-                        roamingSongs = roaming
-                    } else if let firstID = firstSeedID {
-                        roamingSongs = try await client.similarSongs(id: firstID, credential: credential)
-                    } else {
-                        roamingSongs = []
+                let fetchedSeedDetails = await fetchedSeedDetailsTask
+                let hop1Results = await hop1ResultsTask
+                try Task.checkCancellation()
+                guard generation == revision else { throw CancellationError() }
+
+                var seedLookup = cachedSeeds
+                for song in fetchedSeedDetails where song.id > 0 && !song.unavailable {
+                    seedLookup[song.id] = song
+                }
+                let seedSongs = primarySeedIDs.compactMap { seedLookup[$0] }
+
+                var hop1Buckets: [[NeteaseMusicSong]] = []
+                var firstHop1Error: Error?
+                for result in hop1Results {
+                    switch result {
+                    case .success(let songs):
+                        hop1Buckets.append(songs)
+                    case .failure(let error):
+                        if generation != revision { throw CancellationError() }
+                        if Self.shouldRethrowSimilarSongError(error) { throw error }
+                        if firstHop1Error == nil { firstHop1Error = error }
+                        hop1Buckets.append([])
                     }
-                } else if let firstID = firstSeedID {
-                    roamingSongs = try await client.similarSongs(id: firstID, credential: nil)
-                } else {
-                    roamingSongs = []
                 }
 
-                let seedSong = await fetchedSeedTask
-                let songs: [NeteaseMusicSong] = if let seedSong, seedSong.id > 0, !seedSong.unavailable {
-                    [seedSong] + roamingSongs
-                } else {
-                    roamingSongs
+                let hop1Songs = Self.interleaveSimilarSongBuckets(
+                    hop1Buckets,
+                    excluding: Set(seedSongs.map(\.id))
+                )
+                var songs = seedSongs + hop1Songs
+
+                if songs.count < 10 && !hop1Songs.isEmpty {
+                    let hop2Parents = Array(hop1Songs.prefix(2).map(\.id))
+                    let hop2Results = await Self.fetchSimilarSongBuckets(
+                        parentIDs: hop2Parents,
+                        client: client,
+                        credential: credential,
+                        limit: 10
+                    )
+                    try Task.checkCancellation()
+                    guard generation == revision else { throw CancellationError() }
+
+                    var hop2Buckets: [[NeteaseMusicSong]] = []
+                    for result in hop2Results {
+                        switch result {
+                        case .success(let bucket):
+                            hop2Buckets.append(bucket)
+                        case .failure(let error):
+                            if generation != revision { throw CancellationError() }
+                            if Self.shouldRethrowSimilarSongError(error) { throw error }
+                            hop2Buckets.append([])
+                        }
+                    }
+                    let remainingCap = max(0, 14 - songs.count)
+                    let hop2Songs = Self.interleaveSimilarSongBuckets(
+                        hop2Buckets,
+                        excluding: Set(songs.map(\.id)),
+                        limit: remainingCap
+                    )
+                    songs.append(contentsOf: hop2Songs)
                 }
+
+                if hop1Songs.isEmpty {
+                    if let credential, !uniqueSeedIDs.isEmpty {
+                        let roaming = try await client.similarRoamingFM(
+                            sourceType: .song,
+                            sourceIDs: uniqueSeedIDs,
+                            credential: credential,
+                            limit: 9
+                        )
+                        try Task.checkCancellation()
+                        guard generation == revision else { throw CancellationError() }
+                        songs.append(contentsOf: roaming)
+                    } else if let firstHop1Error, songs.isEmpty {
+                        throw firstHop1Error
+                    }
+                }
+
                 try Task.checkCancellation()
                 guard generation == revision else { throw CancellationError() }
                 var seen = Set<Int64>()
@@ -653,21 +806,171 @@ extension NeteaseHomeStore {
 
     func nextSimilarRoamingSongs(
         sourceType: NeteaseSimilarRoamingSourceType,
-        sourceIDs: [Int64]
+        sourceIDs: [Int64],
+        relaySeedIDs: [Int64] = [],
+        excluding: Set<Int64> = []
     ) async throws -> [NeteaseMusicSong] {
+        try Task.checkCancellation()
         guard let credential else { throw NeteaseAccountError.authenticationRequired }
         let revision = generation
-        do {
-            let fetched = try await client.similarRoamingFM(
-                sourceType: sourceType,
-                sourceIDs: sourceIDs,
-                credential: credential,
-                limit: 9
-            )
-            try Task.checkCancellation()
-            guard generation == revision else { throw CancellationError() }
+        let maxBatchSize = 12
+        func uniqueValidIDs(_ ids: [Int64]) -> [Int64] {
             var seen = Set<Int64>()
-            let valid = fetched.filter { $0.id > 0 && !$0.unavailable && seen.insert($0.id).inserted }
+            return ids.filter { $0 > 0 && seen.insert($0).inserted }
+        }
+        do {
+            var valid: [NeteaseMusicSong] = []
+            switch sourceType {
+            case .song:
+                let parentIDs = uniqueValidIDs(relaySeedIDs + sourceIDs)
+                guard !parentIDs.isEmpty else { return [] }
+                let parentBatchSize = 3
+                var anySucceeded = false
+                var lastError: Error?
+                for batchStart in stride(from: 0, to: parentIDs.count, by: parentBatchSize) {
+                    let batch = Array(parentIDs[batchStart..<min(batchStart + parentBatchSize, parentIDs.count)])
+                    let results = await Self.fetchSimilarSongBuckets(
+                        parentIDs: batch,
+                        client: client,
+                        credential: credential,
+                        limit: 10
+                    )
+                    try Task.checkCancellation()
+                    guard generation == revision else { throw CancellationError() }
+
+                    var buckets: [[NeteaseMusicSong]] = []
+                    for result in results {
+                        switch result {
+                        case .success(let songs):
+                            anySucceeded = true
+                            buckets.append(songs)
+                        case .failure(let error):
+                            if generation != revision { throw CancellationError() }
+                            if Self.shouldRethrowSimilarSongError(error) { throw error }
+                            lastError = error
+                            buckets.append([])
+                        }
+                    }
+                    let fresh = Self.interleaveSimilarSongBuckets(
+                        buckets,
+                        excluding: excluding,
+                        limit: maxBatchSize
+                    )
+                    if !fresh.isEmpty {
+                        valid = fresh
+                        break
+                    }
+                }
+                if valid.isEmpty, !anySucceeded, let lastError {
+                    throw lastError
+                }
+            case .artist:
+                let parentArtistIDs = uniqueValidIDs(relaySeedIDs + sourceIDs)
+                guard !parentArtistIDs.isEmpty else { return [] }
+                let knownQueueArtists = Set(parentArtistIDs)
+                let parentBatchSize = 3
+                let maxHotSongArtistsPerBatch = 4
+                var fetchedHotSongArtists = Set<Int64>()
+                var anySucceeded = false
+                var lastError: Error?
+
+                for batchStart in stride(from: 0, to: parentArtistIDs.count, by: parentBatchSize) {
+                    let batch = Array(parentArtistIDs[batchStart..<min(batchStart + parentBatchSize, parentArtistIDs.count)])
+                    let relatedResults = await client.fetchSimilarArtistsByArtist(ids: batch, credential: credential)
+                    try Task.checkCancellation()
+                    guard generation == revision else { throw CancellationError() }
+
+                    var relatedLists: [[Int64]] = []
+                    for parentID in batch {
+                        guard let outcome = relatedResults[parentID] else { continue }
+                        switch outcome {
+                        case .success(let artists):
+                            anySucceeded = true
+                            relatedLists.append(artists.map(\.id))
+                        case .failure(let error):
+                            if generation != revision { throw CancellationError() }
+                            if Self.shouldRethrowSimilarSongError(error) { throw error }
+                            lastError = error
+                        }
+                    }
+
+                    let interleavedRelated = NeteaseMusicClient.interleaveArtistIDs(
+                        relatedLists,
+                        excluding: fetchedHotSongArtists
+                    )
+                    let novelCandidates = interleavedRelated.filter { !knownQueueArtists.contains($0) }
+                    let returningCandidates = interleavedRelated.filter { knownQueueArtists.contains($0) }
+                    let candidateArtistIDs = Array((novelCandidates + returningCandidates).prefix(maxHotSongArtistsPerBatch))
+                    guard !candidateArtistIDs.isEmpty else { continue }
+
+                    fetchedHotSongArtists.formUnion(candidateArtistIDs)
+                    let hotSongResults = await client.fetchHotSongsByArtist(ids: candidateArtistIDs, credential: credential)
+                    try Task.checkCancellation()
+                    guard generation == revision else { throw CancellationError() }
+
+                    var buckets: [[NeteaseMusicSong]] = []
+                    for artistID in candidateArtistIDs {
+                        guard let outcome = hotSongResults[artistID] else { continue }
+                        switch outcome {
+                        case .success(let songs):
+                            anySucceeded = true
+                            buckets.append(songs)
+                        case .failure(let error):
+                            if generation != revision { throw CancellationError() }
+                            if Self.shouldRethrowSimilarSongError(error) { throw error }
+                            lastError = error
+                            buckets.append([])
+                        }
+                    }
+
+                    let fresh = Self.interleaveSimilarSongBuckets(
+                        buckets,
+                        excluding: excluding,
+                        limit: maxBatchSize
+                    )
+                    if !fresh.isEmpty {
+                        valid = fresh
+                        break
+                    }
+                }
+
+                if valid.isEmpty {
+                    let remainingParents = Array(
+                        uniqueValidIDs(sourceIDs + relaySeedIDs)
+                            .filter { !fetchedHotSongArtists.contains($0) }
+                            .prefix(maxHotSongArtistsPerBatch)
+                    )
+                    if !remainingParents.isEmpty {
+                        let hotSongResults = await client.fetchHotSongsByArtist(ids: remainingParents, credential: credential)
+                        try Task.checkCancellation()
+                        guard generation == revision else { throw CancellationError() }
+
+                        var buckets: [[NeteaseMusicSong]] = []
+                        for artistID in remainingParents {
+                            guard let outcome = hotSongResults[artistID] else { continue }
+                            switch outcome {
+                            case .success(let songs):
+                                anySucceeded = true
+                                buckets.append(songs)
+                            case .failure(let error):
+                                if generation != revision { throw CancellationError() }
+                                if Self.shouldRethrowSimilarSongError(error) { throw error }
+                                lastError = error
+                                buckets.append([])
+                            }
+                        }
+                        valid = Self.interleaveSimilarSongBuckets(
+                            buckets,
+                            excluding: excluding,
+                            limit: maxBatchSize
+                        )
+                    }
+                }
+
+                if valid.isEmpty, !anySucceeded, let lastError {
+                    throw lastError
+                }
+            }
             if !valid.isEmpty {
                 for song in valid { referencedSongs[song.id] = song }
                 rebuildSongCatalog()

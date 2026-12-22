@@ -8,6 +8,88 @@ nonisolated struct AutoMixSpectralProfile: Sendable {
     let high: Float
 }
 
+nonisolated struct AutoMixMusicalKey: Codable, Equatable, Sendable {
+    /// Pitch class 0...11 (C = 0, C# = 1, ..., B = 11).
+    let pitchClass: Int
+    let isMajor: Bool
+    let confidence: Double
+
+    private static let majorCamelotNumbers = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1]
+    // Krumhansl-Schmuckler tonal key profiles (C = 0 ... B = 11).
+    private static let majorTemplate: [Double] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+    private static let minorTemplate: [Double] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+    var camelotNumber: Int {
+        let normalized = ((pitchClass % 12) + 12) % 12
+        let majorIndex = isMajor ? normalized : (normalized + 3) % 12
+        return Self.majorCamelotNumbers[majorIndex]
+    }
+
+    func camelotDistance(to other: AutoMixMusicalKey) -> Int {
+        let step = abs(camelotNumber - other.camelotNumber)
+        let ringDistance = min(step, 12 - step)
+        let modeDistance = isMajor == other.isMajor ? 0 : 1
+        return ringDistance + modeDistance
+    }
+
+    static func estimate(from chroma: [Double]) -> AutoMixMusicalKey? {
+        guard chroma.count == 12 else { return nil }
+        let total = chroma.reduce(0, +)
+        guard total.isFinite, total > 0 else { return nil }
+        let normalized = chroma.map { $0 / total }
+
+        var bestPitchClass = 0
+        var bestIsMajor = true
+        var bestCorrelation = -Double.infinity
+
+        for tonic in 0..<12 {
+            let majorScore = pearsonCorrelation(normalized, rotatedTemplate: majorTemplate, shift: tonic)
+            if majorScore > bestCorrelation {
+                bestCorrelation = majorScore
+                bestPitchClass = tonic
+                bestIsMajor = true
+            }
+            let minorScore = pearsonCorrelation(normalized, rotatedTemplate: minorTemplate, shift: tonic)
+            if minorScore > bestCorrelation {
+                bestCorrelation = minorScore
+                bestPitchClass = tonic
+                bestIsMajor = false
+            }
+        }
+
+        guard bestCorrelation.isFinite, bestCorrelation > 0.35 else { return nil }
+        return AutoMixMusicalKey(
+            pitchClass: bestPitchClass,
+            isMajor: bestIsMajor,
+            confidence: min(max(bestCorrelation, 0), 1)
+        )
+    }
+
+    private static func pearsonCorrelation(_ values: [Double], rotatedTemplate template: [Double], shift: Int) -> Double {
+        var meanX = 0.0
+        var meanY = 0.0
+        for i in 0..<12 {
+            meanX += values[i]
+            meanY += template[(i - shift + 12) % 12]
+        }
+        meanX /= 12
+        meanY /= 12
+        var num = 0.0
+        var denomX = 0.0
+        var denomY = 0.0
+        for i in 0..<12 {
+            let dx = values[i] - meanX
+            let dy = template[(i - shift + 12) % 12] - meanY
+            num += dx * dy
+            denomX += dx * dx
+            denomY += dy * dy
+        }
+        let denom = sqrt(denomX * denomY)
+        guard denom > 1e-12 else { return 0 }
+        return num / denom
+    }
+}
+
 nonisolated struct AutoMixTrackAnalysis: Codable, Sendable {
     let bpm: Double
     let confidence: Double
@@ -22,6 +104,7 @@ nonisolated struct AutoMixTrackAnalysis: Codable, Sendable {
     let spectralNovelty: [Float]
     let modelBeatActivations: [Float]
     let modelDownbeatActivations: [Float]
+    var musicalKey: AutoMixMusicalKey? = nil
 
     func energy(at absoluteTime: TimeInterval) -> Float { value(in: normalizedEnergy, at: absoluteTime) }
 
@@ -37,6 +120,48 @@ nonisolated struct AutoMixTrackAnalysis: Codable, Sendable {
     }
 
     func novelty(at absoluteTime: TimeInterval) -> Float { value(in: spectralNovelty, at: absoluteTime) }
+
+    func leadingAudibleTime(thresholdDB: Float = -50, maxTrim: TimeInterval = 15) -> TimeInterval {
+        guard !loudnessDecibels.isEmpty else { return 0 }
+        let framesPerSecond = 50.0
+        let requiredConsecutive = 3
+        var run = 0
+        for (index, db) in loudnessDecibels.enumerated() {
+            if db >= thresholdDB {
+                run += 1
+                if run >= requiredConsecutive {
+                    let firstAudibleFrame = index - requiredConsecutive + 1
+                    let rawTime = regionStart + Double(firstAudibleFrame) / framesPerSecond
+                    return min(max(0, rawTime - 0.1), maxTrim)
+                }
+            } else {
+                run = 0
+            }
+        }
+        return 0
+    }
+
+    func trailingAudibleTime(duration: TimeInterval, thresholdDB: Float = -50, maxTrim: TimeInterval = 20) -> TimeInterval {
+        guard !loudnessDecibels.isEmpty, duration > 1 else { return duration }
+        let framesPerSecond = 50.0
+        let lastFrame = min(loudnessDecibels.count - 1, max(0, Int(((duration - regionStart) * framesPerSecond).rounded(.down))))
+        let requiredConsecutive = 3
+        var run = 0
+        for index in stride(from: lastFrame, through: 0, by: -1) {
+            if loudnessDecibels[index] >= thresholdDB {
+                run += 1
+                if run >= requiredConsecutive {
+                    let lastAudibleFrame = index + requiredConsecutive - 1
+                    let rawTime = regionStart + Double(lastAudibleFrame) / framesPerSecond
+                    let minEnd = max(1, duration - maxTrim)
+                    return min(duration, max(minEnd, rawTime + 0.15))
+                }
+            } else {
+                run = 0
+            }
+        }
+        return duration
+    }
 
     private func value(in values: [Float], at absoluteTime: TimeInterval, fallback: Float = 0) -> Float {
         let relativeTime = absoluteTime - regionStart
@@ -86,10 +211,14 @@ actor AutoMixAudioAnalyzer {
         var sampleBuffer: [Float] = []
         sampleBuffer.reserveCapacity(BeatNetFeatureExtractor.sampleRate * Int(BeatNetFeatureExtractor.windowDuration))
         var segments: [AutoMixTrackAnalysis] = []
+        var trackChroma = [Double](repeating: 0, count: 12)
         while try reader.nextWindow(into: &sampleBuffer) {
             try Task.checkCancellation()
             let start = Double(segments.count) * BeatNetFeatureExtractor.windowDuration
             let features = try featureExtractor.extract(from: sampleBuffer, intoFeatureBuffer: inputPointer)
+            if features.chromaTotals.count == 12 {
+                for i in 0..<12 { trackChroma[i] += features.chromaTotals[i] }
+            }
             try Task.checkCancellation()
             let (beats, downbeats) = try activations(from: model, provider: provider)
             segments.append(BeatNetTemporalDecoder.decode(
@@ -101,8 +230,9 @@ actor AutoMixAudioAnalyzer {
         }
         guard !segments.isEmpty else { throw AutoMixAnalysisError.invalidAudioBuffer }
         try Task.checkCancellation()
-        return AnalyzedSong(
-            duration: reader.duration, track: mergeFullTrackSegments(segments, duration: reader.duration))
+        var merged = mergeFullTrackSegments(segments, duration: reader.duration)
+        merged.musicalKey = AutoMixMusicalKey.estimate(from: trackChroma)
+        return AnalyzedSong(duration: reader.duration, track: merged)
     }
 
     private static func mergeFullTrackSegments(_ segments: [AutoMixTrackAnalysis], duration: TimeInterval)

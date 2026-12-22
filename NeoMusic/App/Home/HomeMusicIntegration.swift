@@ -48,6 +48,8 @@ import SwiftUI
         case feedPlayback(FeedPlaybackSelection)
         case quickAction(HomeQuickAction)
         case similarSeed(songID: Int64, title: String)
+        case similarArtists(cardID: String, artistIDs: [Int64], stationTitle: String)
+        case similarSongs(cardID: String, songIDs: [Int64], stationTitle: String)
     }
 
     struct Pending {
@@ -129,7 +131,10 @@ import SwiftUI
     private var connected = false
     var activeRoute: String?
     var activePageID: UUID?
-    var pendingAction: PendingHomeAction?
+    @ObservationIgnored private var pendingPlaybackToken: NowPlayingModel.PlaybackToken?
+    var pendingAction: PendingHomeAction? {
+        didSet { pendingPlaybackToken = pendingAction == nil ? nil : player.playbackToken }
+    }
     var playbackTask: Task<Void, Never>?
     var playbackRevision = UUID()
     var loaded: [String: LoadedCollection] = [:]
@@ -176,6 +181,7 @@ import SwiftUI
     @ObservationIgnored private var projectedLikedAt: [Int64: Date] = [:]
     @ObservationIgnored private var cachedSongIndices: [String: Int] = [:]
     @ObservationIgnored private var hasConnectedPublish = false
+    @ObservationIgnored private var pendingGuestRefreshAfterLogout = false
     @ObservationIgnored private var scheduledPublishTask: Task<Void, Never>?
     @ObservationIgnored private let projectionCache = OnlineSongProjectionCache()
     private let artworkBatcher = ArtworkUpdateBatcher()
@@ -196,6 +202,15 @@ import SwiftUI
         self.player = player ?? container.player
     }
 
+    func connect(into bridge: inout OnlineBridge) {
+        bridge.playSimilarSongs = { [weak self] song in
+            self?.playSimilarSongs(for: song)
+        }
+        bridge.supportsSimilarSongs = { [weak self] song in
+            self?.onlineSongIDForSimilar(song) != nil
+        }
+    }
+
     func connect() {
         guard !connected else { return }
         connected = true
@@ -203,8 +218,12 @@ import SwiftUI
         model.refresh = { [weak self] in
             guard let self, let home = self.account.home, home.userID == self.effectiveOwnerID else { return }
             self.model.isLoading = true
+            defer {
+                let currentHome = self.account.home
+                let matches = currentHome?.userID == self.effectiveOwnerID
+                self.model.isLoading = matches && (currentHome?.refreshingSources.contains(.feed) == true)
+            }
             await home.refresh()
-            self.model.isLoading = false
         }
         model.retryIssue = { [weak self] id in
             guard let self, let source = NeteaseHomeStore.RetrySource(rawValue: id),
@@ -226,19 +245,19 @@ import SwiftUI
         player.recommendationOwner = { [weak self] song in
             guard let self, let home = account.home, let user = effectiveOwnerID,
                   self.owner == String(user), !account.isLoggingOut, home.userID == user, home.canRequestHeartRecommendations,
-                  Self.currentOnlineSongID(song, owner: String(user)) != nil else { return nil }
+                  self.resolvedOnlineSongID(song, owner: String(user)) != nil else { return nil }
             return String(user)
         }
         player.fetchRecommendations = { [weak self] song in
             guard let self, let home = account.home, let owner = player.recommendationOwner?(song),
-                  let seed = Self.currentOnlineSongID(song, owner: owner) else { throw CancellationError() }
+                  let seed = self.resolvedOnlineSongID(song, owner: owner) else { throw CancellationError() }
             let revision = home.sessionRevision
             let songs = try await home.heartRecommendations(seedID: seed)
             try Task.checkCancellation()
             guard account.home === home, revision == home.sessionRevision, player.recommendationOwner?(song) == owner else {
                 throw CancellationError()
             }
-            return songs.map(mapSong)
+            return songs.filter { $0.id != seed }.map(mapSong)
         }
         player.onRecommendationsQueued = { [weak self] in self?.publish() }
         player.onRecommendationUnavailable = { [weak container] in
@@ -597,6 +616,9 @@ import SwiftUI
         scheduledPublishTask?.cancel()
         scheduledPublishTask = nil
         let currentOwner = effectiveOwnerID.map(String.init)
+        if account.isLoggingOut {
+            pendingGuestRefreshAfterLogout = true
+        }
         if owner != currentOwner {
             if player.continuation?.ownerID != currentOwner { player.stopAutomaticContinuation() }
             roamingGeneration = UUID()
@@ -608,6 +630,12 @@ import SwiftUI
             heroStationSessions = [:]
             if owner != nil {
                 cancelPendingNavigationActions()
+                if currentOwner == nil && (account.isLoggingOut || account.validationState == .signedOut) {
+                    pendingGuestRefreshAfterLogout = true
+                }
+            }
+            if currentOwner != nil {
+                pendingGuestRefreshAfterLogout = false
             }
             model.quickActionRoute = nil
             model.quickActionPreview = nil
@@ -629,10 +657,11 @@ import SwiftUI
             }
             loaded = [:]
             cachedSongs = []
+            cachedSongIndices.removeAll()
+            container.songLibrary.replaceExternalSongs([])
             artworkSongIndex.removeAll()
             projectionCache.removeAll()
             projectedCatalog = nil
-            cachedSongIndices.removeAll()
             artworkBatcher.cancel()
             cachedSongsPublishTask?.cancel()
             cachedSongsPublishTask = nil
@@ -645,6 +674,18 @@ import SwiftUI
                         guard let self, self.effectiveOwnerID == nil, home.sessionRevision == revision else { return }
                         await home.refresh(force: false)
                     }
+                }
+            }
+        }
+        if currentOwner == nil, !account.isLoggingOut, pendingGuestRefreshAfterLogout,
+           account.validationState == .signedOut, let home = account.home, home.userID == nil {
+            pendingGuestRefreshAfterLogout = false
+            if home.feed == nil {
+                let revision = home.sessionRevision
+                Task { [weak self] in
+                    guard let self, self.effectiveOwnerID == nil, !self.account.isLoggingOut,
+                          home.sessionRevision == revision else { return }
+                    await home.refresh(force: false)
                 }
             }
         }
@@ -669,6 +710,10 @@ import SwiftUI
     }
 
     func resumePendingActions() {
+        if let pendingPlaybackToken, pendingPlaybackToken != player.playbackToken {
+            pendingAction = nil
+            return
+        }
         switch pendingAction {
         case .collection:
             resumePendingPlayback()
@@ -682,6 +727,18 @@ import SwiftUI
             pendingAction = nil
             if LibraryNetworkAccess.allowOnlineAction() {
                 runSimilarHeroPlayback(seedSongID: songID, seedTitle: title)
+            }
+        case .similarArtists(let cardID, let artistIDs, let stationTitle):
+            guard authenticatedOwnerID != nil else { return }
+            pendingAction = nil
+            if LibraryNetworkAccess.allowOnlineAction() {
+                runSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
+            }
+        case .similarSongs(let cardID, let songIDs, let stationTitle):
+            guard authenticatedOwnerID != nil else { return }
+            pendingAction = nil
+            if LibraryNetworkAccess.allowOnlineAction() {
+                runSimilarSongsPlayback(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
             }
         case .feedPlayback(let selection):
             guard let userID = authenticatedOwnerID else { return }
@@ -718,15 +775,8 @@ import SwiftUI
         let hasOpenDetail = detailLibrary.playlist(route) != nil
         if hasOpenDetail { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
         if number == home.hotChartID { publishQuickActions() }
-        let isLeakedRadarInFeed = RadarPlaylistTheme.match(
-            title: detail.playlist.title,
-            creator: detail.playlist.creator,
-            category: nil
-        ) != nil && home.displayFeedBlocks.contains { block in
-            block.category != .radarPlaylists && block.resources.contains { $0.numericID == number }
-        }
         if hasOpenDetail {
-            if home.memoryResource(id: number) != nil || isLeakedRadarInFeed { publishFeed() }
+            if home.memoryResource(id: number) != nil { publishFeed() }
             retainReferencedSongs()
             syncCachedSongs(home.cachedSongs, home: home, preferAsync: home.cachedSongs.count > 120)
             refreshRetainedArtwork(contentChanged: true)

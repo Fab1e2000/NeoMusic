@@ -74,7 +74,9 @@ extension NeteaseMusicClient {
     }
 
     @concurrent func write(_ change: NeteasePlaylistChange, id: Int64, owner: Int64,
-                           credential: NeteaseCredential) async throws -> NeteasePlaylistDetail? {
+                           credential: NeteaseCredential,
+                           cachedDetail: NeteasePlaylistDetail? = nil,
+                           prefetchedSongs: [NeteaseMusicSong] = []) async throws -> NeteasePlaylistDetail? {
         func readDetail() async throws -> NeteasePlaylistDetail {
             let value = try await detail(id: id, credential: credential, trackLimit: 0)
             guard value.playlist.id == id, value.playlist.isManageable(by: owner) else { throw PlaylistWriteFailure.message("只能编辑自己的普通歌单。") }
@@ -148,7 +150,9 @@ extension NeteaseMusicClient {
                 }
             }
         }
-        let fetched = try? await detail(id: id, credential: credential, trackLimit: NeteasePlaylistDetail.initialPageSize)
+        let targetLimit = max(NeteasePlaylistDetail.initialPageSize, cachedDetail?.nextOffset ?? 0)
+        let allPrefetched = (cachedDetail?.songs ?? []) + prefetchedSongs
+        let fetched = try? await detail(id: id, credential: credential, trackLimit: targetLimit, prefetched: allPrefetched)
         var playlist = fetched?.playlist ?? before.playlist
         switch change {
         case .name(let value):
@@ -178,16 +182,54 @@ extension NeteaseMusicClient {
             break
         }
         let finalOrder = expectedOrder ?? fetched?.orderedTrackIDs ?? before.orderedTrackIDs
-        let baseSongs = fetched?.songs ?? before.songs
-        let songsByID = Dictionary(baseSongs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let orderedSongs = finalOrder.prefix(NeteasePlaylistDetail.initialPageSize).compactMap { songsByID[$0] }
-        let loadedCount = finalOrder.prefix(NeteasePlaylistDetail.initialPageSize).prefix(while: { songsByID[$0] != nil }).count
+        var songsByID: [Int64: NeteaseMusicSong] = [:]
+        for song in allPrefetched { songsByID[song.id] = song }
+        for song in before.songs { songsByID[song.id] = song }
+        for song in fetched?.songs ?? [] {
+            if song.unavailable, songsByID[song.id]?.unavailable == false { continue }
+            songsByID[song.id] = song
+        }
+        let pageIDs = Array(finalOrder.prefix(min(finalOrder.count, targetLimit)))
+        var loadedIDs = Set(songsByID.keys)
+        if let fetched {
+            loadedIDs.formUnion(fetched.orderedTrackIDs.prefix(fetched.nextOffset))
+        }
+        if let cachedDetail {
+            loadedIDs.formUnion(cachedDetail.orderedTrackIDs.prefix(cachedDetail.nextOffset))
+        }
+        if fetched != nil {
+            var seenMissing = Set<Int64>()
+            let unresolvedIDs = pageIDs.filter {
+                songsByID[$0] == nil && !loadedIDs.contains($0) && seenMissing.insert($0).inserted
+            }
+            for start in stride(from: 0, to: unresolvedIDs.count, by: 100) {
+                let batch = Array(unresolvedIDs[start..<min(start + 100, unresolvedIDs.count)])
+                if let resolved = try? await songs(ids: batch, credential: credential) {
+                    for song in resolved { songsByID[song.id] = song }
+                    loadedIDs.formUnion(batch)
+                }
+            }
+        }
+        let orderedSongs = pageIDs.compactMap { songsByID[$0] }
+        let loadedInPage = pageIDs.filter { loadedIDs.contains($0) }.count
+        let initialPageCount = min(NeteasePlaylistDetail.initialPageSize, finalOrder.count)
+        let loadedCount: Int
+        if loadedInPage == pageIDs.count {
+            loadedCount = max(pageIDs.count, fetched?.orderedTrackIDs == finalOrder ? (fetched?.nextOffset ?? 0) : 0)
+        } else {
+            loadedCount = min(loadedInPage, max(0, initialPageCount - 1))
+        }
+        var addedTimes = cachedDetail?.addedTimes ?? [:]
+        addedTimes.merge(before.addedTimes) { _, latest in latest }
+        if let fetched {
+            addedTimes.merge(fetched.addedTimes) { _, latest in latest }
+        }
         return NeteasePlaylistDetail(
             playlist: playlist,
             songs: orderedSongs,
-            addedTimes: fetched?.addedTimes ?? before.addedTimes,
+            addedTimes: addedTimes,
             trackIDs: finalOrder,
-            loadedTrackCount: max(loadedCount, fetched?.orderedTrackIDs == finalOrder ? (fetched?.nextOffset ?? 0) : 0)
+            loadedTrackCount: loadedCount
         )
     }
 

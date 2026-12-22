@@ -1,5 +1,7 @@
 import XCTest
 import FrontAMCore
+import FrontAMPages
+import FrontAMPlayer
 import AVFoundation
 import MediaPlayer
 import UIKit
@@ -257,22 +259,53 @@ final class PlaybackTests: XCTestCase {
         }
         XCTFail("Track playback did not reach the expected audio state")
     }
-    func testCrossfadePreferencePersistsAndOldRecordsDefaultOff() async throws {
+    func testQueueCrossfadeToggleControlsAutoMixWhileLegacyCrossfadeStaysOff() async throws {
+        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
+        defer {
+            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
+            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
+        }
+        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("queue.json")
-        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
         defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
-        XCTAssertFalse(model.isCrossfadeEnabled)
-        model.toggleCrossfade()
+        _ = model.ensureAudioEngine()
+        let source = NeoMusicPlaybackSource(model: model)
+
+        XCTAssertFalse(model.isAutoMixEnabled)
+        XCTAssertFalse(source.isCrossfadeEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        source.toggleCrossfade()
+        XCTAssertTrue(model.isAutoMixEnabled)
+        XCTAssertTrue(source.isCrossfadeEnabled)
+        XCTAssertTrue(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        // Legacy 3s crossfade stays disabled on save and restore even when AutoMix is toggled.
+        model.saveQueue()
         await model.flushQueuePersistence()
         let saved = try JSONDecoder().decode(NowPlayingModel.SavedQueue.self, from: Data(contentsOf: url))
-        XCTAssertEqual(saved.crossfadeEnabled, true)
-        let old = NowPlayingModel.SavedQueue(ids: ["a"], index: 0, elapsed: 0, repeatMode: .all, shuffled: false)
-        try JSONEncoder().encode(old).write(to: url)
+        XCTAssertEqual(saved.crossfadeEnabled, false)
+
+        source.toggleCrossfade()
+        XCTAssertFalse(model.isAutoMixEnabled)
+        XCTAssertFalse(source.isCrossfadeEnabled)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        let legacyEnabled = NowPlayingModel.SavedQueue(
+            ids: ["a"], index: 0, elapsed: 0, repeatMode: .all, shuffled: false, crossfadeEnabled: true
+        )
+        try JSONEncoder().encode(legacyEnabled).write(to: url)
         model.restoreQueue(songs: [song("a")])
-        XCTAssertFalse(model.isCrossfadeEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+        XCTAssertFalse(model.isAutoMixEnabled)
         XCTAssertFalse(model.isPlaying)
     }
 
@@ -473,10 +506,17 @@ final class PlaybackTests: XCTestCase {
         await model.flushQueuePersistence()
     }
 
-    func testAppendingToQueuePreservesInProgressCrossfade() async throws {
+    func testAppendingToQueueAdvancesCleanlyWithLegacyCrossfadeDisabled() async throws {
+        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
+        defer {
+            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
+            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
+        }
+        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        let first = try PlayerTestFixtures.silentAudio(at: root.appending(path: "first.wav"), seconds: 4)
-        let second = try PlayerTestFixtures.silentAudio(at: root.appending(path: "second.wav"), seconds: 6)
+        let first = try PlayerTestFixtures.silentAudio(at: root.appending(path: "first.wav"), seconds: 2)
+        let second = try PlayerTestFixtures.silentAudio(at: root.appending(path: "second.wav"), seconds: 4)
         let engine = LocalPlaybackEngine()
         let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
         defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: root) }
@@ -484,15 +524,15 @@ final class PlaybackTests: XCTestCase {
                                 persistenceURL: root.appending(path: "queue.json"))
         model.toggleCrossfade()
         model.play([song("first"), song("second")], from: "test", shuffled: false)
-        for _ in 0..<200 where !engine.isCrossfading { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertTrue(engine.isCrossfading)
+        for _ in 0..<100 where !engine.isPlaybackConfirmed { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(engine.crossfadeEnabled)
+        XCTAssertFalse(engine.isCrossfading)
 
         model.appendLater([song("third")])
-        XCTAssertTrue(engine.isCrossfading)
-        for _ in 0..<200 where model.current.id == "first" { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(engine.isCrossfading)
+        for _ in 0..<250 where model.current.id == "first" { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(model.current.id, "second")
         XCTAssertEqual(model.upcoming.map(\.id), ["third"])
-        XCTAssertGreaterThan(model.liveElapsed, 1)
         await model.flushQueuePersistence()
     }
 
@@ -1058,6 +1098,337 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(source.previousInOrder)
         model.skipBackward()
         XCTAssertEqual(model.currentIndex, 0)
+    }
+
+    func testRoamingStationsSkipRepeatAllAndNormalizeRepeatMode() async {
+        let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+
+        let roamingKinds: [PlaybackQueueContinuation.Kind?] = [nil, .similarArtistRoaming, .similarSongRoaming]
+        for kind in roamingKinds {
+            model.play([song("finite")], from: "Album", shuffled: false)
+            model.repeatMode = .all
+            XCTAssertEqual(model.repeatMode, .all)
+
+            let continuation = PlaybackQueueContinuation(ownerID: "42", kind: kind, sourceIDs: kind == nil ? nil : [101])
+            var replenishCalls: [(PlaybackQueueContinuation, Bool, Bool)] = []
+            model.replenishQueue = { identity, advance, ended in
+                replenishCalls.append((identity, advance, ended))
+            }
+
+            model.play([song("netease:42:1"), song("netease:42:2")], from: "漫游", shuffled: false, continuation: continuation)
+            XCTAssertTrue(model.isRoamingContinuation)
+            XCTAssertEqual(model.repeatMode, .off, "Entering roaming must normalize Repeat All to Off")
+
+            model.cycleRepeat()
+            XCTAssertEqual(model.repeatMode, .one, "Roaming cycleRepeat must skip Repeat All and enter Repeat One")
+
+            replenishCalls.removeAll()
+            model.cycleRepeat()
+            XCTAssertEqual(model.repeatMode, .off, "Roaming cycleRepeat must return directly from Repeat One to Off")
+            XCTAssertEqual(replenishCalls.count, 1, "Exiting Repeat One in roaming should proactively trigger replenishment")
+            XCTAssertEqual(replenishCalls.first?.0, continuation)
+            XCTAssertEqual(replenishCalls.first?.1, false)
+            XCTAssertEqual(replenishCalls.first?.2, false)
+
+            model.repeatMode = .all
+            XCTAssertEqual(model.repeatMode, .off, "Assigning Repeat All directly while roaming must normalize to Off")
+        }
+
+        // Heart Mode / automatic recommendations must keep Repeat All stopping continuation.
+        model.play([song("seed"), song("original")], from: "Playlist", shuffled: false)
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in [self.song("rec-1")] }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        XCTAssertTrue(model.isAutomaticContinuationEnabled)
+        XCTAssertFalse(model.isRoamingContinuation)
+        XCTAssertEqual(model.continuation?.kind, .recommendations)
+        model.cycleRepeat()
+        XCTAssertFalse(model.isAutomaticContinuationEnabled)
+        XCTAssertEqual(model.repeatMode, .all)
+    }
+
+    func testHeartModeDisabledInRoamingAndQueueHeaderReflectsHeartMode() async {
+        let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
+        let source = NeoMusicPlaybackSource(model: model)
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in [self.song("rec-1")] }
+
+        for kind in [nil, PlaybackQueueContinuation.Kind.similarArtistRoaming, .similarSongRoaming] {
+            let continuation = PlaybackQueueContinuation(ownerID: "42", kind: kind, sourceIDs: kind == nil ? nil : [101])
+            model.play([song("netease:42:1")], from: "漫游", shuffled: false, continuation: continuation)
+            XCTAssertFalse(model.canAutomaticallyContinue)
+            XCTAssertFalse(source.canAutomaticallyContinue)
+            model.toggleAutomaticContinuation()
+            XCTAssertFalse(model.isAutomaticContinuationEnabled)
+            XCTAssertNil(model.recommendationTask)
+        }
+
+        model.play([song("seed"), song("original")], from: "我的歌单", shuffled: false)
+        XCTAssertTrue(model.canAutomaticallyContinue)
+        XCTAssertTrue(source.canAutomaticallyContinue)
+        XCTAssertEqual(source.automaticContinuationDescription, "来自我的歌单")
+
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        XCTAssertTrue(model.isAutomaticContinuationEnabled)
+        XCTAssertEqual(source.automaticContinuationDescription, "来自心动模式")
+
+        model.toggleAutomaticContinuation()
+        XCTAssertFalse(model.isAutomaticContinuationEnabled)
+        XCTAssertEqual(source.automaticContinuationDescription, "来自我的歌单")
+    }
+
+    func testDelayedSimilarStationCannotReplaceNewPlaybackOrConfirmation() async {
+        let model = NowPlayingModel(queue: [song("netease:42:1"), song("second")], currentIndex: 0)
+        defer { model.shutdownPlayback() }
+        let station = PlaybackQueueContinuation(ownerID: "42", kind: .similarSongRoaming, sourceIDs: [1])
+        let batch = [song("netease:42:1"), song("netease:42:2")]
+        func delayedResponse() -> Task<Void, Never> {
+            let token = model.playbackToken
+            return Task { @MainActor in
+                await Task.yield()
+                model.requestSimilarStation(batch, seedID: 1, currentSongID: model.current.onlineSongID,
+                                            from: "相似歌曲", continuation: station, requestedAt: token) {
+                    XCTFail("Stale station activated")
+                }
+            }
+        }
+        let skipped = delayedResponse()
+        model.select(1)
+        await skipped.value
+        XCTAssertEqual(model.current.id, "second")
+        let replaced = delayedResponse()
+        model.play([song("new")], from: "搜索", shuffled: false)
+        await replaced.value
+        XCTAssertEqual(model.current.id, "new")
+        model.insertNext([song("manual")])
+        let pending = delayedResponse()
+        model.requestPlay([song("other")], from: "资料库", shuffled: false, givesFeedback: false)
+        await pending.value
+        XCTAssertEqual(model.pendingPlay?.source, "资料库")
+        let cleared = delayedResponse()
+        model.clearQueue()
+        await cleared.value
+        XCTAssertTrue(model.queue.isEmpty)
+    }
+
+    func testSimilarStationJumpsImmediatelyToSimilarSongsWhenSeedIsCurrentAndConfirmsManualReplacement() async throws {
+        let seed = song("netease:42:1"), similar = song("netease:42:2"), third = song("netease:42:3")
+        let station = PlaybackQueueContinuation(ownerID: "42", kind: .similarSongRoaming, sourceIDs: [1])
+        let audioURL = URL.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
+        _ = try PlayerTestFixtures.silentAudio(at: audioURL, seconds: 2)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        for current in [seed, song("Music/download.flac")] {
+            let model = NowPlayingModel(queue: [song("past"), current, song("old")], currentIndex: 1, elapsed: 37)
+            defer { model.shutdownPlayback() }
+            let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: url) }
+            model.configurePlayback(resolveURL: { _ in audioURL }, persistenceURL: url)
+            let entry = model.currentEntryID
+            model.loadedEntry = entry
+            model.isPlayingDownloadedResource = current != seed
+            model.repeatMode = .all
+            let generation = model.playbackGeneration
+            let id = HomeMusicIntegration.currentOnlineSongID(current, owner: "42") { $0 == "Music/download.flac" ? 1 : nil }
+            var starts = 0
+            func apply(_ batch: [LibrarySongItem]) {
+                model.requestSimilarStation(batch, seedID: 1, currentSongID: id, from: "相似歌曲",
+                                            continuation: station, requestedAt: model.playbackToken) { starts += 1 }
+            }
+            apply([seed])
+            XCTAssertEqual(model.current, current)
+            XCTAssertEqual(model.upcoming, [song("old")])
+            XCTAssertEqual(starts, 0)
+            if current == seed {
+                model.pendingRecommendation = PlaybackQueueContinuation(ownerID: "42", kind: .recommendations)
+                model.appendLater([song("manual")])
+            }
+            apply([seed, similar, third, seed])
+            if current == seed {
+                XCTAssertEqual(starts, 0)
+                XCTAssertTrue(model.hasUserQueuedUpcoming)
+                model.confirmPendingPlay()
+            }
+            XCTAssertEqual(starts, 1)
+            XCTAssertEqual(model.queue, [current, similar, third])
+            XCTAssertEqual(model.current, similar)
+            XCTAssertEqual(model.previous, current)
+            XCTAssertEqual(model.upcoming, [third])
+            XCTAssertNotEqual(model.currentEntryID, entry)
+            XCTAssertGreaterThan(model.playbackGeneration, generation)
+            XCTAssertTrue(model.isPlaying)
+            XCTAssertTrue(model.isRoamingContinuation)
+            XCTAssertFalse(model.isAutomaticContinuationEnabled)
+            XCTAssertEqual(model.continuation, station)
+            XCTAssertEqual(model.sourceTitle, "相似歌曲")
+            XCTAssertEqual(model.repeatMode, .off)
+            await model.flushQueuePersistence()
+            let saved = try JSONDecoder().decode(NowPlayingModel.SavedQueue.self, from: Data(contentsOf: url))
+            XCTAssertEqual(saved.ids, [current.id, similar.id, third.id])
+            XCTAssertEqual(saved.index, 1)
+            XCTAssertEqual(saved.continuation, station)
+            XCTAssertEqual(saved.source, "相似歌曲")
+            model.skipBackward()
+            XCTAssertEqual(model.current, current)
+        }
+        let other = NowPlayingModel(queue: [song("other")], currentIndex: 0)
+        defer { other.shutdownPlayback() }
+        other.requestSimilarStation([seed, similar], seedID: 1, currentSongID: nil, from: "相似歌曲",
+                                    continuation: station, requestedAt: other.playbackToken) {}
+        XCTAssertEqual(other.current, seed)
+        XCTAssertEqual(other.upcoming, [similar])
+    }
+
+    func testDownloadedHeartModeCanOnlyBeTurnedOffOffline() async {
+        let model = NowPlayingModel(queue: [song("Music/download.flac"), song("original")], currentIndex: 0)
+        defer { model.shutdownPlayback() }
+        model.sourceTitle = "我的歌单"
+        model.isPlayingDownloadedResource = true
+        model.recommendationOwner = { _ in "42" }
+        model.fetchRecommendations = { _ in [self.song("netease:42:2")] }
+        model.recommendationsOffline = { true }
+        XCTAssertFalse(model.canAutomaticallyContinue)
+        model.toggleAutomaticContinuation()
+        XCTAssertNil(model.recommendationTask)
+        model.recommendationsOffline = { false }
+        model.toggleAutomaticContinuation()
+        await model.recommendationTask?.value
+        model.recommendationsOffline = { true }
+        XCTAssertTrue(model.isAutomaticContinuationEnabled)
+        XCTAssertTrue(model.canAutomaticallyContinue)
+        model.toggleAutomaticContinuation()
+        XCTAssertFalse(model.isAutomaticContinuationEnabled)
+        XCTAssertEqual(model.upcoming, [song("original")])
+        XCTAssertEqual(NeoMusicPlaybackSource(model: model).automaticContinuationDescription, "来自我的歌单")
+    }
+
+    func testDownloadedNeteaseHeartModeQualityBadgeAndSimilarMenuWiring() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let storeDir = root.appending(path: "store", directoryHint: .isDirectory)
+        let audioDir = root.appending(path: "Music", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let downloadedRelPath = "Music/downloaded.wav"
+        let localRelPath = "Music/user-local.wav"
+        _ = try PlayerTestFixtures.silentAudio(at: root.appending(path: downloadedRelPath), seconds: 2)
+        _ = try PlayerTestFixtures.silentAudio(at: root.appending(path: localRelPath), seconds: 2)
+
+        let downloadedSong = song(downloadedRelPath)
+        let pureLocalSong = song(localRelPath)
+        let onlineSong = LibrarySongItem(
+            id: "netease:42:9001",
+            title: "云端歌曲",
+            artist: "歌手",
+            album: "专辑",
+            albumArtist: "歌手",
+            trackNumber: 1,
+            artwork: .missing
+        )
+
+        // Heart Mode seed resolution for downloaded NetEase track vs pure local file.
+        XCTAssertEqual(
+            HomeMusicIntegration.currentOnlineSongID(
+                downloadedSong,
+                owner: "42",
+                downloadedOnlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
+            ),
+            9001
+        )
+        XCTAssertNil(
+            HomeMusicIntegration.currentOnlineSongID(
+                pureLocalSong,
+                owner: "42",
+                downloadedOnlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
+            )
+        )
+
+        let suite = "PlaybackTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let container = AppContainer(albumDefaults: defaults, documents: root, store: storeDir)
+        defer { container.player.shutdownPlayback() }
+        container.songLibrary.replace([downloadedSong, pureLocalSong])
+        container.songLibrary.replaceExternalSongs([onlineSong], source: "test")
+        container.catalog.downloadedOnlineSongID = { $0 == downloadedRelPath ? 9001 : nil }
+        container.songLibrary.downloadedFileID = { id in
+            if id == onlineSong.id || id == downloadedRelPath { return downloadedRelPath }
+            return nil
+        }
+
+        var playedSimilarIDs: [String] = []
+        var bridge = OnlineBridge()
+        bridge.playSimilarSongs = { playedSimilarIDs.append($0.id) }
+        bridge.supportsSimilarSongs = { song in
+            song.onlineSongID != nil || container.catalog.downloadedOnlineSongID?(song.id) != nil
+        }
+        container.installOnlineBridge(bridge)
+
+        // Unified downloaded localFile badge regardless of online vs local entry point.
+        container.player.configurePlayback(
+            resolveResource: { id in
+                if id == onlineSong.id || id == downloadedRelPath {
+                    return PlaybackResource(
+                        url: root.appending(path: downloadedRelPath),
+                        quality: NeteaseMusicQuality.lossless.rawValue,
+                        isDownloaded: true
+                    )
+                }
+                return PlaybackResource(url: root.appending(path: localRelPath))
+            },
+            persistenceURL: storeDir.appending(path: "queue.json")
+        )
+        container.player.restoreOnlineIdentity(ownerID: "42")
+        container.playbackAccountID = "42"
+        let actions = container.playerActions(navigate: { _, _ in }, openAudioQualitySettings: {})
+
+        container.player.play([onlineSong], from: "云端歌单", shuffled: false)
+        for _ in 0..<100 where !container.player.isPlayingDownloadedResource {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let onlineTrack = PlayerTrack(id: onlineSong.id, title: onlineSong.title, artists: onlineSong.artist, albumTitle: onlineSong.album, coverURL: nil, duration: 2)
+        let badge = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(badge.kind, .localFile)
+        XCTAssertEqual(badge.title, "WAV")
+        XCTAssertEqual(badge.detail, "已下载 · 无损")
+
+        XCTAssertTrue(container.player.displaysDownloadedQuality())
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（无损）")
+
+        // The download record still exists while a cached online file is loaded.
+        let cachedURL = root.appending(path: "cached.wav")
+        _ = try PlayerTestFixtures.silentAudio(at: cachedURL, seconds: 10)
+        container.player.configurePlayback(resolveResource: { _ in
+            PlaybackResource(url: cachedURL, quality: NeteaseMusicQuality.high.rawValue)
+        }, persistenceURL: storeDir.appending(path: "queue.json"))
+        container.player.play([onlineSong], from: "云端歌单", shuffled: false)
+        await container.player.waitForResourceResolution()
+        container.player.offlineSongIDs.insert(onlineSong.id)
+        XCTAssertEqual(container.player.loadedAudioFileURL, cachedURL)
+        XCTAssertFalse(container.player.displaysDownloadedQuality())
+        XCTAssertEqual(actions.audioQuality(for: onlineTrack)?.kind, .high)
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), NeteaseMusicQuality.high.title)
+
+        // Player & song menu "播放相似歌曲": enabled for online + downloaded NetEase, hidden for pure local.
+        let downloadedTrack = PlayerTrack(id: downloadedSong.id, title: downloadedSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
+        let localTrack = PlayerTrack(id: pureLocalSong.id, title: pureLocalSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
+        XCTAssertTrue(actions.canPlaySimilar(onlineTrack))
+        XCTAssertTrue(actions.canPlaySimilar(downloadedTrack))
+        XCTAssertFalse(actions.canPlaySimilar(localTrack))
+        actions.playSimilar?(downloadedTrack)
+        XCTAssertEqual(playedSimilarIDs, [downloadedSong.id])
+
+        let songMenu = container.songActions(for: .category(.songs))
+        let onlineTitles = songMenu.sections(for: onlineSong, goToAlbum: {}).flatMap { $0.map(\.title) }
+        let downloadedTitles = songMenu.sections(for: downloadedSong, goToAlbum: {}).flatMap { $0.map(\.title) }
+        let localTitles = songMenu.sections(for: pureLocalSong, goToAlbum: {}).flatMap { $0.map(\.title) }
+        XCTAssertTrue(onlineTitles.contains("播放相似歌曲"))
+        XCTAssertTrue(downloadedTitles.contains("播放相似歌曲"))
+        XCTAssertFalse(localTitles.contains("播放相似歌曲"))
     }
 }
 

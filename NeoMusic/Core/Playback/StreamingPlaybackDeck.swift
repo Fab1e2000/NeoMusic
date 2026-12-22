@@ -81,11 +81,62 @@ import Foundation
         return audio.bufferedDuration > 0 && audio.bufferedDuration >= min(seconds, remaining)
     }
 
+    var hasExactEndHostTime: Bool {
+        if localNode != nil { return true }
+        return audio?.exactEndHostTime != nil
+    }
+
+    var exactRemainingTime: Double? {
+        if let localNode {
+            guard let dur = localNode.duration, let cur = localNode.currentTime else { return nil }
+            return max(0, dur - cur)
+        }
+        return audio?.exactRemainingDuration
+    }
+
     func exactEndHostTime() -> UInt64? {
         if let localNode { return localNode.exactEndHostTime() }
-        guard rate > 0, let pos = currentPlaybackTime, let dur = playbackDuration,
+        guard rate > 0, let audio else { return nil }
+        if let exact = audio.exactEndHostTime { return exact }
+        if let estimated = audio.estimatedEndHostTime { return estimated }
+        guard let pos = currentPlaybackTime, let dur = playbackDuration,
               dur > pos, let anchor = graph.currentHostTime else { return nil }
         return anchor + AVAudioTime.hostTime(forSeconds: dur - pos)
+    }
+
+    func hostTime(forPlaybackTime targetTime: Double) -> UInt64? {
+        guard targetTime.isFinite else { return nil }
+        if let localNode {
+            guard let end = localNode.exactEndHostTime(), let duration = localNode.duration else { return nil }
+            return Self.hostTime(forPlaybackTime: targetTime, localEndHostTime: end, localDuration: duration)
+        }
+        guard rate > 0, let pos = currentPlaybackTime,
+              let anchor = graph.currentHostTime else { return nil }
+        return Self.hostTime(forPlaybackTime: targetTime, streamElapsed: pos, anchorHostTime: anchor)
+    }
+
+    nonisolated static func hostTime(
+        forPlaybackTime targetTime: Double,
+        localEndHostTime end: UInt64,
+        localDuration duration: Double
+    ) -> UInt64? {
+        guard targetTime.isFinite, duration.isFinite, duration > 0 else { return nil }
+        let offset = AVAudioTime.hostTime(forSeconds: max(0, duration - targetTime))
+        return end > offset ? end - offset : nil
+    }
+
+    nonisolated static func hostTime(
+        forPlaybackTime targetTime: Double,
+        streamElapsed elapsed: Double,
+        anchorHostTime anchor: UInt64
+    ) -> UInt64? {
+        guard targetTime.isFinite, elapsed.isFinite, targetTime > elapsed else { return nil }
+        return anchor &+ AVAudioTime.hostTime(forSeconds: targetTime - elapsed)
+    }
+
+    func updateScheduledHostTime(_ hostTime: UInt64) {
+        guard localNode == nil else { return }
+        renderGate?.updateStartHostTime(hostTime)
     }
 
     func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
@@ -283,10 +334,23 @@ import Foundation
         }
     }
 
-    func attachAutoMixIfNeeded() {
+    var needsAutoMixAttachment: Bool {
+        if let localNode { return localNode.needsAutoMixAttachment }
+        return streamEffects == nil && sourceNode != nil && audio != nil
+    }
+
+    func suspendForGraphReconfiguration() {
+        if let localNode {
+            localNode.suspendForGraphReconfiguration()
+            return
+        }
+        renderGate?.deactivate()
+    }
+
+    func attachAutoMixWhileStopped() {
         guard graph.autoMixEnabled else { return }
         if let localNode {
-            localNode.attachAutoMixIfNeeded()
+            localNode.attachAutoMixWhileStopped()
             return
         }
         guard streamEffects == nil, let sourceNode, let audio else { return }
@@ -295,8 +359,6 @@ import Foundation
             standardFormatWithSampleRate: renderFormat.sampleRate,
             channels: renderFormat.channelCount
         ) ?? renderFormat
-        let shouldRender = wantsPlayback
-        renderGate?.deactivate()
         do {
             let attached = try graph.hotAttachAutoMix(sourceNode, format: nodeFormat, volume: volume)
             streamEffects = attached
@@ -305,9 +367,25 @@ import Foundation
             AppLogger.failure(AppLogger.playback, "automix.hot_attach.stream", error: error)
             sourceNode.volume = volume
         }
-        if shouldRender, startGraph() {
+    }
+
+    func resumeAfterGraphReconfiguration() {
+        if let localNode {
+            localNode.resumeAfterGraphReconfiguration()
+            return
+        }
+        if wantsPlayback, audio != nil, startGraph() {
             renderGate?.activate(startHostTime: 0)
         }
+    }
+
+    func attachAutoMixIfNeeded() {
+        guard graph.autoMixEnabled, needsAutoMixAttachment else { return }
+        suspendForGraphReconfiguration()
+        graph.stopForReconfiguration()
+        attachAutoMixWhileStopped()
+        graph.engine.prepare()
+        resumeAfterGraphReconfiguration()
     }
 
     func matchesLocalFile(standardizedPaths: Set<String>) -> Bool {
@@ -593,6 +671,10 @@ final class StreamRenderGate: @unchecked Sendable {
         gate.activate(startHostTime: startHostTime)
     }
 
+    func updateStartHostTime(_ startHostTime: UInt64) {
+        gate.updateStartHostTimeIfPending(startHostTime)
+    }
+
     func deactivate() {
         gate.deactivate()
     }
@@ -620,16 +702,17 @@ final class StreamRenderGate: @unchecked Sendable {
             Self.zeroBuffers(outputData)
             return noErr
         }
+        let hasValidHostTime = timestamp.pointee.mFlags.contains(.hostTimeValid)
+        let sliceStart = hasValidHostTime ? timestamp.pointee.mHostTime : 0
         var skipFrames: AVAudioFrameCount = 0
         if targetHostTime > 0 {
-            if timestamp.pointee.mFlags.contains(.hostTimeValid) {
-                let sliceStart = timestamp.pointee.mHostTime
+            if hasValidHostTime {
                 let sliceDuration = UInt64((Double(frameCount) / sampleRate * hostTicksPerSecond).rounded())
                 if sliceStart &+ sliceDuration <= targetHostTime {
                     Self.zeroBuffers(outputData)
                     return noErr
                 }
-                gate.clearStartHostTime(matching: targetHostTime)
+                gate.clearStartHostTimeIfReached(sliceStart &+ sliceDuration)
                 if sliceStart < targetHostTime {
                     let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
                     skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
@@ -646,13 +729,29 @@ final class StreamRenderGate: @unchecked Sendable {
         }
 
         if skipFrames == 0 {
-            let status = player.renderExternal(inNumberFrames: frameCount, ioData: outputData)
+            let status = player.renderExternal(
+                inNumberFrames: frameCount,
+                ioData: outputData,
+                sliceStartHostTime: sliceStart,
+                hostTicksPerSecond: hostTicksPerSecond
+            )
             if status != noErr { Self.zeroBuffers(outputData) }
             return status
         }
         Self.zeroBuffers(outputData)
+        let delayedStart = hasValidHostTime
+            ? sliceStart &+ UInt64((Double(skipFrames) / sampleRate * hostTicksPerSecond).rounded())
+            : 0
+        let ticksPerSecond = hostTicksPerSecond
         return Self.renderDelayedSlice(into: outputData, frameCount: renderFrames, skipping: skipFrames,
-                                       bytesPerFrame: bytesPerFrame, render: player.renderExternal)
+                                       bytesPerFrame: bytesPerFrame) { frames, buffer in
+            player.renderExternal(
+                inNumberFrames: frames,
+                ioData: buffer,
+                sliceStartHostTime: delayedStart,
+                hostTicksPerSecond: ticksPerSecond
+            )
+        }
     }
 
     static func renderDelayedSlice(into outputData: UnsafeMutablePointer<AudioBufferList>,

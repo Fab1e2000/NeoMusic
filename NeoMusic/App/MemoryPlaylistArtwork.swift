@@ -155,7 +155,7 @@ private struct HomeMemoryPlaylistCard: View {
 
     private var cardArtworkSurface: some View {
         ZStack {
-            ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false)
+            ArtworkView(artwork: item.artwork, contentID: sourceID, cornerRadius: 0, showsBorder: false, fillsSlot: true)
                 .environment(\.nativeArtworkSurfaceEnabled, false)
 
             // Soft top & bottom scrims keep Apple-style Replay typography legible over bright gradients.
@@ -400,6 +400,7 @@ struct MemoryPlaylistDetailScope<Content: View>: View {
     let library: PlaylistLibrary
     let fallbackDescriptor: NeteaseMemoryPlaylist.Descriptor?
     let disabled: Bool
+    var overrideStyle: FeaturedPlaylistDetailStyle? = nil
     @ViewBuilder let content: () -> Content
     @Environment(NeteaseAccount.self) private var account: NeteaseAccount?
     @Environment(\.artworkLoadAction) private var loadArtwork
@@ -483,9 +484,9 @@ struct MemoryPlaylistDetailScope<Content: View>: View {
     }
 
     var body: some View {
-        let descriptor = resolvedDescriptor
-        let artwork = activeArtwork
-        let style: FeaturedPlaylistDetailStyle? = descriptor.map {
+        let descriptor = overrideStyle == nil ? resolvedDescriptor : nil
+        let artwork = descriptor != nil ? activeArtwork : .playlist
+        let style: FeaturedPlaylistDetailStyle? = overrideStyle ?? descriptor.map {
             let contentID = navigationPreview?.contentID ?? "memory:\(playlistID)"
             return MemoryPlaylistDetailStyleBuilder.detailStyle(
                 descriptor: $0,
@@ -497,7 +498,7 @@ struct MemoryPlaylistDetailScope<Content: View>: View {
         }
         content()
             .environment(\.featuredPlaylistDetailStyle, style)
-            .task(id: artwork) {
+            .task(id: descriptor != nil ? artwork : nil) {
                 guard descriptor != nil else { return }
                 guard loadArtwork.provider.cachedBackdrop(for: artwork) == nil else { return }
                 if let resolved = await CollectionBackdropResolver.resolve(artwork: artwork, loadArtwork: loadArtwork),

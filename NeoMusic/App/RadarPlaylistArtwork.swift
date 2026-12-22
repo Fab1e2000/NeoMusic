@@ -121,6 +121,19 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         return nil
     }
 
+    var isDerivativePlaylist: Bool {
+        switch self {
+        case .youthEcho, .hotComments, .hotFavorites, .pastFavorites, .weeklyPicks:
+            true
+        default:
+            false
+        }
+    }
+
+    var needsDarkTextScrim: Bool {
+        paperRGB.perceivedLuminance > 0.55
+    }
+
     struct RGB: Sendable {
         let r: Double
         let g: Double
@@ -141,6 +154,7 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         var uiColor: UIColor { UIColor(red: r, green: g, blue: b, alpha: 1) }
         var color: Color { Color(.sRGB, red: r, green: g, blue: b) }
         var backdrop: AlbumArtworkBackdrop { AlbumArtworkBackdrop(red: r, green: g, blue: b) }
+        var perceivedLuminance: Double { 0.2126 * r + 0.7152 * g + 0.0722 * b }
     }
 
     /// 参照 Apple Music 电台封面的明亮纯色，按色环排布以拉开相邻主题；黑胶雷达保留深灰会员色。
@@ -249,7 +263,7 @@ enum RadarPlaylistBackdrops {
 }
 
 enum RadarPlaylistArtworkStore {
-    private static let cacheVersion = "v3"
+    private static let cacheVersion = "v4"
     static let deferredIDPrefix = "radar-card:"
     private static let verifiedThemes = Mutex<Set<RadarPlaylistTheme>>([])
     @MainActor private static var inFlightCardTasks: [RadarPlaylistTheme: Task<URL, Never>] = [:]
@@ -354,13 +368,31 @@ enum RadarPlaylistArtworkStore {
         return fileURL
     }
 
+    static func updateCaption(for theme: RadarPlaylistTheme, frequency: String?) -> String {
+        let server = frequency?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return server.isEmpty ? (theme == .weeklyPicks ? "每周更新" : "每日更新") : server
+    }
+
     @MainActor
-    static func detailStyle(for theme: RadarPlaylistTheme, nickname: String?) -> FeaturedPlaylistDetailStyle {
-        let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let byline = trimmed.isEmpty ? "你的私人雷达" : "\(trimmed) 的私人雷达"
+    static func detailStyle(
+        for theme: RadarPlaylistTheme,
+        nickname: String?,
+        creator: String? = nil,
+        updateFrequency: String? = nil
+    ) -> FeaturedPlaylistDetailStyle {
+        let byline: String
+        if theme.isDerivativePlaylist {
+            let cleanCreator = NeteaseBrandText.display(creator ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            byline = cleanCreator.isEmpty ? "NeoMusic 个性歌单" : cleanCreator
+        } else {
+            let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            byline = trimmed.isEmpty ? "你的私人雷达" : "\(trimmed) 的私人雷达"
+        }
+        let updateCaption = Self.updateCaption(for: theme, frequency: updateFrequency)
         return FeaturedPlaylistDetailStyle(
             byline: byline,
-            updateCaption: theme == .weeklyPicks ? "每周更新" : "每日更新",
+            updateCaption: updateCaption,
             backdrop: theme.detailBackdrop,
             artistsBackground: MemoryPlaylistDetailStyleBuilder.artistsBackground(from: theme.detailBackdrop),
             headerArtwork: AnyView(RadarDetailHeroArtwork(theme: theme)),
@@ -415,17 +447,26 @@ struct RadarPlaylistDetailScope<Content: View>: View {
     let fallbackTheme: RadarPlaylistTheme?
     var fallbackMemory: NeteaseMemoryPlaylist.Descriptor? = nil
     var nickname: String? = nil
+    var fallbackCreator: String? = nil
+    var fallbackUpdateFrequency: String? = nil
     let disabled: Bool
     @ViewBuilder let content: () -> Content
     @Environment(NeteaseAccount.self) private var account: NeteaseAccount?
 
     var body: some View {
+        let routeIdentity = PlaylistRouteIdentity(playlistID)
+        let playlistNumber = routeIdentity.onlinePlaylistNumber
+        let cachedHomePlaylist = playlistNumber.flatMap { account?.home?.cachedDetail(id: $0)?.playlist }
+        let musicPlaylist = playlistNumber.flatMap { number in
+            account?.music?.playlists.first { $0.id == number }
+        }
+        let item = library.playlist(playlistID)
         let resolvedTheme: RadarPlaylistTheme? = {
             guard !disabled else { return nil }
-            let resolvedCategory = PlaylistRouteIdentity(playlistID).onlinePlaylistNumber.flatMap {
+            let resolvedCategory = playlistNumber.flatMap {
                 account?.home?.officialPlaylistCategory(id: $0)
             }
-            if let item = library.playlist(playlistID),
+            if let item,
                let matched = RadarPlaylistTheme.match(title: item.title, creator: item.subtitle ?? "", category: resolvedCategory) {
                 if matched == .genericRadar, let fallbackTheme, fallbackTheme != .genericRadar {
                     return fallbackTheme
@@ -434,19 +475,42 @@ struct RadarPlaylistDetailScope<Content: View>: View {
             }
             return fallbackTheme
         }()
+        let itemSubtitle: String? = (!routeIdentity.isHomeRoute || library.hasReceivedPlaylistDetail(for: playlistID))
+            ? item?.subtitle
+            : nil
+        let resolvedCreator: String? = [
+            cachedHomePlaylist?.creator,
+            musicPlaylist?.creator,
+            itemSubtitle,
+            fallbackCreator
+        ].compactMap { value in
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }.first
+        let resolvedUpdateFrequency: String? = [
+            cachedHomePlaylist?.updateFrequency,
+            musicPlaylist?.updateFrequency,
+            fallbackUpdateFrequency
+        ].compactMap { value in
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }.first
         let resolvedNickname = nickname ?? account?.profile?.nickname
-        if let resolvedTheme {
-            content()
-                .environment(\.featuredPlaylistDetailStyle,
-                             RadarPlaylistArtworkStore.detailStyle(for: resolvedTheme, nickname: resolvedNickname))
-        } else {
-            MemoryPlaylistDetailScope(
-                playlistID: playlistID,
-                library: library,
-                fallbackDescriptor: fallbackMemory,
-                disabled: disabled,
-                content: content
+        let radarStyle = resolvedTheme.map {
+            RadarPlaylistArtworkStore.detailStyle(
+                for: $0,
+                nickname: resolvedNickname,
+                creator: resolvedCreator,
+                updateFrequency: resolvedUpdateFrequency
             )
         }
+        MemoryPlaylistDetailScope(
+            playlistID: playlistID,
+            library: library,
+            fallbackDescriptor: fallbackMemory,
+            disabled: disabled,
+            overrideStyle: radarStyle,
+            content: content
+        )
     }
 }

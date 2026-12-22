@@ -13,6 +13,7 @@ struct AccountPage: View {
     private let startsInLogin: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(PlaylistLibrary.self) private var playlistLibrary: PlaylistLibrary?
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
     @AppStorage(AppTabOrder.storageKey) private var storedTabOrder = AppTabOrder.defaultRaw
@@ -89,7 +90,7 @@ struct AccountPage: View {
                 } header: {
                     Text("外观与导航")
                 } footer: {
-                    Text("开启沉浸模式后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面。")
+                    Text(immersiveModeDescription)
                 }
 
                 Section {
@@ -180,6 +181,13 @@ struct AccountPage: View {
         .onChange(of: account.profile?.userID) { previous, current in
             if previous != nil, current == nil { path.removeAll() }
         }
+    }
+
+    private var immersiveModeDescription: String {
+        if horizontalSizeClass == .regular {
+            return "开启沉浸模式后，全屏播放器将展示铺满顶部的沉浸式封面（iPad 专辑与播放列表保持宽屏分栏布局）。"
+        }
+        return "开启沉浸模式后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面。"
     }
 
     private var displayedTabCount: Int {

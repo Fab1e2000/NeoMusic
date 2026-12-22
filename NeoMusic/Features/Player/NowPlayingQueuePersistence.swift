@@ -37,7 +37,7 @@ extension NowPlayingModel {
             sourceIsLocal: savedSourceTitle != nil && sourceOwnerID == nil ? true : nil,
             entryIDs: content.entries, originalOrder: originalOrder, userQueuedIDs: userQueuedIDs,
             suspendedCount: suspended.count, hasRecommendationBatch: hasRecommendationBatch,
-            recommendedEntries: recommendedEntries, crossfadeEnabled: isCrossfadeEnabled,
+            recommendedEntries: recommendedEntries, crossfadeEnabled: false,
             songs: content.songs, continuation: continuation
         )
         let persistence = queuePersistence
@@ -146,9 +146,7 @@ extension NowPlayingModel {
             originalOrder = state.originalOrder ?? entryIDs
             userQueuedIDs = state.userQueuedIDs ?? []
             currentIndex = min(max(0, state.index), max(0, occurrences.count - 1))
-            isCrossfadeEnabled = state.crossfadeEnabled ?? false
-            audio?.crossfadeEnabled = isCrossfadeEnabled
-            repeatMode = state.repeatMode
+            audio?.crossfadeEnabled = false
             isShuffled = state.shuffled
             savedSourceTitle = state.source
             recommendedEntries = state.recommendedEntries ?? []
@@ -162,6 +160,7 @@ extension NowPlayingModel {
             if hasResolvedOnlineIdentity { discardSourceTitle(unlessOwnedBy: resolvedOnlineOwnerID) }
             continuation = state.continuation
             if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID { stopAutomaticContinuation(); continuation = nil }
+            repeatMode = isRoamingContinuation && state.repeatMode == .all ? .off : state.repeatMode
             isPlaying = false
             elapsed = state.elapsed.isFinite ? max(0, state.elapsed) : 0
             noteReportingTrackLoad(position: elapsed)

@@ -346,6 +346,27 @@ import Observation
         )
     }
 
+    @concurrent private static func restorePlaylistDetails(
+        ids: [Int64],
+        from pages: NeteasePageCache,
+        scope: String
+    ) async -> [Int64: NeteasePlaylistDetail] {
+        guard !ids.isEmpty, !Task.isCancelled else { return [:] }
+        let keys = ids.map { "playlist:\($0)" }
+        let raw = (try? await pages.loadRawBatch(scope: scope, keys: keys)) ?? [:]
+        let decoder = JSONDecoder()
+        var decoded: [Int64: NeteasePlaylistDetail] = [:]
+        decoded.reserveCapacity(raw.count)
+        for id in ids {
+            guard !Task.isCancelled else { return [:] }
+            guard let payload = raw["playlist:\(id)"] else { continue }
+            if let detail = try? decoder.decode(NeteasePlaylistDetail.self, from: payload) {
+                decoded[id] = detail
+            }
+        }
+        return decoded
+    }
+
     func activate(_ session: NeteaseSavedSession?, refresh: Bool = true) async {
         guard !Task.isCancelled else { return }
         if !restored || userID != session?.profile.userID || credential != session?.credential {
@@ -385,29 +406,26 @@ import Observation
                 styleDaily = todayStyle
             }
             styleCategories = home.categories
-            rebuildSongCatalog()
             recommendations = cache.recommendations
             daily = userID == nil ? nil : cache.snapshots[Self.day(now())]
-            let cachedRestoreIDs = Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 } + memoryPlaylistIDs + rankPlaylistIDs)
-            var details: [Int64: NeteasePlaylistDetail] = [:]
-            for id in cachedRestoreIDs where cache.details[id] == nil {
-                details[id] = try? await pageCache.load(NeteasePlaylistDetail.self, scope: owner, key: "playlist:\(id)")
-                guard revision == generation, !Task.isCancelled else { return }
-            }
+            let missingRestoreIDs = Array(
+                Set([hotChart?.numericID, radarPlaylist?.numericID, heroRadarPlaylistID].compactMap { $0 } + memoryPlaylistIDs + rankPlaylistIDs)
+                    .filter { cache.details[$0] == nil }
+            )
+            let details = await Self.restorePlaylistDetails(ids: missingRestoreIDs, from: pageCache, scope: owner)
+            guard revision == generation, !Task.isCancelled else { return }
             // A concurrent foreground request may already have installed fresher data.
             var inserted: [Int64] = []
             for (id, detail) in details where cache.details[id] == nil {
                 setDetail(detail, id: id)
                 inserted.append(id)
             }
-            if !inserted.isEmpty {
-                rebuildSongCatalog()
-                for id in inserted { onDetailChange?(id) }
-            }
+            rebuildSongCatalog()
             restored = true
             onChange?()
+            for id in inserted { onDetailChange?(id) }
             requestDisplayedArtwork()
-            requestArtwork(daily?.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL) ?? [])
+            requestArtwork(daily?.songs.prefix(NeteaseArtworkPrefetch.detailSongs).compactMap(\.artworkURL) ?? [], notifyCached: false, demand: .prefetch)
         }
         if refresh { await self.refresh(force: false) }
     }
@@ -435,32 +453,49 @@ import Observation
             async let styleConfigs: Void = refreshStyleCategoriesIfNeeded(credential: credential, revision: revision, force: force)
             async let feed: Void = refreshSource(.feed, credential: credential, revision: revision, force: force)
             async let charts: Void = refreshSource(.charts, credential: credential, revision: revision, force: force)
-            async let followed: Void = refreshSource(.followedReleases, credential: credential, revision: revision, force: force)
             async let roaming: Void = refreshRoaming(force: force)
             await feed
+            async let feedPreviews: Void = refreshFeedPreviewCovers(revision: revision, force: force)
+            async let followedFallback: Void = refreshFollowedFallbackIfNeeded(credential: credential, revision: revision, force: force)
             await charts
             if revision == generation, !Task.isCancelled {
-                await refreshQuickActionCovers(force: force)
+                await refreshChartPreviewCovers(force: force)
             }
-            _ = await (daily, styleDaily, styleConfigs, followed, roaming)
+            _ = await (feedPreviews, followedFallback, daily, styleDaily, styleConfigs, roaming)
             if revision == generation, refreshID == id {
                 refreshTask = nil; refreshID = nil
-                if !Task.isCancelled, dailyError == nil, feedError == nil,
-                   chartsError == nil, followedReleasesError == nil { lastRefresh = Date() }
+                if !Task.isCancelled, dailyError == nil, feedError == nil { lastRefresh = Date() }
             }
         }
         refreshTask = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
+    private func refreshFollowedFallbackIfNeeded(credential: NeteaseCredential?, revision: UUID, force: Bool) async {
+        guard revision == generation, !Task.isCancelled,
+              feedError == nil, feed?.heroCards?.isEmpty != false else { return }
+        await refreshSource(.followedReleases, credential: credential, revision: revision, force: force)
+    }
+
     func retry(_ source: RetrySource) async {
         guard !Task.isCancelled else { return }
         let revision = generation
-        if let refreshTask, !refreshTask.isCancelled {
+        let shouldRetryFailedFeedDuringRefresh = source == .feed
+            && feedError != nil
+            && !refreshingSources.contains(.feed)
+        if let refreshTask, !refreshTask.isCancelled, !shouldRetryFailedFeedDuringRefresh {
             await refreshTask.value
             return
         }
         await refreshSource(source, credential: credential, revision: revision, force: true)
+        guard source == .feed, revision == generation, !Task.isCancelled, feedError == nil else { return }
+        async let feedPreviews: Void = refreshFeedPreviewCovers(revision: revision, force: false)
+        async let chartPreviews: Void = refreshChartPreviewCovers(force: false)
+        _ = await (feedPreviews, chartPreviews)
+        guard revision == generation, !Task.isCancelled else { return }
+        if dailyError == nil, feedError == nil {
+            lastRefresh = Date()
+        }
     }
 
     private func refreshSource(_ source: RetrySource, credential: NeteaseCredential?, revision: UUID, force: Bool) async {

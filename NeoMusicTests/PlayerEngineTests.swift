@@ -990,6 +990,13 @@ import XCTest
     }
 
     func testOnlinePreloadUsesBufferedDeckForNaturalAndManualAdvance() async throws {
+        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
+        defer {
+            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
+            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
+        }
+        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+
         let file = try PlayerTestFixtures.silentAudio(seconds: 8)
         defer { try? FileManager.default.removeItem(at: file) }
         let (server, baseURL) = try await serveAudio(file)
@@ -1025,7 +1032,8 @@ import XCTest
                 model.prepareNext()
                 model.skipForward()
             } else if fade {
-                try await waitUntil { engine.isCrossfading }
+                XCTAssertFalse(engine.crossfadeEnabled)
+                XCTAssertFalse(engine.isCrossfading)
             }
             try await waitUntil({ model.currentIndex == 1 && engine.isPlaybackConfirmed }, seconds: 10)
             let active = await engine.debugBackendState()
@@ -1033,8 +1041,7 @@ import XCTest
             XCTAssertEqual(standby.deckID, active.deckID)
             XCTAssertEqual(requests.filter { $0 == songs[1].id }.count, 1)
             XCTAssertEqual(model.actualQuality, songs[1].id)
-            if fade { XCTAssertGreaterThan(engine.elapsed, 1.5) }
-            else { XCTAssertLessThan(engine.elapsed, 0.5) }
+            XCTAssertLessThan(engine.elapsed, 0.5)
         }
     }
 

@@ -3,6 +3,7 @@ import Foundation
 
 @MainActor
 final class NeteaseAutoMixFiles {
+    static let analysisDirectoryName = "BeatNet-4934cc9-v3"
     private static let fileLimit: Int64 = 96 * 1024 * 1024
     private static let totalLimit: Int64 = 256 * 1024 * 1024
     private static let lifetime: TimeInterval = 24 * 60 * 60
@@ -169,7 +170,7 @@ final class NeteaseAutoMixFiles {
     private func lease(for url: URL, version: String, owner: Int64, access: AutoMixFileAccess) -> AutoMixFileLease {
         leases[url, default: 0] += 1
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-        let analysis = accountDirectory(owner).appendingPathComponent("BeatNet-4934cc9-v1", isDirectory: true)
+        let analysis = accountDirectory(owner).appendingPathComponent(Self.analysisDirectoryName, isDirectory: true)
         return AutoMixFileLease(url: url, version: version, analysisDirectory: analysis, access: access) { [weak self] in
             Task { @MainActor in
                 guard let self, self.access === access, let count = self.leases[url] else { return }

@@ -22,6 +22,7 @@ actor AutoMixAnalysisCache {
         let spectralNovelty: Data
         let modelBeatActivations: Data
         let modelDownbeatActivations: Data
+        var musicalKey: AutoMixMusicalKey? = nil
 
         init(_ track: AutoMixTrackAnalysis) {
             bpm = track.bpm
@@ -37,6 +38,7 @@ actor AutoMixAnalysisCache {
             spectralNovelty = Self.pack(track.spectralNovelty)
             modelBeatActivations = Self.pack(track.modelBeatActivations)
             modelDownbeatActivations = Self.pack(track.modelDownbeatActivations)
+            musicalKey = track.musicalKey
         }
 
         func unpack() -> AutoMixTrackAnalysis {
@@ -52,7 +54,8 @@ actor AutoMixAnalysisCache {
                 highFrequencyRatios: Self.unpack(highFrequencyRatios, as: Float.self),
                 spectralNovelty: Self.unpack(spectralNovelty, as: Float.self),
                 modelBeatActivations: Self.unpack(modelBeatActivations, as: Float.self),
-                modelDownbeatActivations: Self.unpack(modelDownbeatActivations, as: Float.self))
+                modelDownbeatActivations: Self.unpack(modelDownbeatActivations, as: Float.self),
+                musicalKey: musicalKey)
         }
 
         private static func pack<T>(_ values: [T]) -> Data {
@@ -107,7 +110,7 @@ actor AutoMixAnalysisCache {
     }()
     private let decoder = PropertyListDecoder()
 
-    init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BeatNet-4934cc9-v2"),
+    init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BeatNet-4934cc9-v3"),
          onlineByteLimit: Int64 = 32 * 1024 * 1024, onlineEntryLimit: Int = 128,
          localByteLimit: Int64 = 32 * 1024 * 1024, localEntryLimit: Int = 128,
          analyze: @escaping @Sendable (URL) async throws -> AnalyzedSong = AutoMixAudioAnalyzer.analyzeLocalFile) {

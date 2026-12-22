@@ -147,6 +147,15 @@ void ff_render_control_set_volume(FFStreamRenderControl *ctrl, float volume);
 double ff_render_control_get_progress(const FFStreamRenderControl *ctrl);
 void ff_render_control_set_progress(FFStreamRenderControl *ctrl, double seconds);
 
+double ff_render_control_get_duration(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_duration(FFStreamRenderControl *ctrl, double seconds);
+
+uint64_t ff_render_control_get_exact_end_host_time(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_exact_end_host_time(FFStreamRenderControl *ctrl, uint64_t host_time);
+
+uint64_t ff_render_control_get_estimated_end_host_time(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_estimated_end_host_time(FFStreamRenderControl *ctrl, uint64_t host_time);
+
 void ff_render_control_post_events(FFStreamRenderControl *ctrl, uint32_t events, double finished_pts);
 uint32_t ff_render_control_take_events(FFStreamRenderControl *ctrl, double *out_finished_pts);
 void ff_render_control_clear_events(FFStreamRenderControl *ctrl);
@@ -159,6 +168,8 @@ void ff_atomic_gate_activate(FFAtomicGateControl *gate, uint64_t start_host_time
 void ff_atomic_gate_deactivate(FFAtomicGateControl *gate);
 bool ff_atomic_gate_load(const FFAtomicGateControl *gate, uint64_t *out_start_host_time);
 void ff_atomic_gate_clear_start_time(FFAtomicGateControl *gate, uint64_t expected_host_time);
+void ff_atomic_gate_clear_start_time_if_reached(FFAtomicGateControl *gate, uint64_t slice_end_host_time);
+void ff_atomic_gate_update_start_time(FFAtomicGateControl *gate, uint64_t new_start_host_time);
 
 #ifdef __cplusplus
 }

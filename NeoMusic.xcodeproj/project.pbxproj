@@ -193,6 +193,7 @@
 		D7265EBCA0BF21F1DDFED28F /* NeteaseDownloadTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7EC385FB947712696E1A237 /* NeteaseDownloadTransport.swift */; };
 		D8AF362F6497E27EA9051A1F /* ReferencePlayerState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28E729DF82ABBC9152298EA3 /* ReferencePlayerState.swift */; };
 		D8F6BC06B6321E5A56766DC5 /* NeteaseAutoMixFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD2F477DE856B0BF3B97F4BD /* NeteaseAutoMixFiles.swift */; };
+		D9682D72F2D911B80B353CC5 /* AutoMixEnhancementsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0509780E8CC9587AF4920EAD /* AutoMixEnhancementsTests.swift */; };
 		D974955DF47E88169D957290 /* PlayerEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C3496418C3E9DC08766DD33 /* PlayerEngineTests.swift */; };
 		E187A7B7ECD7E27D68A89B5D /* AutoMixEffects.swift in Sources */ = {isa = PBXBuildFile; fileRef = D55C79FDE2E206EE8A69831B /* AutoMixEffects.swift */; };
 		E336909105ECD933B10CE1A1 /* NeteaseAccountTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDFB88BE5B72C108558D8D46 /* NeteaseAccountTests.swift */; };
@@ -258,6 +259,7 @@
 		0238EDEB012FAF9F51B4CA8D /* Nuke-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Nuke-LICENSE.txt"; sourceTree = "<group>"; };
 		044FE66F932C5B6E20AEB486 /* MusicQualitySettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicQualitySettingsPage.swift; sourceTree = "<group>"; };
 		04D260BB1A0F5311AD0B310A /* NeteaseDownloadedAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseDownloadedAudio.swift; sourceTree = "<group>"; };
+		0509780E8CC9587AF4920EAD /* AutoMixEnhancementsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoMixEnhancementsTests.swift; sourceTree = "<group>"; };
 		056C7FC4AB9FED2435B833FA /* DownloadedLibraryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadedLibraryTests.swift; sourceTree = "<group>"; };
 		057D1ACDE279007F73E30321 /* NeteaseStoreInfrastructure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseStoreInfrastructure.swift; sourceTree = "<group>"; };
 		0764D618DFFD0104B4AE0951 /* NeteaseArtistStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseArtistStore.swift; sourceTree = "<group>"; };
@@ -719,6 +721,7 @@
 			children = (
 				A48C58594D40A2CDA76811FD /* AppReleaseServiceTests.swift */,
 				9C54565B6B0747B677781235 /* AuditAppPlayerTests.swift */,
+				0509780E8CC9587AF4920EAD /* AutoMixEnhancementsTests.swift */,
 				5D323B021B9D5CEA857AAE4F /* DiagnosticsLogExporterTests.swift */,
 				056C7FC4AB9FED2435B833FA /* DownloadedLibraryTests.swift */,
 				2EF70E647276AB51C0879006 /* IngestionTransactionTests.swift */,
@@ -1063,6 +1066,7 @@
 			files = (
 				78B95D1EE9F492A882E350E0 /* AppReleaseServiceTests.swift in Sources */,
 				96ED29989BAF8EF2893A2F19 /* AuditAppPlayerTests.swift in Sources */,
+				D9682D72F2D911B80B353CC5 /* AutoMixEnhancementsTests.swift in Sources */,
 				2B1F924DE9FDEBDE00C2C7DF /* DiagnosticsLogExporterTests.swift in Sources */,
 				390D45785A303CD17260A7CB /* DownloadedLibraryTests.swift in Sources */,
 				312C9881151D20953B60A81D /* IngestionTransactionTests.swift in Sources */,
@@ -1289,7 +1293,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic.Widget;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -1408,7 +1412,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic.Widget;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -1432,7 +1436,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "NeoMusic/NeoMusic-Bridging-Header.h";
@@ -1513,7 +1517,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.elsterlee.NeoMusic;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "NeoMusic/NeoMusic-Bridging-Header.h";
@@ -1595,7 +1599,7 @@
 			repositoryURL = "https://github.com/Fab1e2000/FrontAM.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 0.4.1;
+				minimumVersion = 0.4.2;
 			};
 		};
 		C02C17E386CF78EC7B5B3295 /* XCRemoteSwiftPackageReference "LNSwiftUIUtils" */ = {

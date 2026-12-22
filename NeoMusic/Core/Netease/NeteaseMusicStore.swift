@@ -572,6 +572,29 @@ final class NeteaseMusicStore {
             detail = updatingFavoriteDetail(incoming, edits: edits)
         }
         let id = detail.playlist.id
+        if detail.songs.isEmpty, !detail.orderedTrackIDs.isEmpty,
+           let existing = details[id], !existing.songs.isEmpty {
+            let existingByID = Dictionary(existing.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let preservedLimit = max(NeteasePlaylistDetail.initialPageSize, existing.nextOffset)
+            let pageIDs = Array(detail.orderedTrackIDs.prefix(min(detail.orderedTrackIDs.count, preservedLimit)))
+            let preservedSongs = pageIDs.compactMap { existingByID[$0] }
+            if !preservedSongs.isEmpty {
+                var addedTimes = existing.addedTimes
+                addedTimes.merge(detail.addedTimes) { _, latest in latest }
+                let existingLoaded = Set(existing.orderedTrackIDs.prefix(existing.nextOffset))
+                let loadedInPage = pageIDs.filter { existingByID[$0] != nil || existingLoaded.contains($0) }.count
+                let loadedCount = loadedInPage == pageIDs.count
+                    ? max(detail.nextOffset, pageIDs.count)
+                    : max(detail.nextOffset, min(loadedInPage, max(0, detail.initialPageCount - 1)))
+                detail = NeteasePlaylistDetail(
+                    playlist: detail.playlist,
+                    songs: preservedSongs,
+                    addedTimes: addedTimes,
+                    trackIDs: detail.orderedTrackIDs,
+                    loadedTrackCount: loadedCount
+                )
+            }
+        }
         let favorites = detail.playlist.isFavorites && detail.playlist.creatorID == userID
         let likedContentChanged = detail.songs.contains { song in
             (favorites || likedIDs.contains(song.id)) && songs[song.id] != song

@@ -20,6 +20,13 @@ struct PlaybackQueueContinuation: Codable, Equatable, Sendable {
     let kind: Kind?
     let sourceIDs: [Int64]?
 
+    var isRoaming: Bool {
+        switch kind {
+        case nil, .similarArtistRoaming, .similarSongRoaming: true
+        case .recommendations: false
+        }
+    }
+
     init(ownerID: String, id: UUID = UUID(), kind: Kind? = nil, sourceIDs: [Int64]? = nil) {
         self.kind = kind
         self.id = id
