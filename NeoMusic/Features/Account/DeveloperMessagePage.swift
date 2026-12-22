@@ -1,9 +1,16 @@
 import SwiftUI
 
 struct DeveloperMessagePage: View {
-    @State private var message: DeveloperMessage? = AppReleaseService.cachedDeveloperMessage()
+    @State private var message: DeveloperMessage?
+    @State private var renderedMessageBody: AttributedString
     @State private var isLoading = false
     @State private var errorMessage: String?
+
+    init() {
+        let cached = AppReleaseService.cachedDeveloperMessage()
+        _message = State(initialValue: cached)
+        _renderedMessageBody = State(initialValue: cached.map { Self.renderedBody($0.body) } ?? AttributedString())
+    }
 
     var body: some View {
         List {
@@ -24,11 +31,10 @@ struct DeveloperMessagePage: View {
 
                         Divider()
 
-                        Text(renderedBody(message.body))
+                        Text(renderedMessageBody)
                             .font(.body)
                             .lineSpacing(6)
                             .foregroundStyle(.primary)
-                            .textSelection(.enabled)
                     }
                     .padding(.vertical, 6)
                 } footer: {
@@ -79,8 +85,9 @@ struct DeveloperMessagePage: View {
             await load()
         }
         .task {
-            if message == nil {
-                message = AppReleaseService.cachedDeveloperMessage()
+            if message == nil, let cached = AppReleaseService.cachedDeveloperMessage() {
+                message = cached
+                renderedMessageBody = Self.renderedBody(cached.body)
             }
             await load()
         }
@@ -88,18 +95,24 @@ struct DeveloperMessagePage: View {
     }
 
     private func load() async {
-        guard !isLoading else { return }
+        guard !isLoading, !Task.isCancelled else { return }
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
 
         do {
             let fetched = try await AppReleaseService.fetchDeveloperMessage()
+            guard !Task.isCancelled else { return }
             message = fetched
+            renderedMessageBody = Self.renderedBody(fetched.body)
+            isLoading = false
         } catch is CancellationError {
             return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
+            isLoading = false
         }
     }
 
@@ -114,7 +127,7 @@ struct DeveloperMessagePage: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private func renderedBody(_ raw: String) -> AttributedString {
+    private static func renderedBody(_ raw: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible

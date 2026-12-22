@@ -80,20 +80,25 @@ struct NeteaseLoginPage: View {
     }
 
     private func finishLogin() async {
+        guard !Task.isCancelled else { return }
         checking = true
         error = nil
         errorTechnicalDetails = nil
-        defer { checking = false }
         do {
             let cookies = await browser.dataStore.httpCookieStore.allCookies()
             try Task.checkCancellation()
             let credential = try NeteaseCredential(cookies: cookies)
             try await account.completeLogin(credential: credential)
             try Task.checkCancellation()
+            checking = false
             completed()
-        } catch is CancellationError { }
-        catch {
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
             guard !Task.isCancelled else { return }
+            checking = false
             self.error = error.localizedDescription
             errorTechnicalDetails = (error as? NeteaseAccountError)?.technicalDetails
         }

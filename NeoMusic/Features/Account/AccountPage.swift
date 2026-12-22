@@ -34,7 +34,7 @@ struct AccountPage: View {
     }
 
     var body: some View {
-        NavigationStack(path: navigationPath) {
+        NavigationStack(path: $path) {
             List {
                 Section {
                     NavigationLink(value: account.profile == nil ? AccountRoute.login : .settings) {
@@ -164,7 +164,6 @@ struct AccountPage: View {
             }
             .accessibilityIdentifier("account.page")
         }
-        .presentationSizing(.page)
         .modifier(MusicQualityFeedback(isVisible: path.contains(.quality)))
         .onAppear {
             AppLogger.navigation.notice("nav.account.open")
@@ -175,6 +174,10 @@ struct AccountPage: View {
             _ = await (refreshCache, refreshDownloads)
         }
         .onChange(of: path) { _, current in
+            if !authenticationEnabled, current.contains(.login) {
+                path.removeAll { $0 == .login }
+                return
+            }
             let destination = current.last.map(Self.diagnosticRouteName) ?? "root"
             AppLogger.navigation.notice("nav.account.route page=\(destination, privacy: .public)")
         }
@@ -213,12 +216,6 @@ struct AccountPage: View {
         case .developerMessage: "developer_message"
         case .checkUpdates: "check_updates"
         }
-    }
-
-    private var navigationPath: Binding<[AccountRoute]> {
-        Binding(get: { path }, set: { proposed in
-            if authenticationEnabled || !proposed.contains(.login) { path = proposed }
-        })
     }
 }
 
@@ -383,8 +380,7 @@ private struct AccountDiagnosticsExportRow: View {
         .disabled(isCollecting || isPresentingShareSheet)
         .accessibilityIdentifier("account.exportDiagnostics")
         .task(id: isCollecting) {
-            guard isCollecting else { return }
-            defer { isCollecting = false }
+            guard isCollecting, !Task.isCancelled else { return }
             let environment = makeEnvironment()
             do {
                 let fileURL = try await DiagnosticsLogExporter.writeTemporaryReport(environment: environment)
@@ -392,6 +388,7 @@ private struct AccountDiagnosticsExportRow: View {
                     DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
                     return
                 }
+                isCollecting = false
                 isPresentingShareSheet = true
                 let presented = shareSource.share(fileURL) {
                     DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
@@ -403,7 +400,12 @@ private struct AccountDiagnosticsExportRow: View {
                     exportFailed = true
                 }
             } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
+                isCollecting = false
                 exportFailed = true
             }
         }
@@ -582,18 +584,27 @@ private struct AccountHomeBlocksProbeSheet: View {
                 }
             }
             .task(id: reloadToken) {
+                guard !Task.isCancelled else { return }
                 isLoading = true
                 errorMessage = nil
-                defer { isLoading = false }
                 guard let home = account.home else {
                     errorMessage = "主页服务尚未初始化。"
+                    isLoading = false
                     return
                 }
                 do {
-                    reportText = try await home.rawFeedDiagnosticReport()
+                    let report = try await home.rawFeedDiagnosticReport()
+                    guard !Task.isCancelled else { return }
+                    reportText = report
+                    isLoading = false
                 } catch is CancellationError {
+                    return
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     errorMessage = error.localizedDescription
+                    isLoading = false
                 }
             }
         }

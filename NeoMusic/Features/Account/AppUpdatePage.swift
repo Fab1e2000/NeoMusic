@@ -44,7 +44,6 @@ struct AppUpdatePage: View {
                         Text(renderedNotes(latest.releaseNotes))
                             .font(.body)
                             .lineSpacing(5)
-                            .textSelection(.enabled)
                             .padding(.vertical, 4)
                     }
                 }
@@ -88,7 +87,6 @@ struct AppUpdatePage: View {
                         Text(renderedNotes(latest.releaseNotes))
                             .font(.body)
                             .lineSpacing(5)
-                            .textSelection(.enabled)
                             .padding(.vertical, 4)
                     }
                 }
@@ -206,7 +204,6 @@ struct AppUpdatePage: View {
             .accessibilityIdentifier("update.recheck")
         } footer: {
             Text("更新源：\(AppReleaseEndpoints.sideStoreSourceURL.absoluteString)")
-                .textSelection(.enabled)
         }
     }
 
@@ -216,13 +213,18 @@ struct AppUpdatePage: View {
     }
 
     private func check() async {
+        guard !Task.isCancelled else { return }
         state = .checking
         do {
             let result = try await AppReleaseService.checkForUpdates(currentVersion: currentVersion)
+            guard !Task.isCancelled else { return }
             state = .loaded(result)
         } catch is CancellationError {
             return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             state = .failed(error.localizedDescription)
         }
     }
