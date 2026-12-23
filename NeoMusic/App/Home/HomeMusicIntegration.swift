@@ -114,6 +114,7 @@ import SwiftUI
 
     let model = HomeContentModel()
     let heroDeckModel = HomeHeroDeckModel()
+    let ribbonPaletteState = HomeRibbonPaletteState()
     let detailLibrary = PlaylistLibrary(playlists: [], folders: [])
     var showsLogin = false
     var openNowPlaying: () -> Void = {}
@@ -173,6 +174,7 @@ import SwiftUI
     @ObservationIgnored var heroPlaylistCovers = HomeFeedPlaylistCovers(session: nil)
     @ObservationIgnored var heroArtwork: [URL: [ArtworkResourceState<Artwork>]] = [:]
     @ObservationIgnored private var retainedArtworkIDs: Set<String> = []
+    @ObservationIgnored var ribbonPaletteTasks: [HomeQuickAction: (remote: URL, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var retainedArtworkSession: UUID?
     @ObservationIgnored private var cachedSongsPublishTask: Task<Void, Never>?
     @ObservationIgnored private var cachedSongsGeneration = 0
@@ -1049,6 +1051,15 @@ import SwiftUI
             if let url = home.quickActionArtwork(action), urls.contains(url) {
                 item.$artwork.update(artwork(url))
             }
+        }
+        var shouldRefreshRibbonPalettes = false
+        for action in [HomeQuickAction.dailySongs, .styleDailySongs] {
+            if let url = home.quickActionArtwork(action.neteaseAction), urls.contains(url) {
+                shouldRefreshRibbonPalettes = true
+            }
+        }
+        if shouldRefreshRibbonPalettes {
+            publishQuickActions()
         }
         for entry in heroDeckModel.items {
             switch entry {

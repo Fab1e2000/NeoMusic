@@ -246,6 +246,7 @@ extension HomeMusicIntegration {
                 routeID: id,
                 byline: profileByline,
                 account: account,
+                paletteState: ribbonPaletteState,
                 onSelectTag: { [weak self] tag in self?.switchStyleDailyTag(tag, routeID: id) }
             ) {
                 HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
@@ -264,11 +265,13 @@ extension HomeMusicIntegration {
             fallbackUpdateFrequency: fallbackRadarUpdateFrequency,
             disabled: isDaily
         ) {
-            HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
-                .environment(\.isHotChartDetail, false)
-                .environment(\.dailyRecommendationByline, featuredByline)
-                .modifier(HomeCollectionLifecycle(id: id, integration: self))
-                .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)
+            DailyDetailPaletteScope(isDaily: isDaily, paletteState: self.ribbonPaletteState) {
+                HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
+                    .environment(\.isHotChartDetail, false)
+                    .environment(\.dailyRecommendationByline, featuredByline)
+                    .modifier(HomeCollectionLifecycle(id: id, integration: self))
+                    .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)
+            }
         })
     }
 
@@ -654,28 +657,40 @@ private struct HomeCollectionLifecycle: ViewModifier {
     }
 }
 
+private struct DailyDetailPaletteScope<Content: View>: View {
+    let isDaily: Bool
+    let paletteState: HomeRibbonPaletteState
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .environment(\.dailyRecommendationPalette, isDaily ? paletteState.daily : nil)
+    }
+}
+
 private struct StyleDailyDetailScope<Content: View>: View {
     let routeID: String
     let byline: String
     let account: NeteaseAccount
+    let paletteState: HomeRibbonPaletteState
     let onSelectTag: (NeteaseStyleTag) -> Void
     @ViewBuilder let content: () -> Content
-
-    private var artistsBackground: Color { Color(.sRGB, red: 107 / 255, green: 67 / 255, blue: 218 / 255) }
 
     var body: some View {
         let home = account.home
         let tagLabel = home?.styleDailyTagLabel ?? ""
         let caption = tagLabel.isEmpty ? "今天更新" : "当前曲风：\(tagLabel) · 今天更新"
+        let palette = paletteState.styleDaily
         let style = FeaturedPlaylistDetailStyle(
             byline: byline,
             updateCaption: caption,
-            backdrop: HomeMetrics.styleDailyBackdrop,
-            artistsBackground: artistsBackground,
+            backdrop: palette.detailBackdrop,
+            artistsBackground: palette.artistsBackground,
             headerArtwork: AnyView(EmptyView()),
             usesRelativeUpdateDate: false,
             allowsCollectAndDownload: false,
             featuredRibbonAction: .styleDailySongs,
+            featuredRibbonPalette: palette,
             headerAccessory: AnyView(
                 StyleDailyTagSwitcherMenu(
                     account: account,

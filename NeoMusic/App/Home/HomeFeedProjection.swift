@@ -574,9 +574,53 @@ extension HomeMusicIntegration {
         return (card, playlistID, remote, radar != nil)
     }
 
+    func resolveRibbonPalette(for action: HomeQuickAction, home: NeteaseHomeStore?) -> HomeRibbonPalette {
+        guard action == .dailySongs || action == .styleDailySongs else {
+            return HomeRibbonPalette.defaultPalette(for: action)
+        }
+        guard let home, let remoteURL = home.quickActionArtwork(action.neteaseAction) else {
+            ribbonPaletteTasks[action]?.task.cancel()
+            ribbonPaletteTasks.removeValue(forKey: action)
+            return .graphiteSilver
+        }
+        if let cached = HomeRibbonPaletteCache.cached(for: remoteURL) {
+            ribbonPaletteTasks[action]?.task.cancel()
+            ribbonPaletteTasks.removeValue(forKey: action)
+            return cached
+        }
+        if let fileURL = home.cachedArtworkURL(remote: remoteURL) {
+            if ribbonPaletteTasks[action]?.remote != remoteURL {
+                ribbonPaletteTasks[action]?.task.cancel()
+                let session = home.sessionRevision
+                let ownerID = home.userID
+                let task = Task { @MainActor [weak self] in
+                    let resolved = await HomeRibbonPaletteCache.resolve(remoteURL: remoteURL, fileURL: fileURL)
+                    guard let self, !Task.isCancelled,
+                          let currentHome = self.account.home,
+                          currentHome.sessionRevision == session,
+                          currentHome.userID == ownerID else { return }
+                    self.ribbonPaletteTasks.removeValue(forKey: action)
+                    if resolved != nil {
+                        self.publishQuickActions()
+                    }
+                }
+                ribbonPaletteTasks[action] = (remoteURL, task)
+            }
+        } else {
+            home.requestArtwork([remoteURL])
+        }
+        return .graphiteSilver
+    }
+
     func publishQuickActions() {
         let home = account.home
         let matches = home?.userID == effectiveOwnerID
+        let activeHome = matches ? home : nil
+        let dailyPalette = resolveRibbonPalette(for: .dailySongs, home: activeHome)
+        let stylePalette = resolveRibbonPalette(for: .styleDailySongs, home: activeHome)
+        ribbonPaletteState.set(dailyPalette, for: .dailySongs)
+        ribbonPaletteState.set(stylePalette, for: .styleDailySongs)
+
         var quickItemsByAction: [HomeQuickAction: HomeQuickActionItem] = Dictionary(uniqueKeysWithValues:
             Self.featuredCards.map { card -> (HomeQuickAction, HomeQuickActionItem) in
                 let action = card.action.neteaseAction
@@ -595,7 +639,14 @@ extension HomeMusicIntegration {
                 default:
                     subtitle = card.subtitle
                 }
-                return (card.action, .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration))
+                let palette: HomeRibbonPalette? = card.action == .dailySongs ? dailyPalette : nil
+                return (card.action, .init(
+                    action: card.action,
+                    artwork: cover,
+                    subtitle: subtitle,
+                    artworkExpiresAt: expiration,
+                    ribbonPalette: palette
+                ))
             }
         )
         if matches, let home {
@@ -618,7 +669,8 @@ extension HomeMusicIntegration {
                 action: .styleDailySongs,
                 artwork: styleCover,
                 subtitle: styleSubtitle,
-                artworkExpiresAt: styleCover != nil ? home.dailyArtworkExpiresAt : nil
+                artworkExpiresAt: styleCover != nil ? home.dailyArtworkExpiresAt : nil,
+                ribbonPalette: stylePalette
             )
         }
         let items = Self.featuredCards.compactMap { quickItemsByAction[$0.action] }
