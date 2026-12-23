@@ -40,6 +40,8 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     private static let cellularPrefetchLowWater: Int64 = 1024 * 1024 // Trigger next chunk with >= 1 MB ahead
     private static let contiguousWaitWindow: Int64 = 256 * 1024
     private static let maxMemoryCacheBytes: Int = 8 * 1024 * 1024
+    private static let memoryHighWaterBytes: Int64 = 6 * 1024 * 1024
+    private static let memoryLowWaterBytes: Int64 = 3 * 1024 * 1024
     private static let maxConsecutiveRetries: Int = 3
 
     private let url: URL
@@ -61,18 +63,33 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     private var memoryChunks: [Int64: Data] = [:] // 64KB blocks when disk cache is disabled
     private var memoryHeaderPrefix = Data()
     private var activeTask: URLSessionDataTask?
+    private var isTaskSuspended = false
     private var activeGeneration: UInt64 = 0
     private var activeTaskStart: Int64 = 0
     private var activeTaskOffset: Int64 = 0
     private var activeTaskEnd: Int64 = -1
     private var activeTaskRequestedRange = false
     private var activeTaskEnded = false
+    private var lastTaskHadError = false
     private var consecutiveErrors = 0
     private var terminalError: Error?
     private var isInterrupted = false
     private var interruptEpoch: UInt64 = 0
     private var isClosed = false
     private var completionNotified = false
+
+    private static func safeAdd(_ lhs: Int64, _ rhs: Int64) -> Int64? {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? nil : sum
+    }
+
+    private static func cancelDataTask(_ task: URLSessionDataTask?, wasSuspended: Bool) {
+        guard let task else { return }
+        if wasSuspended {
+            task.resume()
+        }
+        task.cancel()
+    }
 
     init(
         url: URL,
@@ -142,11 +159,13 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         }
         isInterrupted = true
         let task = activeTask
+        let wasSuspended = isTaskSuspended
         activeTask = nil
+        isTaskSuspended = false
         activeGeneration &+= 1
         condition.broadcast()
         condition.unlock()
-        task?.cancel()
+        Self.cancelDataTask(task, wasSuspended: wasSuspended)
     }
 
     func clearInterrupt(epoch: UInt64 = 0) {
@@ -169,7 +188,9 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         isClosed = true
         isInterrupted = true
         let task = activeTask
+        let wasSuspended = isTaskSuspended
         activeTask = nil
+        isTaskSuspended = false
         activeGeneration &+= 1
         let fileDescriptor = fd
         fd = -1
@@ -179,7 +200,7 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         condition.broadcast()
         condition.unlock()
 
-        task?.cancel()
+        Self.cancelDataTask(task, wasSuspended: wasSuspended)
         session?.invalidateAndCancel()
         if fileDescriptor >= 0 {
             Foundation.close(fileDescriptor)
@@ -212,40 +233,71 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                 let toRead = Int(min(Int64(maxBytes), available))
                 let readCount = readFromStorageLocked(at: cursor, into: buffer, count: toRead)
                 if readCount > 0 {
-                    cursor += Int64(readCount)
+                    cursor = Self.safeAdd(cursor, Int64(readCount)) ?? Int64.max
+                    updateBackpressureLocked()
                     ensurePrefetchAheadLocked()
                     return Int32(readCount)
                 }
             }
 
-            if let _ = terminalError {
+            if terminalError != nil {
                 return -1
             }
 
-            // Ensure there is an active stream covering `cursor`.
-            ensureTransferCoversLocked(offset: cursor)
-
-            // Wait for incoming data, error, EOF, or interrupt.
-            if activeTaskEnded && availableCachedBytes(from: cursor) == nil {
+            // Handle completed/failed previous transfer BEFORE starting any new transfer,
+            // but only when the finished task actually targeted `cursor` (a completed bounded
+            // Range chunk before `cursor`, or a chunk starting after `cursor`, is not a short
+            // transfer or EOF for `cursor`).
+            let previousTaskCoveredCursor = cursor >= activeTaskStart
+                && (activeTaskEnd < 0 || cursor <= activeTaskEnd)
+            if activeTask == nil && activeTaskEnded && previousTaskCoveredCursor && availableCachedBytes(from: cursor) == nil {
                 if totalLength >= 0, cursor >= totalLength {
                     return 0
                 }
-                if terminalError != nil {
-                    return -1
+                if !lastTaskHadError {
+                    // Clean completion on unknown-length stream is natural EOF.
+                    if totalLength < 0 {
+                        return 0
+                    }
+                    // Non-Range 200 OK full body from offset 0 ended cleanly at or before `cursor`
+                    // (e.g. API `expectedByteCount` slightly exceeded actual CDN file length).
+                    if !supportsRange && activeTaskStart == 0 && activeTaskOffset > 0 && activeTaskOffset <= cursor {
+                        totalLength = activeTaskOffset
+                        checkFullCacheCompletionLocked()
+                        return 0
+                    }
+                    // Clean completion that failed to advance past `cursor`.
+                    if activeTaskOffset <= cursor {
+                        consecutiveErrors += 1
+                        if consecutiveErrors >= Self.maxConsecutiveRetries {
+                            if cursor > 0 {
+                                totalLength = cursor
+                                checkFullCacheCompletionLocked()
+                                return 0
+                            }
+                            terminalError = URLError(.cannotLoadFromNetwork)
+                            return -1
+                        }
+                    }
                 }
-                // Task ended cleanly before filling totalLength; treat as EOF if unknown length.
-                if totalLength < 0 {
-                    return 0
-                }
-                // Retry from cursor if connection ended early, bounded by maxConsecutiveRetries when no progress is made.
-                if activeTaskOffset <= activeTaskStart {
-                    consecutiveErrors += 1
-                    if consecutiveErrors >= Self.maxConsecutiveRetries {
-                        terminalError = URLError(.cannotLoadFromNetwork)
+
+                if consecutiveErrors > 0 {
+                    let backoff = min(1.5, 0.15 * pow(2.0, Double(max(0, consecutiveErrors - 1))))
+                    let backoffDeadline = Date().addingTimeInterval(backoff)
+                    while !isClosed && !isInterrupted && Date() < backoffDeadline {
+                        if !condition.wait(until: backoffDeadline) {
+                            break
+                        }
+                    }
+                    if isClosed || isInterrupted {
                         return -1
                     }
                 }
+
                 startTaskLocked(from: cursor, endOffset: nil)
+            } else {
+                // Ensure there is an active stream covering `cursor`.
+                ensureTransferCoversLocked(offset: cursor)
             }
 
             if activeTaskOffset != lastObservedOffset || activeGeneration != lastObservedGeneration {
@@ -257,12 +309,14 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
             if !condition.wait(until: waitDeadline) {
                 if availableCachedBytes(from: cursor) == nil && !isClosed && !isInterrupted && terminalError == nil && !activeTaskEnded {
                     let stalledTask = activeTask
+                    let wasSuspended = isTaskSuspended
                     activeTask = nil
+                    isTaskSuspended = false
                     activeGeneration &+= 1
                     activeTaskEnded = true
                     terminalError = URLError(.timedOut)
                     condition.unlock()
-                    stalledTask?.cancel()
+                    Self.cancelDataTask(stalledTask, wasSuspended: wasSuspended)
                     condition.lock()
                     return -1
                 }
@@ -304,20 +358,27 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
             return -1
         }
 
-        let target = base + offset
-        guard target >= 0 else { return -1 }
+        guard let target = Self.safeAdd(base, offset), target >= 0 else { return -1 }
         if totalLength >= 0, target > totalLength {
             cursor = totalLength
         } else {
             cursor = target
         }
+        if activeTask == nil && activeTaskEnded {
+            let covered = cursor >= activeTaskStart && (activeTaskEnd < 0 || cursor <= activeTaskEnd)
+            if !covered {
+                activeTaskEnded = false
+                lastTaskHadError = false
+            }
+        }
+        updateBackpressureLocked()
         return cursor
     }
 
     // MARK: - Transfer Management (must hold `condition`)
 
     private func probeInitialMetadataLocked() {
-        if activeTask == nil && cachedRanges.isEmpty {
+        if activeTask == nil && cachedRanges.isEmpty && terminalError == nil {
             startTaskLocked(from: 0, endOffset: nil)
         }
         let deadline = Date().addingTimeInterval(15)
@@ -334,18 +395,23 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                 // Server does not support Range requests: never cancel an in-flight sequential
                 // download that is already progressing toward `offset`.
                 if offset >= activeTaskStart {
+                    updateBackpressureLocked()
                     return
                 }
             } else {
                 let withinEnd = (activeTaskEnd < 0) || (offset <= activeTaskEnd)
-                if offset >= activeTaskStart && withinEnd && offset <= activeTaskOffset + Self.contiguousWaitWindow {
+                let maxContiguous = Self.safeAdd(activeTaskOffset, Self.contiguousWaitWindow) ?? Int64.max
+                if offset >= activeTaskStart && withinEnd && offset <= maxContiguous {
+                    updateBackpressureLocked()
                     return
                 }
             }
             // Offset jumped far away (user seek or FFmpeg binary search): cancel old task immediately.
+            let wasSuspended = isTaskSuspended
             activeTask = nil
+            isTaskSuspended = false
             activeGeneration &+= 1
-            task.cancel()
+            Self.cancelDataTask(task, wasSuspended: wasSuspended)
         }
         startTaskLocked(from: offset, endOffset: nil)
     }
@@ -362,9 +428,21 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
               terminalError == nil else { return }
         let ahead = availableCachedBytes(from: cursor) ?? 0
         guard ahead < Self.cellularPrefetchLowWater else { return }
-        let nextOffset = cursor + ahead
+        guard let nextOffset = Self.safeAdd(cursor, ahead) else { return }
         if totalLength >= 0, nextOffset >= totalLength { return }
         startTaskLocked(from: nextOffset, endOffset: nil)
+    }
+
+    private func updateBackpressureLocked() {
+        guard fd < 0, let task = activeTask, !activeTaskEnded else { return }
+        let ahead = availableCachedBytes(from: cursor) ?? 0
+        if !isTaskSuspended && ahead >= Self.memoryHighWaterBytes {
+            task.suspend()
+            isTaskSuspended = true
+        } else if isTaskSuspended && ahead < Self.memoryLowWaterBytes {
+            task.resume()
+            isTaskSuspended = false
+        }
     }
 
     private func startTaskLocked(from startOffset: Int64, endOffset: Int64?) {
@@ -374,13 +452,14 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
         activeTaskOffset = startOffset
         activeTaskRequestedRange = false
         activeTaskEnded = false
-        terminalError = nil
+        lastTaskHadError = false
+        isTaskSuspended = false
 
         let resolvedEnd: Int64?
         if let endOffset {
             resolvedEnd = endOffset
         } else if !cacheConfig.prefetchFullTrack && supportsRange {
-            let chunkEnd = startOffset + Self.cellularChunkBytes - 1
+            let chunkEnd = Self.safeAdd(startOffset, Self.cellularChunkBytes - 1) ?? (Int64.max - 1)
             resolvedEnd = totalLength > 0 ? min(totalLength - 1, chunkEnd) : chunkEnd
         } else {
             resolvedEnd = nil
@@ -481,14 +560,18 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
     }
 
     private func writeToStorageLocked(at offset: Int64, data: Data) {
-        guard !data.isEmpty else { return }
+        guard !data.isEmpty, offset >= 0 else { return }
         if fd >= 0 {
             var writtenTotal = 0
             var writeErrno: Int32 = 0
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 while writtenTotal < data.count {
-                    let result = Foundation.pwrite(fd, base + writtenTotal, data.count - writtenTotal, off_t(offset) + off_t(writtenTotal))
+                    guard let fileOffset = Self.safeAdd(offset, Int64(writtenTotal)) else {
+                        writeErrno = EOVERFLOW
+                        break
+                    }
+                    let result = Foundation.pwrite(fd, base + writtenTotal, data.count - writtenTotal, off_t(fileOffset))
                     if result < 0 {
                         if errno == EINTR { continue }
                         writeErrno = errno
@@ -501,8 +584,8 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
                     writtenTotal += result
                 }
             }
-            if writtenTotal > 0 {
-                insertCachedRangeLocked(offset..<(offset + Int64(writtenTotal)))
+            if writtenTotal > 0, let upper = Self.safeAdd(offset, Int64(writtenTotal)) {
+                insertCachedRangeLocked(offset..<upper)
             }
             if writtenTotal < data.count {
                 let code = POSIXErrorCode(rawValue: writeErrno) ?? .EIO
@@ -524,9 +607,12 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
             block.replaceSubrange(inBlockOffset..<(inBlockOffset + take), with: remaining.prefix(take))
             memoryChunks[blockIndex] = block
             remaining = remaining.dropFirst(take)
-            pos += Int64(take)
+            guard let nextPos = Self.safeAdd(pos, Int64(take)) else { break }
+            pos = nextPos
         }
-        insertCachedRangeLocked(offset..<(offset + Int64(data.count)))
+        if pos > offset {
+            insertCachedRangeLocked(offset..<pos)
+        }
         evictMemoryIfNeededLocked()
     }
 
@@ -547,26 +633,41 @@ final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
             let take = min(count - copied, Int(blockSize) - inBlockOffset)
             block.copyBytes(to: buffer + copied, from: inBlockOffset..<(inBlockOffset + take))
             copied += take
-            pos += Int64(take)
+            guard let nextPos = Self.safeAdd(pos, Int64(take)) else { break }
+            pos = nextPos
         }
         return copied
     }
 
     private func evictMemoryIfNeededLocked() {
-        let maxBlocks = Self.maxMemoryCacheBytes / (64 * 1024)
+        let blockSize: Int64 = 64 * 1024
+        let maxBlocks = Self.maxMemoryCacheBytes / Int(blockSize)
         guard memoryChunks.count > maxBlocks else { return }
         let keepHeaderBlocks: Int64 = 4 // Keep first 256KB header resident
-        let currentBlock = cursor / (64 * 1024)
-        let sorted = memoryChunks.keys.sorted { lhs, rhs in
-            let dL = abs(lhs - currentBlock)
-            let dR = abs(rhs - currentBlock)
-            return dL > dR
-        }
-        for key in sorted where memoryChunks.count > maxBlocks {
-            if key < keepHeaderBlocks { continue }
+        let currentBlock = cursor / blockSize
+
+        // 1. Always evict already-consumed history blocks behind `currentBlock` first (oldest first),
+        //    preserving prefetched blocks ahead of the playhead.
+        let historyKeys = memoryChunks.keys
+            .filter { $0 >= keepHeaderBlocks && $0 < currentBlock }
+            .sorted()
+        for key in historyKeys where memoryChunks.count > maxBlocks {
             memoryChunks.removeValue(forKey: key)
-            let blockStart = key * 64 * 1024
-            removeCachedRangeLocked(blockStart..<(blockStart + 64 * 1024))
+            let blockStart = key * blockSize
+            removeCachedRangeLocked(blockStart..<(blockStart + blockSize))
+        }
+
+        guard memoryChunks.count > maxBlocks else { return }
+
+        // 2. Only if unconsumed future blocks alone exceed `maxBlocks`, evict furthest future blocks first
+        //    so contiguous blocks immediately ahead of `currentBlock` remain intact.
+        let futureKeys = memoryChunks.keys
+            .filter { $0 >= keepHeaderBlocks && $0 > currentBlock }
+            .sorted(by: >)
+        for key in futureKeys where memoryChunks.count > maxBlocks {
+            memoryChunks.removeValue(forKey: key)
+            let blockStart = key * blockSize
+            removeCachedRangeLocked(blockStart..<(blockStart + blockSize))
         }
     }
 
@@ -609,17 +710,26 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         }
 
         guard http.statusCode == 200 || http.statusCode == 206 else {
+            activeTask = nil
+            isTaskSuspended = false
+            activeGeneration &+= 1
+            activeTaskEnded = true
             if http.statusCode == 416 {
                 if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
                    let total = Self.parseUnsatisfiableRangeTotal(rangeHeader), total >= 0 {
                     totalLength = total
+                } else if activeTaskStart > 0 {
+                    totalLength = totalLength >= 0 ? min(totalLength, activeTaskStart) : activeTaskStart
                 }
                 if totalLength >= 0, activeTaskStart >= totalLength {
-                    activeTaskEnded = true
+                    lastTaskHadError = false
+                    checkFullCacheCompletionLocked()
                 } else {
+                    lastTaskHadError = true
                     terminalError = URLError(.badServerResponse)
                 }
             } else {
+                lastTaskHadError = true
                 terminalError = URLError(.badServerResponse)
             }
             condition.broadcast()
@@ -637,6 +747,9 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
                     }
                     activeTaskStart = parsed.start
                     activeTaskOffset = parsed.start
+                    if let end = parsed.end, end >= parsed.start {
+                        activeTaskEnd = end
+                    }
                 }
             }
         } else if http.statusCode == 200 {
@@ -651,6 +764,7 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
             }
             activeTaskStart = 0
             activeTaskOffset = 0
+            activeTaskEnd = -1
         }
 
         condition.broadcast()
@@ -668,8 +782,11 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         }
         let writeOffset = activeTaskOffset
         writeToStorageLocked(at: writeOffset, data: data)
-        activeTaskOffset += Int64(data.count)
-        consecutiveErrors = 0
+        activeTaskOffset = Self.safeAdd(activeTaskOffset, Int64(data.count)) ?? Int64.max
+        if activeTaskOffset > cursor {
+            consecutiveErrors = 0
+        }
+        updateBackpressureLocked()
         condition.broadcast()
         condition.unlock()
     }
@@ -682,18 +799,22 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
             return
         }
         activeTask = nil
+        isTaskSuspended = false
         activeTaskEnded = true
         if let error = error as NSError?, error.code != NSURLErrorCancelled {
+            lastTaskHadError = true
             consecutiveErrors += 1
             if consecutiveErrors >= Self.maxConsecutiveRetries {
                 terminalError = error
             }
+        } else {
+            lastTaskHadError = false
         }
         condition.broadcast()
         condition.unlock()
     }
 
-    private static func parseContentRange(_ header: String) -> (start: Int64, total: Int64?)? {
+    private static func parseContentRange(_ header: String) -> (start: Int64, end: Int64?, total: Int64?)? {
         // Format: "bytes 0-131071/34567890" or "bytes 0-131071/*"
         let parts = header.split(separator: " ")
         guard parts.count == 2 else { return nil }
@@ -701,8 +822,9 @@ extension ChunkedHTTPMediaSource: URLSessionDataDelegate {
         guard rangeAndTotal.count == 2 else { return nil }
         let bounds = rangeAndTotal[0].split(separator: "-")
         guard let start = bounds.first.flatMap({ Int64($0) }) else { return nil }
+        let end = bounds.count >= 2 ? Int64(bounds[1]) : nil
         let total = rangeAndTotal[1] == "*" ? nil : Int64(rangeAndTotal[1])
-        return (start, total)
+        return (start, end, total)
     }
 
     private static func parseUnsatisfiableRangeTotal(_ header: String) -> Int64? {

@@ -126,14 +126,15 @@ final class NeteaseArtistStore {
         }) ?? [:]
     }
     init(client: NeteaseMusicClient = NeteaseMusicClient(), directory: URL? = nil,
-         artworkSession: URLSession? = nil) {
+         artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil) {
         self.client = client
+        let hasCustomDirectory = directory != nil
         let directory = directory ?? AppStoragePaths.neteaseArtistsCache
         self.directory = directory
         pageCache = NeteasePageCache(directory: directory.appendingPathComponent("Pages"))
         portraitCache = NeteasePageCache(directory: directory.appendingPathComponent("Portraits"),
                                          capacity: 4_096, maxCapacity: 4_096)
-        let artwork = artworkSession.map { NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: $0) } ?? .shared
+        let artwork = artworkCache ?? ((artworkSession != nil || hasCustomDirectory) ? NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: artworkSession) : .shared)
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pageCache, session: sessionScope)
         artworkLoader.scope = { [weak self] in self?.scope }
@@ -206,6 +207,7 @@ final class NeteaseArtistStore {
         guard token == revision, isReady, !Task.isCancelled else { return }
         if let task = tasks[key] { await task.value; return }
         let task = sessionScope.task { [self] in
+            defer { if token == revision { tasks.removeValue(forKey: key) } }
             do {
                 let change = try await operation()
                 try check(token)
@@ -225,7 +227,6 @@ final class NeteaseArtistStore {
         }
         tasks[key] = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        if token == revision { tasks.removeValue(forKey: key) }
     }
     private func check(_ token: UUID) throws {
         try Task.checkCancellation()
@@ -559,7 +560,6 @@ final class NeteaseArtistStore {
                         }
                         unhydratedSubscribedAlbumIDs.remove(id)
                         albumAdditions.stamp(id, at: now)
-                        albumAdditions.observe(previous: previous.map(\.id), current: updated.map(\.id), now: now)
                         subscriptionWriteVersion += 1
                         confirmedAlbumWrites[id] = subscriptionWriteVersion
                         subscribedAlbums = updated
@@ -581,7 +581,7 @@ final class NeteaseArtistStore {
             var updated = previous
             updated.removeAll { $0.id == id }
             unhydratedSubscribedAlbumIDs.remove(id)
-            albumAdditions.observe(previous: previous.map(\.id), current: updated.map(\.id), now: now)
+            albumAdditions.remove(id)
             subscriptionWriteVersion += 1
             confirmedAlbumWrites[id] = subscriptionWriteVersion
             subscribedAlbums = updated
@@ -656,6 +656,9 @@ final class NeteaseArtistStore {
     }
     func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
+    func resolveArtworkFile(_ remote: URL, cachedOnly: Bool = false) async -> URL? {
+        await artworkLoader.resolveFile(remote, cachedOnly: cachedOnly)
+    }
     func requestArtwork(_ urls: [URL], demand: NeteaseArtworkCache.Demand = .standard) {
         artworkLoader.request(urls, demand: demand)
     }

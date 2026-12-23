@@ -70,7 +70,7 @@ final class OnlineAudioCacheStore {
             guard limit != oldValue else { return }
             defaults.set(limit.rawValue, forKey: AppDefaultsKey.onlineAudioCacheLimitMB)
             if !limit.isEnabled {
-                Task { await clearCache() }
+                scheduleDisableClear()
             } else {
                 schedulePrune()
             }
@@ -94,7 +94,7 @@ final class OnlineAudioCacheStore {
     @ObservationIgnored private var storageTask: Task<Void, Never>?
 
     init(directory: URL, defaults: UserDefaults = .standard) {
-        self.root = directory
+        self.root = Self.canonicalFileURL(directory)
         self.defaults = defaults
         if let stored = defaults.object(forKey: AppDefaultsKey.onlineAudioCacheLimitMB) as? Int,
            let parsed = OnlineAudioCacheLimit(rawValue: stored) {
@@ -105,6 +105,27 @@ final class OnlineAudioCacheStore {
         self.allowsCellular = defaults.object(forKey: AppDefaultsKey.onlineAudioCacheCellular) as? Bool ?? false
     }
 
+    nonisolated static func canonicalFileURL(_ url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let manager = FileManager.default
+        if manager.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var current = standardized
+        var trailing: [String] = []
+        while current.path != "/" && !current.path.isEmpty && !manager.fileExists(atPath: current.path) {
+            trailing.append(current.lastPathComponent)
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+
     func open(owner: Int64) {
         currentOwner = owner
         let openedAt = Date()
@@ -113,15 +134,16 @@ final class OnlineAudioCacheStore {
         let audioDir = audioDirectory(owner)
         let byteLimit = limit.byteLimit
         enqueueStorage { [weak self] in
-            let bytes = await Self.prepareOwnerStorage(
+            let result = await Self.prepareOwnerStorage(
                 root: root,
                 accountDir: accountDir,
                 audioDir: audioDir,
                 byteLimit: byteLimit,
                 stalePartialCutoff: openedAt
             )
+            Self.notifyInvalidatedFiles(result.removed)
             guard let self, self.currentOwner == owner else { return }
-            self.cachedBytes = bytes
+            self.cachedBytes = result.remainingBytes
         }
     }
 
@@ -136,7 +158,8 @@ final class OnlineAudioCacheStore {
         }
         let accountDir = accountDirectory(owner)
         enqueueStorage { [weak self] in
-            await Self.removeDirectory(accountDir)
+            let removed = await Self.removeDirectoryCollectingFiles(accountDir)
+            Self.notifyInvalidatedFiles(removed)
             guard let self, self.currentOwner == nil else { return }
             let bytes = await Self.directorySize(self.root)
             if self.currentOwner == nil {
@@ -209,7 +232,7 @@ final class OnlineAudioCacheStore {
                             return
                         }
                         let effectiveLimit = self.limit.byteLimit
-                        let updatedBytes = await Self.commitCompletedPartial(
+                        let result = await Self.commitCompletedPartial(
                             partialURL: completedPartialURL,
                             audioDir: audioDir,
                             destination: destination,
@@ -219,8 +242,11 @@ final class OnlineAudioCacheStore {
                             byteLimit: min(byteLimit, effectiveLimit),
                             reportedSize: size
                         )
-                        if let updatedBytes, self.currentOwner == owner {
-                            self.cachedBytes = updatedBytes
+                        if let result {
+                            Self.notifyInvalidatedFiles(result.removed)
+                            if self.currentOwner == owner {
+                                self.cachedBytes = result.remainingBytes
+                            }
                         }
                     }
                 }
@@ -236,31 +262,40 @@ final class OnlineAudioCacheStore {
     }
 
     func refreshUsage() async {
-        if let pending = storageTask {
-            await pending.value
-        }
-        let targetDir = currentOwner.map(audioDirectory) ?? root
-        let bytes = await Self.directorySize(targetDir)
-        guard targetDir == (currentOwner.map(audioDirectory) ?? root) else { return }
-        cachedBytes = bytes
-    }
-
-    func clearCache() async {
-        guard !isClearing else { return }
-        isClearing = true
-        defer { isClearing = false }
-        pruneTask?.cancel()
-        pruneTask = nil
-        let target = currentOwner.map(accountDirectory) ?? root
         let task = enqueueStorage { [weak self] in
-            await Self.removeDirectory(target)
             guard let self else { return }
-            self.cachedBytes = 0
+            let targetDir = self.currentOwner.map(self.audioDirectory) ?? self.root
+            let bytes = await Self.directorySize(targetDir)
+            guard targetDir == (self.currentOwner.map(self.audioDirectory) ?? self.root) else { return }
+            self.cachedBytes = bytes
         }
         await task.value
     }
 
+    func clearCache() async {
+        pruneTask?.cancel()
+        pruneTask = nil
+        let wasClearing = isClearing
+        isClearing = true
+        let task = enqueueStorage { [weak self] in
+            guard let self else { return }
+            let target = self.currentOwner.map(self.accountDirectory) ?? self.root
+            let removed = await Self.removeDirectoryCollectingFiles(target)
+            Self.notifyInvalidatedFiles(removed)
+            self.cachedBytes = 0
+        }
+        await task.value
+        if !wasClearing {
+            isClearing = false
+        }
+    }
+
     // MARK: - Private
+
+    private static func notifyInvalidatedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        NotificationCenter.default.post(name: .neomusicLocalAudioFilesInvalidated, object: urls)
+    }
 
     @discardableResult
     private func enqueueStorage(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
@@ -273,6 +308,23 @@ final class OnlineAudioCacheStore {
         return task
     }
 
+    private func scheduleDisableClear() {
+        pruneTask?.cancel()
+        pruneTask = nil
+        pruneTask = enqueueStorage { [weak self] in
+            guard !Task.isCancelled, let self, !self.limit.isEnabled else { return }
+            let wasClearing = self.isClearing
+            self.isClearing = true
+            defer { if !wasClearing { self.isClearing = false } }
+            let target = self.currentOwner.map(self.accountDirectory) ?? self.root
+            let removed = await Self.removeDirectoryCollectingFiles(target)
+            Self.notifyInvalidatedFiles(removed)
+            if !self.limit.isEnabled {
+                self.cachedBytes = 0
+            }
+        }
+    }
+
     private func schedulePrune() {
         pruneTask?.cancel()
         guard let owner = currentOwner else { return }
@@ -280,18 +332,19 @@ final class OnlineAudioCacheStore {
         let byteLimit = limit.byteLimit
         pruneTask = enqueueStorage { [weak self] in
             guard !Task.isCancelled else { return }
-            let bytes = await Self.pruneDirectory(audioDir, byteLimit: byteLimit, preserving: nil)
+            let result = await Self.pruneDirectory(audioDir, byteLimit: byteLimit, preserving: nil)
+            Self.notifyInvalidatedFiles(result.removed)
             guard !Task.isCancelled, let self, self.currentOwner == owner else { return }
-            self.cachedBytes = bytes
+            self.cachedBytes = result.remainingBytes
         }
     }
 
     private func accountDirectory(_ owner: Int64) -> URL {
-        root.appendingPathComponent(String(owner), isDirectory: true)
+        Self.canonicalFileURL(root.appendingPathComponent(String(owner), isDirectory: true))
     }
 
     private func audioDirectory(_ owner: Int64) -> URL {
-        accountDirectory(owner).appendingPathComponent("Audio", isDirectory: true)
+        Self.canonicalFileURL(accountDirectory(owner).appendingPathComponent("Audio", isDirectory: true))
     }
 
     nonisolated static func cacheKey(songID: Int64, quality: NeteaseMusicQuality, version: String?) -> String {
@@ -316,6 +369,11 @@ final class OnlineAudioCacheStore {
         return true
     }
 
+    private struct PruneResult: Sendable {
+        let remainingBytes: Int64
+        let removed: [URL]
+    }
+
     @concurrent
     private static func prepareOwnerStorage(
         root: URL,
@@ -323,10 +381,13 @@ final class OnlineAudioCacheStore {
         audioDir: URL,
         byteLimit: Int64,
         stalePartialCutoff: Date
-    ) async -> Int64 {
+    ) async -> PruneResult {
         let manager = FileManager.default
-        if let entries = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            for entry in entries where entry.standardizedFileURL != accountDir.standardizedFileURL {
+        let canonicalAccountPath = canonicalFileURL(accountDir).path
+        var removed: [URL] = []
+        if let entries = try? manager.contentsOfDirectory(at: canonicalFileURL(root), includingPropertiesForKeys: nil) {
+            for entry in entries where canonicalFileURL(entry).path != canonicalAccountPath {
+                removed.append(contentsOf: collectRegularFilesSync(in: entry))
                 try? manager.removeItem(at: entry)
             }
         }
@@ -345,10 +406,13 @@ final class OnlineAudioCacheStore {
             }
         }
         if byteLimit <= 0 {
+            removed.append(contentsOf: collectRegularFilesSync(in: audioDir))
             try? manager.removeItem(at: audioDir)
-            return 0
+            return PruneResult(remainingBytes: 0, removed: removed)
         }
-        return await pruneDirectory(audioDir, byteLimit: byteLimit, preserving: nil)
+        let pruned = await pruneDirectory(audioDir, byteLimit: byteLimit, preserving: nil)
+        removed.append(contentsOf: pruned.removed)
+        return PruneResult(remainingBytes: pruned.remainingBytes, removed: removed)
     }
 
     @concurrent
@@ -361,7 +425,7 @@ final class OnlineAudioCacheStore {
         maxSingleFileBytes: Int64,
         byteLimit: Int64,
         reportedSize: Int64
-    ) async -> Int64? {
+    ) async -> PruneResult? {
         let manager = FileManager.default
         guard manager.fileExists(atPath: partialURL.path) else { return nil }
         defer { try? manager.removeItem(at: partialURL) }
@@ -411,13 +475,13 @@ final class OnlineAudioCacheStore {
     }
 
     @concurrent
-    private static func pruneDirectory(_ directory: URL, byteLimit: Int64, preserving protectedFile: URL?) async -> Int64 {
+    private static func pruneDirectory(_ directory: URL, byteLimit: Int64, preserving protectedFile: URL?) async -> PruneResult {
         let manager = FileManager.default
         guard let urls = try? manager.contentsOfDirectory(
-            at: directory,
+            at: canonicalFileURL(directory),
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
-        ) else { return 0 }
+        ) else { return PruneResult(remainingBytes: 0, removed: []) }
 
         struct Entry {
             let url: URL
@@ -433,26 +497,29 @@ final class OnlineAudioCacheStore {
                   let size = values.fileSize else { continue }
             let size64 = Int64(size)
             total += size64
-            entries.append(Entry(url: url, size: size64, modified: values.contentModificationDate ?? .distantPast))
+            entries.append(Entry(url: canonicalFileURL(url), size: size64, modified: values.contentModificationDate ?? .distantPast))
         }
 
+        var removed: [URL] = []
         guard byteLimit > 0 else {
             for entry in entries {
                 try? manager.removeItem(at: entry.url)
+                removed.append(entry.url)
             }
-            return 0
+            return PruneResult(remainingBytes: 0, removed: removed)
         }
 
         if total > byteLimit {
             let sorted = entries.sorted { $0.modified < $1.modified }
-            let protectedPath = protectedFile?.standardizedFileURL.path
+            let protectedPath = protectedFile.map { canonicalFileURL($0).path }
             for entry in sorted where total > byteLimit {
-                if let protectedPath, entry.url.standardizedFileURL.path == protectedPath { continue }
+                if let protectedPath, entry.url.path == protectedPath { continue }
                 try? manager.removeItem(at: entry.url)
+                removed.append(entry.url)
                 total -= entry.size
             }
         }
-        return max(0, total)
+        return PruneResult(remainingBytes: max(0, total), removed: removed)
     }
 
     @concurrent
@@ -463,7 +530,7 @@ final class OnlineAudioCacheStore {
     nonisolated private static func directorySizeSync(_ directory: URL) -> Int64 {
         let manager = FileManager.default
         guard let enumerator = manager.enumerator(
-            at: directory,
+            at: canonicalFileURL(directory),
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return 0 }
@@ -478,8 +545,27 @@ final class OnlineAudioCacheStore {
         return total
     }
 
+    nonisolated private static func collectRegularFilesSync(in directory: URL) -> [URL] {
+        let manager = FileManager.default
+        let canonical = canonicalFileURL(directory)
+        guard let enumerator = manager.enumerator(
+            at: canonical,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var files: [URL] = []
+        for case let url as URL in enumerator {
+            if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                files.append(canonicalFileURL(url))
+            }
+        }
+        return files
+    }
+
     @concurrent
-    private static func removeDirectory(_ directory: URL) async {
+    private static func removeDirectoryCollectingFiles(_ directory: URL) async -> [URL] {
+        let files = collectRegularFilesSync(in: directory)
         try? FileManager.default.removeItem(at: directory)
+        return files
     }
 }

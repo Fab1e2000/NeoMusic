@@ -23,7 +23,13 @@ extension AppContainer {
     }
 
     var downloadedPlaylists: [LibraryPlaylistItem] {
-        let candidates = playlistLibrary.downloadedSnapshotItems + playlistLibrary.playlists.filter { !$0.isReadOnly }
+        let editable = playlistLibrary.playlists.filter { !$0.isReadOnly }
+        let editableIDs = Set(editable.map(\.id))
+        let snapshots = playlistLibrary.downloadedSnapshotItems.filter { snapshot in
+            guard let alias = playlistLibrary.downloadedOnlineAliases[snapshot.id] else { return true }
+            return !editableIDs.contains(alias)
+        }
+        let candidates = snapshots + editable
         return candidates.compactMap { candidate in
             for song in downloadedPlaylistSourceSongs(candidate.id) {
                 guard let available = downloadedPlaylistSong(song) else { continue }
@@ -60,6 +66,12 @@ extension AppContainer {
     }
 
     func downloadedAlbumSongs(_ id: String) -> [LibrarySongItem] {
+        if let onlineAlbumID = CatalogRouteIdentity.parseAlbumID(id) {
+            return downloadedSongs.filter { song in
+                (song.albumID == id || song.onlineAlbumID == onlineAlbumID)
+                    && !deletedAlbums.ids.contains(song.albumID)
+            }.sorted(by: LibrarySongItem.albumOrder)
+        }
         let downloadedIDs = downloads.downloadedSongIDs
         guard let ids = songLibrary.albumIndex.songIDsByAlbum[id] else { return [] }
         return ids.compactMap { songID -> LibrarySongItem? in
