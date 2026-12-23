@@ -257,34 +257,39 @@ final class PlaybackAudioBackend {
         }
         player.onEnded = { [weak self, weak observed] in
             guard let self, self.player === observed, self.isPlaying else { return }
-            if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
-                return
-            }
-            if (self.isCrossfading || self.preparedResource?.isValid == true), self.incoming.itemID != nil, self.incoming.error == nil {
-                if let armedStart = self.gaplessStart {
-                    var effectiveStart = armedStart
-                    if self.player.localNode == nil, self.incoming.localNode == nil,
-                       let refined = self.gaplessLatencyAdjustedEndHostTime() {
-                        self.gaplessStart = refined
-                        self.incoming.updateScheduledHostTime(refined)
-                        effectiveStart = refined
-                    }
-                    let now = self.graph.lastRenderHostTime ?? mach_absolute_time()
-                    let tailMargin = AVAudioTime.hostTime(forSeconds: 0.08 + (self.player.effects?.latency ?? 0))
-                    if now < effectiveStart &+ tailMargin {
-                        self.gaplessOutgoingEnded = true
-                        self.updateMonitorSchedule()
-                        return
-                    }
-                } else if !self.isCrossfading {
-                    self.incoming.play()
+            self.handleOutgoingPlaybackEnded()
+        }
+    }
+
+    private func handleOutgoingPlaybackEnded() {
+        guard isPlaying else { return }
+        if isCrossfading, mixStartHostTime != nil, player.localNode == nil {
+            return
+        }
+        if (isCrossfading || preparedResource?.isValid == true), incoming.itemID != nil, incoming.error == nil {
+            if let armedStart = gaplessStart {
+                var effectiveStart = armedStart
+                if player.localNode == nil, incoming.localNode == nil,
+                   let refined = gaplessLatencyAdjustedEndHostTime() {
+                    gaplessStart = refined
+                    incoming.updateScheduledHostTime(refined)
+                    effectiveStart = refined
                 }
-                self.finishAutomaticHandoff()
-            } else {
-                self.stopPlaybackForCompletion()
-                let snapshot = self.makeSnapshot()
-                self.onFinished?(self.generation, snapshot)
+                let now = graph.lastRenderHostTime ?? mach_absolute_time()
+                let tailMargin = AVAudioTime.hostTime(forSeconds: 0.08 + (player.effects?.latency ?? 0))
+                if now < effectiveStart &+ tailMargin {
+                    gaplessOutgoingEnded = true
+                    updateMonitorSchedule()
+                    return
+                }
+            } else if !isCrossfading {
+                incoming.play()
             }
+            finishAutomaticHandoff()
+        } else {
+            stopPlaybackForCompletion()
+            let snapshot = makeSnapshot()
+            onFinished?(generation, snapshot)
         }
     }
 
@@ -389,8 +394,15 @@ final class PlaybackAudioBackend {
         if graph.autoMixEnabled || mixStartHostTime != nil { return }
         if !enabled {
             cancelFade()
-        } else {
-            cancelGapless()
+        } else if isGaplessArmed {
+            // An imminent gapless handoff (<1.5s from track end) is already scheduled or waiting
+            // for tail promotion; never cancel it and leave an exhausted outgoing deck stranded.
+            if gaplessOutgoingEnded || player.hasFinishedPlayback {
+                finishAutomaticHandoff()
+            }
+            updateMonitorSchedule()
+            emitSnapshot(force: true)
+            return
         }
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -685,6 +697,10 @@ final class PlaybackAudioBackend {
                 updateFade(elapsed: elapsed, duration: duration)
             }
             updateGapless(elapsed: elapsed, duration: duration)
+            if isPlaying, !isCrossfading, !isGaplessArmed, mixStartHostTime == nil,
+               player.hasFinishedPlayback {
+                handleOutgoingPlaybackEnded()
+            }
         }
         if player !== monitoredDeck {
             elapsed = player.currentPlaybackTime
@@ -734,7 +750,16 @@ final class PlaybackAudioBackend {
         graph.autoMixEnabled = enabled
         crossfadeEnabled = enabled ? false : requestedCrossfadeEnabled
         cancelFade()
-        cancelGapless()
+        // If an imminent gapless handoff has already started or the outgoing track already ended,
+        // complete or preserve that handoff before reconfiguring the audio graph so the ended deck
+        // is never left stranded with no completion callback.
+        if isGaplessArmed {
+            if gaplessOutgoingEnded || player.hasFinishedPlayback {
+                finishAutomaticHandoff()
+            } else {
+                cancelGapless()
+            }
+        }
         discardAutoMix()
         if enabled {
             let playerNeeds = player.itemID != nil && player.needsAutoMixAttachment
@@ -746,8 +771,8 @@ final class PlaybackAudioBackend {
                 if playerNeeds { player.attachAutoMixWhileStopped() }
                 if incomingNeeds { incoming.attachAutoMixWhileStopped() }
                 graph.engine.prepare()
-                if player.itemID != nil { player.resumeAfterGraphReconfiguration() }
                 if incoming.itemID != nil { incoming.resumeAfterGraphReconfiguration() }
+                if player.itemID != nil { player.resumeAfterGraphReconfiguration() }
             }
         }
         prepareAutoMix()

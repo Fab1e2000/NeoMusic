@@ -17,6 +17,7 @@
     private var finished = false
     private var isPlayingState = false
     private var wantsPlayback = false
+    private var needsReschedule = false
     private var scheduleGeneration = 0
     private var lastRenderedFrame: AVAudioFramePosition = 0
 
@@ -80,9 +81,17 @@
 
     func play(atHostTime hostTime: UInt64? = nil) {
         wantsPlayback = true
+        let resumeFrame: AVAudioFramePosition? = pausedTime.map {
+            AVAudioFramePosition((Self.clampedSeconds($0, duration: Double(totalFrames) / sampleRate) * sampleRate).rounded())
+        }
         pausedTime = nil
-        if finished {
+        if finished || (totalFrames > 0 && (lastRenderedFrame >= totalFrames || (resumeFrame ?? 0) >= totalFrames)) {
             scheduleFrom(frame: 0, startPlaying: true, atHostTime: hostTime)
+            return
+        }
+        if needsReschedule {
+            let frame = resumeFrame ?? lastRenderedFrame
+            scheduleFrom(frame: frame, startPlaying: true, atHostTime: hostTime)
             return
         }
         startEngineAndNodeIfNeeded(atHostTime: hostTime)
@@ -135,6 +144,7 @@
             playerNode.pause()
             isPlayingState = false
         }
+        needsReschedule = true
         pausedTime = position
     }
 
@@ -192,6 +202,7 @@
         anchoredFrame = min(max(0, frame), totalFrames)
         lastRenderedFrame = anchoredFrame
         finished = false
+        needsReschedule = false
 
         guard totalFrames > 0, anchoredFrame < totalFrames else {
             isPlayingState = false
@@ -250,11 +261,14 @@
     }
 
     private func handleSegmentCompleted(generation: Int) {
-        guard generation == scheduleGeneration, isPlayingState, graph.engine.isRunning else { return }
+        guard generation == scheduleGeneration else { return }
+        let wasActivelyPlaying = isPlayingState && graph.engine.isRunning
         isPlayingState = false
-        wantsPlayback = false
         finished = true
+        lastRenderedFrame = totalFrames
         pausedTime = duration
+        guard wasActivelyPlaying else { return }
+        wantsPlayback = false
         onEnded?()
     }
 

@@ -285,7 +285,7 @@ extension PlaybackAudioBackend {
         let overlap = min(crossfadeDuration, max(0, duration - 1), nextDuration / 2)
         guard overlap > 0 else { return }
         if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed,
-           incoming.isReadyForHandoff(bufferedFor: duration - elapsed) {
+           incoming.isReadyForHandoff(bufferedFor: min(duration - elapsed, 1.5)) {
             fadeStart = elapsed
             isCrossfading = true
             incoming.volume = 0

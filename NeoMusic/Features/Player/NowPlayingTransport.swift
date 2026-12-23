@@ -631,7 +631,10 @@ extension NowPlayingModel {
 
     private func handleEnginePlaybackError(_ error: String, audio: LocalPlaybackEngine) {
         pauseReportingSegment()
-        let resumePosition = max(0, audio.elapsed)
+        let rawResumePosition = max(0, audio.elapsed)
+        let resumePosition: Double = (audio.duration > 2 && rawResumePosition >= audio.duration - 1.5)
+            ? max(0, audio.duration - 2.0)
+            : rawResumePosition
         if abs(elapsed - resumePosition) > 0.0001 {
             updatingTime = true
             elapsed = resumePosition

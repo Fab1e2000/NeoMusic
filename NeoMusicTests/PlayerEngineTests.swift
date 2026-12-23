@@ -187,6 +187,43 @@ import XCTest
         XCTAssertFalse(engine.isCrossfading)
     }
 
+    func testEnablingCrossfadeOrAutoMixNearTrackEndAdvancesCleanlyWithoutStalling() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 3)
+        let second = try PlayerTestFixtures.silentAudio(seconds: 5)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+
+        // 1. Toggle Crossfade ON while inside the final 1.2s gapless-armed window.
+        do {
+            let engine = LocalPlaybackEngine()
+            defer { engine.shutdown() }
+            var advances = 0
+            engine.onAdvanced = { _ in advances += 1 }
+            engine.load(url: first, nextURL: second, position: 2.1, autoplay: true)
+            try await Task.sleep(for: .milliseconds(250))
+            engine.crossfadeDuration = 4
+            engine.crossfadeEnabled = true
+            try await waitUntil({ advances == 1 }, seconds: 4)
+            XCTAssertTrue(engine.isPlaying)
+            XCTAssertNil(engine.error)
+            XCTAssertEqual(engine.duration, 5, accuracy: 0.15)
+        }
+
+        // 2. Toggle AutoMix ON while inside the final 1.2s gapless-armed window.
+        do {
+            let engine = LocalPlaybackEngine()
+            defer { engine.shutdown() }
+            var advances = 0
+            engine.onAdvanced = { _ in advances += 1 }
+            engine.load(url: first, nextURL: second, position: 2.2, autoplay: true)
+            try await Task.sleep(for: .milliseconds(250))
+            engine.autoMixEnabled = true
+            try await waitUntil({ advances == 1 }, seconds: 4)
+            XCTAssertTrue(engine.isPlaying)
+            XCTAssertNil(engine.error)
+            XCTAssertEqual(engine.duration, 5, accuracy: 0.15)
+        }
+    }
+
     func testInterruptionResumesOnlyPreservedIntent() async throws {
         let url = try PlayerTestFixtures.silentAudio(seconds: 4)
         defer { try? FileManager.default.removeItem(at: url) }

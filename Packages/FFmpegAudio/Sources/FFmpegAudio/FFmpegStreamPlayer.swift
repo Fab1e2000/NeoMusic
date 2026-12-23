@@ -658,7 +658,10 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             drainRenderEvents(sessionID: sessionID)
 
             // 1. Process any pending seek request immediately.
-            if let (seekTarget, epoch) = takePendingSeek(sessionID: sessionID) {
+            if let (rawSeekTarget, epoch) = takePendingSeek(sessionID: sessionID) {
+                let seekTarget = durationSeconds > 0.5
+                    ? min(max(0, rawSeekTarget), max(0, durationSeconds - 0.25))
+                    : max(0, rawSeekTarget)
                 ff_audio_clear_interrupt(decoder)
                 source.clearInterrupt(epoch: epoch)
                 ringBuffer.reset(ptsSeconds: seekTarget, matchingSessionID: sessionID)

@@ -487,7 +487,8 @@ final class NowPlayingModel {
         playbackIntent &+= 1
         errorMessage = nil
         isPlaying = true
-        startCurrent(at: elapsed)
+        let safePosition: Double = (duration > 2 && elapsed >= duration - 1.5) ? 0 : max(0, elapsed)
+        startCurrent(at: safePosition)
     }
 
     func skipForward() {

@@ -393,6 +393,22 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(model.crossfadeDuration, 4)
     }
 
+    func testRetryCurrentPlaybackNearEndOfTrackRestartsFromZero() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try PlayerTestFixtures.silentAudio(seconds: 10)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let track = LibrarySongItem(id: "end-retry", title: "End", artist: "A", album: "B", albumArtist: "A", trackNumber: 1, artwork: .missing, duration: 10)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [track], currentIndex: 0, isPlaying: false, elapsed: 9.8, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in file }, persistenceURL: root.appendingPathComponent("queue.json"))
+        model.retryCurrentPlayback()
+        XCTAssertTrue(model.isPlaying)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.elapsed, 0, accuracy: 0.25)
+    }
+
     func testCircularUpcomingReorderPreservesCurrentOccurrence() {
         let model = NowPlayingModel(queue: [song("a"), song("b"), song("a"), song("d")], currentIndex: 2, isPlaying: false)
         let current = model.entryIDs[2]
