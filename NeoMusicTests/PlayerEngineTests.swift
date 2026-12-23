@@ -164,6 +164,29 @@ import XCTest
         XCTAssertFalse(engine.isPlaying)
     }
 
+    func testConfigurableCrossfadeDurationTriggersEarlierAndRespectsGaplessBypass() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 10)
+        let second = try PlayerTestFixtures.silentAudio(seconds: 14)
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+
+        let engine = LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.crossfadeDuration = 6
+        engine.crossfadeEnabled = true
+        // At 4.6s remaining (~5.4s elapsed), a 6s crossfade should immediately engage.
+        engine.load(url: first, nextURL: second, position: 4.6, autoplay: true)
+        try await waitUntil({ engine.isCrossfading })
+        XCTAssertTrue(engine.isCrossfading)
+
+        // Same-album gapless preference must bypass conservative crossfade.
+        engine.stop()
+        let gaplessFirst = PlaybackResource(url: first)
+        let gaplessSecond = PlaybackResource(url: second, prefersGaplessTransition: true)
+        engine.load(resource: gaplessFirst, next: gaplessSecond, position: 4.6, autoplay: true)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(engine.isCrossfading)
+    }
+
     func testInterruptionResumesOnlyPreservedIntent() async throws {
         let url = try PlayerTestFixtures.silentAudio(seconds: 4)
         defer { try? FileManager.default.removeItem(at: url) }

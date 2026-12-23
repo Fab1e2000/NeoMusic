@@ -279,10 +279,10 @@ extension PlaybackAudioBackend {
         guard crossfadeEnabled, !graph.autoMixEnabled, preparedResource?.prefersGaplessTransition != true, !isSelfRepeatPrepared,
               isPlaying, !player.isLoading,
               let elapsed, let duration,
-              duration > 3,
+              duration > 2,
               (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
               let nextDuration = incoming.playbackDuration else { return }
-        let overlap = min(3, nextDuration / 2)
+        let overlap = min(crossfadeDuration, max(0, duration - 1), nextDuration / 2)
         guard overlap > 0 else { return }
         if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed,
            incoming.isReadyForHandoff(bufferedFor: duration - elapsed) {
@@ -292,9 +292,10 @@ extension PlaybackAudioBackend {
             incoming.play()
         }
         guard let start = fadeStart else { return }
-        let fraction = Float(min(1, max(0, (elapsed - start) / max(0.01, duration - start))))
-        player.volume = 1 - fraction
-        incoming.volume = fraction
+        let fraction = min(1.0, max(0.0, (elapsed - start) / max(0.01, duration - start)))
+        let gains = AutoMixFadeEnvelope.gains(at: fraction)
+        player.volume = gains.outgoing
+        incoming.volume = gains.incoming
     }
 
     var canPreloadNetwork: Bool { isPlaying && player.hasPreloadHeadroom }

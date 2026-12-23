@@ -306,6 +306,93 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(model.isPlaying)
     }
 
+    func testSongTransitionStyleMutualExclusionPersistenceAndPlayerButtonBinding() {
+        let suite = "NeoMusic.SongTransitionTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        _ = model.ensureAudioEngine()
+        let source = NeoMusicPlaybackSource(model: model)
+
+        // Default: both transitions off, style defaults to AutoMix, crossfade duration defaults to 4s.
+        XCTAssertFalse(model.isSongTransitionEnabled)
+        XCTAssertEqual(model.songTransitionStyle, .autoMix)
+        XCTAssertEqual(model.crossfadeDuration, 4)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+        XCTAssertFalse(source.isCrossfadeEnabled)
+
+        // Switch style to conservative crossfade and enable via Settings master toggle.
+        model.songTransitionStyle = .crossfade
+        model.crossfadeDuration = 7
+        model.isSongTransitionEnabled = true
+        XCTAssertTrue(source.isCrossfadeEnabled)
+        XCTAssertFalse(model.isAutoMixEnabled)
+        XCTAssertTrue(model.isConservativeCrossfadeEnabled)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertTrue(engine.crossfadeEnabled)
+        XCTAssertEqual(engine.crossfadeDuration, 7)
+
+        // Player button toggles off both, then back on -> restores selected crossfade style.
+        source.toggleCrossfade()
+        XCTAssertFalse(model.isSongTransitionEnabled)
+        XCTAssertFalse(source.isCrossfadeEnabled)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        source.toggleCrossfade()
+        XCTAssertTrue(model.isSongTransitionEnabled)
+        XCTAssertEqual(model.songTransitionStyle, .crossfade)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertTrue(engine.crossfadeEnabled)
+
+        // Switching style to AutoMix while enabled disables crossfade and enables AutoMix (strict mutual exclusion).
+        model.songTransitionStyle = .autoMix
+        XCTAssertTrue(model.isAutoMixEnabled)
+        XCTAssertFalse(model.isConservativeCrossfadeEnabled)
+        XCTAssertTrue(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        // Out-of-range duration clamps cleanly to 1...12.
+        model.crossfadeDuration = 99
+        XCTAssertEqual(model.crossfadeDuration, 12)
+        model.crossfadeDuration = 0
+        XCTAssertEqual(model.crossfadeDuration, 1)
+
+        // Persistence across restart remembers crossfade style, enabled state, and duration.
+        model.songTransitionStyle = .crossfade
+        model.crossfadeDuration = 6
+        model.isSongTransitionEnabled = true
+
+        let restoredEngine = LocalPlaybackEngine()
+        let restored = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { restoredEngine })
+        defer { restored.shutdownPlayback() }
+        _ = restored.ensureAudioEngine()
+        XCTAssertTrue(restored.isSongTransitionEnabled)
+        XCTAssertEqual(restored.songTransitionStyle, .crossfade)
+        XCTAssertEqual(restored.crossfadeDuration, 6)
+        XCTAssertFalse(restoredEngine.autoMixEnabled)
+        XCTAssertTrue(restoredEngine.crossfadeEnabled)
+        XCTAssertEqual(restoredEngine.crossfadeDuration, 6)
+    }
+
+    func testLegacyAutoMixDefaultMigratesToSongTransitionEnabled() {
+        let suite = "NeoMusic.LegacyAutoMixMigration.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(true, forKey: AppDefaultsKey.autoMixEnabled)
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults)
+        defer { model.shutdownPlayback() }
+        XCTAssertTrue(model.isSongTransitionEnabled)
+        XCTAssertEqual(model.songTransitionStyle, .autoMix)
+        XCTAssertTrue(model.isAutoMixEnabled)
+        XCTAssertEqual(model.crossfadeDuration, 4)
+    }
+
     func testCircularUpcomingReorderPreservesCurrentOccurrence() {
         let model = NowPlayingModel(queue: [song("a"), song("b"), song("a"), song("d")], currentIndex: 2, isPlaying: false)
         let current = model.entryIDs[2]

@@ -54,6 +54,14 @@ struct PlaybackResource: Sendable {
         }
     }
 
+    nonisolated static let defaultCrossfadeDuration: Double = 4
+    nonisolated static let crossfadeDurationRange: ClosedRange<Double> = 1...12
+
+    nonisolated static func clampedCrossfadeDuration(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultCrossfadeDuration }
+        return min(max(value.rounded(), crossfadeDurationRange.lowerBound), crossfadeDurationRange.upperBound)
+    }
+
     var crossfadeEnabled = false {
         didSet {
             guard oldValue != crossfadeEnabled else { return }
@@ -62,6 +70,21 @@ struct PlaybackResource: Sendable {
             let seq = commandSequence
             enqueueBackend { backend in
                 backend.setCrossfadeEnabled(enabled, sequence: seq)
+            }
+        }
+    }
+
+    var crossfadeDuration: Double = LocalPlaybackEngine.defaultCrossfadeDuration {
+        didSet {
+            let clamped = Self.clampedCrossfadeDuration(crossfadeDuration)
+            if crossfadeDuration != clamped {
+                crossfadeDuration = clamped
+                return
+            }
+            guard oldValue != clamped else { return }
+            let seq = commandSequence
+            enqueueBackend { backend in
+                backend.setCrossfadeDuration(clamped, sequence: seq)
             }
         }
     }

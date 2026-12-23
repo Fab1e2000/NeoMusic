@@ -50,6 +50,7 @@ final class PlaybackAudioBackend {
     private var lastCanPreloadNetwork = false
     private var requestedCrossfadeEnabled = false
     var crossfadeEnabled = false
+    var crossfadeDuration: Double = LocalPlaybackEngine.defaultCrossfadeDuration
     var threshold: AutoMixThreshold = .standard
     var currentResource: PlaybackResource?
     var planID: UUID?
@@ -395,6 +396,13 @@ final class PlaybackAudioBackend {
         emitSnapshot(force: true)
     }
 
+    func setCrossfadeDuration(_ duration: Double, sequence: UInt64) {
+        latestSequence = max(latestSequence, sequence)
+        crossfadeDuration = LocalPlaybackEngine.clampedCrossfadeDuration(duration)
+        updateMonitorSchedule()
+        emitSnapshot(force: true)
+    }
+
     func play(generation: Int, sequence: UInt64) {
         guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
@@ -711,7 +719,8 @@ final class PlaybackAudioBackend {
         }
         if preparedResource != nil {
             let remaining = player.exactRemainingTime ?? ((duration ?? 0) > 0 && elapsed != nil ? duration! - elapsed! : nil)
-            if let remaining, remaining <= 4.5 {
+            let fastWindow = max(4.5, crossfadeEnabled ? crossfadeDuration + 1.5 : 4.5)
+            if let remaining, remaining <= fastWindow {
                 return .milliseconds(40)
             }
         }

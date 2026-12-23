@@ -23,7 +23,7 @@ import FrontAMPlayer
     }
     var isLoading: Bool { model.isLoading }
     var issue: String? { model.errorMessage }
-    var isCrossfadeEnabled: Bool { model.isAutoMixEnabled }
+    var isCrossfadeEnabled: Bool { model.isCrossfadeEnabled }
     var canAutomaticallyContinue: Bool { model.canAutomaticallyContinue }
     var isAutomaticContinuationEnabled: Bool { model.isAutomaticContinuationEnabled }
     var automaticContinuationDescription: String {
@@ -198,7 +198,7 @@ import FrontAMPlayer
     }
     func toggleShuffle() { model.isShuffled.toggle() }
     func cycleRepeatMode() { model.cycleRepeat() }
-    func toggleCrossfade() { model.isAutoMixEnabled.toggle() }
+    func toggleCrossfade() { model.toggleCrossfade() }
     func toggleAutomaticContinuation() { model.toggleAutomaticContinuation() }
     func moveUpcomingQueueItems(fromOffsets source: IndexSet, toOffset destination: Int) {
         model.reorderUpcoming(indices: upcomingQueueEntries.map(\.queueIndex), fromOffsets: source, toOffset: destination)

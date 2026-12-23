@@ -8,6 +8,11 @@ protocol PlaybackErrorClassifying: Error {
     var actionablePlaybackMessage: String? { get }
 }
 
+enum SongTransitionStyle: String, CaseIterable, Sendable {
+    case autoMix
+    case crossfade
+}
+
 @MainActor @Observable
 final class NowPlayingModel {
     enum RepeatMode: String, Codable, Sendable { case off, all, one }
@@ -293,8 +298,20 @@ final class NowPlayingModel {
         self.storedElapsed = elapsed
         self.playbackRetryDelays = playbackRetryDelays
         self.makeAudioEngine = makeAudioEngine
-        self.autoMixThreshold = AutoMixThreshold(rawValue: defaults.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard
-        self.isAutoMixEnabled = defaults.bool(forKey: AppDefaultsKey.autoMixEnabled)
+        self._autoMixThreshold = AutoMixThreshold(rawValue: defaults.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard
+        self._songTransitionStyle = SongTransitionStyle(rawValue: defaults.string(forKey: AppDefaultsKey.songTransitionStyle) ?? "") ?? .autoMix
+        if defaults.object(forKey: AppDefaultsKey.songTransitionEnabled) != nil {
+            self._isSongTransitionEnabled = defaults.bool(forKey: AppDefaultsKey.songTransitionEnabled)
+        } else {
+            self._isSongTransitionEnabled = defaults.bool(forKey: AppDefaultsKey.autoMixEnabled)
+        }
+        if defaults.object(forKey: AppDefaultsKey.crossfadeDuration) != nil {
+            self._crossfadeDuration = LocalPlaybackEngine.clampedCrossfadeDuration(
+                defaults.double(forKey: AppDefaultsKey.crossfadeDuration)
+            )
+        } else {
+            self._crossfadeDuration = LocalPlaybackEngine.defaultCrossfadeDuration
+        }
     }
 
     var hasCurrent: Bool { occurrences.indices.contains(currentIndex) }
@@ -336,11 +353,63 @@ final class NowPlayingModel {
             audio?.autoMixThreshold = autoMixThreshold
         }
     }
-    var isAutoMixEnabled: Bool = false {
+    var isSongTransitionEnabled: Bool = false {
         didSet {
-            defaults.set(isAutoMixEnabled, forKey: AppDefaultsKey.autoMixEnabled)
-            audio?.crossfadeEnabled = false
-            audio?.autoMixEnabled = isAutoMixEnabled
+            persistSongTransitionSettings()
+            syncSongTransitionToAudio()
+        }
+    }
+    var songTransitionStyle: SongTransitionStyle = .autoMix {
+        didSet {
+            persistSongTransitionSettings()
+            syncSongTransitionToAudio()
+        }
+    }
+    var crossfadeDuration: Double = LocalPlaybackEngine.defaultCrossfadeDuration {
+        didSet {
+            let clamped = LocalPlaybackEngine.clampedCrossfadeDuration(crossfadeDuration)
+            if crossfadeDuration != clamped {
+                crossfadeDuration = clamped
+                return
+            }
+            defaults.set(clamped, forKey: AppDefaultsKey.crossfadeDuration)
+            audio?.crossfadeDuration = clamped
+        }
+    }
+    var isAutoMixEnabled: Bool {
+        get { isSongTransitionEnabled && songTransitionStyle == .autoMix }
+        set {
+            if newValue {
+                songTransitionStyle = .autoMix
+                isSongTransitionEnabled = true
+            } else if songTransitionStyle == .autoMix {
+                isSongTransitionEnabled = false
+            }
+        }
+    }
+    var isConservativeCrossfadeEnabled: Bool {
+        isSongTransitionEnabled && songTransitionStyle == .crossfade
+    }
+
+    private func persistSongTransitionSettings() {
+        defaults.set(isSongTransitionEnabled, forKey: AppDefaultsKey.songTransitionEnabled)
+        defaults.set(songTransitionStyle.rawValue, forKey: AppDefaultsKey.songTransitionStyle)
+        defaults.set(isAutoMixEnabled, forKey: AppDefaultsKey.autoMixEnabled)
+    }
+
+    func syncSongTransitionToAudio() {
+        guard let audio else { return }
+        audio.autoMixThreshold = autoMixThreshold
+        audio.crossfadeDuration = crossfadeDuration
+        if isAutoMixEnabled {
+            audio.crossfadeEnabled = false
+            audio.autoMixEnabled = true
+        } else if isConservativeCrossfadeEnabled {
+            audio.autoMixEnabled = false
+            audio.crossfadeEnabled = true
+        } else {
+            audio.autoMixEnabled = false
+            audio.crossfadeEnabled = false
         }
     }
     var lastAutoMixHandoff: (outgoing: LibrarySongItem, timing: AutoMixHandoff, generation: UInt64)?
@@ -358,8 +427,8 @@ final class NowPlayingModel {
     }
     var autoMixStatus: String? { audio?.autoMixStatus }
 
-    var isCrossfadeEnabled: Bool { isAutoMixEnabled }
-    func toggleCrossfade() { isAutoMixEnabled.toggle() }
+    var isCrossfadeEnabled: Bool { isSongTransitionEnabled }
+    func toggleCrossfade() { isSongTransitionEnabled.toggle() }
 
     var previous: LibrarySongItem? { occurrences.indices.contains(currentIndex - 1) ? occurrences[currentIndex - 1].song : nil }
     var next: LibrarySongItem? { occurrences.indices.contains(currentIndex + 1) ? occurrences[currentIndex + 1].song : nil }

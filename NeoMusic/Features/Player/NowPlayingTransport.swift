@@ -98,7 +98,8 @@ extension NowPlayingModel {
               requestedNext?.needsNetwork == true else { return }
         if let audio {
             if audio.isCrossfading || audio.autoMixHandoff != nil { return }
-            if audio.duration > 0, audio.duration - audio.elapsed <= 6 { return }
+            let guardWindow = max(6.0, isConservativeCrossfadeEnabled ? crossfadeDuration + 2.0 : 6.0)
+            if audio.duration > 0, audio.duration - audio.elapsed <= guardWindow { return }
         }
         clearNextPreparation()
         prepareNext()
@@ -396,10 +397,8 @@ extension NowPlayingModel {
     func ensureAudioEngine() -> LocalPlaybackEngine {
         if let audio { return audio }
         let engine = makeAudioEngine()
-        engine.autoMixThreshold = autoMixThreshold
-        engine.autoMixEnabled = isAutoMixEnabled
-        engine.crossfadeEnabled = false
         audio = engine
+        syncSongTransitionToAudio()
         engine.onStateChange = { [weak self] in self?.syncTransport() }
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
         engine.onAdvancedResource = { [weak self] advancedResource, handoff in

@@ -1,6 +1,9 @@
 enum AppDefaultsKey {
     static let autoMixThreshold = "playback.autoMixThreshold"
     static let autoMixEnabled = "playback.autoMixEnabled"
+    static let songTransitionEnabled = "playback.songTransitionEnabled"
+    static let songTransitionStyle = "playback.songTransitionStyle"
+    static let crossfadeDuration = "playback.crossfadeDuration"
     static let pinnedAlbums = "pinnedAlbums"
     static let favoriteAlbums = "favoriteAlbums"
     static let favoriteArtists = "favoriteArtists"

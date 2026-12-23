@@ -147,7 +147,7 @@ extension NowPlayingModel {
             userQueuedIDs = state.userQueuedIDs ?? []
             currentEntryWasUserQueued = false
             currentIndex = min(max(0, state.index), max(0, occurrences.count - 1))
-            audio?.crossfadeEnabled = false
+            syncSongTransitionToAudio()
             isShuffled = state.shuffled
             savedSourceTitle = state.source
             recommendedEntries = state.recommendedEntries ?? []
