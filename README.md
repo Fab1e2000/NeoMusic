@@ -19,7 +19,7 @@ Apple 原生交互 · 本地与在线混合歌单 · 沉浸歌词与桌面小组
 [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?style=flat-square)](https://developer.apple.com/xcode/swiftui/)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-8A8F98?style=flat-square)](LICENSE)
 
-[下载](#安装) · [功能](#功能亮点) · [快速上手](#快速上手) · [从源码构建](#从源码构建) · [更新记录](https://github.com/Fab1e2000/NeoMusic/releases)
+[下载](#安装) · [功能](#功能亮点) · [快速上手](#快速上手) · [问题反馈](#问题反馈) · [从源码构建](#从源码构建) · [更新记录](https://github.com/Fab1e2000/NeoMusic/releases)
 
 </div>
 
@@ -120,6 +120,15 @@ shasum -a 256 -c SHA256SUMS.txt
 - **导入本地歌曲**：无需登录。先打开一次 NeoMusic，在系统「文件」进入「我的 iPhone / 我的 iPad → NeoMusic → 音乐」并拷入音频，返回应用等待扫描完成即可在「资料库」浏览。
 - **发现在线音乐**：在账户页登录云音乐，按提示完成后轻点右上角「完成」，回到首页即可浏览「每日推荐」与「私人雷达」。可播放内容取决于账号与曲目权限。
 - **创建混合歌单**：打开自己创建的云音乐歌单并添加本地曲目，即可把本地收藏与在线音乐放进同一张歌单播放。
+
+## 问题反馈
+
+遇到 Bug、有功能建议或使用疑问时，可通过以下任一方式提交：
+
+- **网页反馈**：访问 [NeoMusic 网页反馈](https://n015.top/neomusic/feedback)，无需登录 GitHub，支持附带截图、录屏、日志或音频样本（单次最多 5 个文件，总计不超过 50 MB），提交后会自动同步至本仓库 Issues；也可在应用内「设置 → 开发者留言板」直接进入。
+- **GitHub Issues**：直接在本仓库 [Issues](https://github.com/Fab1e2000/NeoMusic/issues) 提交与追踪处理进度。
+
+> 提交的文字与附件会公开显示在 GitHub Issues 中，请勿上传账号密码或其他个人敏感信息。
 
 ## 从源码构建
 
