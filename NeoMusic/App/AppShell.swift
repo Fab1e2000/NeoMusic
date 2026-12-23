@@ -122,6 +122,7 @@ struct AppShell<Library: View>: View {
             .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: chromeColorScheme)
             .moveToFolderSheet(playlistLibrary, colorScheme: presentationColorScheme)
             .playlistEditSheet(playlistLibrary, songs: playlistEditorSongs, colorScheme: presentationColorScheme)
+            .playlistCoverCustomization(playlistLibrary, colorScheme: presentationColorScheme)
             .downloadRemovalConfirmation(colorScheme: presentationColorScheme)
             .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
             .modifier(PlayerPopup(isPresented: $isPlayerPresented, isSuppressed: !isInitialContentReady,

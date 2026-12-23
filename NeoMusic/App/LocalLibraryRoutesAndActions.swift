@@ -261,6 +261,22 @@ extension AppContainer {
                 default: false
                 }
             },
+            canCustomizeCover: { route in
+                guard case .playlist(let id) = route else { return false }
+                return self.playlistLibrary.canCustomizeCover(id)
+            },
+            hasCustomCover: { route in
+                guard case .playlist(let id) = route else { return false }
+                return self.playlistLibrary.hasCustomCover(id)
+            },
+            customizeCover: { route, source in
+                guard case .playlist(let id) = route, self.playlistLibrary.canCustomizeCover(id) else { return }
+                self.playlistLibrary.pendingCoverEdit = .init(playlistID: id, source: source)
+            },
+            requestResetCover: { route in
+                guard case .playlist(let id) = route, self.playlistLibrary.canCustomizeCover(id) else { return }
+                self.playlistLibrary.pendingCoverReset = self.playlistLibrary.playlist(id)
+            },
             isDownloaded: { route in
                 if let value = self.collectionDownloads.downloadedState?(route) { return value }
                 if case .album(let id) = route { return self.isAlbumDownloaded(id) }

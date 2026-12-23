@@ -43,6 +43,14 @@ final class PlaylistLibrary {
         get { presentation.pendingEdit }
         set { presentation.pendingEdit = newValue }
     }
+    var pendingCoverEdit: FrontAMPendingCoverEdit? {
+        get { presentation.pendingCoverEdit }
+        set { presentation.pendingCoverEdit = newValue }
+    }
+    var pendingCoverReset: LibraryPlaylistItem? {
+        get { presentation.pendingCoverReset }
+        set { presentation.pendingCoverReset = newValue }
+    }
     var pendingAddition: PendingAddition? {
         get { presentation.pendingAddition }
         set { presentation.pendingAddition = newValue }
@@ -422,8 +430,9 @@ final class PlaylistLibrary {
                 if let cached = savedArtwork[item.id], cached.image == image {
                     data = cached.data
                 } else {
-                    let renderer = ImageRenderer(content: image.resizable().scaledToFill().frame(width: 512, height: 512).clipped())
-                    data = renderer.uiImage?.pngData()
+                    let renderer = ImageRenderer(content: image.resizable().scaledToFill().frame(width: 1024, height: 1024).clipped())
+                    renderer.scale = 1
+                    data = renderer.uiImage?.jpegData(compressionQuality: 0.88) ?? renderer.uiImage?.pngData()
                 }
                 if let data { nextArtwork[item.id] = (image, data) }
             } else { data = nil }
@@ -669,6 +678,34 @@ final class PlaylistLibrary {
         markUpdated(id)
         persist()
         return true
+    }
+
+    func canCustomizeCover(_ id: String) -> Bool {
+        guard localPlaylistReadError == nil, let index = indexOfPlaylist(id) else { return false }
+        let item = playlists[index]
+        return item.isSystem && !item.isReadOnly
+    }
+
+    func hasCustomCover(_ id: String) -> Bool {
+        guard let item = playlist(id), !item.isReadOnly else { return false }
+        if case .image = item.artwork { return true }
+        return false
+    }
+
+    func setPlaylistArtwork(_ id: String, artwork: Artwork) {
+        guard localPlaylistReadError == nil, let index = indexOfPlaylist(id), !playlists[index].isReadOnly else { return }
+        playlists[index].artwork = artwork
+        if !playlists[index].isSystem { markUpdated(id) }
+        persist()
+    }
+
+    func resetPlaylistArtwork(_ id: String) {
+        guard localPlaylistReadError == nil, let index = indexOfPlaylist(id), !playlists[index].isReadOnly else { return }
+        let defaultArtwork: Artwork = playlists[index].isSystem ? .favorites : .playlist
+        guard playlists[index].artwork != defaultArtwork else { return }
+        playlists[index].artwork = defaultArtwork
+        if !playlists[index].isSystem { markUpdated(id) }
+        persist()
     }
 
     func renamePlaylist(_ id: String, to name: String) {
