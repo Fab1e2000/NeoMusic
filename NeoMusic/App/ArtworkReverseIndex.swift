@@ -20,6 +20,10 @@ struct ArtworkReverseIndex<ID: Hashable, Value> {
         valuesByID[id]
     }
 
+    func url(for id: ID) -> URL? {
+        urlByID[id]
+    }
+
     mutating func removeAll() {
         valuesByID.removeAll()
         idsByURL.removeAll()

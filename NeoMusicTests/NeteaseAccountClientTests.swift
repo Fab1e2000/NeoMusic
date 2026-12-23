@@ -1729,6 +1729,154 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             interestSection.items.map(\.title),
             ["怀旧精选", "今天从《暗闇》听起", "反复聆听", "今天从《夜航星》听起", "80年代怀旧老歌精选"]
         )
+        XCTAssertTrue(radarSection.items.allSatisfy { RadarPlaylistArtworkStore.isRadarArtwork($0.artwork) })
+        XCTAssertTrue(interestSection.items.allSatisfy { !RadarPlaylistArtworkStore.isRadarArtwork($0.artwork) })
+    }
+
+    @MainActor
+    func testNonRadarPlaylistKeepsOriginalArtworkInsteadOfSwitchingToRadarStyle() throws {
+        // 1. 雷达栏目内仍完整支持核心雷达、衍生主题与兜底样式
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "私人雷达", creator: "云音乐私人雷达", category: .radarPlaylists), .privateRadar)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "青春回声", creator: "云音乐官方歌单", category: .radarPlaylists), .youthEcho)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "每周精选", creator: "云音乐官方歌单", category: .radarPlaylists), .weeklyPicks)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "今天从《暗闇》听起", creator: "云音乐私人雷达", category: .radarPlaylists), .genericRadar)
+
+        // 2. 非雷达栏目/无栏目来源：仅标题明确带“雷达”的官方雷达才匹配；普通官方歌单与无“雷达”字样的衍生标题一律不套自绘
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "私人雷达 | 根据你的红心歌曲每日更新", creator: "云音乐私人雷达", category: nil), .privateRadar)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "时光雷达", creator: "云音乐私人雷达", category: .scenePlaylists), .timeRadar)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "华语私人雷达", creator: "云音乐私人雷达", category: nil), .mandopopRadar)
+        XCTAssertNil(RadarPlaylistTheme.match(title: "80年代怀旧老歌精选", creator: "云音乐官方歌单", category: .recommendedPlaylists))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "怀旧精选", creator: "云音乐官方歌单", category: nil))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "重温经典影视原声", creator: "云音乐官方歌单", category: .scenePlaylists))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "青春回声", creator: "云音乐官方歌单", category: .recommendedPlaylists))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "本周为你精选", creator: "云音乐VIP", category: nil))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "今天从《夜航星》听起", creator: "云音乐私人雷达", category: .recommendedPlaylists))
+
+        // 3. isRadarArtwork 准确区分自绘封面与普通歌曲封面
+        let radarArtwork = RadarPlaylistArtworkStore.cardArtwork(for: .privateRadar)
+        let songCoverURL = try XCTUnwrap(URL(string: "https://p1.music.126.net/song-cover.jpg"))
+        let songDeferredArtwork = Artwork.deferred(id: "home:test:\(songCoverURL.absoluteString)", placeholder: .playlist)
+        let songFileArtwork = Artwork.file(URL(fileURLWithPath: "/tmp/song-cover.jpg"))
+        XCTAssertTrue(RadarPlaylistArtworkStore.isRadarArtwork(radarArtwork))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(songDeferredArtwork))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(songFileArtwork))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(.playlist))
+
+        // 4. 非雷达栏目即使已有详情缓存且详情原名为雷达，首页卡片也不改为自绘封面
+        let cachedDetail = NeteasePlaylistDetail(
+            playlist: NeteaseMusicPlaylist(
+                id: 9002,
+                title: "私人雷达 | 今天从《暗闇》听起",
+                creator: "云音乐私人雷达",
+                creatorID: 1,
+                artworkURL: songCoverURL,
+                trackCount: 1,
+                isFavorites: false
+            ),
+            songs: [],
+            addedTimes: [:],
+            trackIDs: [101],
+            loadedTrackCount: 1
+        )
+        let nonRadarBlock = NeteaseHomeFeed.Block(
+            blockCode: "PAGE_RECOMMEND_SPECIAL_CLOUD_VILLAGE_PLAYLIST",
+            uiElement: .init(mainTitle: nil, subTitle: .init(title: "推荐歌单"), image: nil),
+            creatives: [
+                .init(
+                    creativeId: "c1",
+                    creativeType: nil,
+                    uiElement: nil,
+                    resources: [
+                        .init(
+                            resourceType: "list",
+                            resourceID: "9002",
+                            title: "今天从《暗闇》听起",
+                            subtitle: nil,
+                            image: songCoverURL.absoluteString
+                        )
+                    ]
+                )
+            ]
+        )
+        let sections = HomeMusicIntegration.feedSections(
+            NeteaseHomeFeed(blocks: [nonRadarBlock], hasMore: false, cursor: nil),
+            playlistCreator: { _ in "云音乐私人雷达" },
+            playlistDetail: { _ in cachedDetail },
+            artwork: { _ in songDeferredArtwork },
+            playlistArtwork: { _, _ in songDeferredArtwork }
+        )
+        let card = try XCTUnwrap(sections.first?.items.first)
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(card.artwork))
+
+        // 5. 从非雷达歌曲封面入口进入详情页（例如“日语经典”），加载到详情后既不改自绘样式，也不被网易云官方封面覆盖；从雷达入口进入则切换回自绘样式
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("neomusic-nonradar-cover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let homeStore = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession())
+        let account = NeteaseAccount(
+            readSession: { nil },
+            saveSession: { _ in },
+            deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.invalidResponse },
+            cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() },
+            clearAvatarCache: {},
+            home: homeStore
+        )
+        let app = AppContainer()
+        let integration = HomeMusicIntegration(account: account, container: app)
+        let routeID = "home:playlist:9002"
+        let officialBannerURL = try XCTUnwrap(URL(string: "https://p1.music.126.net/netease-official-banner.jpg"))
+        let japaneseClassicDetail = NeteasePlaylistDetail(
+            playlist: NeteaseMusicPlaylist(
+                id: 9002,
+                title: "日语经典",
+                creator: "云音乐官方歌单",
+                creatorID: 1,
+                artworkURL: officialBannerURL,
+                trackCount: 1,
+                isFavorites: false
+            ),
+            songs: [],
+            addedTimes: [:],
+            trackIDs: [101],
+            loadedTrackCount: 1
+        )
+        let homeCardDeferred = integration.artwork(songCoverURL)
+
+        // 首页缓存解析也优先保留首页卡片原封面，不被详情里的官方封面覆盖
+        homeStore.setDetail(japaneseClassicDetail, id: 9002)
+        XCTAssertEqual(homeStore.resolvedPlaylistArtworkURL(id: 9002, fallback: songCoverURL), songCoverURL)
+        XCTAssertEqual(homeStore.resolvedPlaylistArtworkURL(id: 9002, fallback: nil), officialBannerURL)
+
+        integration.prepareNavigation(LibraryNavigationPreview(
+            route: .playlist(routeID),
+            ownerID: nil,
+            title: "日语经典",
+            subtitle: nil,
+            artwork: homeCardDeferred
+        ))
+        integration.applyDetail(japaneseClassicDetail, id: routeID, clearError: true)
+        let japaneseClassicItem = try XCTUnwrap(integration.detailLibrary.playlist(routeID))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(japaneseClassicItem.artwork))
+        XCTAssertEqual(japaneseClassicItem.artwork, homeCardDeferred)
+
+        // 即使详情原名是雷达，从非雷达歌曲封面入口进入也保持原封面
+        integration.applyDetail(cachedDetail, id: routeID, clearError: true)
+        let nonRadarItem = try XCTUnwrap(integration.detailLibrary.playlist(routeID))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(nonRadarItem.artwork))
+        XCTAssertEqual(nonRadarItem.artwork, homeCardDeferred)
+
+        integration.prepareNavigation(LibraryNavigationPreview(
+            route: .playlist(routeID),
+            ownerID: nil,
+            title: "私人雷达",
+            subtitle: "NeoMusic 私人雷达",
+            artwork: radarArtwork
+        ))
+        integration.applyDetail(cachedDetail, id: routeID, clearError: true)
+        let radarItem = try XCTUnwrap(integration.detailLibrary.playlist(routeID))
+        XCTAssertTrue(RadarPlaylistArtworkStore.isRadarArtwork(radarItem.artwork))
     }
 
     func testMusicFMListParsesCoverCardsEnrichesMissingArtworkAndResolvesRoamingStation() throws {

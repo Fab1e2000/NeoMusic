@@ -179,7 +179,9 @@ extension HomeMusicIntegration {
                         let cached = home.cachedDetail(id: id)
                         let creator = cached?.playlist.creator ?? resource.uiElement?.subTitle?.title ?? ""
                         let radarTheme = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: block.category)
-                            ?? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: block.category) }
+                            ?? (block.category == .radarPlaylists
+                                ? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: block.category) }
+                                : nil)
                         if radarTheme == nil {
                             let remote = home.resolvedPlaylistArtworkURL(
                                 id: id,
@@ -347,7 +349,9 @@ extension HomeMusicIntegration {
                         }
                         let title = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
                         let radarTheme = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
-                            ?? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: category) }
+                            ?? (category == .radarPlaylists
+                                ? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: category) }
+                                : nil)
                         let cover = radarTheme.map(RadarPlaylistArtworkStore.cardArtwork(for:))
                             ?? playlistArtwork?(id, resource.artworkURL)
                             ?? artwork(resource.artworkURL)
@@ -541,7 +545,7 @@ extension HomeMusicIntegration {
             ?? ""
         let cleanTitle = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
         let radar = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
-        let remote = home.cachedDetail(id: playlistID)?.playlist.artworkURL ?? resource.artworkURL
+        let remote = resource.artworkURL ?? home.cachedDetail(id: playlistID)?.playlist.artworkURL
         let cover = radar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
             ?? feedPlaylistArtwork(id: playlistID, fallback: resource.artworkURL, home: home)
         let cleanCreator = NeteaseBrandText.display(creator)
@@ -733,7 +737,7 @@ extension HomeMusicIntegration {
                                 route: .playlist("home:playlist:\(playlistID)")
                             )))
                         } else {
-                            let remote = cachedDetail?.playlist.artworkURL ?? card.artworkURL
+                            let remote = card.artworkURL ?? cachedDetail?.playlist.artworkURL
                             let cover = feedPlaylistArtwork(id: playlistID, fallback: card.artworkURL, home: home)
                             let cleanCardTitle = NeteasePlaylistTitle.display(
                                 card.title,

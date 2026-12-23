@@ -35,8 +35,19 @@ extension HomeMusicIntegration {
             || detail.playlist.isOfficialChart
         let resolvedCoverURL = detail.displayArtworkURL(ownerID: account.home?.userID, isChart: isChart)
             ?? (isChart ? account.home?.chartFirstSongArtworkURL(id: detail.playlist.id, detail: detail) : nil)
-        let matchedRadar = radarTheme(for: detail.playlist.id, title: detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let preservesOriginalArtwork = preservesOriginalArtworkRouteIDs.contains(id)
+        let matchedRadar = preservesOriginalArtwork
+            ? nil
+            : radarTheme(for: detail.playlist.id, title: detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let preservedCover: Artwork? = {
+            guard !isChart, let preserved = preservedEntryArtwork[id] else { return nil }
+            if let remote = preserved.remoteURL {
+                return artwork(remote)
+            }
+            return preserved.artwork
+        }()
         let cover = matchedRadar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
+            ?? preservedCover
             ?? artwork(resolvedCoverURL)
         let rawDisplayTitle = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: category)
         let title: String
@@ -213,9 +224,10 @@ extension HomeMusicIntegration {
         let fallbackRadarCreator: String?
         let fallbackRadarUpdateFrequency: String?
         let fallbackMemoryDescriptor: NeteaseMemoryPlaylist.Descriptor?
+        let preservesOriginalArtwork = preservesOriginalArtworkRouteIDs.contains(id)
         if case .homePlaylist(let number) = routeIdentity {
             let cached = account.home?.cachedDetail(id: number)
-            fallbackRadarTheme = radarTheme(for: number)
+            fallbackRadarTheme = preservesOriginalArtwork ? nil : radarTheme(for: number)
             fallbackRadarCreator = cached?.playlist.creator
             fallbackRadarUpdateFrequency = cached?.playlist.updateFrequency
             if fallbackRadarTheme == nil, let home = account.home {
@@ -263,7 +275,8 @@ extension HomeMusicIntegration {
             nickname: account.profile?.nickname,
             fallbackCreator: fallbackRadarCreator,
             fallbackUpdateFrequency: fallbackRadarUpdateFrequency,
-            disabled: isDaily
+            disabled: isDaily,
+            preservesOriginalArtwork: preservesOriginalArtwork
         ) {
             DailyDetailPaletteScope(isDaily: isDaily, paletteState: self.ribbonPaletteState) {
                 HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)

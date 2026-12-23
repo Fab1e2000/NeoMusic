@@ -103,7 +103,7 @@ import Observation
                 recommendRankFallback: isRecommendRankFallback ? fallback : nil
             )
         }
-        return resolvedDetail?.playlist.artworkURL ?? fallback
+        return fallback ?? resolvedDetail?.playlist.artworkURL
     }
 
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {

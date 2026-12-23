@@ -15,8 +15,9 @@ import SwiftUI
         index.upsert(cards, id: playlist, url: remote)
     }
 
-    mutating func update(playlist: Int64, remote: URL?, session: UUID, cover: @autoclosure () -> Artwork) {
+    mutating func update(playlist: Int64, remote: URL?, session: UUID, onlyIfMissing: Bool = false, cover: @autoclosure () -> Artwork) {
         guard self.session == session, let targets = index[playlist] else { return }
+        if onlyIfMissing, index.url(for: playlist) != nil { return }
         index.setURL(remote, for: playlist)
         let replacement = cover()
         for card in targets { card.update(replacement) }
@@ -138,7 +139,25 @@ import SwiftUI
     }
     var playbackTask: Task<Void, Never>?
     var playbackRevision = UUID()
+    struct PreservedEntryArtwork {
+        let artwork: Artwork
+        let remoteURL: URL?
+    }
+
     var loaded: [String: LoadedCollection] = [:]
+    @ObservationIgnored var preservesOriginalArtworkRouteIDs: Set<String> = []
+    @ObservationIgnored var preservedEntryArtwork: [String: PreservedEntryArtwork] = [:]
+
+    func preservedRemoteURL(for artwork: Artwork) -> URL? {
+        switch artwork {
+        case .file(let fileURL):
+            return knownFileToRemote[fileURL.standardizedFileURL]
+        case .deferred(let deferredID, _):
+            return DeferredArtworkKey(rawValue: deferredID)?.remoteURL
+        default:
+            return nil
+        }
+    }
 
     var pending: Pending? {
         if case .collection(let request) = pendingAction { return request }
@@ -661,6 +680,8 @@ import SwiftUI
                 detailLibrary.setOnlineHasMore(id, false)
             }
             loaded = [:]
+            preservesOriginalArtworkRouteIDs.removeAll()
+            preservedEntryArtwork.removeAll()
             cachedSongs = []
             cachedSongIndices.removeAll()
             container.songLibrary.replaceExternalSongs([])
@@ -788,18 +809,14 @@ import SwiftUI
         guard let home = account.home, home.userID == effectiveOwnerID,
               owner == effectiveOwnerID.map(String.init),
               let detail = home.cachedDetail(id: number) else { return }
-        if let radar = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) {
-            feedPlaylistCovers.update(playlist: number, remote: nil,
-                                      session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
-            heroPlaylistCovers.update(playlist: number, remote: nil,
-                                      session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
-        } else {
-            let resolvedRemote = home.resolvedPlaylistArtworkURL(id: number, detail: detail)
-            feedPlaylistCovers.update(playlist: number, remote: resolvedRemote,
-                                      session: home.sessionRevision, cover: artwork(resolvedRemote))
-            heroPlaylistCovers.update(playlist: number, remote: resolvedRemote,
-                                      session: home.sessionRevision, cover: artwork(resolvedRemote))
-        }
+        let isChart = home.isChartPlaylist(id: number, playlist: detail.playlist)
+        let resolvedRemote = home.resolvedPlaylistArtworkURL(id: number, detail: detail)
+        feedPlaylistCovers.update(playlist: number, remote: resolvedRemote,
+                                  session: home.sessionRevision, onlyIfMissing: !isChart,
+                                  cover: artwork(resolvedRemote))
+        heroPlaylistCovers.update(playlist: number, remote: resolvedRemote,
+                                  session: home.sessionRevision, onlyIfMissing: !isChart,
+                                  cover: artwork(resolvedRemote))
         let route = "home:playlist:\(number)"
         let hasOpenDetail = detailLibrary.playlist(route) != nil
         if hasOpenDetail { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
@@ -940,11 +957,19 @@ import SwiftUI
         var covers: [String: Artwork] = [:]
         for (id, value) in loaded {
             if id.hasPrefix("home:playlist:"), let number = Int64(id.split(separator: ":").last ?? ""),
-               let detail = home.cachedDetail(id: number),
-               RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil,
-               let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: home.isChartPlaylist(id: number, playlist: detail.playlist)), urls.contains(remote) {
-                let cover = artwork(remote)
-                if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
+               let detail = home.cachedDetail(id: number) {
+                let isChart = home.isChartPlaylist(id: number, playlist: detail.playlist)
+                if !isChart, let preservedRemote = preservedEntryArtwork[id]?.remoteURL {
+                    if urls.contains(preservedRemote) {
+                        let cover = artwork(preservedRemote)
+                        if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
+                    }
+                } else if (preservesOriginalArtworkRouteIDs.contains(id)
+                    || RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil),
+                    let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: isChart), urls.contains(remote) {
+                    let cover = artwork(remote)
+                    if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
+                }
             }
             if id.hasPrefix("home:daily:") || id.hasPrefix("home:style-daily:"), let remote = value.songs.first?.artworkURL, urls.contains(remote) {
                 let cover = artwork(remote)

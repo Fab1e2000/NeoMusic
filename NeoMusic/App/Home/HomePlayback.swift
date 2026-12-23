@@ -495,6 +495,32 @@ extension HomeMusicIntegration {
     func prepareNavigation(_ preview: LibraryNavigationPreview) {
         guard preview.ownerID == owner, owner == effectiveOwnerID.map(String.init),
               case .playlist(let id) = preview.route, id.hasPrefix("home:") else { return }
+        if case .homePlaylist = PlaylistRouteIdentity(id) {
+            if RadarPlaylistArtworkStore.isRadarArtwork(preview.artwork) {
+                preservesOriginalArtworkRouteIDs.remove(id)
+                preservedEntryArtwork.removeValue(forKey: id)
+            } else {
+                preservesOriginalArtworkRouteIDs.insert(id)
+                switch preview.artwork {
+                case .file:
+                    preservedEntryArtwork[id] = PreservedEntryArtwork(
+                        artwork: preview.artwork,
+                        remoteURL: preservedRemoteURL(for: preview.artwork)
+                    )
+                case .deferred:
+                    if let remoteURL = preservedRemoteURL(for: preview.artwork) {
+                        preservedEntryArtwork[id] = PreservedEntryArtwork(
+                            artwork: preview.artwork,
+                            remoteURL: remoteURL
+                        )
+                    } else {
+                        preservedEntryArtwork.removeValue(forKey: id)
+                    }
+                default:
+                    preservedEntryArtwork.removeValue(forKey: id)
+                }
+            }
+        }
         var item = detailLibrary.playlist(id) ?? LibraryPlaylistItem(id: id, title: preview.title, artwork: preview.artwork)
         item.title = preview.title
         if let subtitle = preview.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { item.subtitle = NeteaseBrandText.display(subtitle) }
