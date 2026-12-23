@@ -31,6 +31,7 @@
     }
 
     var isPlaying: Bool { isPlayingState }
+    var hasFinishedPlayback: Bool { finished }
     var fileURL: URL { file.url }
 
     var duration: Double? {

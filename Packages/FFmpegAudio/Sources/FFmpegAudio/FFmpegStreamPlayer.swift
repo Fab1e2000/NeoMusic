@@ -369,6 +369,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         var shouldNotify = false
         stateLock.withLock {
             ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WANTS_PLAYING, false)
+            ff_render_control_clear_events_mask(renderControl, FF_RENDER_EVENT_PLAYING | FF_RENDER_EVENT_BUFFERING)
             ff_render_control_set_exact_end_host_time(renderControl, 0)
             ff_render_control_set_estimated_end_host_time(renderControl, 0)
             let cur = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
@@ -441,6 +442,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public func stop() {
         let src = stateLock.withLock { () -> ChunkedHTTPMediaSource? in
             _sessionID &+= 1
+            let stoppedSessionID = _sessionID
             _isOpened = false
             _pendingSeekTarget = nil
             ff_render_control_clear_events(renderControl)
@@ -448,6 +450,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             ff_render_control_set_exact_end_host_time(renderControl, 0)
             ff_render_control_set_estimated_end_host_time(renderControl, 0)
             ff_render_control_set_state(renderControl, FF_RENDER_STATE_STOPPED)
+            ringBuffer.reset(ptsSeconds: 0, sessionID: stoppedSessionID)
             if let dec = decoder {
                 // Interrupt under stateLock so `runDecodeLoop` cannot destroy `dec` before this atomic store completes.
                 ff_audio_interrupt(dec)
@@ -480,11 +483,11 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         let flags = ff_render_control_get_flags(renderControl)
         let stopRequested = (flags & FF_RENDER_FLAG_STOP_REQUESTED) != 0
         let wantsPlay = (flags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
-        let isSeekingNow = (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) != 0
+        let isSeekingBeforeRead = (flags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK)) != 0
 
-        let canRender = !stopRequested && (
+        let canRender = !stopRequested && !isSeekingBeforeRead && (
             rawState == FF_RENDER_STATE_PLAYING
-            || (rawState == FF_RENDER_STATE_BUFFERING && wantsPlay && !isSeekingNow)
+            || (rawState == FF_RENDER_STATE_BUFFERING && wantsPlay)
         )
         guard canRender else {
             memset(outFloats, 0, totalSamples * MemoryLayout<Float>.size)
@@ -504,6 +507,13 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_WAITING_AFTER_SEEK, false)
                 ff_render_control_post_events(renderControl, FF_RENDER_EVENT_PLAYING, 0)
             }
+        }
+
+        let preReadFlags = ff_render_control_get_flags(renderControl)
+        let seekingAtReadStart = (preReadFlags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK | FF_RENDER_FLAG_STOP_REQUESTED)) != 0
+        if seekingAtReadStart {
+            memset(outFloats, 0, totalSamples * MemoryLayout<Float>.size)
+            return noErr
         }
 
         var newPTS: Double = 0
@@ -526,7 +536,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
         if framesRead > 0 {
             let postFlags = ff_render_control_get_flags(renderControl)
-            if (postFlags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK | FF_RENDER_FLAG_STOP_REQUESTED)) == 0 {
+            if !seekingAtReadStart && (postFlags & (FF_RENDER_FLAG_IS_SEEKING | FF_RENDER_FLAG_HAS_PENDING_SEEK | FF_RENDER_FLAG_STOP_REQUESTED)) == 0 {
                 ff_render_control_set_progress(renderControl, newPTS)
                 if sliceStartHostTime > 0, hostTicksPerSecond > 0 {
                     if (postFlags & FF_RENDER_FLAG_REACHED_EOF) != 0 {
@@ -576,10 +586,11 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         var finishedPTS: Double = 0
         let events = ff_render_control_take_events(renderControl, &finishedPTS)
         guard events != 0 else { return }
-        if (events & FF_RENDER_EVENT_PLAYING) != 0 {
+        let currentState = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
+        if (events & FF_RENDER_EVENT_PLAYING) != 0, currentState == .playing {
             notifyState(.playing)
         }
-        if (events & FF_RENDER_EVENT_BUFFERING) != 0 {
+        if (events & FF_RENDER_EVENT_BUFFERING) != 0, currentState == .buffering {
             notifyState(.buffering)
         }
         if (events & FF_RENDER_EVENT_FINISHED) != 0 {

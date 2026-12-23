@@ -149,15 +149,24 @@ extension PlaybackAudioBackend {
                 return false
             }
             mixStartHostTime = start
+            player.effects?.prepareForTransition(plan, deck: .outgoing)
             incomingEffects.apply(plan, deck: .incoming, progress: 0)
+            let latencyCompensation = max(0, incomingEffects.latency - (player.effects?.latency ?? 0))
+            let latencyTicks = AVAudioTime.hostTime(forSeconds: latencyCompensation)
+            let nowHostTime = mach_absolute_time()
+            let scheduledStart = (start > latencyTicks && (start - latencyTicks) > nowHostTime)
+                ? (start - latencyTicks)
+                : start
             incoming.volume = 1
             let started: Bool
             if incoming.autoMixFile != nil {
-                started = incoming.scheduleStagedAutoMixFile(at: start)
+                started = incoming.scheduleStagedAutoMixFile(at: scheduledStart)
             } else {
                 incoming.seek(to: plan.incomingStartTime)
-                incoming.play(atHostTime: start)
-                started = incoming.localNode?.isPlaying == true
+                incoming.play(atHostTime: scheduledStart)
+                started = incoming.localNode != nil
+                    ? (incoming.localNode?.isPlaying == true)
+                    : (incoming.error == nil && incoming.itemID != nil)
             }
             guard started else { cancelFade(); discardAutoMix(); return false }
         }
@@ -177,7 +186,8 @@ extension PlaybackAudioBackend {
         var progress = min(1, seconds / plan.duration)
         if outgoingStalled, mixRecovery == nil { mixRecovery = (now, progress) }
         if let recovery = mixRecovery {
-            let recoveryFraction = min(1, AVAudioTime.seconds(forHostTime: now - recovery.hostTime) / 0.15)
+            let elapsedTicks = now > recovery.hostTime ? (now - recovery.hostTime) : 0
+            let recoveryFraction = min(1, AVAudioTime.seconds(forHostTime: elapsedTicks) / 0.15)
             progress = max(progress, recovery.progress + (1 - recovery.progress) * recoveryFraction)
         }
         if progress >= 1 {

@@ -159,6 +159,7 @@ void ff_render_control_set_estimated_end_host_time(FFStreamRenderControl *ctrl, 
 void ff_render_control_post_events(FFStreamRenderControl *ctrl, uint32_t events, double finished_pts);
 uint32_t ff_render_control_take_events(FFStreamRenderControl *ctrl, double *out_finished_pts);
 void ff_render_control_clear_events(FFStreamRenderControl *ctrl);
+void ff_render_control_clear_events_mask(FFStreamRenderControl *ctrl, uint32_t mask);
 
 typedef struct FFAtomicGateControl FFAtomicGateControl;
 

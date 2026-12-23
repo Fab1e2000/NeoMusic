@@ -31,6 +31,7 @@ struct PlaybackBackendSnapshot: Sendable {
     var autoMixHandoff: AutoMixHandoff? = nil
     var autoMixStatus: String? = nil
     var advancedResource: PlaybackResource? = nil
+    var promotedAlreadyEnded: Bool = false
 }
 
 @PlaybackAudioActor
@@ -47,6 +48,7 @@ final class PlaybackAudioBackend {
     var incoming: StreamingPlaybackDeck!
     var preparedResource: PlaybackResource?
     private var lastCanPreloadNetwork = false
+    private var requestedCrossfadeEnabled = false
     var crossfadeEnabled = false
     var threshold: AutoMixThreshold = .standard
     var currentResource: PlaybackResource?
@@ -212,8 +214,7 @@ final class PlaybackAudioBackend {
         if graph.currentAutoMixSampleRate == nil {
             graph.engine = AVAudioEngine()
         } else {
-            let rebuiltGraph = SharedAudioGraph()
-            rebuiltGraph.autoMixEnabled = savedAutoMixEnabled
+            let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: savedAutoMixEnabled)
             replaceGraph(rebuiltGraph)
         }
 
@@ -258,7 +259,7 @@ final class PlaybackAudioBackend {
             if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
                 return
             }
-            if self.preparedResource?.isValid == true, self.incoming.itemID != nil, self.incoming.error == nil {
+            if (self.isCrossfading || self.preparedResource?.isValid == true), self.incoming.itemID != nil, self.incoming.error == nil {
                 if let armedStart = self.gaplessStart {
                     var effectiveStart = armedStart
                     if self.player.localNode == nil, self.incoming.localNode == nil,
@@ -279,16 +280,20 @@ final class PlaybackAudioBackend {
                 }
                 self.finishAutomaticHandoff()
             } else {
-                self.isPlaying = false
-                self.cancelGapless()
-                self.player.pause()
-                self.incoming.pause()
-                self.graph.pause()
-                self.stopMonitor()
+                self.stopPlaybackForCompletion()
                 let snapshot = self.makeSnapshot()
                 self.onFinished?(self.generation, snapshot)
             }
         }
+    }
+
+    private func stopPlaybackForCompletion() {
+        isPlaying = false
+        cancelGapless()
+        player.pause()
+        incoming.pause()
+        graph.pause()
+        stopMonitor()
     }
 
     func finishAutomaticHandoff() {
@@ -298,7 +303,19 @@ final class PlaybackAudioBackend {
         generation += 1
         let promoted = preparedResource
         let handoff = promoteIncomingInternal()
-        onAdvanced?(previous, generation, makeSnapshot(autoMixHandoff: handoff, advancedResource: promoted))
+        let promotedAlreadyEnded = isPlaying && player.hasFinishedPlayback
+        if promotedAlreadyEnded {
+            stopPlaybackForCompletion()
+        }
+        onAdvanced?(
+            previous,
+            generation,
+            makeSnapshot(
+                autoMixHandoff: handoff,
+                advancedResource: promoted,
+                promotedAlreadyEnded: promotedAlreadyEnded
+            )
+        )
     }
 
     private func acceptsTransport(generation: Int, sequence: UInt64) -> Bool {
@@ -366,7 +383,8 @@ final class PlaybackAudioBackend {
 
     func setCrossfadeEnabled(_ enabled: Bool, sequence: UInt64) {
         latestSequence = max(latestSequence, sequence)
-        crossfadeEnabled = enabled
+        requestedCrossfadeEnabled = enabled
+        crossfadeEnabled = graph.autoMixEnabled ? false : enabled
         if graph.autoMixEnabled || mixStartHostTime != nil { return }
         if !enabled {
             cancelFade()
@@ -705,7 +723,7 @@ final class PlaybackAudioBackend {
         latestSequence = max(latestSequence, sequence)
         guard graph.autoMixEnabled != enabled else { return }
         graph.autoMixEnabled = enabled
-        if enabled { crossfadeEnabled = false }
+        crossfadeEnabled = enabled ? false : requestedCrossfadeEnabled
         cancelFade()
         cancelGapless()
         discardAutoMix()
@@ -757,7 +775,8 @@ final class PlaybackAudioBackend {
     private func makeSnapshot(
         autoMixHandoff: AutoMixHandoff? = nil,
         advancedResource: PlaybackResource? = nil,
-        failedNextURLOverride: URL? = nil
+        failedNextURLOverride: URL? = nil,
+        promotedAlreadyEnded: Bool = false
     ) -> PlaybackBackendSnapshot {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = player.currentPlaybackTime
@@ -789,7 +808,8 @@ final class PlaybackAudioBackend {
             hostTimestamp: now,
             autoMixHandoff: autoMixHandoff ?? activeHandoff,
             autoMixStatus: autoMixStatus,
-            advancedResource: advancedResource
+            advancedResource: advancedResource,
+            promotedAlreadyEnded: promotedAlreadyEnded
         )
     }
 

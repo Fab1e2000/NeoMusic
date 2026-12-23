@@ -91,6 +91,7 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var reportsActivationFailure = true
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var commandSequence: UInt64 = 0
+    @ObservationIgnored private var transportSequence: UInt64 = 0
     @ObservationIgnored private var hasLoadedItem = false
     @ObservationIgnored private var preparedResource: PlaybackResource?
     @ObservationIgnored private var preparationSequence: UInt64 = 0
@@ -193,6 +194,12 @@ struct PlaybackResource: Sendable {
     private func nextSequence() -> UInt64 {
         commandSequence &+= 1
         return commandSequence
+    }
+
+    private func nextTransportSequence() -> UInt64 {
+        let seq = nextSequence()
+        transportSequence = seq
+        return seq
     }
 
     private func enqueueBackend(_ operation: @escaping @PlaybackAudioActor @Sendable (PlaybackAudioBackend) -> Void) {
@@ -298,15 +305,27 @@ struct PlaybackResource: Sendable {
         isPlaybackConfirmed = rate > 0
         let handoff = rate > 0 && autoMixEnabled ? snapshot.autoMixHandoff : nil
         updateAnchor(baseElapsed: resolvedElapsed, rate: rate, duration: duration, hostTimestamp: snapshot.hostTimestamp)
+        let transportSequenceBeforeAdvance = transportSequence
         onAdvancedResource?(snapshot.advancedResource, handoff)
         onAdvanced?(handoff)
+        if snapshot.promotedAlreadyEnded {
+            if generation == nextGeneration, playRequested, transportSequence == transportSequenceBeforeAdvance {
+                completeFinishedPlayback(snapshot: snapshot)
+            }
+            return
+        }
         if snapshot.sequence < commandSequence {
             enqueueBackend { $0.publishTransportSnapshot(generation: nextGeneration) }
         }
     }
 
     private func handleBackendFinished(backendGeneration: Int, snapshot: PlaybackBackendSnapshot) {
-        guard backendGeneration == generation, snapshot.sequence >= commandSequence, playRequested else { return }
+        guard backendGeneration == generation, snapshot.sequence >= transportSequence, playRequested else { return }
+        completeFinishedPlayback(snapshot: snapshot)
+    }
+
+    private func completeFinishedPlayback(snapshot: PlaybackBackendSnapshot) {
+        let hadPreparedResource = preparedResource != nil
         autoMixHandoff = nil
         preparedResource = nil
         canPreloadNetwork = false
@@ -322,6 +341,11 @@ struct PlaybackResource: Sendable {
         }
         let finalElapsed = snapshot.elapsed ?? duration
         updateAnchor(baseElapsed: finalElapsed, rate: 0, duration: duration, hostTimestamp: snapshot.hostTimestamp)
+        if hadPreparedResource {
+            let gen = generation
+            let seq = nextSequence()
+            enqueueBackend { $0.prepareNext(resource: nil, generation: gen, sequence: seq) }
+        }
         onStateChange?()
         onFinished?()
     }
@@ -360,7 +384,7 @@ struct PlaybackResource: Sendable {
         preparedResource = next
         updateAnchor(baseElapsed: startPosition, rate: 0, duration: 0)
         let gen = generation
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         enqueueBackend { backend in
             backend.load(resource: resource, next: next, position: startPosition, generation: gen, sequence: seq)
         }
@@ -423,7 +447,7 @@ struct PlaybackResource: Sendable {
         duration = 0
         error = nil
         updateAnchor(baseElapsed: 0, rate: 0, duration: 0)
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         enqueueBackend { backend in
             if !backend.advancePrepared(expectedGeneration: expectedGen, nextGeneration: nextGen,
                                         shouldContinuePlaying: false, sequence: seq) {
@@ -446,7 +470,7 @@ struct PlaybackResource: Sendable {
         autoMixHandoff = nil
         isLoading = true
         updateAnchor(baseElapsed: target, rate: 0, duration: duration)
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         if let pendingSeek, pendingSeek.generation == generation {
             pendingSeek.target = target
             pendingSeek.sequence = seq
@@ -476,7 +500,7 @@ struct PlaybackResource: Sendable {
         let expectedGen = generation
         let nextGen = generation + 1
         let fallbackElapsed = elapsed
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         pendingSeek = nil
         let previous = backendReadyTask
         let backend = self.backend
@@ -531,7 +555,7 @@ struct PlaybackResource: Sendable {
         playRequested = true
         if isPlaying {
             let gen = generation
-            let seq = nextSequence()
+            let seq = nextTransportSequence()
             enqueueBackend { backend in
                 backend.play(generation: gen, sequence: seq)
             }
@@ -554,7 +578,7 @@ struct PlaybackResource: Sendable {
                     return
                 }
                 self.isPlaying = true
-                let seq = self.nextSequence()
+                let seq = self.nextTransportSequence()
                 self.enqueueBackend { backend in
                     backend.play(generation: token, sequence: seq)
                 }
@@ -606,7 +630,7 @@ struct PlaybackResource: Sendable {
             isLoading = true
             updateAnchor(baseElapsed: frozenElapsed, rate: 0, duration: duration)
         }
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         enqueueBackend { backend in
             backend.rebuildAfterMediaServicesReset(sequence: seq)
         }
@@ -640,7 +664,7 @@ struct PlaybackResource: Sendable {
         isPlaybackConfirmed = false
         updateAnchor(baseElapsed: frozenElapsed, rate: 0, duration: duration)
         let gen = generation
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         enqueueBackend { backend in
             backend.pause(generation: gen, sequence: seq)
         }
@@ -659,7 +683,7 @@ struct PlaybackResource: Sendable {
             isPlaybackConfirmed = false
             updateAnchor(baseElapsed: frozenElapsed, rate: 0, duration: duration)
             let gen = generation
-            let seq = nextSequence()
+            let seq = nextTransportSequence()
             enqueueBackend { backend in
                 backend.pause(generation: gen, sequence: seq)
             }
@@ -695,7 +719,7 @@ struct PlaybackResource: Sendable {
         error = nil
         timelineAnchor = .zero
         let gen = generation
-        let seq = nextSequence()
+        let seq = nextTransportSequence()
         enqueueBackend { backend in
             backend.stop(generation: gen, sequence: seq)
         }

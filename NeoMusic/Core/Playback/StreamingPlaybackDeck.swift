@@ -24,6 +24,11 @@ import Foundation
 
     var isStreamingNetwork: Bool { source?.isFileURL == false && !usesAutoMixFile }
 
+    var hasFinishedPlayback: Bool {
+        if let localNode { return localNode.hasFinishedPlayback }
+        return finishedPosition != nil || (audio?.hasReachedEOF == true && audio?.state == .stopped)
+    }
+
     var effects: AutoMixEffects? { localNode?.effects ?? streamEffects }
     private(set) var localNode: LocalFilePlaybackNode?
     private(set) var source: URL?

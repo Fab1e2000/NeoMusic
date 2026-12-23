@@ -90,7 +90,7 @@ nonisolated struct AutoMixMusicalKey: Codable, Equatable, Sendable {
     }
 }
 
-nonisolated struct AutoMixTrackAnalysis: Codable, Sendable {
+nonisolated struct AutoMixTrackAnalysis: Codable, Equatable, Sendable {
     let bpm: Double
     let confidence: Double
     let beats: [TimeInterval]
@@ -216,6 +216,7 @@ actor AutoMixAudioAnalyzer {
             try Task.checkCancellation()
             let start = Double(segments.count) * BeatNetFeatureExtractor.windowDuration
             let features = try featureExtractor.extract(from: sampleBuffer, intoFeatureBuffer: inputPointer)
+            guard features.validFrameCount > 0 else { break }
             if features.chromaTotals.count == 12 {
                 for i in 0..<12 { trackChroma[i] += features.chromaTotals[i] }
             }
@@ -226,13 +227,29 @@ actor AutoMixAudioAnalyzer {
                 energy: features.normalizedEnergy, loudnessDecibels: features.loudnessDecibels,
                 lowFrequencyRatios: features.lowFrequencyRatios, midFrequencyRatios: features.midFrequencyRatios,
                 highFrequencyRatios: features.highFrequencyRatios, spectralNovelty: features.spectralNovelty,
-                regionStart: start))
+                regionStart: start, validFrameCount: features.validFrameCount))
         }
         guard !segments.isEmpty else { throw AutoMixAnalysisError.invalidAudioBuffer }
         try Task.checkCancellation()
         var merged = mergeFullTrackSegments(segments, duration: reader.duration)
         merged.musicalKey = AutoMixMusicalKey.estimate(from: trackChroma)
         return AnalyzedSong(duration: reader.duration, track: merged)
+    }
+
+    nonisolated static func foldSegmentBPM(_ bpm: Double, toAnchor anchor: Double) -> Double {
+        guard bpm > 0, anchor > 0 else { return bpm }
+        var best = bpm
+        var bestDistance = abs(bpm - anchor)
+        for multiplier in [2.0, 0.5] {
+            let candidate = bpm * multiplier
+            guard candidate >= 50, candidate <= 220 else { continue }
+            let distance = abs(candidate - anchor)
+            if distance < bestDistance && (distance / anchor) <= 0.18 {
+                best = candidate
+                bestDistance = distance
+            }
+        }
+        return best
     }
 
     private static func mergeFullTrackSegments(_ segments: [AutoMixTrackAnalysis], duration: TimeInterval)
@@ -255,6 +272,19 @@ actor AutoMixAudioAnalyzer {
         var confidenceWeightedSum = 0.0
         var confidenceWeight = 0.0
 
+        var dominantBPM = segments.first?.bpm ?? 120
+        var dominantWeight = -1.0
+        for segment in segments where segment.bpm > 0 {
+            let segmentEnd = min(segment.regionStart + BeatNetFeatureExtractor.windowDuration, duration)
+            let coveredDuration = max(segmentEnd - segment.regionStart, 0)
+            let confidence = min(max(segment.confidence, 0), 1)
+            let weight = coveredDuration * (0.25 + confidence * 0.75)
+            if weight > dominantWeight {
+                dominantWeight = weight
+                dominantBPM = segment.bpm
+            }
+        }
+
         for segment in segments {
             let startFrame = Int((segment.regionStart * framesPerSecond).rounded())
             copy(segment.normalizedEnergy, into: &energy, at: startFrame)
@@ -276,14 +306,15 @@ actor AutoMixAudioAnalyzer {
             let coveredDuration = max(segmentEnd - segment.regionStart, 0)
             let confidence = min(max(segment.confidence, 0), 1)
             let localBPMWeight = coveredDuration * (0.25 + confidence * 0.75)
-            bpmWeightedSum += segment.bpm * localBPMWeight
+            let alignedBPM = foldSegmentBPM(segment.bpm, toAnchor: dominantBPM)
+            bpmWeightedSum += alignedBPM * localBPMWeight
             bpmWeight += localBPMWeight
             confidenceWeightedSum += confidence * coveredDuration
             confidenceWeight += coveredDuration
         }
 
         return AutoMixTrackAnalysis(
-            bpm: bpmWeight > 0 ? bpmWeightedSum / bpmWeight : segments.first?.bpm ?? 120,
+            bpm: bpmWeight > 0 ? bpmWeightedSum / bpmWeight : dominantBPM,
             confidence: confidenceWeight > 0
                 ? confidenceWeightedSum / confidenceWeight : segments.first?.confidence ?? 0,
             beats: beats, downbeats: downbeats, regionStart: 0, normalizedEnergy: energy,
@@ -369,11 +400,15 @@ nonisolated private enum BeatNetTemporalDecoder {
     static func decode(
         beatActivations: [Float], downbeatActivations: [Float], energy: [Float], loudnessDecibels: [Float],
         lowFrequencyRatios: [Float], midFrequencyRatios: [Float], highFrequencyRatios: [Float],
-        spectralNovelty: [Float], regionStart: TimeInterval
+        spectralNovelty: [Float], regionStart: TimeInterval, validFrameCount: Int? = nil
     ) -> AutoMixTrackAnalysis {
+        let activeCount = min(max(validFrameCount ?? beatActivations.count, 1), min(beatActivations.count, downbeatActivations.count))
+        let activeBeats = Array(beatActivations.prefix(activeCount))
+        let activeDownbeats = Array(downbeatActivations.prefix(activeCount))
+
         let lagRange = 12...55
         let correlationScores = BeatNetFeatureExtractor.autocorrelationScores(
-            values: beatActivations, lagRange: lagRange)
+            values: activeBeats, lagRange: lagRange)
         var bestLag = lagRange.lowerBound
         var bestScore: Float = -.infinity
         for (offset, score) in correlationScores.enumerated() where score > bestScore {
@@ -382,23 +417,27 @@ nonisolated private enum BeatNetTemporalDecoder {
         }
         bestLag = correctedLag(bestLag, scores: correlationScores, lagRange: lagRange)
 
-        let phase = strongestPhase(values: beatActivations, period: bestLag)
-        let beatFrames = refinedBeatFrames(values: beatActivations, phase: phase, period: bestLag)
-        let downbeatPhase = strongestDownbeatPhase(values: downbeatActivations, beatFrames: beatFrames)
+        let phase = strongestPhase(values: activeBeats, period: bestLag)
+        let beatFrames = refinedBeatFrames(values: activeBeats, phase: phase, period: bestLag)
+        let downbeatPhase = strongestDownbeatPhase(values: activeDownbeats, beatFrames: beatFrames)
         let downbeatFrames = beatFrames.enumerated().compactMap { index, frame in
             index % 4 == downbeatPhase ? frame : nil
         }
         let confidence = confidence(
-            beatActivations: beatActivations, downbeatActivations: downbeatActivations, beatFrames: beatFrames,
+            beatActivations: activeBeats, downbeatActivations: activeDownbeats, beatFrames: beatFrames,
             downbeatFrames: downbeatFrames, correlationScore: bestScore)
         return AutoMixTrackAnalysis(
             bpm: framesPerSecond * 60 / Double(bestLag), confidence: confidence,
             beats: beatFrames.map { regionStart + Double($0) / framesPerSecond },
             downbeats: downbeatFrames.map { regionStart + Double($0) / framesPerSecond }, regionStart: regionStart,
-            normalizedEnergy: energy, loudnessDecibels: loudnessDecibels, lowFrequencyRatios: lowFrequencyRatios,
-            midFrequencyRatios: midFrequencyRatios, highFrequencyRatios: highFrequencyRatios,
-            spectralNovelty: spectralNovelty, modelBeatActivations: beatActivations,
-            modelDownbeatActivations: downbeatActivations)
+            normalizedEnergy: Array(energy.prefix(activeCount)),
+            loudnessDecibels: Array(loudnessDecibels.prefix(activeCount)),
+            lowFrequencyRatios: Array(lowFrequencyRatios.prefix(activeCount)),
+            midFrequencyRatios: Array(midFrequencyRatios.prefix(activeCount)),
+            highFrequencyRatios: Array(highFrequencyRatios.prefix(activeCount)),
+            spectralNovelty: Array(spectralNovelty.prefix(activeCount)),
+            modelBeatActivations: activeBeats,
+            modelDownbeatActivations: activeDownbeats)
     }
 
     private static func correctedLag(_ lag: Int, scores: [Float], lagRange: ClosedRange<Int>) -> Int {

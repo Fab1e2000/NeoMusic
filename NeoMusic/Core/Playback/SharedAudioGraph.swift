@@ -2,13 +2,17 @@
 
 @PlaybackAudioActor final class SharedAudioGraph {
     lazy var engine = AVAudioEngine()
-    nonisolated let analyzer = ThreadSafeSpectrumAnalyzer()
+    nonisolated let analyzer: ThreadSafeSpectrumAnalyzer
     private var tapInstalled = false
     private let connectPlaybackNode: @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void
     private let startEngine: @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void
     private let hardwareSampleRateOverride: (@PlaybackAudioActor @Sendable (AVAudioEngine) -> Double)?
 
-    var autoMixEnabled = false
+    var autoMixEnabled = false {
+        didSet {
+            limiterNode?.bypass = !autoMixEnabled
+        }
+    }
     private var mixBus: AVAudioMixerNode?
     private var limiterNode: AVAudioUnitEffect?
     private(set) var currentAutoMixSampleRate: Double?
@@ -232,21 +236,35 @@
             engine.detach(limiter)
             throw error
         }
+        limiter.bypass = !autoMixEnabled
         mixBus = bus
         limiterNode = limiter
         return bus
     }
 
     nonisolated init(
+        analyzer: ThreadSafeSpectrumAnalyzer = ThreadSafeSpectrumAnalyzer(),
         startEngine: @escaping @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void = { try $0.start() },
         connectPlaybackNode: @escaping @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void = {
             try $0.connectNode($1, to: $2, format: $3)
         },
         hardwareSampleRate: (@PlaybackAudioActor @Sendable (AVAudioEngine) -> Double)? = nil
     ) {
+        self.analyzer = analyzer
         self.startEngine = startEngine
         self.connectPlaybackNode = connectPlaybackNode
         self.hardwareSampleRateOverride = hardwareSampleRate
+    }
+
+    func makeRebuiltGraph(autoMixEnabled: Bool) -> SharedAudioGraph {
+        let rebuilt = SharedAudioGraph(
+            analyzer: analyzer,
+            startEngine: startEngine,
+            connectPlaybackNode: connectPlaybackNode,
+            hardwareSampleRate: hardwareSampleRateOverride
+        )
+        rebuilt.autoMixEnabled = autoMixEnabled
+        return rebuilt
     }
 
     func attachPlaybackNode(_ node: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects? {
