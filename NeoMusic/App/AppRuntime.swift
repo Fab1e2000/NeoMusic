@@ -83,6 +83,9 @@ final class AppRuntime {
                 self?.downloads.scheduleMetadataPublication()
                 NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
             }
+            onlineLibrary.onPlaylistSongsRemoving = { [weak self] route, songIDs in
+                self?.downloads.handleImmediatePlaylistTrackRemovals(route: route, songIDs: songIDs)
+            }
             search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
             search.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
             container.songLibrary.onArtworkUpdated = {

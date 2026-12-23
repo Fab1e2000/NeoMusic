@@ -636,4 +636,371 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertEqual(LocalLibrary.favoriteRows(online: [], favorites: [local, other],
                                                  downloadedSongID: downloadedSongID).map(\.id), [local.id, other.id])
     }
+
+    func testFavoritesDownloadRemovalIncludesSongsLikedAfterOriginalCollectionDownload() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection]
+            let jobs: [NeteaseDownloadJob] = []
+        }
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+
+        func makeRecord(id: Int64, title: String) throws -> (NeteaseDownloadRecord, String) {
+            let rel = "网易云/Album [1]/\(title) [\(id)].flac"
+            let file = music.appending(path: rel)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("audio-\(id)".utf8).write(to: file)
+            let record = NeteaseDownloadRecord(
+                metadata: .init(
+                    song: .init(id: id, title: title, artist: "Artist", album: "Album", artworkURL: nil, duration: 180, albumID: 1),
+                    albumArtist: "Artist",
+                    trackNumber: Int(id),
+                    discNumber: 1
+                ),
+                relativePath: rel,
+                lyricsRelativePath: nil,
+                quality: .lossless,
+                downloadedAt: Date(),
+                ownerID: 42
+            )
+            return (record, rel)
+        }
+
+        let (rec1, path1) = try makeRecord(id: 101, title: "Old1")
+        let (rec2, path2) = try makeRecord(id: 102, title: "Old2")
+        let (rec3, path3) = try makeRecord(id: 103, title: "AddedLater")
+
+        // Original Favorites download snapshot only recorded [101, 102].
+        let favCollection = NeteaseDownloadCollection(
+            kind: .playlist, id: 900, ownerID: 42, title: "喜爱歌曲", artist: "Me",
+            orderedSongIDs: [101, 102]
+        )
+        try AtomicJSONStore.write(
+            DownloadIndex(records: [rec1, rec2, rec3], collections: [favCollection]),
+            to: root.appending(path: "index.json")
+        )
+
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(
+            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            downloads: store
+        )
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let fav1 = LibrarySongItem(id: "netease:42:101", title: "Old1", artist: "Artist", album: "Album",
+                                   albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
+        let fav2 = LibrarySongItem(id: "netease:42:102", title: "Old2", artist: "Artist", album: "Album",
+                                   albumArtist: "Artist", trackNumber: 2, artwork: .missing, isFavorite: true)
+        let fav3 = LibrarySongItem(id: "netease:42:103", title: "AddedLater", artist: "Artist", album: "Album",
+                                   albumArtist: "Artist", trackNumber: 3, artwork: .missing, isFavorite: true)
+        app.songLibrary.replace([song(path1, title: "Old1"), song(path2, title: "Old2"), song(path3, title: "AddedLater")])
+        app.songLibrary.replaceOnline([fav1, fav2, fav3])
+        await integration.restore()
+
+        XCTAssertTrue(app.collectionDownloads.canRemoveDownload?(.playlist("favorites")) == true)
+        XCTAssertEqual(app.collectionDownloads.downloadedState?(.playlist("favorites")), true)
+
+        XCTAssertTrue(app.collectionDownloads.remove?(.playlist("favorites")) == true)
+        let pendingIDs = Set(app.downloads.pendingRemoval.map(\.id))
+        XCTAssertEqual(pendingIDs, Set([path1, path2, path3]))
+
+        // Removing from "已下载 -> 喜爱歌曲" must also include all currently liked downloaded songs.
+        app.downloads.cancelRemoval()
+        app.downloadedMenuActions.removeDownload(.downloadedPlaylist("favorites"))
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), Set([path1, path2, path3]))
+
+        // If a 4th song is liked but NOT downloaded yet, downloadedState and collectionState must both report incomplete
+        // so the download button and menu become clickable again.
+        let fav4 = LibrarySongItem(id: "netease:42:104", title: "NotDownloaded", artist: "Artist", album: "Album",
+                                   albumArtist: "Artist", trackNumber: 4, artwork: .missing, isFavorite: true)
+        app.songLibrary.replaceOnline([fav1, fav2, fav3, fav4])
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(app.collectionDownloads.downloadedState?(.playlist("favorites")), false)
+        XCTAssertEqual(app.downloads.collectionState(of: .playlist("favorites"))?.isComplete, false)
+        XCTAssertEqual(app.downloads.collectionState(of: .playlist("favorites"))?.totalCount, 4)
+        XCTAssertEqual(app.downloads.collectionState(of: .playlist("favorites"))?.completedCount, 3)
+        XCTAssertTrue(app.collectionDownloads.canRemoveDownload?(.playlist("favorites")) == true)
+        withExtendedLifetime(integration) {}
+    }
+
+    func testOnlinePlaylistBecomesDownloadableAgainWhenNewSongAddedAfterDownload() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection]
+            let jobs: [NeteaseDownloadJob] = []
+        }
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+
+        func makeRecord(id: Int64, title: String) throws -> (NeteaseDownloadRecord, String) {
+            let rel = "网易云/Album [1]/\(title) [\(id)].flac"
+            let file = music.appending(path: rel)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("audio-\(id)".utf8).write(to: file)
+            let record = NeteaseDownloadRecord(
+                metadata: .init(
+                    song: .init(id: id, title: title, artist: "Artist", album: "Album", artworkURL: nil, duration: 180, albumID: 1),
+                    albumArtist: "Artist", trackNumber: Int(id), discNumber: 1
+                ),
+                relativePath: rel, lyricsRelativePath: nil, quality: .lossless,
+                downloadedAt: Date(), ownerID: 42
+            )
+            return (record, rel)
+        }
+
+        let (rec1, path1) = try makeRecord(id: 201, title: "Track1")
+        let (rec2, path2) = try makeRecord(id: 202, title: "Track2")
+        let collection = NeteaseDownloadCollection(
+            kind: .playlist, id: 888, ownerID: 42, title: "My Online Playlist", artist: "Me",
+            orderedSongIDs: [201, 202]
+        )
+        try AtomicJSONStore.write(
+            DownloadIndex(records: [rec1, rec2], collections: [collection]),
+            to: root.appending(path: "index.json")
+        )
+
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(
+            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            downloads: store
+        )
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let playlistID = "netease-playlist:42:888"
+        let route = LibraryRoute.playlist(playlistID)
+        let item = LibraryPlaylistItem(id: playlistID, title: "My Online Playlist", artwork: .playlist, sourceOwnerID: "42")
+        let s1 = song("netease:42:201", title: "Track1")
+        let s2 = song("netease:42:202", title: "Track2")
+        let s3 = song("netease:42:203", title: "NewTrack3")
+        app.songLibrary.replace([song(path1, title: "Track1"), song(path2, title: "Track2")])
+        app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s1, s2]], ownerID: "42")
+        await integration.restore()
+
+        XCTAssertEqual(app.downloads.collectionState(of: route)?.isComplete, true)
+        XCTAssertEqual(app.collectionDownloads.downloadedState?(route), true)
+
+        // Add a 3rd un-downloaded song to the online playlist.
+        app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s1, s2, s3]], ownerID: "42")
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertEqual(app.downloads.collectionState(of: route)?.isComplete, false)
+        XCTAssertEqual(app.downloads.collectionState(of: route)?.totalCount, 3)
+        XCTAssertEqual(app.downloads.collectionState(of: route)?.completedCount, 2)
+        XCTAssertEqual(app.collectionDownloads.downloadedState?(route), false)
+        XCTAssertTrue(app.collectionDownloads.canDownload?(route) == true)
+        XCTAssertTrue(app.collectionDownloads.canRemoveDownload?(route) == true)
+        withExtendedLifetime(integration) {}
+    }
+
+    func testRemovingSongsMidPlaylistDownloadStopsQueuedAndDeletesCompletedUnlessReferencedElsewhere() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection]
+            let jobs: [NeteaseDownloadJob]
+        }
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+
+        func makeMetadata(id: Int64, title: String, albumID: Int64) -> NeteaseDownloadSong {
+            .init(
+                song: .init(id: id, title: title, artist: "Artist", album: "Album \(albumID)", artworkURL: nil, duration: 180, albumID: albumID),
+                albumArtist: "Artist", trackNumber: Int(id), discNumber: 1
+            )
+        }
+
+        func makeRecord(id: Int64, title: String, albumID: Int64) throws -> (NeteaseDownloadRecord, String, URL) {
+            let rel = "网易云/Album \(albumID) [\(albumID)]/\(title) [\(id)].flac"
+            let file = music.appending(path: rel)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("audio-\(id)".utf8).write(to: file)
+            let record = NeteaseDownloadRecord(
+                metadata: makeMetadata(id: id, title: title, albumID: albumID),
+                relativePath: rel, lyricsRelativePath: nil, quality: .lossless,
+                downloadedAt: Date(), ownerID: 42
+            )
+            return (record, rel, file)
+        }
+
+        // 301: already downloaded, only in playlist 777
+        // 302: already downloaded, ALSO in downloaded album 55 (must be protected!)
+        // 303: still queued in playlist 777
+        // 304: still queued in playlist 777 (stays in playlist)
+        let (rec1, path1, file1) = try makeRecord(id: 301, title: "DoneOnlyInPlaylist", albumID: 10)
+        let (rec2, path2, file2) = try makeRecord(id: 302, title: "DoneSharedWithAlbum", albumID: 55)
+        let job3 = NeteaseDownloadJob(id: UUID(), ownerID: 42, metadata: makeMetadata(id: 303, title: "QueuedRemoved", albumID: 10),
+                                      requestedQuality: .lossless, isSongSelection: false)
+        let job4 = NeteaseDownloadJob(id: UUID(), ownerID: 42, metadata: makeMetadata(id: 304, title: "QueuedKept", albumID: 10),
+                                      requestedQuality: .lossless, isSongSelection: false)
+        let playlistCollection = NeteaseDownloadCollection(
+            kind: .playlist, id: 777, ownerID: 42, title: "DownloadingList", artist: "Me",
+            orderedSongIDs: [301, 302, 303, 304]
+        )
+        let albumCollection = NeteaseDownloadCollection(
+            kind: .album, id: 55, ownerID: 42, title: "Album 55", artist: "Artist",
+            orderedSongIDs: [302]
+        )
+        try AtomicJSONStore.write(
+            DownloadIndex(records: [rec1, rec2], collections: [playlistCollection, albumCollection], jobs: [job3, job4]),
+            to: root.appending(path: "index.json")
+        )
+
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(
+            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            downloads: store
+        )
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let playlistID = "netease-playlist:42:777"
+        let route = LibraryRoute.playlist(playlistID)
+        let item = LibraryPlaylistItem(id: playlistID, title: "DownloadingList", artwork: .playlist, sourceOwnerID: "42")
+        let s1 = song("netease:42:301", title: "DoneOnlyInPlaylist")
+        let s2 = song("netease:42:302", title: "DoneSharedWithAlbum")
+        let s3 = song("netease:42:303", title: "QueuedRemoved")
+        let s4 = song("netease:42:304", title: "QueuedKept")
+        // Also put 301 and 303 into Favorites (alongside an un-downloaded 305) to ensure
+        // an incomplete Favorites list never falsely blocks mid-download removal from another playlist.
+        let fav1 = LibrarySongItem(id: "netease:42:301", title: "DoneOnlyInPlaylist", artist: "Artist", album: "Album 10",
+                                   albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
+        let fav3 = LibrarySongItem(id: "netease:42:303", title: "QueuedRemoved", artist: "Artist", album: "Album 10",
+                                   albumArtist: "Artist", trackNumber: 3, artwork: .missing, isFavorite: true)
+        let fav5 = LibrarySongItem(id: "netease:42:305", title: "OtherFav", artist: "Artist", album: "Album 10",
+                                   albumArtist: "Artist", trackNumber: 5, artwork: .missing, isFavorite: true)
+        app.songLibrary.replace([song(path1, title: "DoneOnlyInPlaylist"), song(path2, title: "DoneSharedWithAlbum")])
+        app.songLibrary.replaceOnline([fav1, fav3, fav5])
+        app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s1, s2, s3, s4]], ownerID: "42")
+        await integration.restore()
+
+        XCTAssertEqual(app.downloads.collectionState(of: route)?.isActive, true)
+        XCTAssertNotNil(store.records[301])
+        XCTAssertNotNil(store.records[302])
+        XCTAssertEqual(store.states[303], .queued)
+        XCTAssertEqual(store.states[304], .queued)
+
+        // Immediate hook (called before Netease API round-trip) must cancel/remove 303 & 301 right away,
+        // while keeping 302 (in downloaded album 55) and 304 (still in playlist).
+        integration.handleImmediatePlaylistTrackRemovals(route: route, songIDs: [s1.id, s2.id, s3.id])
+        app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s4]], ownerID: "42")
+        for _ in 0..<20 {
+            if store.records[301] == nil && store.states[303] == nil && store.collections["playlist:777"]?.orderedSongIDs == [304] {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        XCTAssertNil(store.records[301], "Exclusive already-downloaded song removed mid-download must be deleted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file1.path))
+        XCTAssertNotNil(store.records[302], "Song still referenced by downloaded album 55 must be kept")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file2.path))
+        XCTAssertNil(store.states[303], "Queued song removed mid-download must be cancelled")
+        XCTAssertEqual(store.states[304], .queued, "Remaining song must keep downloading")
+        XCTAssertEqual(store.collections["playlist:777"]?.orderedSongIDs, [304])
+        withExtendedLifetime(integration) {}
+    }
+
+    func testRemovingDownloadClearsDeletedLocalFileFromRuntimeSoFavoritesNeverPlaysMissingFile() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection] = []
+            let jobs: [NeteaseDownloadJob] = []
+        }
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = try LocalMusicScanner.prepareDirectory(documents: root)
+        let localStore = root.appending(path: "Local State")
+        try FileManager.default.createDirectory(at: localStore, withIntermediateDirectories: true)
+        let downloadStore = root.appending(path: "Download State")
+        try FileManager.default.createDirectory(at: downloadStore, withIntermediateDirectories: true)
+        let rel = "网易云/Album [1]/Removed [401].flac"
+        let file = music.appending(path: rel)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("audio-401".utf8).write(to: file)
+
+        let cachedTrack = LocalTrack(id: rel, title: "Removed", artist: "Artist", album: "Album", albumArtist: "Artist",
+                                     trackNumber: 1, duration: 180, artworkData: nil, addedDate: Date())
+        try JSONEncoder().encode([cachedTrack]).write(to: localStore.appending(path: "tracks.json"))
+
+        let record = NeteaseDownloadRecord(
+            metadata: .init(
+                song: .init(id: 401, title: "Removed", artist: "Artist", album: "Album", artworkURL: nil, duration: 180, albumID: 1),
+                albumArtist: "Artist", trackNumber: 1, discNumber: 1
+            ),
+            relativePath: rel, lyricsRelativePath: nil, quality: .lossless,
+            downloadedAt: Date(), ownerID: 42
+        )
+        try AtomicJSONStore.write(DownloadIndex(records: [record]), to: downloadStore.appending(path: "index.json"))
+
+        let transport = NeteaseDownloadTransport(spool: downloadStore.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let store = NeteaseDownloadStore(directory: downloadStore, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(
+            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            downloads: store
+        )
+        let app = AppContainer()
+        let runtime = LocalLibraryRuntime(
+            documents: root, store: localStore, songLibrary: app.songLibrary,
+            playlistLibrary: app.playlistLibrary, player: app.player,
+            favoriteAlbums: app.favoriteAlbums, pinnedAlbums: app.pinnedAlbums,
+            deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs
+        )
+        await runtime.restoreCachedState()
+        let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let onlineFav = LibrarySongItem(id: "netease:42:401", title: "Removed", artist: "Artist", album: "Album",
+                                        albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
+        app.songLibrary.replaceOnline([onlineFav])
+        await integration.restore()
+        XCTAssertNotNil(app.songLibrary.localSong(id: rel))
+
+        try await store.remove(songIDs: [401])
+        await integration.finishPendingMetadataPublication()
+        for _ in 0..<20 {
+            if app.songLibrary.localSong(id: rel) == nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        XCTAssertNil(app.songLibrary.localSong(id: rel), "Deleted downloaded file must be purged from local songs")
+        XCTAssertEqual(app.favorites.map(\.id), ["netease:42:401"], "Favorites must revert to online song identity")
+        withExtendedLifetime(integration) {}
+    }
 }

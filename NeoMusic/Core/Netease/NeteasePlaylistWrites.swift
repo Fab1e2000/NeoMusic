@@ -143,14 +143,20 @@ extension NeteaseMusicClient {
                         try await writeTracks(adding, operation: "add")
                         intermediate = adding + intermediate
                     }
-                    let current = adding.isEmpty && removing.isEmpty
-                        ? original
-                        : ((try? await readDetail().orderedTrackIDs) ?? intermediate)
-                    if current != desired {
-                        if Set(desired).count == desired.count {
-                            try await writeTracks(desired, operation: "update")
-                        } else {
-                            expectedOrder = current
+                    let needsOrderVerification: Bool = switch change {
+                    case .edit: true
+                    case .remove, .prepend: intermediate != desired
+                    }
+                    if needsOrderVerification {
+                        let current = adding.isEmpty && removing.isEmpty
+                            ? original
+                            : ((try? await readDetail().orderedTrackIDs) ?? intermediate)
+                        if current != desired {
+                            if Set(desired).count == desired.count {
+                                try await writeTracks(desired, operation: "update")
+                            } else {
+                                expectedOrder = current
+                            }
                         }
                     }
                 } catch {

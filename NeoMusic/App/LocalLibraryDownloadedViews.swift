@@ -168,6 +168,7 @@ extension AppContainer {
         actions.isDownloaded = { self.downloadedCollection($0)?.songs.isEmpty == false }
         actions.canRemoveDownload = { self.downloadedCollection($0)?.songs.contains(where: self.downloads.canRemove) == true }
         actions.removeDownload = { route in
+            if self.collectionDownloads.remove?(original(route)) == true { return }
             guard let collection = self.downloadedCollection(route) else { return }
             self.downloads.requestRemoval(collection.songs)
         }

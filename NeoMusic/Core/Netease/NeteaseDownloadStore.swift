@@ -420,6 +420,22 @@ final class NeteaseDownloadStore {
         await stop(songIDs: removed.orderedSongIDs.filter { !shared.contains($0) })
     }
 
+    func pruneCollection(key: String, removing songIDs: Set<Int64>) async {
+        guard !songIDs.isEmpty, let existing = collections[key] else { return }
+        let remaining = existing.orderedSongIDs.filter { !songIDs.contains($0) }
+        guard remaining.count != existing.orderedSongIDs.count else { return }
+        if remaining.isEmpty {
+            collections.removeValue(forKey: key)
+        } else {
+            collections[key] = NeteaseDownloadCollection(
+                kind: existing.kind, id: existing.id, ownerID: existing.ownerID,
+                title: existing.title, artist: existing.artist, orderedSongIDs: remaining
+            )
+        }
+        onRecordsChanged?(); onChange?()
+        do { try await persist() } catch { self.error = error.localizedDescription }
+    }
+
     func stopSongSelection(songIDs: [Int64], forLocalPlaylist: Bool = false) async {
         let revision = sessionRevision
         let ids = Array(Set(songIDs)).sorted()

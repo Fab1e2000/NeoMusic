@@ -7,6 +7,7 @@ final class OnlineLibraryIntegration {
     let account: NeteaseAccount
     let container: AppContainer
     var onPublication: (() -> Void)?
+    var onPlaylistSongsRemoving: ((LibraryRoute, [String]) -> Void)?
     private struct Content: Equatable, Sendable {
         let owner: Int64
         let revision: UUID

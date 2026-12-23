@@ -101,8 +101,14 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
             library.releaseRetainedOnlinePlaylist(route)
             return 0
         case .add(let songs): request = .add(songs.map(\.id))
-        case .remove(let song): request = .remove(song)
-        case let .order(original, tracks): request = .order(original: original, desired: tracks.map(\.id))
+        case .remove(let song):
+            onPlaylistSongsRemoving?(.playlist(route), [song])
+            request = .remove(song)
+        case let .order(original, tracks):
+            let desiredSet = Set(tracks.map(\.id))
+            let removed = original.filter { !desiredSet.contains($0) }
+            if !removed.isEmpty { onPlaylistSongsRemoving?(.playlist(route), removed) }
+            request = .order(original: original, desired: tracks.map(\.id))
         }
 
         func checkLocalTrackBaseline() throws {
