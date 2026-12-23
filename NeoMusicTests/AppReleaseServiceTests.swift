@@ -8,6 +8,10 @@ final class AppReleaseServiceTests: XCTestCase {
         XCTAssertLessThan(SemanticVersion("0.3.0")!, SemanticVersion("0.10.0")!)
         XCTAssertLessThan(SemanticVersion("0.3.0")!, SemanticVersion("1.0.0")!)
         XCTAssertGreaterThan(SemanticVersion("2.0.1-beta.1")!, SemanticVersion("1.9.9")!)
+        XCTAssertLessThan(SemanticVersion("0.3.2-beta.1")!, SemanticVersion("0.3.2")!)
+        XCTAssertLessThan(SemanticVersion("0.3.2-alpha.2")!, SemanticVersion("0.3.2-alpha.10")!)
+        XCTAssertLessThan(SemanticVersion("0.3.2-alpha.1")!, SemanticVersion("0.3.2-beta.1")!)
+        XCTAssertEqual(SemanticVersion("0.3.2+build.1"), SemanticVersion("0.3.2+build.2"))
         XCTAssertNil(SemanticVersion(""))
         XCTAssertNil(SemanticVersion("invalid"))
     }

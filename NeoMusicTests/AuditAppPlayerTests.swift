@@ -135,7 +135,9 @@ final class AuditAppPlayerTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        let store = NeteaseMusicStore(directory: dir, defaults: defaults, networkTypeDebounce: .milliseconds(80))
+        let artworkSession = PlayerTestFixtures.makeOfflineURLSession()
+        defer { artworkSession.invalidateAndCancel() }
+        let store = NeteaseMusicStore(directory: dir, defaults: defaults, artworkSession: artworkSession, networkTypeDebounce: .milliseconds(80))
         store.wifiQuality = .lossless
         store.cellularQuality = .standard
 
@@ -187,7 +189,9 @@ final class AuditAppPlayerTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        let store = NeteaseMusicStore(directory: dir, defaults: defaults, networkTypeDebounce: .seconds(3))
+        let artworkSession = PlayerTestFixtures.makeOfflineURLSession()
+        defer { artworkSession.invalidateAndCancel() }
+        let store = NeteaseMusicStore(directory: dir, defaults: defaults, artworkSession: artworkSession, networkTypeDebounce: .seconds(3))
         store.streamCache.allowsCellular = false
         let stream = NeteaseMusicStream(
             url: URL(string: "https://example.com/song/1.flac")!,

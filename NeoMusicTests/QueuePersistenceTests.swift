@@ -376,18 +376,16 @@ final class QueuePersistenceTests: XCTestCase {
     }
 
     func testRapidChangesPersistLatestSnapshotAndRestoreQueueOccurrences() async throws {
-        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
-        defer {
-            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
-            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
-        }
-        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+        let suite = "QueuePersistenceTests.AutoMix.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: AppDefaultsKey.autoMixEnabled)
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("queue.json")
         let songs = [song("a"), song("a"), song("b"), song("c")]
-        let model = NowPlayingModel(queue: songs, currentIndex: 1, isPlaying: false)
+        let model = NowPlayingModel(queue: songs, currentIndex: 1, isPlaying: false, defaults: defaults)
         defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
         let originalEntries = model.entryIDs
@@ -416,7 +414,7 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(saved.source, "Saved collection")
         XCTAssertNil(model.errorMessage)
 
-        let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults)
         defer { restored.shutdownPlayback() }
         restored.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
         XCTAssertTrue(restored.restoreQueue(songs: songs))

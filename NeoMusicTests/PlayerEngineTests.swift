@@ -990,12 +990,9 @@ import XCTest
     }
 
     func testOnlinePreloadUsesBufferedDeckForNaturalAndManualAdvance() async throws {
-        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
-        defer {
-            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
-            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
-        }
-        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+        let suite = "PlayerEngineTests.AutoMix.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let file = try PlayerTestFixtures.silentAudio(seconds: 8)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -1006,8 +1003,9 @@ import XCTest
         }
         for (manual, fade) in [(true, false), (false, false), (false, true)] {
             let queueFile = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defaults.set(false, forKey: AppDefaultsKey.autoMixEnabled)
             let engine = LocalPlaybackEngine()
-            let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+            let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
             defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: queueFile) }
             var requests: [String] = []
             model.configurePlayback(resolveResource: { id in
@@ -1192,5 +1190,48 @@ import XCTest
         XCTAssertEqual(pausedAfter.seekCount, 0, "Paused remote replacement must load directly at target position without a second seek")
         XCTAssertEqual(try XCTUnwrap(pausedAfter.currentPlaybackTime), 3.25, accuracy: 0.12)
         XCTAssertNil(engine.error)
+    }
+
+    func testAlreadyFinishedPromotedTrackTriggersFinishWhenOnAdvancedCallsPrepareNext() async throws {
+        let first = try PlayerTestFixtures.silentAudio(seconds: 8)
+        let second = try PlayerTestFixtures.silentAudio(seconds: 1)
+        let third = try PlayerTestFixtures.silentAudio(seconds: 6)
+        defer {
+            for url in [first, second, third] { try? FileManager.default.removeItem(at: url) }
+        }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend)
+        defer { engine.shutdown() }
+
+        var advances = 0
+        var finished = 0
+        engine.onAdvanced = { [weak engine] _ in
+            advances += 1
+            // Synchronously mirrors NowPlayingModel.handleEngineAdvanced calling prepareNext,
+            // which increments commandSequence before the promoted track's completion runs.
+            engine?.prepareNext(url: third)
+        }
+        engine.onFinished = { finished += 1 }
+
+        engine.load(url: first, nextURL: second, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed }
+        try await waitUntil { await engine.debugBackendState(prepared: true).isReady }
+
+        let alreadyEnded = await Task { @PlaybackAudioActor in
+            backend.incoming.seek(to: 1)
+            let ended = backend.incoming.hasFinishedPlayback
+            backend.finishAutomaticHandoff()
+            return ended
+        }.value
+        XCTAssertTrue(alreadyEnded)
+
+        try await waitUntil { advances == 1 && finished == 1 }
+        XCTAssertEqual(advances, 1)
+        XCTAssertEqual(finished, 1)
+        XCTAssertFalse(engine.isPlaying)
+        let current = await engine.debugBackendState()
+        XCTAssertEqual(current.rate, 0)
+        let prepared = await engine.debugBackendState(prepared: true)
+        XCTAssertNil(prepared.itemID)
     }
 }

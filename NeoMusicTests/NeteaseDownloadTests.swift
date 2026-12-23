@@ -24,13 +24,21 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
               albumArtist: "Album Artist", trackNumber: 2, discNumber: 1)
     }
     private func client(_ responses: [String]) -> NeteaseMusicClient {
-        NeteaseMusicClient(transport: NeteaseAccountClient(session: NeteaseReplySequenceProtocol.session(responses)))
+        let session = NeteaseReplySequenceProtocol.session(responses)
+        addTeardownBlock { session.invalidateAndCancel() }
+        return NeteaseMusicClient(transport: NeteaseAccountClient(session: session))
     }
     @MainActor private func store(_ root: URL, transport override: NeteaseDownloadTransport? = nil,
                                   responses: [String] = [], processor: NeteaseDownloadStore.Processor? = nil, writer: NeteaseDownloadStore.IndexWriter? = nil) -> NeteaseDownloadStore {
-        let defaults = UserDefaults(suiteName: "download-tests-" + UUID().uuidString)!
+        let suite = "download-tests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
         let configuration = URLSessionConfiguration.ephemeral
         let transport = override ?? NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: configuration)
+        let ownsTransport = override == nil
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+            if ownsTransport { transport.invalidate() }
+        }
         return NeteaseDownloadStore(client: client(responses), directory: root, musicDirectory: root.appending(path: "Music"),
             defaults: defaults, transport: transport, process: processor ?? { file, _, _, staging in
                 let output = staging.appending(path: "processed.flac")
@@ -84,8 +92,12 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor func testDownloadDefaultsAndSettingsPersist() throws {
-        let root = try directory(), defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let root = try directory(), suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
         let transport = NeteaseDownloadTransport(spool: root, configuration: .ephemeral)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            transport.invalidate()
+        }
         let store = NeteaseDownloadStore(directory: root, defaults: defaults, transport: transport)
         XCTAssertEqual(store.quality, .lossless); XCTAssertTrue(store.allowsCellular)
         store.quality = .hiRes; store.allowsCellular = false
@@ -232,6 +244,29 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         do { _ = try await client.downloadSource(id: 12, quality: .standard, credential: saved().credential); XCTFail() }
         catch { XCTAssertTrue(error is NeteaseDownloadError) }
         XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 1)
+    }
+    @MainActor func testDownloadSourceSkipsNonTagLibWritableFormatsAndFallsBack() async throws {
+        let fallbackClient = client([
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.m4a","level":"hires","type":"m4a","size":500}}"#,
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.ogg","level":"lossless","type":"ogg","size":400}}"#,
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.aac","level":"exhigh","type":"aac","size":300}}"#,
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.mp3","level":"standard","type":"mp3","size":200}}"#
+        ])
+        let source = try await fallbackClient.downloadSource(id: 12, quality: .hiRes, credential: saved().credential)
+        XCTAssertEqual(source.type, "mp3")
+        XCTAssertEqual(source.quality, .standard)
+        XCTAssertEqual(source.size, 200)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 4)
+
+        let wavOnlyClient = client([
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.wav","level":"standard","type":"wav","size":900}}"#
+        ])
+        do {
+            _ = try await wavOnlyClient.downloadSource(id: 12, quality: .standard, credential: saved().credential)
+            XCTFail("Expected non-TagLib-writable format to be rejected")
+        } catch {
+            XCTAssertEqual(error as? NeteaseDownloadError, .unavailable)
+        }
     }
     @MainActor func testSongPlanningReadsAllBatchesAndOmitsMissingIdentities() async throws {
         let client = client(Array(repeating: #"{"code":200,"songs":[]}"#, count: 3))

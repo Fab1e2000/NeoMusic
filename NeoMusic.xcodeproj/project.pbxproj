@@ -1430,7 +1430,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = NeoMusic/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = NeoMusic;
-				INFOPLIST_KEY_NSCameraUsageDescription = "拍摄照片作为播放列表封面。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1511,7 +1510,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = NeoMusic/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = NeoMusic;
-				INFOPLIST_KEY_NSCameraUsageDescription = "拍摄照片作为播放列表封面。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

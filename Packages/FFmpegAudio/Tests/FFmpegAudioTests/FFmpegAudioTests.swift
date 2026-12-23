@@ -84,67 +84,93 @@ final class FFmpegAudioTests: XCTestCase {
         }
     }
 
+    private static func makeLargeHeaderSeektableLessFLAC(from baseFLAC: Data, extraMetadataBytes: Int = 512 * 1024) -> Data {
+        precondition(baseFLAC.count > 42 && baseFLAC.starts(with: Data("fLaC".utf8)))
+        precondition(extraMetadataBytes > 0 && extraMetadataBytes < 0x00FF_FFFF)
+        var result = Data(capacity: baseFLAC.count + 4 + extraMetadataBytes)
+        var headerPrefix = Data(baseFLAC.prefix(42))
+        let streamInfoWasLast = (headerPrefix[4] & 0x80) != 0
+        headerPrefix[4] &= 0x7F
+        result.append(headerPrefix)
+        let paddingHeader: [UInt8] = [
+            (streamInfoWasLast ? 0x80 : 0x00) | 0x01,
+            UInt8((extraMetadataBytes >> 16) & 0xFF),
+            UInt8((extraMetadataBytes >> 8) & 0xFF),
+            UInt8(extraMetadataBytes & 0xFF),
+        ]
+        result.append(contentsOf: paddingHeader)
+        result.append(Data(count: extraMetadataBytes))
+        result.append(baseFLAC.dropFirst(42))
+        return result
+    }
+
     func testLargeUncachedFLACImmediateSeekDuringAndRightAfterOpen() throws {
-        // Generate a realistic 90s lossless FLAC (~8-12MB) with a 600KB embedded cover and NO seektable
-        // using ffmpeg, or synthesize a large FLAC if ffmpeg is unavailable.
-        let tmpDir = URL.temporaryDirectory.appendingPathComponent("FFmpegLargeFLAC-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let flacURL = URL(fileURLWithPath: "/Users/elsterlee/.hermes/cache/scratch/large_lossless.flac")
+        // Synthesize an ~840 KiB seektable-less lossless FLAC from the 6.0s fixture with a 512 KiB
+        // metadata block so mid-track targets (3.6s / 4.4s) lie well inside uncached byte offsets.
         let fixtureFlac = Self.fixturesDir.appendingPathComponent("audio.flac")
-        let flacData = try Data(contentsOf: FileManager.default.fileExists(atPath: flacURL.path) ? flacURL : fixtureFlac)
+        let flacData = Self.makeLargeHeaderSeektableLessFLAC(from: try Data(contentsOf: fixtureFlac))
 
-        // Throttled server: 150ms latency per HTTP request + 512KB/s pacing to simulate real mobile network.
-        let server = try LocalRangeHTTPServer(data: flacData, latencyMs: 120, bytesPerChunk: 64 * 1024, chunkDelayMs: 40)
+        // Throttled server: 80ms latency per HTTP request + 32 KiB chunks every 25ms.
+        let server = try LocalRangeHTTPServer(data: flacData, latencyMs: 80, bytesPerChunk: 32 * 1024, chunkDelayMs: 25)
         defer { server.stop() }
 
-        // Case 1: Seek immediately (10ms) while ff_audio_open is still in progress!
+        // Case 1: Seek immediately (10ms) to mid-track (3.6s < 6.0s duration) while ff_audio_open is still in progress!
         do {
-            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 6, startupBufferSeconds: 0.15)
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 6, startupBufferSeconds: 0.1)
             defer { player.stop() }
             let box = TestStateBox()
             player.onError = { err in box.error = err }
 
+            let target = 3.6
             player.play(url: server.url, initialPosition: 0, startPlaying: true, cacheConfig: .init(prefetchFullTrack: true, expectedByteCount: Int64(flacData.count)))
             Thread.sleep(forTimeInterval: 0.01)
-            player.seek(to: 35.0, resumeAfterSeek: true)
+            player.seek(to: target, resumeAfterSeek: true)
 
             let deadline = Date().addingTimeInterval(6.0)
-            while (player.isSeeking || player.state != .playing) && box.error == nil && Date() < deadline {
+            while (player.isSeeking || player.state != .playing || player.bufferedDuration < 0.05) && box.error == nil && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             XCTAssertNil(box.error, "Immediate seek during open must not fail with error: \(String(describing: box.error))")
             XCTAssertFalse(player.isSeeking, "Immediate seek during open hung in isSeeking")
             XCTAssertEqual(player.state, .playing, "Player must transition to .playing even before renderExternal is called")
-            XCTAssertEqual(player.progress, 35.0, accuracy: 0.5)
+            XCTAssertGreaterThan(player.duration, 5.5)
+            XCTAssertGreaterThanOrEqual(player.bufferedDuration, 0.05, "Seek must decode non-empty PCM frames")
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 1024))
+            pcm.frameLength = 1024
+            XCTAssertEqual(player.renderExternal(inNumberFrames: 1024, ioData: pcm.mutableAudioBufferList), noErr)
+            XCTAssertEqual(player.progress, target, accuracy: 0.35)
         }
 
-        // Case 2: Start playing, wait for first frames, then immediately seek forward to uncached region (40s).
+        // Case 2: Start playing, wait for initial frames, then immediately seek forward to uncached mid-track region (4.4s).
         do {
-            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 6, startupBufferSeconds: 0.15)
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 6, startupBufferSeconds: 0.1)
             defer { player.stop() }
             let box = TestStateBox()
             player.onError = { err in box.error = err }
 
             player.play(url: server.url, initialPosition: 0, startPlaying: true, cacheConfig: .init(prefetchFullTrack: true, expectedByteCount: Int64(flacData.count)))
             let openDeadline = Date().addingTimeInterval(5.0)
-            while player.bufferedDuration < 0.15 && box.error == nil && Date() < openDeadline {
+            while player.bufferedDuration < 0.1 && box.error == nil && Date() < openDeadline {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             XCTAssertNil(box.error)
 
-            // Immediately seek to 40s (uncached region)
+            let target = 4.4
             let seekStart = ProcessInfo.processInfo.systemUptime
-            player.seek(to: 40.0, resumeAfterSeek: true)
+            player.seek(to: target, resumeAfterSeek: true)
             let seekDeadline = Date().addingTimeInterval(6.0)
-            while (player.isSeeking || player.state != .playing) && box.error == nil && Date() < seekDeadline {
+            while (player.isSeeking || player.state != .playing || player.bufferedDuration < 0.05) && box.error == nil && Date() < seekDeadline {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             let seekMs = (ProcessInfo.processInfo.systemUptime - seekStart) * 1000
             XCTAssertNil(box.error, "Seek right after open failed: \(String(describing: box.error))")
             XCTAssertFalse(player.isSeeking, "Seek right after open hung")
             XCTAssertEqual(player.state, .playing, "Player stuck in \(player.state) after seek")
+            XCTAssertGreaterThanOrEqual(player.bufferedDuration, 0.05, "Seek right after open must decode non-empty PCM frames")
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 1024))
+            pcm.frameLength = 1024
+            XCTAssertEqual(player.renderExternal(inNumberFrames: 1024, ioData: pcm.mutableAudioBufferList), noErr)
+            XCTAssertEqual(player.progress, target, accuracy: 0.35)
             XCTAssertLessThan(seekMs, 3000, "Seek took too long: \(seekMs)ms")
         }
     }
@@ -434,6 +460,94 @@ final class FFmpegAudioTests: XCTestCase {
             )
         }
     }
+
+    func testCellularBoundedChunkForwardSeekBeyondFirstChunkWithoutFalseEOFOrRetry() throws {
+        // 2.5 MiB payload exceeds the 1.5 MiB cellular bounded Range chunk size (1_536 * 1024).
+        let payloadSize = 2_560 * 1024
+        var payload = Data(count: payloadSize)
+        payload.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<payloadSize {
+                ptr[i] = UInt8((i ^ (i >> 10)) & 0xFF)
+            }
+        }
+
+        func readBytes(from source: ChunkedHTTPMediaSource, count: Int) -> Data {
+            var out = Data()
+            out.reserveCapacity(count)
+            var scratch = [UInt8](repeating: 0, count: min(count, 16 * 1024))
+            while out.count < count {
+                let remaining = count - out.count
+                let n = scratch.withUnsafeMutableBufferPointer { buf in
+                    source.read(into: buf.baseAddress!, maxBytes: min(remaining, buf.count))
+                }
+                if n <= 0 { break }
+                out.append(contentsOf: scratch[0..<Int(n)])
+            }
+            return out
+        }
+
+        func waitForCompletedRequests(_ server: LocalRangeHTTPServer, atLeast expected: Int) {
+            let deadline = Date().addingTimeInterval(3.0)
+            while server.completedRequestCount < expected && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            // Give URLSession's delegate queue a moment to deliver didCompleteWithError(nil)
+            // so activeTask == nil && activeTaskEnded == true before the forward seek.
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        // Case 1: Unknown total length ("Content-Range: bytes start-end/*") — previously returned 0 (false EOF).
+        do {
+            let server = try LocalRangeHTTPServer(data: payload, omitTotalLength: true)
+            defer { server.stop() }
+
+            let source = ChunkedHTTPMediaSource(
+                url: server.url,
+                cacheConfig: .init(prefetchFullTrack: false)
+            )
+            defer { source.close() }
+
+            let head = readBytes(from: source, count: 4096)
+            XCTAssertEqual(head, payload.prefix(4096))
+            waitForCompletedRequests(server, atLeast: 1)
+            XCTAssertEqual(server.requestCount, 1)
+
+            let seekTarget: Int64 = 1_800 * 1024 // Beyond 1.5 MiB first bounded chunk
+            XCTAssertEqual(source.seek(offset: seekTarget, whence: SEEK_SET), seekTarget)
+
+            let tailSlice = readBytes(from: source, count: 8192)
+            XCTAssertEqual(tailSlice.count, 8192, "Forward seek past completed 1.5MB chunk must not return premature EOF")
+            XCTAssertEqual(tailSlice, payload[Int(seekTarget)..<(Int(seekTarget) + 8192)])
+            XCTAssertEqual(server.requestCount, 2, "Forward seek must trigger exactly one new bounded Range request without retries")
+        }
+
+        // Case 2: Known total length — seeking to exact boundary (1.5 MiB) must not retry/backoff or truncate totalLength.
+        do {
+            let server = try LocalRangeHTTPServer(data: payload, omitTotalLength: false)
+            defer { server.stop() }
+
+            let source = ChunkedHTTPMediaSource(
+                url: server.url,
+                cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(payload.count))
+            )
+            defer { source.close() }
+
+            let head = readBytes(from: source, count: 4096)
+            XCTAssertEqual(head, payload.prefix(4096))
+            waitForCompletedRequests(server, atLeast: 1)
+            XCTAssertEqual(server.requestCount, 1)
+
+            let exactBoundary: Int64 = 1_536 * 1024 // activeTaskEnd + 1
+            XCTAssertEqual(source.seek(offset: exactBoundary, whence: SEEK_SET), exactBoundary)
+
+            let boundarySlice = readBytes(from: source, count: 8192)
+            XCTAssertEqual(boundarySlice.count, 8192)
+            XCTAssertEqual(boundarySlice, payload[Int(exactBoundary)..<(Int(exactBoundary) + 8192)])
+            XCTAssertEqual(server.requestCount, 2)
+            XCTAssertEqual(source.seek(offset: 0, whence: SEEK_END), Int64(payload.count), "totalLength must not be truncated")
+        }
+    }
 }
 
 private final class SendableHeapToken: Sendable {}
@@ -456,17 +570,21 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
     private let latencyMs: Int
     private let bytesPerChunk: Int
     private let chunkDelayMs: Int
+    private let omitTotalLength: Bool
     private let lock = NSLock()
     private var _requestCount = 0
+    private var _completedRequestCount = 0
 
     var requestCount: Int { lock.withLock { _requestCount } }
+    var completedRequestCount: Int { lock.withLock { _completedRequestCount } }
     private(set) var url: URL = URL(string: "http://127.0.0.1:0/audio")!
 
-    init(data: Data, latencyMs: Int = 0, bytesPerChunk: Int = 0, chunkDelayMs: Int = 0) throws {
+    init(data: Data, latencyMs: Int = 0, bytesPerChunk: Int = 0, chunkDelayMs: Int = 0, omitTotalLength: Bool = false) throws {
         self.data = data
         self.latencyMs = latencyMs
         self.bytesPerChunk = bytesPerChunk
         self.chunkDelayMs = chunkDelayMs
+        self.omitTotalLength = omitTotalLength
         self.listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { state in
@@ -511,7 +629,8 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
             let slice = start <= end && start < self.data.count ? self.data[start...end] : Data()
             let header: String
             if isRange {
-                header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(end)/\(self.data.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                let totalField = self.omitTotalLength ? "*" : "\(self.data.count)"
+                header = "HTTP/1.1 206 Partial Content\r\nContent-Length: \(slice.count)\r\nContent-Range: bytes \(start)-\(end)/\(totalField)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             } else {
                 header = "HTTP/1.1 200 OK\r\nContent-Length: \(slice.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             }
@@ -522,6 +641,7 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
                 let payload = fullResponse
                 let send: @Sendable () -> Void = {
                     conn.send(content: payload, completion: .contentProcessed { _ in
+                        self.lock.withLock { self._completedRequestCount += 1 }
                         conn.cancel()
                     })
                 }

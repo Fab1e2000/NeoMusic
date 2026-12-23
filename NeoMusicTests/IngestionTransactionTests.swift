@@ -5,7 +5,10 @@ import XCTest
 
 @MainActor final class IngestionTransactionTests: XCTestCase {
     func testLocalSnapshotDoesNotInheritCollectionAnimation() async throws {
-        let library = SongLibrary(songs: [], defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let suite = "IngestionTransactionTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = SongLibrary(songs: [], defaults: defaults)
         let probe = ProbeRecorder()
         let window = try await mount(ids: { library.songs.filter(\.isPinned).map(\.id) }, recorder: probe)
         defer { window.isHidden = true }

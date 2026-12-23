@@ -260,18 +260,15 @@ final class PlaybackTests: XCTestCase {
         XCTFail("Track playback did not reach the expected audio state")
     }
     func testQueueCrossfadeToggleControlsAutoMixWhileLegacyCrossfadeStaysOff() async throws {
-        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
-        defer {
-            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
-            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
-        }
-        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+        let suite = "PlaybackTests.AutoMix.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("queue.json")
         let engine = LocalPlaybackEngine()
-        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
         defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
         _ = model.ensureAudioEngine()
@@ -507,18 +504,15 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testAppendingToQueueAdvancesCleanlyWithLegacyCrossfadeDisabled() async throws {
-        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
-        defer {
-            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
-            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
-        }
-        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+        let suite = "PlaybackTests.Append.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let first = try PlayerTestFixtures.silentAudio(at: root.appending(path: "first.wav"), seconds: 2)
         let second = try PlayerTestFixtures.silentAudio(at: root.appending(path: "second.wav"), seconds: 4)
         let engine = LocalPlaybackEngine()
-        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
         defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: root) }
         model.configurePlayback(resolveResource: { id in PlaybackResource(url: id == "first" ? first : second) },
                                 persistenceURL: root.appending(path: "queue.json"))
@@ -544,6 +538,7 @@ final class PlaybackTests: XCTestCase {
         try Data("broken".utf8).write(to: url)
         let state = root.appendingPathComponent("queue.json")
         let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in url }, persistenceURL: state)
         model.play([song("broken")], from: "test", shuffled: false)
         for _ in 0..<50 where model.errorMessage == nil { try await Task.sleep(for: .milliseconds(100)) }

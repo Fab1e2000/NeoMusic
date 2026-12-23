@@ -25,8 +25,21 @@
         {
           "type": "bluetooth",
           "usageDescription": "读取当前耳机型号，以显示对应的音频设备图标。"
+        },
+        {
+          "type": "camera",
+          "usageDescription": "拍摄照片作为播放列表封面。"
         }
       ],
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.security.application-groups"
+        ],
+        "privacy": {
+          "NSBluetoothAlwaysUsageDescription": "读取当前耳机型号，以显示对应的音频设备图标。",
+          "NSCameraUsageDescription": "拍摄照片作为播放列表封面。"
+        }
+      },
       "versions": [
         {
           "version": "0.3.1",
