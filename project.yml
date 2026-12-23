@@ -14,7 +14,7 @@ settings:
 packages:
   FrontAM:
     url: https://github.com/Fab1e2000/FrontAM.git
-    from: "0.4.6"
+    from: "0.4.7"
   FFmpegAudio:
     path: Packages/FFmpegAudio
   AudioTags:
