@@ -166,16 +166,29 @@ final class NeteaseSearchClient: Sendable {
         let response = try JSONDecoder().decode(Response.self, from: data)
         guard response.code == 200 else { throw NeteaseAccountError.server(response.code) }
         guard let result = response.result else { return .init(groups: [], nextOffset: offset, hasMore: false) }
+        let topPrivileges = NeteaseSongPayload.privilegeMap([result.privileges])
         if kind == .combined {
             var seen = Set<NeteaseSearchKind>()
-            let groups = (result.order ?? []).compactMap { key -> NeteaseSearchGroup? in
+            let effectiveOrder = (result.order?.isEmpty == false) ? result.order! : ["song", "artist", "album", "playList"]
+            let groups = effectiveOrder.compactMap { key -> NeteaseSearchGroup? in
                 let group: NeteaseSearchGroup?
-                switch key {
-                case "song": group = result.song.map { .init(kind: .song, items: unique(($0.songs ?? []).map(\.resource)), hasMore: $0.more == true) }
-                case "artist": group = result.artist.map { .init(kind: .artist, items: unique(($0.artists ?? []).map(\.resource)), hasMore: $0.more == true) }
-                case "album": group = result.album.map { .init(kind: .album, items: unique(($0.albums ?? []).map(\.resource)), hasMore: $0.more == true) }
-                case "playList": group = result.playList.map { .init(kind: .playlist, items: unique(($0.playLists ?? []).map(\.resource)), hasMore: $0.more == true) }
-                default: group = nil
+                switch key.lowercased() {
+                case "song":
+                    group = result.song.map { section in
+                        let privs = topPrivileges.merging(NeteaseSongPayload.privilegeMap([section.privileges])) { _, latest in latest }
+                        return .init(kind: .song, items: unique((section.songs ?? []).map { resource($0.model(privileges: privs)) }), hasMore: section.more == true)
+                    }
+                case "artist":
+                    group = result.artist.map { .init(kind: .artist, items: unique(($0.artists ?? []).map(\.resource)), hasMore: $0.more == true) }
+                case "album":
+                    group = result.album.map { .init(kind: .album, items: unique(($0.albums ?? []).map(\.resource)), hasMore: $0.more == true) }
+                case "playlist":
+                    let section = result.playList ?? result.playlist
+                    group = section.map {
+                        .init(kind: .playlist, items: unique((($0.playLists ?? $0.playlists) ?? []).map(\.resource)), hasMore: $0.more == true)
+                    }
+                default:
+                    group = nil
                 }
                 guard let group, !group.items.isEmpty, seen.insert(group.kind).inserted else { return nil }
                 return group
@@ -185,10 +198,10 @@ final class NeteaseSearchClient: Sendable {
         let raw: [NeteaseSearchResource]
         let count: Int?
         switch kind {
-        case .song: raw = (result.songs ?? []).map(\.resource); count = result.songCount
+        case .song: raw = (result.songs ?? []).map { resource($0.model(privileges: topPrivileges)) }; count = result.songCount
         case .artist: raw = (result.artists ?? []).map(\.resource); count = result.artistCount
         case .album: raw = (result.albums ?? []).map(\.resource); count = result.albumCount
-        case .playlist: raw = (result.playlists ?? []).map(\.resource); count = result.playlistCount
+        case .playlist: raw = ((result.playlists ?? result.playLists) ?? []).map(\.resource); count = result.playlistCount
         case .combined: raw = []; count = nil
         }
         let next = offset + raw.count
@@ -204,11 +217,13 @@ final class NeteaseSearchClient: Sendable {
     }
     private struct Result: Decodable {
         struct Group: Decodable {
-            let songs: [Song]?; let artists: [Artist]?; let albums: [Album]?; let playLists: [Playlist]?; let more: Bool?
+            let songs: [Song]?; let artists: [Artist]?; let albums: [Album]?; let playLists: [Playlist]?; let playlists: [Playlist]?; let more: Bool?
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
         }
         let order: [String]?
-        let song: Group?; let artist: Group?; let album: Group?; let playList: Group?
-        let songs: [Song]?; let artists: [Artist]?; let albums: [Album]?; let playlists: [Playlist]?
+        let song: Group?; let artist: Group?; let album: Group?; let playList: Group?; let playlist: Group?
+        let songs: [Song]?; let artists: [Artist]?; let albums: [Album]?; let playlists: [Playlist]?; let playLists: [Playlist]?
+        let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
         let songCount: Int?; let artistCount: Int?; let albumCount: Int?; let playlistCount: Int?; let hasMore: Bool?
     }
     private typealias Artist = NeteaseSongPayload.Search.Artist

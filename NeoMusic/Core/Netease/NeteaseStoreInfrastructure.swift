@@ -173,6 +173,7 @@ final class ScopedArtworkLoader {
     private var pendingRequests: [URL: PendingRequest] = [:]
     private var pendingRevision: UUID?
     private var readinessWatcher: Task<Void, Never>?
+    private var readinessWatcherID: UUID?
     private var observer: (any NSObjectProtocol)?
     var scope: (() -> String?)?
     var isReady: (() -> Bool)?
@@ -210,6 +211,21 @@ final class ScopedArtworkLoader {
         return file
     }
 
+    func resolveFile(_ remote: URL, cachedOnly: Bool = false,
+                     demand: NeteaseArtworkCache.Demand = .foreground) async -> URL? {
+        if let existing = await cachedFile(remote) { return existing }
+        guard !cachedOnly, isReady?() == true, let owner = scope?(),
+              !Task.isCancelled, remote.scheme == "https" else { return nil }
+        let revision = session.revision
+        guard let file = try? await cache.imageURL(for: remote, scope: owner, demand: demand) else {
+            return nil
+        }
+        guard isReady?() == true, session.isCurrent(revision), owner == scope?() else { return nil }
+        PerformanceDiagnostics.event("ArtworkReady")
+        onChange?([remote])
+        return file
+    }
+
     func request(_ urls: [URL], notifyCached: Bool = true, demand: NeteaseArtworkCache.Demand = .standard) {
         guard !Task.isCancelled else { return }
         guard isReady?() == true, scope?() != nil else {
@@ -224,6 +240,7 @@ final class ScopedArtworkLoader {
         guard isReady?() == true, scope?() != nil, !Task.isCancelled else { return }
         readinessWatcher?.cancel()
         readinessWatcher = nil
+        readinessWatcherID = nil
         guard !pendingRequests.isEmpty else { return }
         let revision = session.revision
         guard pendingRevision == nil || pendingRevision == revision else {
@@ -270,10 +287,13 @@ final class ScopedArtworkLoader {
 
     private func ensureReadinessWatcher(for revision: UUID) {
         guard readinessWatcher == nil, !pendingRequests.isEmpty else { return }
+        let watcherID = UUID()
+        readinessWatcherID = watcherID
         readinessWatcher = Task { @MainActor [weak self] in
             defer {
-                if let self, self.session.revision == revision {
+                if let self, self.readinessWatcherID == watcherID {
                     self.readinessWatcher = nil
+                    self.readinessWatcherID = nil
                 }
             }
             var intervalMs = 25
@@ -340,6 +360,7 @@ final class ScopedArtworkLoader {
     func takePending(into bag: inout SessionTaskBag) {
         readinessWatcher?.cancel()
         readinessWatcher = nil
+        readinessWatcherID = nil
         pendingRequests.removeAll()
         pendingRevision = nil
         bag.insert(contentsOf: tasks.values.map(\.task))

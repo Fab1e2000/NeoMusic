@@ -139,10 +139,10 @@ extension NeteaseDownloadStore {
         } else {
             folder = "网易云/未归类单曲 [\(song.id)]"
         }
-        let filename = String(format: "%02d-%02d ", job.metadata.discNumber, job.metadata.trackNumber)
-            + Self.component(realTitle, fallback: "歌曲") + " [\(song.id)]." + prepared.pathExtension
-        let relative = folder + "/" + filename
-        let destination = try ownedFile(relative)
+        let stem = String(format: "%02d-%02d ", job.metadata.discNumber, job.metadata.trackNumber)
+            + Self.component(realTitle, fallback: "歌曲") + " [\(song.id)]"
+        var relative = folder + "/" + stem + "." + prepared.pathExtension
+        var destination = try ownedFile(relative)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         if resource(songID: song.id) != nil {
             committingJobs.insert(job.id)
@@ -153,6 +153,20 @@ extension NeteaseDownloadStore {
             if !availableFileIDs.contains(song.id) { availableFileIDs.insert(song.id) }
             set(.downloaded, for: song.id)
             return
+        }
+        if let stagedRelative = job.destinationRelativePath {
+            relative = stagedRelative
+            destination = try ownedFile(relative)
+        } else if Self.fileStat(destination) != nil {
+            for suffix in 2...32 {
+                let candidateRelative = folder + "/" + stem + " (\(suffix))." + prepared.pathExtension
+                let candidateDestination = try ownedFile(candidateRelative)
+                if Self.fileStat(candidateDestination) == nil {
+                    relative = candidateRelative
+                    destination = candidateDestination
+                    break
+                }
+            }
         }
         let recoveringCommit = job.destinationRelativePath == relative
             && Self.hasStagedLink(to: destination, candidates: recoveryCandidates)
@@ -315,7 +329,7 @@ extension NeteaseDownloadStore {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
             lock.lock()
-            let result = (!finished && error == nil) ? data : nil
+            let result = (!finished && error == nil && !data.isEmpty) ? data : nil
             lock.unlock()
             finish(result)
         }
@@ -357,9 +371,10 @@ extension NeteaseDownloadStore {
 
     private static func cachedOptionalArtwork(_ url: URL?, session: URLSession, limit: Int = 20_000_000) async -> Data? {
         guard let url, !Task.isCancelled else { return nil }
-        if let cached = await CoverArtworkCache.shared.get(url) { return cached }
-        guard let data = await optionalArtwork(url, session: session, limit: limit) else { return nil }
-        await CoverArtworkCache.shared.store(data, for: url)
+        let fetchURL = NeteaseArtworkURL.downloadURL(for: url)
+        if let cached = await CoverArtworkCache.shared.get(fetchURL) { return cached }
+        guard let data = await optionalArtwork(fetchURL, session: session, limit: limit) else { return nil }
+        await CoverArtworkCache.shared.store(data, for: fetchURL)
         return data
     }
 
@@ -455,7 +470,7 @@ extension NeteaseDownloadStore {
                       children.allSatisfy({ child in
                           let name = child.deletingPathExtension().lastPathComponent
                           guard let id = UUID(uuidString: name), id.uuidString == name else { return false }
-                          return ["flac", "mp3", "partial", "lrc"].contains(child.pathExtension) && Self.isRegularFile(child)
+                          return ["flac", "mp3", "m4a", "aac", "wav", "ogg", "partial", "lrc"].contains(child.pathExtension) && Self.isRegularFile(child)
                       }) else { continue }
                 for child in children { try? Self.unlinkFile(child) }
                 _ = rmdir(entry.path)

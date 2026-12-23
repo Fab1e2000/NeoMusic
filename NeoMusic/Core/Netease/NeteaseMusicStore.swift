@@ -78,6 +78,7 @@ final class NeteaseMusicStore {
     @ObservationIgnored var listWriteRevision = UUID()
     @ObservationIgnored var writingPlaylistIDs: Set<Int64> = []
     @ObservationIgnored var detailTasks: [Int64: Task<Bool, Never>] = [:]
+    @ObservationIgnored var detailTaskModes: [Int64: LoadMode] = [:]
     @ObservationIgnored var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
     @ObservationIgnored var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
@@ -91,6 +92,7 @@ final class NeteaseMusicStore {
          artworkSession: URLSession? = nil, artworkCache: NeteaseArtworkCache? = nil,
          networkTypeDebounce: Duration = .seconds(3)) {
         self.client = client; self.defaults = defaults; self.networkTypeDebounce = networkTypeDebounce
+        let hasCustomDirectory = directory != nil
         let directory = directory ?? AppStoragePaths.neteaseMusicCache
         self.directory = directory
         pages = NeteasePageCache(directory: directory)
@@ -98,7 +100,7 @@ final class NeteaseMusicStore {
         playbackReports = NeteasePlaybackReportStore(directory: self.directory == AppStoragePaths.neteaseMusicCache ? AppStoragePaths.neteasePlaybackReports : reportsDirectory)
         autoMixFiles = NeteaseAutoMixFiles(directory: directory.appendingPathComponent("AutoMix", isDirectory: true))
         streamCache = OnlineAudioCacheStore(directory: directory.appendingPathComponent("StreamCache", isDirectory: true), defaults: defaults)
-        let artwork = artworkCache ?? artworkSession.map { NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: $0) } ?? .shared
+        let artwork = artworkCache ?? ((artworkSession != nil || hasCustomDirectory) ? NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: artworkSession) : .shared)
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pages, session: sessionScope)
         wifiQuality = NeteaseMusicQuality(rawValue: defaults.string(forKey: AppDefaultsKey.neteaseWiFiQuality) ?? "") ?? .lossless
@@ -126,11 +128,12 @@ final class NeteaseMusicStore {
         nonCellularMonitor?.cancel()
     }
 
-    func activate(_ session: NeteaseSavedSession?, refresh: Bool = true) async {
+    func activate(_ session: NeteaseSavedSession?, refresh: Bool = true, preservePriorOwnerDiskState: Bool = false) async {
         guard !Task.isCancelled else { return }
-        guard let session else { await invalidate(); return }
+        guard let session else { await invalidate(preserveDiskState: preservePriorOwnerDiskState); return }
         if !restored || userID != session.profile.userID || credential != session.credential {
-            let revision = await resetSession()
+            let preserveOwner = (preservePriorOwnerDiskState || userID == session.profile.userID) ? userID : nil
+            let revision = await resetSession(preserveDiskOwner: preserveOwner)
             guard sessionScope.isCurrent(revision) else { return }
             userID = session.profile.userID; credential = session.credential
             autoMixFiles.open(owner: session.profile.userID)
@@ -222,9 +225,18 @@ final class NeteaseMusicStore {
         monitor.start(queue: DispatchQueue(label: "NeoMusic.DownloadNetwork"))
     }
 
-    func invalidate() async { _ = await resetSession() }
+    func invalidate(preserveDiskState: Bool = false) async {
+        _ = await resetSession(preserveDiskOwner: preserveDiskState ? userID : nil)
+    }
 
-    private func resetSession() async -> UUID {
+    func purgeDiskState(owner: Int64) {
+        guard userID != owner else { return }
+        autoMixFiles.remove(owner: owner)
+        streamCache.remove(owner: owner)
+        playbackReports.removeAll(ownerID: owner)
+    }
+
+    private func resetSession(preserveDiskOwner: Int64? = nil) async -> UUID {
         let hadSession = restored || userID != nil
         let priorOwner = userID
         autoMixFiles.revoke()
@@ -233,6 +245,7 @@ final class NeteaseMusicStore {
         credential = nil; userID = nil; restored = false
         var pending = SessionTaskBag()
         detailTasks.removeAll()
+        detailTaskModes.removeAll()
         refreshTask = nil
         refreshIsForced = false
         writingPlaylistIDs.removeAll()
@@ -249,7 +262,7 @@ final class NeteaseMusicStore {
         if hadSession { onSessionInvalidated?() }
         let drain = sessionScope.cancelAndDrain(pending)
         await drain.value
-        if let priorOwner {
+        if let priorOwner, priorOwner != preserveDiskOwner {
             autoMixFiles.remove(owner: priorOwner)
             streamCache.remove(owner: priorOwner)
             playbackReports.removeAll(ownerID: priorOwner)
@@ -387,8 +400,14 @@ final class NeteaseMusicStore {
     }
 
     func loadPlaylist(id: Int64, force: Bool = false) async {
+        let revision = generation
         guard !Task.isCancelled else { return }
-        if let existing = detailTasks[id] { _ = await existing.value; return }
+        if let existing = detailTasks[id] {
+            let mode = detailTaskModes[id]
+            _ = await existing.value
+            guard !Task.isCancelled, generation == revision else { return }
+            if !force || mode == .refresh { return }
+        }
         if !force, let failed = failedLoads[id] { _ = await load(id: id, mode: failed); return }
         if !force, hasReceivedPlaylistPage(id: id), let date = detailDates[id], Date().timeIntervalSince(date) < 300 { return }
         _ = await load(id: id, mode: .refresh)
@@ -483,8 +502,14 @@ final class NeteaseMusicStore {
         guard !writingPlaylistIDs.contains(id), !Task.isCancelled else { return false }
         if let existing = detailTasks[id] { return await existing.value }
         let revision = generation
+        detailTaskModes[id] = mode
         let task = sessionScope.task { [self] in
-            defer { if generation == revision { detailTasks.removeValue(forKey: id) } }
+            defer {
+                if generation == revision {
+                    detailTasks.removeValue(forKey: id)
+                    detailTaskModes.removeValue(forKey: id)
+                }
+            }
             return await performLoadPlaylist(id: id, mode: mode)
         }
         detailTasks[id] = task
@@ -690,9 +715,18 @@ final class NeteaseMusicStore {
         Set(favoriteRevisions.compactMap { $0.value > revision ? $0.key : nil })
     }
 
-    func setLiked(songID: Int64, liked: Bool) async throws {
+    func cacheKnownSong(_ song: NeteaseMusicSong) {
+        guard song.id > 0 else { return }
+        if let existing = songs[song.id], !existing.unavailable, song.unavailable { return }
+        if songs[song.id] == nil || (songs[song.id]?.artworkURL == nil && song.artworkURL != nil) {
+            songs[song.id] = song
+        }
+    }
+
+    func setLiked(songID: Int64, liked: Bool, song: NeteaseMusicSong? = nil) async throws {
         try Task.checkCancellation()
         guard let userID, restored else { throw NeteaseAccountError.authenticationRequired }
+        if let song, song.id == songID { cacheKnownSong(song) }
         let session = generation
         let previous = favoriteTasks[songID]
         favoriteWriteRevision += 1
@@ -765,11 +799,9 @@ final class NeteaseMusicStore {
                       ids.contains(edit.songID) == edit.liked else { throw writeError }
             }
         }
-        if edit.liked, songs[edit.songID]?.unavailable != false,
-           let favorites = playlists.first(where: \.isFavorites) {
-            let single = NeteasePlaylistDetail(playlist: favorites, songs: [], addedTimes: [:], trackIDs: [edit.songID], loadedTrackCount: 0)
-            if let resolved = try? await run({ [client] in try await client.complete(single, credential: $0) }) {
-                for song in resolved.songs where !song.unavailable && songs[song.id] != song {
+        if edit.liked, songs[edit.songID]?.unavailable != false {
+            if let resolved = try? await run({ [client] in try await client.songs(ids: [edit.songID], credential: $0) }) {
+                for song in resolved where (!song.unavailable || songs[song.id] == nil) && songs[song.id] != song {
                     songs[song.id] = song
                     likedSongRevision &+= 1
                 }
@@ -815,29 +847,37 @@ final class NeteaseMusicStore {
         var times = detail.addedTimes
         var loaded = Set(detail.songs.map(\.id))
         var fetched = Set(order.prefix(detail.nextOffset))
+        var unfetchedAdded = Set<Int64>()
         let existing = Dictionary(detail.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for edit in edits.sorted(by: { $0.revision < $1.revision }) {
             let id = edit.songID
             times[id] = edit.date
             if edit.liked {
-                if !order.contains(id) {
+                let wasPresent = order.contains(id)
+                if !wasPresent {
                     let date = edit.date ?? .distantPast
                     let index = order.firstIndex { (times[$0] ?? .distantPast) <= date } ?? order.endIndex
                     order.insert(id, at: index)
                 }
-                if songs[id] != nil {
+                if existing[id] != nil || songs[id] != nil {
                     loaded.insert(id)
                     fetched.insert(id)
+                    unfetchedAdded.remove(id)
+                } else if !wasPresent {
+                    unfetchedAdded.insert(id)
                 }
             } else {
                 order.removeAll { $0 == id }
                 loaded.remove(id)
                 fetched.remove(id)
+                unfetchedAdded.remove(id)
             }
         }
         let values = order.compactMap { loaded.contains($0) ? (existing[$0] ?? songs[$0]) : nil }
+        let leadingPrefix = order.prefix { fetched.contains($0) || unfetchedAdded.contains($0) }
+        let loadedCount = leadingPrefix.filter { fetched.contains($0) }.count
         return NeteasePlaylistDetail(playlist: detail.playlist, songs: values, addedTimes: times,
-                                     trackIDs: order, loadedTrackCount: order.prefix(while: fetched.contains).count)
+                                     trackIDs: order, loadedTrackCount: loadedCount)
     }
 
 

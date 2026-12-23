@@ -379,7 +379,7 @@ enum NeteaseMemoryPlaylist {
            let value = Int(ns.substring(with: match.range(at: 1))) {
             return value
         }
-        if let regex = try? NSRegularExpression(pattern: #"(?<!\d)([1-9]\d)\s*年"#),
+        if let regex = try? NSRegularExpression(pattern: #"(?<![\d歌伴道立满逾超近达])(1[3-9]|[23]\d)\s*年(?![代龄华纪轻少前内后间来])"#),
            let match = regex.firstMatch(in: text, range: fullRange),
            let short = Int(ns.substring(with: match.range(at: 1))) {
             return 2000 + short

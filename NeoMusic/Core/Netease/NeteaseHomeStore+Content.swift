@@ -483,6 +483,9 @@ extension NeteaseHomeStore {
     }
     func cachedArtworkURL(remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
+    func resolveArtworkFile(_ remote: URL, cachedOnly: Bool = false) async -> URL? {
+        await artworkLoader.resolveFile(remote, cachedOnly: cachedOnly)
+    }
     func requestDisplayedArtwork() {
         let heroURLs = heroCards.compactMap(\.artworkURL)
             + heroCards.flatMap { ($0.artists ?? []).compactMap(\.artworkURL) }

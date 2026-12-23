@@ -242,6 +242,7 @@ import Observation
     @ObservationIgnored var actionSongs: [NeteaseMusicSong] = []
     @ObservationIgnored var referencedSongs: [Int64: NeteaseMusicSong] = [:]
     @ObservationIgnored var roamingTask: Task<RoamingCache, Error>?
+    @ObservationIgnored var roamingWaiters: Set<UUID> = []
     @ObservationIgnored var roamingCache: RoamingCache?
     struct RoamingCache: Codable, Sendable {
         let id: UUID
@@ -280,7 +281,7 @@ import Observation
         let cacheLocation = cacheDirectory ?? directory ?? AppStoragePaths.neteaseHomeCache
         pageCache = NeteasePageCache(directory: cacheLocation,
                                      legacyDirectoryToDiscard: archiveLocation)
-        let artwork = artworkCache ?? artworkSession.map { NeteaseArtworkCache(directory: cacheLocation.appendingPathComponent("Artwork"), session: $0) } ?? .shared
+        let artwork = artworkCache ?? ((artworkSession != nil || directory != nil || cacheDirectory != nil) ? NeteaseArtworkCache(directory: cacheLocation.appendingPathComponent("Artwork"), session: artworkSession) : .shared)
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pageCache, session: sessionScope)
         artworkLoader.scope = { [weak self] in self?.scope }

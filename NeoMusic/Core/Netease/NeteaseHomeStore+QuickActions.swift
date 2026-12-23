@@ -31,8 +31,27 @@ extension NeteaseHomeStore {
             ["热歌榜", "云音乐热歌榜", "NeoMusic 热歌榜"].contains($0.title) && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "")
         }
     }
+    private var heroRadarResource: NeteaseHomeFeed.Resource? {
+        for card in heroCards where card.kind == .playlist {
+            if let id = Int64(card.resourceID), id > 0,
+               id == RadarPlaylistTheme.primaryPrivateRadarID || card.eyebrow.contains("雷达") || card.title.contains("雷达") {
+                let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return NeteaseHomeFeed.Resource(
+                    resourceType: "list",
+                    resourceID: String(id),
+                    title: title.isEmpty ? "私人雷达" : title,
+                    subtitle: card.subtitle.isEmpty ? "NeoMusic 私人雷达" : card.subtitle,
+                    image: card.artworkURL?.absoluteString
+                )
+            }
+        }
+        return nil
+    }
+
     var radarPlaylist: NeteaseHomeFeed.Resource? {
-        displayFeedBlocks.first { $0.category == .radarPlaylists }?.resources.first { $0.isDisplayable && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "") }
+        displayFeedBlocks.first { $0.category == .radarPlaylists }?
+            .resources.first { $0.isDisplayable && ["list", "playlist"].contains($0.resourceType?.lowercased() ?? "") }
+            ?? heroRadarResource
     }
     func canOpenCachedQuickAction(_ action: NeteaseHomeQuickAction) -> Bool {
         switch action {
@@ -300,15 +319,28 @@ extension NeteaseHomeStore {
         _ = try? await prepareRoaming(refresh: true)
     }
 
+    private func awaitRoamingTask(_ task: Task<RoamingCache, Error>) async throws -> RoamingCache {
+        let waiterID = UUID()
+        roamingWaiters.insert(waiterID)
+        defer { roamingWaiters.remove(waiterID) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.roamingWaiters.remove(waiterID)
+                if self.roamingWaiters.isEmpty, self.roamingTask == task {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
     private func prepareRoaming(refresh: Bool = false) async throws -> RoamingCache {
         try Task.checkCancellation()
         while let pending = roamingTask {
             do {
-                let value = try await withTaskCancellationHandler {
-                    try await pending.value
-                } onCancel: {
-                    pending.cancel()
-                }
+                let value = try await awaitRoamingTask(pending)
                 try Task.checkCancellation()
                 return value
             } catch is CancellationError {
@@ -320,7 +352,12 @@ extension NeteaseHomeStore {
         guard let credential else { throw NeteaseHomeActionError.loginRequired }
         let revision = generation
         let task: Task<RoamingCache, Error> = sessionScope.throwingTask { [self] in
-            defer { if generation == revision { roamingTask = nil } }
+            defer {
+                if generation == revision {
+                    roamingTask = nil
+                    roamingWaiters.removeAll()
+                }
+            }
             do {
                 let songs = try await client.personalFM(credential: credential, mode: "EXPLORE", limit: 30)
                 try Task.checkCancellation()
@@ -343,11 +380,7 @@ extension NeteaseHomeStore {
             }
         }
         roamingTask = task
-        let value = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        let value = try await awaitRoamingTask(task)
         try Task.checkCancellation()
         return value
     }

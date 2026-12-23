@@ -27,7 +27,10 @@ extension NeteaseMusicClient {
     @concurrent func downloadSongs(ids: [Int64], credential: NeteaseCredential,
         onAuthenticationRequired: (@MainActor @Sendable () -> Void)? = nil) async throws -> [NeteaseDownloadSong] {
         typealias Item = NeteaseSongPayload.Download
-        struct Response: Decodable { let songs: NeteaseSongPayload.LossyList<Item>? }
+        struct Response: Decodable {
+            let songs: NeteaseSongPayload.LossyList<Item>?
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         var unique = Set<Int64>(), ordered: [Int64] = []
         for id in ids where unique.insert(id).inserted { ordered.append(id) }
         var songs: [Int64: NeteaseDownloadSong] = Dictionary(minimumCapacity: ordered.count)
@@ -44,7 +47,10 @@ extension NeteaseMusicClient {
                 let webData = try await self.transport.requestWeb(path: "/api/v3/song/detail", fields: fields, credential: credential, retryTLS: true)
                 response = try JSONDecoder().decode(Response.self, from: webData)
             }
-            return (response.songs?.items ?? []).compactMap { uniqueIDs.contains($0.id) ? $0.model : nil }
+            let privileges = NeteaseSongPayload.privilegeMap([response.privileges])
+            return (response.songs?.items ?? []).compactMap {
+                uniqueIDs.contains($0.id) ? $0.model(privileges: privileges) : nil
+            }
         }
         if ranges.count <= 1 {
             for range in ranges {

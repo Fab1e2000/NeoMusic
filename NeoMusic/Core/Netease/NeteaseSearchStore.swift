@@ -68,7 +68,16 @@ final class NeteaseSearchStore {
         var pending = SessionTaskBag()
         artworkLoader.takePending(into: &pending)
         let drain = sessionScope.cancelAndDrain(pending)
+        searchID = UUID(); suggestionID = UUID(); categoryID = UUID()
         searchTask = nil; suggestionTask = nil; categoriesTask = nil; categoryTask = nil
+        self.owner = nextOwner; self.credential = credential
+        request = nil; page = nil; cache = [:]; isLoading = false; isLoadingMore = false
+        suggestions = .init(keywords: [], resources: []); error = nil; moreError = nil; suggestionError = nil
+        history = defaults.stringArray(forKey: historyKey) ?? []
+        categories = []; categoriesError = nil; isLoadingCategories = false
+        category = nil; categoryPage = nil; categoryCache = [:]
+        isLoadingCategory = false; isLoadingMoreCategory = false; categoryError = nil; categoryMoreError = nil
+        sessionID = generation
         let work = Task { [self] in
             defer {
                 if self.generation == generation {
@@ -80,15 +89,6 @@ final class NeteaseSearchStore {
             }
             await previousSession?.value
             await drain.value
-            guard self.generation == generation, !Task.isCancelled else { return }
-            self.owner = nextOwner; self.credential = credential
-            request = nil; page = nil; cache = [:]; isLoading = false; isLoadingMore = false
-            suggestions = .init(keywords: [], resources: []); error = nil; moreError = nil; suggestionError = nil
-            history = defaults.stringArray(forKey: historyKey) ?? []
-            categories = []; categoriesError = nil; isLoadingCategories = false
-            category = nil; categoryPage = nil; categoryCache = [:]
-            isLoadingCategory = false; isLoadingMoreCategory = false; categoryError = nil; categoryMoreError = nil
-            sessionID = generation
         }
         sessionTask = work
         await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
@@ -110,6 +110,9 @@ final class NeteaseSearchStore {
     }
     func cachedArtwork(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
+    func resolveArtworkFile(_ remote: URL, cachedOnly: Bool = false) async -> URL? {
+        await artworkLoader.resolveFile(remote, cachedOnly: cachedOnly)
+    }
     func requestArtwork(_ remote: URL) { artworkLoader.request([remote], demand: .foreground) }
     private func prefetchArtwork(in page: NeteaseSearchPage) {
         var urls: [URL] = []

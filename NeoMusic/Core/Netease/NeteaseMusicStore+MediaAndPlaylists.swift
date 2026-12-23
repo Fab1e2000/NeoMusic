@@ -110,6 +110,9 @@ extension NeteaseMusicStore {
     func cachedArtworkURL(for remote: URL) -> URL? { cachedArtworkURL(remote) }
     func cachedArtworkURL(_ remote: URL) -> URL? { artworkLoader.cachedURL(remote) }
     func cachedArtworkFile(_ remote: URL) async -> URL? { await artworkLoader.cachedFile(remote) }
+    func resolveArtworkFile(_ remote: URL, cachedOnly: Bool = false) async -> URL? {
+        await artworkLoader.resolveFile(remote, cachedOnly: cachedOnly)
+    }
 
     func artwork(_ remote: URL) async throws -> URL {
         if let cached = cachedArtworkURL(remote) { return cached }
@@ -363,14 +366,48 @@ extension NeteaseMusicStore {
         playbackReportChain = task
     }
 
+    func flushPendingPlaybackReportsBeforeLogout(whileCurrent: @escaping @MainActor () -> Bool) async {
+        guard !isOffline, let userID, let credential else { return }
+        let entries = playbackReports.loadForFlush(ownerID: userID, promoteDraft: true)
+        guard !entries.isEmpty else { return }
+        if let pending = playbackReportChain {
+            await pending.value
+        }
+        guard whileCurrent(), !Task.isCancelled, !isOffline else { return }
+        let remaining = playbackReports.loadForFlush(ownerID: userID, promoteDraft: false)
+        for entry in remaining {
+            guard whileCurrent(), !Task.isCancelled, !isOffline else { break }
+            do {
+                try await client.reportPlaybackDuration(
+                    songID: entry.songID,
+                    sourceID: entry.sourceID,
+                    sourceType: entry.sourceType,
+                    seconds: entry.seconds,
+                    endReason: entry.endReason,
+                    downloaded: entry.downloaded,
+                    wifi: entry.wifi,
+                    credential: credential
+                )
+                playbackReports.remove(id: entry.id, ownerID: userID)
+            } catch {
+                AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
+                if Self.shouldDropFailedPlaybackReport(after: error) {
+                    playbackReports.remove(id: entry.id, ownerID: userID)
+                    continue
+                }
+                break
+            }
+        }
+    }
+
     private static func shouldDropFailedPlaybackReport(after error: Error) -> Bool {
         switch error {
         case NeteaseAccountError.server(let code):
-            return code != -460 && code != 429 && code < 500
+            return (400..<500).contains(code) && code != 401 && code != 405 && code != 408 && code != 429
         case NeteaseAccountError.http(let status):
-            return (400..<500).contains(status) && status != 408 && status != 429
+            return (400..<500).contains(status) && status != 401 && status != 405 && status != 408 && status != 429
         case let webError as NeteaseWebResponseError:
-            return webError.code != -460 && webError.code != 429 && webError.code < 500
+            return (400..<500).contains(webError.code) && webError.code != 401 && webError.code != 405 && webError.code != 408 && webError.code != 429
         default:
             return false
         }

@@ -42,6 +42,8 @@ final class NeteaseDownloadStore {
     @ObservationIgnored var onRecordsChanged: (() -> Void)?
     /// Called with the audio/lyrics file URLs unlinked by `remove(songIDs:)` so playback can drop preloaded nodes.
     @ObservationIgnored var onFilesRemoved: (([URL]) -> Void)?
+    /// Called with removed download records before their provenance entries are cleared so queue and playlist references can remap to online IDs.
+    @ObservationIgnored var onRecordsRemoved: (([NeteaseDownloadRecord]) -> Void)?
     @ObservationIgnored var resumeBackgroundSession: (() async -> Void)?
     let musicDirectory: URL
     @ObservationIgnored let directory: URL
@@ -167,6 +169,7 @@ final class NeteaseDownloadStore {
             for event in buffered { receive(event) }
             onRecordsChanged?(); onChange?()
         } catch {
+            _ = await transport.activeTransferPolicies()
             AppLogger.failure(AppLogger.download, "download.index.restore", error: error)
             let message = "读取下载记录失败：\(error.localizedDescription)"
             storageRestoreError = message
@@ -444,16 +447,20 @@ final class NeteaseDownloadStore {
         onChange?(); pump()
     }
 
-    /// Removes downloaded files. Records are kept as provenance so library and queue references
-    /// can be remapped to their online identity; availability is derived from the file itself.
+    /// Removes downloaded files and clears their index records after notifying `onRecordsRemoved`
+    /// so library and queue references can remap back to their online identity.
     func remove(songIDs: [Int64]) async throws {
         AppLogger.download.notice("action.download.remove count=\(songIDs.count)")
         await stop(songIDs: songIDs)
         var removedFiles: [URL] = []
+        var removedRecords: [NeteaseDownloadRecord] = []
         defer {
             let missing = Set(songIDs).filter { resource(songID: $0) == nil }
             for id in missing { states.removeValue(forKey: id) }
             if !availableFileIDs.isDisjoint(with: missing) { availableFileIDs.subtract(missing) }
+            if !removedRecords.isEmpty {
+                onRecordsRemoved?(removedRecords)
+            }
             if !removedFiles.isEmpty {
                 onFilesRemoved?(removedFiles)
                 NotificationCenter.default.post(name: .neomusicLocalAudioFilesInvalidated, object: removedFiles)
@@ -467,10 +474,16 @@ final class NeteaseDownloadStore {
                 try Self.unlinkFile(url)
                 removedFiles.append(url)
             }
+            removedRecords.append(record)
             records.removeValue(forKey: id)
             states.removeValue(forKey: id)
         }
         try await persist()
+    }
+
+    func invalidate() {
+        artworkSession.invalidateAndCancel()
+        transport.invalidate()
     }
 
     func isMissingDownloadFile(at path: String) -> Bool {

@@ -90,10 +90,19 @@ nonisolated extension NeteaseRecommendPageParser {
                 )
             }
             guard !songCreatives.isEmpty else { return nil }
+            var combinedCreatives = songCreatives
+            if !coverResources.isEmpty {
+                combinedCreatives.append(.init(
+                    creativeId: "\(positionCode)#covers",
+                    creativeType: nil,
+                    uiElement: nil,
+                    resources: coverResources
+                ))
+            }
             return NeteaseHomeFeed.Block(
                 blockCode: positionCode,
                 uiElement: .init(mainTitle: nil, subTitle: .init(title: title), image: nil),
-                creatives: songCreatives
+                creatives: combinedCreatives
             )
         }
 
