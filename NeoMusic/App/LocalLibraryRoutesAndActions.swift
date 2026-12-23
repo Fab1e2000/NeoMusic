@@ -52,10 +52,10 @@ extension AppContainer {
                 guard let song = self.playerNavigationSong(id: id) else { return }
                 guard NeteaseSongPayload.realText(name) != nil else { return }
                 if let ref = song.artistReferences.first(where: {
-                    (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && $0.name == name
+                    (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && LibraryArtistPreferences.matchesCredit($0.name, name)
                 }) { openRoute(.artist(ref.id)) }
                 else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, name, openRoute) }
-                else if let route = self.localArtistRoutes(for: song).first(where: { $0.name == name })?.route { openRoute(route) }
+                else if let route = self.localArtistRoutes(for: song).first(where: { LibraryArtistPreferences.matchesCredit($0.name, name) })?.route { openRoute(route) }
             }, prepareFavoriteFeedback: { LibraryHaptics.prepareSuccess() }, feedback: { LibraryHaptics.success() }, notify: { self.toasts.show(LibraryToast($0)) }, completesFavoriteSynchronously: { id in
                 guard let song = self.visibleLibrarySong(id: id) else { return false }
                 return !self.favoriteRequiresAccount(song)
@@ -349,6 +349,7 @@ extension AppContainer {
                     guard NeteaseSongPayload.realText(song.artist) != nil else { return }
                     self.catalog.openSongArtist?(song, nil, open)
                 }
+                else if let route = self.localArtistRoutes(for: song).first?.route { open(route) }
             },
             notify: { self.toasts.show($0) },
             isAsynchronousFavorite: favoriteRequiresAccount,
@@ -369,7 +370,7 @@ extension AppContainer {
         }
         actions.playAfterPreparation = actions.play
         switch route {
-        case .downloadedAlbum, .downloadedPlaylist, .downloadedCategory(.songs):
+        case .downloadedAlbum, .downloadedPlaylist, .downloadedCategory(.songs), .downloadedArtist:
             actions.openAlbum = { song, open in
                 guard self.downloadedAlbumDetail(song.albumID) != nil else { return }
                 open(.downloadedAlbum(song.albumID))
@@ -608,7 +609,7 @@ private struct LocalDestination: View {
 
     @ViewBuilder var body: some View {
         switch route {
-        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist:
+        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist, .downloadedArtist:
             container.destination(route)
                 .environment(\.songMenuActions, container.songActions(for: route))
                 #if DEBUG

@@ -251,7 +251,30 @@ struct LyricsDocument: Equatable, Sendable {
         }
     }
 
-    private static let metadataTagKeys: Set<String> = ["ar", "al", "ti", "by", "length"]
+    private static let metadataTagKeys: Set<String> = ["ar", "al", "ti", "by", "length", "re", "ve", "au", "id", "tool"]
+    private static let inlineWordTagRegex = try! NSRegularExpression(
+        pattern: #"<[ \t]*\d{1,3}:\d{2}(?:[:.]\d{1,3}){0,2}[ \t]*>"#
+    )
+
+    private static func isNeteaseJSONMetadataLine(_ text: Substring) -> Bool {
+        guard text.first == "{", text.last == "}" else { return false }
+        guard let data = String(text).data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return json["c"] is [Any] && (json["t"] is NSNumber || json["t"] is String)
+    }
+
+    private static func stripInlineWordTags(_ text: Substring) -> String {
+        guard text.contains("<"), text.contains(">") else { return String(text) }
+        let str = String(text)
+        let replaced = inlineWordTagRegex.stringByReplacingMatches(
+            in: str,
+            range: NSRange(str.startIndex..., in: str),
+            withTemplate: ""
+        )
+        return replaced.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private static func trimWhitespace(_ s: Substring) -> Substring {
         var start = s.startIndex
@@ -266,6 +289,9 @@ struct LyricsDocument: Equatable, Sendable {
 
     private static func parseLineTokens(_ raw: Substring) -> ParsedLineTokens {
         var remainder = trimWhitespace(raw)
+        if isNeteaseJSONMetadataLine(remainder) {
+            return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: nil)
+        }
         var times: [TimeInterval] = []
         var metadataOnly = false
         var offsetSeconds: Double?
@@ -287,26 +313,76 @@ struct LyricsDocument: Equatable, Sendable {
             } else { break }
             remainder = trimWhitespace(remainder[remainder.index(after: end)...])
         }
-        return ParsedLineTokens(times: times, remainder: String(remainder), metadataOnly: metadataOnly, offsetSeconds: offsetSeconds)
+        if isNeteaseJSONMetadataLine(remainder) {
+            return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: offsetSeconds)
+        }
+        let cleanedRemainder = stripInlineWordTags(remainder)
+        return ParsedLineTokens(times: times, remainder: cleanedRemainder, metadataOnly: metadataOnly, offsetSeconds: offsetSeconds)
+    }
+
+    private static func parseDecimalSeconds(_ raw: Substring) -> Double? {
+        let trimmed = trimWhitespace(raw)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.contains(",") ? trimmed.replacingOccurrences(of: ",", with: ".") : String(trimmed)
+        let dotParts = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        guard dotParts.count == 2,
+              !dotParts[0].isEmpty, dotParts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
+              !dotParts[1].isEmpty, dotParts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+              let seconds = Double(normalized),
+              seconds >= 0, seconds < 60 else { return nil }
+        return seconds
     }
 
     private static func parseTimestamp(minutesPart: Substring, secondsPart: Substring) -> TimeInterval? {
-        guard let minutes = Double(minutesPart), minutes >= 0, minutes.isFinite else { return nil }
-        let seconds: Double
-        if let value = Double(secondsPart) {
-            seconds = value
-        } else {
-            let subparts = secondsPart.split(separator: ":", omittingEmptySubsequences: false)
-            guard subparts.count == 2,
-                  !subparts[0].isEmpty, !subparts[1].isEmpty, subparts[1].count <= 3,
-                  subparts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  subparts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  let value = Double("\(subparts[0]).\(subparts[1])") else { return nil }
-            seconds = value
+        let firstTrimmed = trimWhitespace(minutesPart)
+        guard !firstTrimmed.isEmpty else { return nil }
+        let subparts = secondsPart.split(separator: ":", omittingEmptySubsequences: false)
+        if subparts.count == 1 {
+            let secondsTrimmed = trimWhitespace(secondsPart)
+            let secondsValue = secondsTrimmed.contains(",") ? parseDecimalSeconds(secondsTrimmed) : Double(secondsTrimmed)
+            guard let minutes = Double(firstTrimmed), minutes >= 0, minutes.isFinite,
+                  let seconds = secondsValue,
+                  seconds >= 0, seconds < 60 else { return nil }
+            let time = minutes * 60 + seconds
+            return milliseconds(time) == nil ? nil : time
         }
-        guard seconds >= 0, seconds < 60 else { return nil }
-        let time = minutes * 60 + seconds
-        return milliseconds(time) == nil ? nil : time
+        if subparts.count == 2 {
+            let p1 = trimWhitespace(subparts[0])
+            let p2 = trimWhitespace(subparts[1])
+            guard firstTrimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let firstNum = Int(firstTrimmed), firstNum >= 0,
+                  !p1.isEmpty, p1.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let secondNum = Int(p1), secondNum >= 0, secondNum < 60,
+                  !p2.isEmpty else { return nil }
+            // Explicit hour timestamp with fractional seconds: [hh:mm:ss.xx] or [hh:mm:ss,xx]
+            if p2.contains(".") || p2.contains(",") {
+                guard let seconds = parseDecimalSeconds(p2) else { return nil }
+                let time = Double(firstNum) * 3600 + Double(secondNum) * 60 + seconds
+                return milliseconds(time) == nil ? nil : time
+            }
+            // Traditional 3-part colon LRC timestamp without decimal point: [mm:ss:xx]
+            guard p2.count <= 3, p2.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let seconds = Double("\(p1).\(p2)"), seconds >= 0, seconds < 60 else { return nil }
+            let time = Double(firstNum) * 60 + seconds
+            return milliseconds(time) == nil ? nil : time
+        }
+        if subparts.count == 3 {
+            // [hh:mm:ss:xx]
+            let p1 = trimWhitespace(subparts[0])
+            let p2 = trimWhitespace(subparts[1])
+            let p3 = trimWhitespace(subparts[2])
+            guard firstTrimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  p1.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  p2.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  p3.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  !p1.isEmpty, !p2.isEmpty, !p3.isEmpty, p3.count <= 3,
+                  let hours = Int(firstTrimmed), hours >= 0,
+                  let minutes = Int(p1), minutes >= 0, minutes < 60,
+                  let seconds = Double("\(p2).\(p3)"), seconds >= 0, seconds < 60 else { return nil }
+            let time = Double(hours) * 3600 + Double(minutes) * 60 + seconds
+            return milliseconds(time) == nil ? nil : time
+        }
+        return nil
     }
 
     private static func milliseconds(_ time: TimeInterval) -> Int? {

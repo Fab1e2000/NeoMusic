@@ -25,7 +25,7 @@ enum LocalAudioMetadataReader {
     private static let artworkKeys: Set<String> = ["apic", "covr", "metadatablockpicture"]
     private static let coverBaseNames: Set<String> = ["cover", "folder"]
     private static let coverExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "webp"]
-    private static let flacCommentKeys: Set<String> = ["ARTIST", "ALBUMARTIST", "DATE", "YEAR"]
+    private static let flacCommentKeys: Set<String> = ["ARTIST", "ALBUMARTIST", "ALBUM", "DATE", "YEAR"]
 
     static func read(_ url: URL) async throws -> LocalAudioMetadata {
         let asset = AVURLAsset(url: url)
@@ -61,6 +61,9 @@ enum LocalAudioMetadataReader {
                 var credits: [String] = []
                 values.forEach { appendCredits($0, to: &credits) }
                 output.albumArtist = credits.joined(separator: " / ")
+            }
+            if output.album.isEmpty, let album = comments["ALBUM"]?.first, !album.isEmpty {
+                output.album = album
             }
             output.year = (comments["DATE"] ?? comments["YEAR"] ?? []).compactMap(releaseYear).first ?? output.year
         }

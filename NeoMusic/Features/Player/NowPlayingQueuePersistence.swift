@@ -145,6 +145,7 @@ extension NowPlayingModel {
             hasRecommendationBatch = state.hasRecommendationBatch ?? false
             originalOrder = state.originalOrder ?? entryIDs
             userQueuedIDs = state.userQueuedIDs ?? []
+            currentEntryWasUserQueued = false
             currentIndex = min(max(0, state.index), max(0, occurrences.count - 1))
             audio?.crossfadeEnabled = false
             isShuffled = state.shuffled
@@ -159,16 +160,28 @@ extension NowPlayingModel {
             sourceTitleAwaitingIdentity = !hasResolvedOnlineIdentity && sourceOwnerID != nil
             if hasResolvedOnlineIdentity { discardSourceTitle(unlessOwnedBy: resolvedOnlineOwnerID) }
             continuation = state.continuation
-            if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID { stopAutomaticContinuation(); continuation = nil }
+            var strippedContinuation = false
+            if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID {
+                if isAutomaticContinuationEnabled {
+                    stopAutomaticContinuation()
+                    strippedContinuation = true
+                }
+                if continuation != nil {
+                    continuation = nil
+                    strippedContinuation = true
+                }
+            }
             repeatMode = isRoamingContinuation && state.repeatMode == .all ? .off : state.repeatMode
             isPlaying = false
             elapsed = state.elapsed.isFinite ? max(0, state.elapsed) : 0
             noteReportingTrackLoad(position: elapsed)
-            unavailableIDs = Set(restoredSongs.lazy.filter { $0.unavailabilityReason != nil }.map(\.id))
+            unavailableIDs = Set((occurrences + suspended).lazy.map(\.song).filter { $0.unavailabilityReason != nil }.map(\.id))
             errorMessage = nil
             updateNowPlaying()
             loadedEntry = nil
             preparedEntry = nil
+            applyingState = false
+            if strippedContinuation { saveQueue() }
             PerformanceDiagnostics.restoration("queue.restore.success count=\(occurrences.count) snapshots=\(snapshots.count) current=\(hasCurrent) resume=\(elapsed > 0)")
             return true
         } catch {
@@ -221,6 +234,7 @@ extension NowPlayingModel {
                                             lookup: { historyArtwork[$0] }) || changed
         }
         if changed || currentChanged {
+            bumpArtworkRevision()
             cachedQueueContent = nil
             onWidgetStateChange?()
         }

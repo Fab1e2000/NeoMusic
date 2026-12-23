@@ -4,14 +4,17 @@ import FrontAMPlayer
 
 @MainActor @Observable final class NeoMusicPlaybackSource: PlayerPlaybackSource {
     private let model: NowPlayingModel
-    @ObservationIgnored private var queuePresentation: (version: PlayerQueueVersion, entries: [PlayerQueueEntry])?
-    @ObservationIgnored private var historyPresentation: (version: NowPlayingHistory.Version, entries: [PlayerHistoryEntry])?
-    @ObservationIgnored private var tracksPresentation: (revision: UInt64, tracks: [PlayerTrack])?
+    @ObservationIgnored private var queuePresentation: (version: PlayerQueueVersion, artworkRevision: UInt64, entries: [PlayerQueueEntry])?
+    @ObservationIgnored private var historyPresentation: (version: NowPlayingHistory.Version, artworkRevision: UInt64, entries: [PlayerHistoryEntry])?
+    @ObservationIgnored private var tracksPresentation: (revision: UInt64, artworkRevision: UInt64, tracks: [PlayerTrack])?
     var tracks: [PlayerTrack] {
         let rev = model.queueRevision
-        if let tracksPresentation, tracksPresentation.revision == rev { return tracksPresentation.tracks }
+        let artRev = model.artworkRevision
+        if let tracksPresentation, tracksPresentation.revision == rev, tracksPresentation.artworkRevision == artRev {
+            return tracksPresentation.tracks
+        }
         let mapped = model.occurrences.map { Self.convert($0.song) }
-        tracksPresentation = (rev, mapped)
+        tracksPresentation = (rev, artRev, mapped)
         return mapped
     }
     var isPlaying: Bool {
@@ -53,14 +56,7 @@ import FrontAMPlayer
     }
     var isShuffled: Bool { model.isShuffled }
     var repeatMode: PlayerRepeatMode { switch model.repeatMode { case .off: .off; case .all: .all; case .one: .one } }
-    var canPlayNext: Bool {
-        if let destination = model.activeAutoMixDestination {
-            return model.occurrences.indices.contains(destination.index + 1)
-                || model.tailContinuation != nil
-                || model.repeatMode == .all
-        }
-        return model.canSkipForward
-    }
+    var canPlayNext: Bool { model.canSkipForward }
     private var previousIndex: Int {
         if currentQueueIndex > 0 { return currentQueueIndex - 1 }
         if repeatMode == .all && !model.queueContinues && count > 1 { return count - 1 }
@@ -126,11 +122,12 @@ import FrontAMPlayer
 
     var upcomingQueueEntries: [PlayerQueueEntry] {
         let version = upcomingQueueVersion
-        if let queuePresentation, queuePresentation.version == version {
+        let artRev = model.artworkRevision
+        if let queuePresentation, queuePresentation.version == version, queuePresentation.artworkRevision == artRev {
             return queuePresentation.entries
         }
         guard model.occurrences.indices.contains(upcomingAnchorIndex) else {
-            queuePresentation = (version, [])
+            queuePresentation = (version, artRev, [])
             return []
         }
         let interval = PerformanceDiagnostics.begin("QueueProjection")
@@ -143,20 +140,23 @@ import FrontAMPlayer
                 Self.convert(song)
             }
         }
-        queuePresentation = (version, entries)
+        queuePresentation = (version, artRev, entries)
         return entries
     }
 
     var playbackHistory: [PlayerHistoryEntry] {
         let version = model.playbackHistoryVersion
-        if let historyPresentation, historyPresentation.version == version { return historyPresentation.entries }
+        let artRev = model.artworkRevision
+        if let historyPresentation, historyPresentation.version == version, historyPresentation.artworkRevision == artRev {
+            return historyPresentation.entries
+        }
         let entries = model.playbackHistory.map { event in
             let song = event.song
             return PlayerHistoryEntry(id: event.id, artworkIdentity: song.artworkIdentity) {
                 Self.convert(song)
             }
         }
-        historyPresentation = (version, entries)
+        historyPresentation = (version, artRev, entries)
         return entries
     }
 
@@ -177,37 +177,14 @@ import FrontAMPlayer
             seek(to: value)
         }
     }
-    func next() {
-        if let destination = model.activeAutoMixDestination {
-            let nextIndex = destination.index + 1
-            if model.occurrences.indices.contains(nextIndex) {
-                model.select(nextIndex)
-            } else if let tailContinuation = model.tailContinuation {
-                let incomingElapsed = destination.timing.incomingTimeline.elapsed()
-                let limit = destination.timing.incomingTimeline.duration
-                let position = limit > 0 ? min(limit, max(0, incomingElapsed)) : max(0, incomingElapsed)
-                model.select(destination.index, at: position)
-                model.replenish(tailContinuation, true, false)
-            } else if model.repeatMode == .all, model.hasCurrent {
-                model.select(0)
-            }
-            return
-        }
-        model.skipForward()
-    }
-    func previous() {
-        if let destination = model.activeAutoMixDestination {
-            if destination.timing.incomingTimeline.elapsed() > 3 {
-                model.select(destination.index, at: 0)
-            } else {
-                model.select(model.currentIndex, at: 0)
-            }
-            return
-        }
-        model.skipBackward()
-    }
+    func next() { model.skipForward() }
+    func previous() { model.skipBackward() }
     func skip(toQueueIndex index: Int) { model.select(index) }
-    func playFromQueue(at index: Int) { skip(toQueueIndex: index); isPlaying = currentTrack != nil }
+    func playFromQueue(at index: Int) {
+        guard model.occurrences.indices.contains(index) else { return }
+        if !model.isPlaying { model.isPlaying = true }
+        model.select(index)
+    }
     func playFromHistory(_ eventID: UUID) { model.playFromHistory(eventID) }
     func clearPlaybackHistory() { model.clearPlaybackHistory() }
     func enqueue(_ track: PlayerTrack, next: Bool) {

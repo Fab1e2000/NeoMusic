@@ -207,25 +207,52 @@ struct AppUpdatePage: View {
         }
     }
 
+    @State private var checkToken = UUID()
+    @State private var lastSettledState: LoadState?
+
+    private static let cancelledMessage = "已取消检查，下拉或点按重新检查。"
+
     private var isChecking: Bool {
         if case .checking = state { return true }
         return false
     }
 
     private func check() async {
-        guard !Task.isCancelled else { return }
+        switch state {
+        case .loaded, .failed:
+            lastSettledState = state
+        case .idle, .checking:
+            break
+        }
+        guard !Task.isCancelled else {
+            if case .idle = state {
+                state = lastSettledState ?? .failed(Self.cancelledMessage)
+            }
+            return
+        }
+        let token = UUID()
+        checkToken = token
         state = .checking
+        defer {
+            if checkToken == token, case .checking = state {
+                state = lastSettledState ?? .failed(Self.cancelledMessage)
+            }
+        }
         do {
             let result = try await AppReleaseService.checkForUpdates(currentVersion: currentVersion)
-            guard !Task.isCancelled else { return }
-            state = .loaded(result)
+            guard !Task.isCancelled, checkToken == token else { return }
+            let loaded: LoadState = .loaded(result)
+            lastSettledState = loaded
+            state = loaded
         } catch is CancellationError {
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
             return
         } catch {
-            guard !Task.isCancelled else { return }
-            state = .failed(error.localizedDescription)
+            guard !Task.isCancelled, checkToken == token else { return }
+            let failed: LoadState = .failed(error.localizedDescription)
+            lastSettledState = failed
+            state = failed
         }
     }
 

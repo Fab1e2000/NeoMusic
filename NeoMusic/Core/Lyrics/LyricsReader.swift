@@ -36,22 +36,32 @@ actor LyricsReader {
         guard canonicalAudio.pathComponents.starts(with: canonicalRoot), canonicalAudio.pathComponents.count > canonicalRoot.count else { throw Failure.outsideLibrary }
         let directSidecar = canonicalAudio.deletingPathExtension().appendingPathExtension("lrc")
         var sidecarFailure: Error?
+        var checkedDirectPath: String?
         if let values = try? directSidecar.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
            values.isRegularFile == true, values.isSymbolicLink != true {
+            checkedDirectPath = directSidecar.standardizedFileURL.path
             do {
                 var result = try read(directSidecar)
                 result.source = "同目录 LRC"
                 if !result.isEmpty { return result }
             } catch { sidecarFailure = error }
-        } else {
-            let stem = canonicalAudio.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
-            let candidates = try FileManager.default.contentsOfDirectory(at: canonicalAudio.deletingLastPathComponent(), includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                .filter { $0.pathExtension.lowercased() == "lrc" && $0.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping == stem }
+        }
+        let stem = canonicalAudio.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
+        if let entries = try? FileManager.default.contentsOfDirectory(
+            at: canonicalAudio.deletingLastPathComponent(),
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+        ) {
+            let candidates = entries
+                .filter {
+                    $0.pathExtension.lowercased() == "lrc"
+                        && $0.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping == stem
+                        && $0.standardizedFileURL.path != checkedDirectPath
+                }
                 .sorted { $0.path < $1.path }
             for candidate in candidates {
                 try Task.checkCancellation()
-                let values = try candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                guard let values = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      values.isRegularFile == true, values.isSymbolicLink != true else { continue }
                 do {
                     var result = try read(candidate)
                     result.source = "同目录 LRC"
@@ -110,12 +120,13 @@ actor LyricsReader {
     @concurrent static func loadDownloadedFile(_ url: URL) async throws -> LyricsDocument {
         try Task.checkCancellation()
         let data = try readBounded(url)
-        guard let text = String(data: data, encoding: .utf8) else {
+        let document: LyricsDocument
+        do {
+            document = try decode(data)
+        } catch {
             throw CocoaError(.fileReadInapplicableStringEncoding,
                              userInfo: [NSURLErrorKey: url, NSStringEncodingErrorKey: String.Encoding.utf8.rawValue])
         }
-        try Task.checkCancellation()
-        let document = LyricsDocument.decodeStored(text)
         try Task.checkCancellation()
         return document
     }
@@ -142,16 +153,69 @@ actor LyricsReader {
         CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
     ))
 
+    private static func detectUTF16EncodingWithoutBOM(_ data: Data) -> String.Encoding {
+        var evenZeros = 0
+        var oddZeros = 0
+        var index = 0
+        for byte in data {
+            if byte == 0 {
+                if index & 1 == 0 { evenZeros += 1 } else { oddZeros += 1 }
+            }
+            index += 1
+        }
+        if oddZeros != evenZeros {
+            return oddZeros > evenZeros ? .utf16LittleEndian : .utf16BigEndian
+        }
+        let s = data.startIndex
+        var pos = 0
+        while pos + 1 < data.count {
+            let b0 = data[s + pos]
+            let b1 = data[s + pos + 1]
+            if (b0 == 0x5B || b0 == 0x0A || b0 == 0x0D) && b1 == 0x00 { return .utf16LittleEndian }
+            if b0 == 0x00 && (b1 == 0x5B || b1 == 0x0A || b1 == 0x0D) { return .utf16BigEndian }
+            pos += 2
+        }
+        return .utf16LittleEndian
+    }
+
     private static func decode(_ data: Data) throws -> LyricsDocument {
-        if let text = String(data: data, encoding: .utf8) {
+        guard !data.isEmpty else { return LyricsDocument() }
+        let s = data.startIndex
+        if data.count >= 3, data[s] == 0xEF, data[s + 1] == 0xBB, data[s + 2] == 0xBF {
+            let body = data.dropFirst(3)
+            if !body.contains(0), let text = String(data: body, encoding: .utf8) {
+                return LyricsDocument.decodeStored(text)
+            }
+        }
+        if data.count >= 2, data[s] == 0xFF, data[s + 1] == 0xFE {
+            let body = data.dropFirst(2)
+            guard body.count % 2 == 0, let text = String(data: body, encoding: .utf16LittleEndian) else {
+                throw Failure.invalidFile
+            }
             return LyricsDocument.decodeStored(text)
         }
-        // UTF-16 can also decode pairs of GB18030 bytes as unrelated characters.
-        // Keep UTF-16 timestamps (which contain NUL bytes) on the Unicode path.
-        if !data.contains(0), let text = String(data: data, encoding: gb18030) {
+        if data.count >= 2, data[s] == 0xFE, data[s + 1] == 0xFF {
+            let body = data.dropFirst(2)
+            guard body.count % 2 == 0, let text = String(data: body, encoding: .utf16BigEndian) else {
+                throw Failure.invalidFile
+            }
             return LyricsDocument.decodeStored(text)
         }
-        guard let text = String(data: data, encoding: .utf16) else { throw Failure.invalidFile }
+        if !data.contains(0) {
+            if let text = String(data: data, encoding: .utf8) {
+                return LyricsDocument.decodeStored(text)
+            }
+            // UTF-16 can also decode pairs of GB18030 bytes as unrelated characters.
+            if let text = String(data: data, encoding: gb18030) {
+                return LyricsDocument.decodeStored(text)
+            }
+        }
+        guard data.count >= 2, data.count % 2 == 0 else { throw Failure.invalidFile }
+        let utf16Encoding = detectUTF16EncodingWithoutBOM(data)
+        guard let text = String(data: data, encoding: utf16Encoding),
+              !text.contains("\0") else {
+            throw Failure.invalidFile
+        }
         return LyricsDocument.decodeStored(text)
     }
 }

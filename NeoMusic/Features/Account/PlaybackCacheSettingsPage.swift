@@ -118,6 +118,7 @@ private struct CacheLimitSelectionPage: View {
         .disabled(checkingUsage)
         .task(id: checkingUsage) {
             guard checkingUsage else { return }
+            defer { if checkingUsage { checkingUsage = false } }
             let needsConfirmation = await cache.needsDisableConfirmation()
             guard !Task.isCancelled else { return }
             checkingUsage = false

@@ -20,6 +20,7 @@ final class DownloadMusicIntegration {
     private var metadataPlan: MetadataPlan?
     private var needsAvailabilityRefresh = true
     private var removesMissingFiles = false
+    private var pendingMetadataPass = false
     private var availablePaths: [Int64: String] = [:]
     private var importingPaths: Set<String> = []
     private var stateAliases: [Int64: Set<String>] = [:]
@@ -67,6 +68,9 @@ final class DownloadMusicIntegration {
         container.downloads.storageRestoreError = store.storageRestoreError
         container.downloads.retryStorageRestore = { [weak self] in
             await self?.retryStorageRestore()
+        }
+        store.onRecordsRemoved = { [weak self] removed in
+            self?.remapRemovedRecords(removed)
         }
         store.onRecordsChanged = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
@@ -152,7 +156,7 @@ final class DownloadMusicIntegration {
             },
             downloadedState: { [weak self] route in
                 guard let self else { return nil }
-                guard let ids = self.collectionIDs(route), !ids.isEmpty else {
+                guard let ids = self.collectionIDs(route) ?? self.localPlaylistIDs(route), !ids.isEmpty else {
                     if case .album(let id) = route, !CatalogRouteIdentity.isCatalogID(id) { return nil }
                     return self.collectionKey(route) == nil ? nil : false
                 }
@@ -225,16 +229,15 @@ final class DownloadMusicIntegration {
         if revalidateFiles || removeMissingFiles {
             needsAvailabilityRefresh = true
             removesMissingFiles = removeMissingFiles || removesMissingFiles
-        } else if metadataTask != nil {
-            return
         }
-        metadataTask?.cancel()
+        pendingMetadataPass = true
+        guard metadataTask == nil else { return }
         metadataGeneration &+= 1
         let generation = metadataGeneration
         metadataTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled, self.metadataGeneration == generation else { return }
-            await self.runOffMainMetadataPublication(generation: generation)
+            await self.runOffMainMetadataPublicationLoop(generation: generation)
             if self.metadataGeneration == generation { self.metadataTask = nil }
         }
     }
@@ -250,25 +253,29 @@ final class DownloadMusicIntegration {
         }
     }
 
-    private func runOffMainMetadataPublication(generation: Int) async {
-        guard let store = account.downloads else { return }
-        if needsAvailabilityRefresh || metadataPlan == nil {
-            let plan = await Self.prepareMetadataPlanInBackground(records: store.records, collections: store.collections,
-                                                                  musicDirectory: store.musicDirectory)
-            guard !Task.isCancelled, metadataGeneration == generation else { return }
-            metadataPlan = plan
-            needsAvailabilityRefresh = false
+    private func runOffMainMetadataPublicationLoop(generation: Int) async {
+        while !Task.isCancelled, metadataGeneration == generation,
+              (pendingMetadataPass || needsAvailabilityRefresh || removesMissingFiles || metadataPlan == nil) {
+            pendingMetadataPass = false
+            guard let store = account.downloads else { return }
+            if needsAvailabilityRefresh || metadataPlan == nil {
+                needsAvailabilityRefresh = false
+                let plan = await Self.prepareMetadataPlanInBackground(records: store.records, collections: store.collections,
+                                                                      musicDirectory: store.musicDirectory)
+                guard !Task.isCancelled, metadataGeneration == generation else { return }
+                metadataPlan = plan
+                store.reconcileFileAvailability(readyAvailableSongIDs(in: plan, store: store))
+            }
+            guard let plan = metadataPlan else { return }
             store.reconcileFileAvailability(readyAvailableSongIDs(in: plan, store: store))
-        }
-        guard let plan = metadataPlan else { return }
-        store.reconcileFileAvailability(readyAvailableSongIDs(in: plan, store: store))
-        let shouldRemoveMissingFiles = removesMissingFiles
-        removesMissingFiles = false
-        applyMetadataPlan(plan, store: store)
-        if shouldRemoveMissingFiles, !plan.missingPaths.isEmpty {
-            let runtime = runtime, paths = plan.missingPaths
-            let removal = Task { await runtime.removeMissingFiles(paths) }
-            await removal.value
+            let shouldRemoveMissingFiles = removesMissingFiles
+            removesMissingFiles = false
+            applyMetadataPlan(plan, store: store)
+            if shouldRemoveMissingFiles, !plan.missingPaths.isEmpty {
+                let runtime = runtime, paths = plan.missingPaths
+                let removal = Task { await runtime.removeMissingFiles(paths) }
+                await removal.value
+            }
         }
     }
 
@@ -528,14 +535,18 @@ final class DownloadMusicIntegration {
         return container.playlistLibrary.songs(in: id).compactMap { songID($0.id) }
     }
 
-    private func remapLocalReferences(ids: [Int64]) {
-        guard let store = account.downloads else { return }
-        let replacements = Self.removedFileReplacements(records: ids.compactMap { store.records[$0] }) {
+    private func remapRemovedRecords(_ records: [NeteaseDownloadRecord]) {
+        let replacements = Self.removedFileReplacements(records: records) {
             song($0, id: $1, isAvailable: false)
         }
         guard !replacements.isEmpty else { return }
         container.player.remapSongReferences(replacements)
         container.playlistLibrary.remapSongReferences(replacements)
+    }
+
+    private func remapLocalReferences(ids: [Int64]) {
+        guard let store = account.downloads else { return }
+        remapRemovedRecords(ids.compactMap { store.records[$0] })
     }
 
     static func removedFileReplacements(records: [NeteaseDownloadRecord],

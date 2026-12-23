@@ -147,6 +147,22 @@ final class LocalLibraryRuntime {
         PerformanceDiagnostics.event("LibraryContentPresented")
     }
 
+    @discardableResult
+    func completePureLocalPlaybackRestorationIfPossible(songs catalog: @autoclosure () -> [LibrarySongItem]) -> Bool {
+        guard hasRestoredPlayback || player.hasCurrent, !isInitialPlaybackReady else { return false }
+        let hasOnlineQueueItems = player.occurrences.contains { $0.song.isOnline }
+            || player.suspended.contains { $0.song.isOnline }
+        guard !hasOnlineQueueItems else { return false }
+        let songs = catalog()
+        let scanFailures = failedIDs
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            player.reconcileAvailability(songs: songs.lazy.filter { !scanFailures.contains($0.id) })
+        }
+        return true
+    }
+
     func completeInitialPlaybackRestoration(ownerID: String?, songs catalog: @autoclosure () -> [LibrarySongItem]) {
         guard hasRestoredPlayback || player.hasCurrent, !isInitialPlaybackReady else { return }
         let songs = catalog()
@@ -234,30 +250,55 @@ final class LocalLibraryRuntime {
             if refreshPending { Task { await self.refresh() } }
             else if shouldDrainPendingImports && !pendingImports.isEmpty { Task { await self.importPendingFiles() } }
         }
+        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        var validPaths = Set<String>()
+        var invalidPathIssues: [String] = []
+        for path in paths {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("/"),
+                  !trimmed.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+                invalidPathIssues.append("\(path)：文件路径无效。")
+                continue
+            }
+            let candidate = root.appending(path: trimmed)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+                guard resolved.starts(with: canonicalRoot), resolved.count > canonicalRoot.count else {
+                    invalidPathIssues.append("\(trimmed)：文件路径不在音乐目录中。")
+                    continue
+                }
+            }
+            validPaths.insert(trimmed)
+        }
         do {
             try await cache.prepare(documents: documents, store: store)
             try await restoreSavedState()
-            let existing = paths.map { root.appending(path: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
-            let result = try await scanner.scan(root: root, files: existing, artworkDirectory: artworkDirectory)
+            let existing = validPaths.map { root.appending(path: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+            let result = existing.isEmpty ? LocalScanResult() : try await scanner.scan(root: root, files: existing, artworkDirectory: artworkDirectory)
             try Task.checkCancellation()
             let imported = Set(result.tracks.map(\.id))
-            let absent = Set(paths.filter { !FileManager.default.fileExists(atPath: root.appending(path: $0).path) })
+            let absent = Set(validPaths.filter { !FileManager.default.fileExists(atPath: root.appending(path: $0).path) })
+            if !absent.isEmpty || !imported.isEmpty {
+                pruneTombstones(newlyImported: imported, absentOnDisk: absent, previousTracks: cachedTracks)
+            }
             let merged = cachedTracks.filter { !imported.contains($0.id) && !absent.contains($0.id) } + result.tracks
             let tracks = try await cache.write(merged, to: trackIndexURL)
             failedIDs.subtract(imported.union(absent))
             failedIDs.formUnion(result.failures)
             if tracks != cachedTracks { apply(tracks) }
-            playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failedIDs, checkingLocalIDs: paths)
+            playlistLibrary.reconcileSongs(songForID: localSongLookup(), failedIDs: failedIDs, checkingLocalIDs: validPaths)
             player.reconcileAvailability(songForID: visibleSong(id:))
-            if !result.issues.isEmpty { status = result.issues.joined(separator: "\n") }
+            let allIssues = invalidPathIssues + result.issues
+            if !allIssues.isEmpty { status = allIssues.joined(separator: "\n") }
             shouldDrainPendingImports = true
         } catch is CancellationError {
             // A request registered during this batch still needs a worker.
             shouldDrainPendingImports = !pendingImports.isEmpty
-            pendingImports.formUnion(paths)
+            pendingImports.formUnion(validPaths)
         } catch {
             AppLogger.failure(AppLogger.library, "library.import.failed", error: error)
-            pendingImports.formUnion(paths)
+            pendingImports.formUnion(validPaths)
             status = "读取下载文件失败：\(error.localizedDescription)"
         }
     }
@@ -310,7 +351,12 @@ final class LocalLibraryRuntime {
         let previousFailed = failedIDs
         let tracks = try await cache.write(result.tracks, to: trackIndexURL)
         failedIDs = failed
-        let tracksChanged = tracks != previouslyPublished
+        let tombstoneCleared = pruneStaleTombstonesAfterFullScan(
+            tracks: tracks,
+            previousTracks: previouslyPublished,
+            hasPartialFailures: !failed.isEmpty || !result.failedDirectoryPaths.isEmpty
+        )
+        let tracksChanged = tracks != previouslyPublished || tombstoneCleared
         let failedChanged = failed != previousFailed
         let needsReconcile = !hasCompletedDiskRefresh || tracksChanged || failedChanged || !result.failedDirectoryPaths.isEmpty
         if tracksChanged { apply(tracks) }
@@ -392,6 +438,60 @@ final class LocalLibraryRuntime {
             }
         }
         return (needsPlaylists && hasRestoredPlaylists) || (needsQueue && hasRestoredPlayback)
+    }
+
+    private static func trackAlbumIdentity(_ track: LocalTrack) -> String {
+        LibraryAlbumIdentity.id(catalogID: nil, directory: track.albumDirectory, artist: track.albumArtist, title: track.album)
+    }
+
+    private func pruneTombstones(newlyImported: Set<String>, absentOnDisk: Set<String>, previousTracks: [LocalTrack]) {
+        let previousIDs = Set(previousTracks.map(\.id))
+        let readdedIDs = newlyImported.subtracting(previousIDs)
+        let clearSongIDs = absentOnDisk.union(readdedIDs)
+        if !clearSongIDs.isEmpty {
+            let storedHidden = Set(defaults.stringArray(forKey: AppDefaultsKey.hiddenSongs) ?? [])
+            let updatedHidden = storedHidden.subtracting(clearSongIDs)
+            if updatedHidden != storedHidden {
+                defaults.set(Array(updatedHidden), forKey: AppDefaultsKey.hiddenSongs)
+            }
+        }
+    }
+
+    private func pruneStaleTombstonesAfterFullScan(
+        tracks: [LocalTrack],
+        previousTracks: [LocalTrack],
+        hasPartialFailures: Bool
+    ) -> Bool {
+        var changed = false
+        let onDiskSongIDs = Set(tracks.map(\.id))
+        let previousByID = Dictionary(previousTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let storedHidden = Set(defaults.stringArray(forKey: AppDefaultsKey.hiddenSongs) ?? [])
+        if !storedHidden.isEmpty {
+            let updatedHidden = storedHidden.filter { id in
+                if !onDiskSongIDs.contains(id) {
+                    return hasPartialFailures
+                }
+                if hasCompletedDiskRefresh, previousByID[id] == nil {
+                    return false
+                }
+                return true
+            }
+            if updatedHidden != storedHidden {
+                defaults.set(Array(updatedHidden), forKey: AppDefaultsKey.hiddenSongs)
+                changed = true
+            }
+        }
+        if !hasPartialFailures, !deletedAlbums.ids.isEmpty {
+            let onDiskLocalAlbums = Set(tracks.map(Self.trackAlbumIdentity))
+            let previousLocalAlbums = Set(previousTracks.map(Self.trackAlbumIdentity))
+            for albumID in Array(deletedAlbums.ids) where !CatalogRouteIdentity.isCatalogID(albumID) {
+                if !onDiskLocalAlbums.contains(albumID) || (hasCompletedDiskRefresh && !previousLocalAlbums.contains(albumID)) {
+                    deletedAlbums.remove(albumID)
+                    changed = true
+                }
+            }
+        }
+        return changed
     }
 
     private func apply(_ tracks: [LocalTrack]) {

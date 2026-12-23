@@ -226,6 +226,7 @@ extension HomeMusicIntegration {
         if authenticatedOwnerID == nil {
             pendingAction = .similarArtists(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         runSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
@@ -284,8 +285,8 @@ extension HomeMusicIntegration {
         }
         LibraryHaptics.lightImpact()
         let stationKey = similarSongStationKey(cardID: cardID)
-        // Single-song actions always start from the specified seed, even after a prior station.
-        if authenticatedOwnerID != nil, songIDs.count > 1, tryHandleExistingHeroStation(key: stationKey) { return }
+        let isExplicitSongMenuSeed = cardID.hasPrefix("song:similar:")
+        if authenticatedOwnerID != nil, !isExplicitSongMenuSeed, tryHandleExistingHeroStation(key: stationKey) { return }
         guard LibraryNetworkAccess.allowOnlineAction() else { return }
         cancelPendingPlayback()
         model.quickActionRoute = nil
@@ -293,6 +294,7 @@ extension HomeMusicIntegration {
         if authenticatedOwnerID == nil {
             pendingAction = .similarSongs(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         runSimilarSongsPlayback(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
@@ -300,7 +302,7 @@ extension HomeMusicIntegration {
 
     func runSimilarSongsPlayback(cardID: String, songIDs: [Int64], stationTitle: String) {
         let stationKey = similarSongStationKey(cardID: cardID)
-        if songIDs.count > 1, tryHandleExistingHeroStation(key: stationKey) { return }
+        if !cardID.hasPrefix("song:similar:"), tryHandleExistingHeroStation(key: stationKey) { return }
         guard let home = account.home, let userID = authenticatedOwnerID, home.userID == userID else { return }
         let revision = home.sessionRevision
         let playbackID = playbackRevision
@@ -397,6 +399,7 @@ extension HomeMusicIntegration {
         if action != .hotSongs && authenticatedOwnerID == nil && !canOpenCachedSignedIn {
             pendingAction = .quickAction(action)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         if !action.opensDetail && !givesLightFeedback { LibraryHaptics.impact() }

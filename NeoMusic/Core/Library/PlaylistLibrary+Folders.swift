@@ -15,32 +15,45 @@ extension PlaylistLibrary {
     @discardableResult
     func createPlaylist(named name: String, artwork: Artwork, in folderID: String?) -> LibraryPlaylistItem? {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, localPlaylistReadError == nil else { return nil }
+        let validFolder = folderID.flatMap { id in folders.contains(where: { $0.id == id }) ? id : nil }
+        guard !title.isEmpty, localPlaylistReadError == nil, folderID == nil || validFolder != nil else { return nil }
         nextOrder += 1
         let playlist = LibraryPlaylistItem(id: UUID().uuidString, title: title, artwork: artwork,
                                            addedOrder: nextOrder, updatedOrder: nextOrder, addedAt: Date(), updatedAt: Date())
         playlists.append(playlist)
-        placement[playlist.id] = folderID
+        placement[playlist.id] = validFolder
         persist()
         return playlist
     }
 
     @discardableResult
     func createFolder(named name: String, in parentID: String?) -> PlaylistFolder {
-        guard localPlaylistReadError == nil else {
-            return PlaylistFolder(id: "", name: name, parentID: parentID, addedOrder: nextOrder)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validParent = parentID.flatMap { id in folders.contains(where: { $0.id == id }) ? id : nil }
+        guard localPlaylistReadError == nil, !trimmed.isEmpty, parentID == nil || validParent != nil else {
+            return PlaylistFolder(id: "", name: trimmed, parentID: validParent, addedOrder: nextOrder)
         }
         nextOrder += 1
-        let folder = PlaylistFolder(id: UUID().uuidString, name: name, parentID: parentID, addedOrder: nextOrder)
+        let folder = PlaylistFolder(id: UUID().uuidString, name: trimmed, parentID: validParent, addedOrder: nextOrder)
         folders.append(folder)
         persist()
         return folder
     }
 
     func move(playlistID: String, to folderID: String?) {
+        if let folderID, !folders.contains(where: { $0.id == folderID }) { return }
         guard localPlaylistReadError == nil, let item = playlist(playlistID), canChangePreferences(for: item),
               placement[playlistID] != folderID else { return }
         placement[playlistID] = folderID
+        if case .downloaded = PlaylistRouteIdentity(playlistID) {
+            var preference = downloadedPreferences[playlistID] ?? DownloadedPreference(
+                isFavorite: item.isFavorite,
+                isPinned: item.isPinned,
+                folder: folderID
+            )
+            preference.folder = folderID
+            downloadedPreferences[playlistID] = preference
+        }
         recentMove = folderID.map { RecentMove(folderID: $0) }
         persist()
     }
@@ -99,6 +112,7 @@ extension PlaylistLibrary {
         playlists.removeAll { $0.id == id }
         placement[id] = nil
         contents[id] = nil
+        pruneOrphanedSongAddedDates()
         persist()
     }
 
@@ -124,19 +138,32 @@ extension PlaylistLibrary {
             placement[playlistID] = nil
             if !remainingIDs.contains(playlistID) { contents[playlistID] = nil }
         }
+        for (playlistID, pref) in downloadedPreferences where pref.folder.map(removed.contains) == true {
+            downloadedPreferences[playlistID]?.folder = nil
+        }
+        for (playlistID, pref) in onlinePreferences where pref.folder.map(removed.contains) == true {
+            onlinePreferences[playlistID]?.folder = nil
+        }
         folders.removeAll { removed.contains($0.id) }
+        pruneOrphanedSongAddedDates()
         persist()
     }
 
     func renameFolder(_ id: String, to name: String) {
-        guard localPlaylistReadError == nil, let index = folders.firstIndex(where: { $0.id == id }) else { return }
-        folders[index].name = name
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard localPlaylistReadError == nil, !trimmed.isEmpty,
+              let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[index].name = trimmed
         persist()
     }
 
     func move(folderID: String, to parentID: String?) {
+        if let parentID {
+            guard parentID != folderID, folders.contains(where: { $0.id == parentID }) else { return }
+        }
         guard localPlaylistReadError == nil,
               let index = folders.firstIndex(where: { $0.id == folderID }),
+              folders[index].parentID != parentID,
               !(parentID.map { isDescendant($0, of: folderID) } ?? false) else { return }
         folders[index].parentID = parentID
         persist()

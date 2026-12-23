@@ -72,14 +72,16 @@ extension AppContainer {
 @MainActor
 enum OnlineFavoriteAction {
     @discardableResult static func perform(music: NeteaseMusicStore, revision: UUID, songID: Int64, liked: Bool,
+                        song: NeteaseMusicSong? = nil,
                         toasts: LibraryToastCenter,
                         beforeConfirmation: (() async -> Void)? = nil, isCurrent: @escaping () -> Bool) -> Task<Void, Never>? {
         guard LibraryNetworkAccess.allowOnlineAction() else { return nil }
+        if let song, song.id == songID { music.cacheKnownSong(song) }
         LibraryHaptics.success()
         return Task {
             guard !Task.isCancelled, revision == music.sessionRevision, isCurrent() else { return }
             do {
-                try await music.setLiked(songID: songID, liked: liked)
+                try await music.setLiked(songID: songID, liked: liked, song: song)
                 try Task.checkCancellation()
                 await beforeConfirmation?()
                 guard !Task.isCancelled, revision == music.sessionRevision, isCurrent(),

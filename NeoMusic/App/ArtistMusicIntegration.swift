@@ -353,12 +353,16 @@ import Observation
     }
 
     func cachedArtworkFile(for id: String) async -> URL? {
+        await resolveArtworkFile(for: id, cachedOnly: true)
+    }
+
+    func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
         guard let store else { return nil }
         let revision = store.sessionRevision, owner = store.userID
         return await DeferredArtworkRoute.cachedFile(id, session: revision, domain: .artists,
             isCurrent: { revision == store.sessionRevision && store.userID == owner && self.owner == owner }) { key in
                 guard let url = key.remoteURL else { return nil }
-                return await store.cachedArtworkFile(url)
+                return await store.resolveArtworkFile(url, cachedOnly: cachedOnly)
             }
     }
     private func artistItem(_ value: NeteaseArtistReference) -> LibraryArtistItem {
@@ -694,11 +698,16 @@ import Observation
         actions.defersQueueNotice = true
         actions.play = { [weak self] route, shuffle in
             guard let self else { return }
-            if LibraryNetworkAccess.isOffline, let id = Self.number(route) {
+            if (LibraryNetworkAccess.isOffline || self.owner == nil), let id = Self.number(route) {
                 let selection = self.offlineCollection(route, id: id)
-                guard !selection.songs.isEmpty else { _ = LibraryNetworkAccess.allowOnlineAction(); return }
-                self.player.requestPlay(selection.songs, from: selection.title, shuffled: shuffle)
-                return
+                if !selection.songs.isEmpty {
+                    self.player.requestPlay(selection.songs, from: selection.title, shuffled: shuffle)
+                    return
+                }
+                if LibraryNetworkAccess.isOffline {
+                    _ = LibraryNetworkAccess.allowOnlineAction()
+                    return
+                }
             }
             guard let captured = self.owner else { self.showsLogin = true; return }
             LibraryHaptics.impact()
@@ -750,11 +759,16 @@ import Observation
                 playlistLibrary.pendingAddition = .init(songs: songs)
             }
         }
-        if LibraryNetworkAccess.isOffline {
+        if LibraryNetworkAccess.isOffline || owner == nil {
             let selection = offlineCollection(route, id: id)
-            guard !selection.songs.isEmpty else { _ = LibraryNetworkAccess.allowOnlineAction(); return }
-            apply(selection.songs)
-            return
+            if !selection.songs.isEmpty {
+                apply(selection.songs)
+                return
+            }
+            if LibraryNetworkAccess.isOffline {
+                _ = LibraryNetworkAccess.allowOnlineAction()
+                return
+            }
         }
         guard let captured = owner else { showsLogin = true; return }
         let revision = store?.sessionRevision

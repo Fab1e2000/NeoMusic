@@ -86,6 +86,7 @@ final class PlaylistLibrary {
     struct DownloadedPreference: Codable, Sendable, Equatable {
         var isFavorite = false
         var isPinned = false
+        var folder: String? = nil
     }
     var downloadedPreferences: [String: DownloadedPreference] = [:]
 
@@ -248,9 +249,29 @@ final class PlaylistLibrary {
                             addedOrder: item.addedOrder, lastPlayedOrder: item.lastPlayedOrder, updatedOrder: item.updatedOrder, addedAt: item.addedAt, lastPlayedAt: item.lastPlayedAt, updatedAt: item.updatedAt)
                     }
                     var folderIDs = Set<String>()
-                    folders = saved.folders.filter { folderIDs.insert($0.id).inserted }
-                    hadDuplicateFolders = folders.count != saved.folders.count
-                    placement = saved.placement
+                    let uniqueFolders = saved.folders.filter { !$0.id.isEmpty && folderIDs.insert($0.id).inserted }
+                    hadDuplicateFolders = uniqueFolders.count != saved.folders.count
+                    let parentByID = Dictionary(uniqueKeysWithValues: uniqueFolders.map { ($0.id, $0.parentID) })
+                    folders = uniqueFolders.map { item in
+                        var item = item
+                        if let pid = item.parentID {
+                            if !folderIDs.contains(pid) {
+                                item.parentID = nil
+                            } else {
+                                var cursor: String? = pid
+                                var visited: Set<String> = [item.id]
+                                while let cur = cursor {
+                                    if !visited.insert(cur).inserted {
+                                        item.parentID = nil
+                                        break
+                                    }
+                                    cursor = parentByID[cur] ?? nil
+                                }
+                            }
+                        }
+                        return item
+                    }
+                    placement = saved.placement.filter { folderIDs.contains($0.value) }
                     nextOrder = saved.nextOrder
                     songAddedAt = saved.songAddedAt ?? [:]
                     downloadedPreferences = saved.downloadedPreferences ?? [:]
@@ -306,19 +327,66 @@ final class PlaylistLibrary {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
+            @MainActor func isLocalTrackRemoved(_ localID: String) -> Bool {
+                guard !OnlineSongIdentity.hasReservedPrefix(localID), offlineSong?(localID) == nil else { return false }
+                if songForID(localID) != nil { return false }
+                let outsideScan = checkingLocalIDs?.contains(localID) == false
+                if outsideScan || failedIDs.contains(localID) || failedDirectories.contains(where: {
+                    $0.isEmpty || localID.hasPrefix($0 + "/")
+                }) {
+                    return false
+                }
+                return true
+            }
+            if let checked = checkingLocalIDs {
+                let restoredIDs = checked.filter { songForID($0) != nil }
+                if !restoredIDs.isEmpty {
+                    for owner in Array(removedOnlineLocalSongIDs.keys) {
+                        removedOnlineLocalSongIDs[owner]?.subtract(restoredIDs)
+                        if removedOnlineLocalSongIDs[owner]?.isEmpty == true {
+                            removedOnlineLocalSongIDs.removeValue(forKey: owner)
+                        }
+                    }
+                }
+            }
+            var removedLocalAnchors = Set<String>()
+            for preference in onlinePreferences.values {
+                for track in preference.localTracks ?? [] where isLocalTrackRemoved(track.id) {
+                    removedLocalAnchors.insert(track.id)
+                }
+            }
+            for ownerPrefs in preferencesByOwner.values {
+                for preference in ownerPrefs.values {
+                    for track in preference.localTracks ?? [] where isLocalTrackRemoved(track.id) {
+                        removedLocalAnchors.insert(track.id)
+                    }
+                }
+            }
+            if let checked = checkingLocalIDs {
+                for candidate in checked where isLocalTrackRemoved(candidate) {
+                    removedLocalAnchors.insert(candidate)
+                }
+            }
             var referencesChanged = false
             for id in contents.keys {
                 let previous = contents[id, default: []]
-                let updated = previous.compactMap { song in
+                let updated = previous.compactMap { song -> LibrarySongItem? in
                     if let offline = offlineSong?(song.id) { return offline }
                     if song.isOnline {
                         guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
                         return songForID(song.id) ?? song
                     }
-                    let outsideScan = checkingLocalIDs?.contains(song.id) == false
-                    return songForID(song.id) ?? (outsideScan || failedIDs.contains(song.id) || failedDirectories.contains {
-                        $0.isEmpty || song.id.hasPrefix($0 + "/")
-                    } ? song : nil)
+                    if let existing = songForID(song.id) {
+                        for owner in Array(removedOnlineLocalSongIDs.keys) {
+                            removedOnlineLocalSongIDs[owner]?.remove(song.id)
+                        }
+                        return existing
+                    }
+                    if isLocalTrackRemoved(song.id) {
+                        removedLocalAnchors.insert(song.id)
+                        return nil
+                    }
+                    return song
                 }
                 if !referencesChanged {
                     referencesChanged = previous.count != updated.count
@@ -326,7 +394,13 @@ final class PlaylistLibrary {
                 }
                 if updated != previous { contents[id] = updated }
             }
-            if referencesChanged { persist() }
+            if !removedLocalAnchors.isEmpty {
+                removeOnlineLocalTracks(removedLocalAnchors)
+            }
+            if referencesChanged {
+                pruneOrphanedSongAddedDates()
+                persist()
+            }
         }
     }
 
@@ -497,14 +571,16 @@ final class PlaylistLibrary {
             return recentAdditions
         }
         var songs: [String: (song: LibrarySongItem, addedAt: Date)] = [:]
-        var hasNonSystemPlaylist = false
-        for playlist in playlists where !playlist.isSystem {
-            hasNonSystemPlaylist = true
+        var hasEditablePlaylist = false
+        for playlist in playlists where !playlist.isSystem && !playlist.isReadOnly {
+            hasEditablePlaylist = true
             for song in contents[playlist.id, default: []] {
-                if let date = songAddedAt[song.id] { songs[song.id] = (song, date) }
+                if let date = songAddedAt[song.id] {
+                    songs[song.id] = (song, date)
+                }
             }
         }
-        if hasNonSystemPlaylist { recentAdditions = songs }
+        if hasEditablePlaylist { recentAdditions = songs }
         return songs
     }
 
@@ -548,12 +624,38 @@ final class PlaylistLibrary {
             changed = true
             markUpdated(id)
         }
-        if changed { persist() }
+        if changed {
+            pruneOrphanedSongAddedDates()
+            persist()
+        }
+    }
+
+    func pruneOrphanedSongAddedDates() {
+        guard !songAddedAt.isEmpty else { return }
+        let referenced = Set(playlists.filter { !$0.isReadOnly && !$0.isSystem }.flatMap { contents[$0.id, default: []].map(\.id) })
+        let filtered = songAddedAt.filter { referenced.contains($0.key) }
+        if filtered.count != songAddedAt.count {
+            songAddedAt = filtered
+        }
+    }
+
+    func transferSongAddedDate(from oldID: String, to newID: String) {
+        guard oldID != newID, let date = songAddedAt[oldID] else { return }
+        if let existing = songAddedAt[newID] {
+            songAddedAt[newID] = max(existing, date)
+        } else {
+            songAddedAt[newID] = date
+        }
+        let stillReferenced = playlists.contains { !$0.isReadOnly && !$0.isSystem && contents[$0.id, default: []].contains { $0.id == oldID } }
+        if !stillReferenced {
+            songAddedAt.removeValue(forKey: oldID)
+        }
     }
 
     func removeSong(_ songID: String, from id: String) {
         guard canDelete(id), contents[id]?.contains(where: { $0.id == songID }) == true else { return }
         contents[id]?.removeAll { $0.id == songID }
+        pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
     }
@@ -563,6 +665,7 @@ final class PlaylistLibrary {
               tracks.map(\.id) == expectedSongIDs else { return false }
         tracks.remove(at: index)
         contents[id] = tracks
+        pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
         return true
@@ -584,14 +687,21 @@ final class PlaylistLibrary {
         playlists[index].description = description
         playlists[index].showsOnProfile = showsOnProfile
         playlists[index].artwork = artwork
+        let previousIDs = Set(contents[id, default: []].map(\.id))
         let existingCounts = Dictionary(grouping: contents[id, default: []], by: \.id).mapValues(\.count)
         var acceptedCounts: [String: Int] = [:]
-        contents[id] = songs.filter { song in
+        let acceptedSongs = songs.filter { song in
             let accepted = acceptedCounts[song.id, default: 0]
             guard accepted < max(1, existingCounts[song.id, default: 0]) else { return false }
             acceptedCounts[song.id] = accepted + 1
             return true
         }
+        contents[id] = acceptedSongs
+        let now = Date()
+        for song in acceptedSongs where !previousIDs.contains(song.id) {
+            songAddedAt[song.id] = now
+        }
+        pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
     }
@@ -626,7 +736,8 @@ final class PlaylistLibrary {
         guard localPlaylistReadError == nil else { return true }
         var preference = downloadedPreferences[id] ?? DownloadedPreference(
             isFavorite: downloadedSnapshotItems[snapshotIndex].isFavorite,
-            isPinned: downloadedSnapshotItems[snapshotIndex].isPinned
+            isPinned: downloadedSnapshotItems[snapshotIndex].isPinned,
+            folder: placement[id]
         )
         preference[keyPath: flag].toggle()
         downloadedPreferences[id] = preference

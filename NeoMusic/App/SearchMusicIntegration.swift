@@ -356,11 +356,15 @@ final class SearchMusicIntegration {
         store.requestArtwork(url)
     }
     func cachedArtworkFile(for id: String) async -> URL? {
+        await resolveArtworkFile(for: id, cachedOnly: true)
+    }
+
+    func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
         guard let store, let sessionID else { return nil }
         return await DeferredArtworkRoute.cachedFile(id, session: sessionID, domain: .search,
             isCurrent: { sessionID == store.sessionID }) { key in
                 guard let url = artworkURLs[key.rawValue] else { return nil }
-                return await store.cachedArtworkFile(url)
+                return await store.resolveArtworkFile(url, cachedOnly: cachedOnly)
             }
     }
 
@@ -455,6 +459,21 @@ final class SearchMusicIntegration {
                 if LibraryNetworkAccess.allowOnlineAction() { showsLogin = true }
             } else { action(song) }
         }
+        actions.play = { [weak self] songs, index, source in
+            guard let self, songs.indices.contains(index) else { return }
+            let target = songs[index]
+            if self.requiresLogin(for: target), !self.player.canPlayOffline(target) {
+                if LibraryNetworkAccess.allowOnlineAction() { self.showsLogin = true }
+                return
+            }
+            let playable = songs.filter {
+                $0.id == target.id || !self.requiresLogin(for: $0) || self.player.canPlayOffline($0)
+            }
+            guard let resolvedIndex = playable.firstIndex(where: { $0.id == target.id }) else { return }
+            let sourceOwnerID = self.sessionOwner ?? (self.store == nil ? nil : NowPlayingModel.guestSourceOwnerID)
+            self.player.requestPlay(playable, startingAt: resolvedIndex, from: source, sourceOwnerID: sourceOwnerID, givesFeedback: false)
+        }
+        actions.playAfterPreparation = actions.play
         let removeFavorite = actions.removeFromFavorites
         actions.toggleFavorite = { authorized($0, favorite) }
         actions.removeFromFavorites = { authorized($0, removeFavorite) }

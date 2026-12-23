@@ -207,10 +207,18 @@ struct AppShell<Library: View>: View {
     }
     private func searchDetail(_ route: LibraryRoute) -> AnyView {
         if case .searchCategory(let category) = route, let search {
-            return AnyView(SearchCategoryPage(model: search.model, category: category).libraryToasts(toasts))
+            return AnyView(
+                SearchCategoryPage(model: search.model, category: category)
+                    .environment(\.songMenuActions, search.songActions)
+                    .libraryToasts(toasts)
+            )
         }
         if case .playlistFolder(let key) = route, key.hasPrefix("search-category:"), let search {
-            return AnyView(SearchCategoryPage(model: search.model, category: String(key.dropFirst("search-category:".count))).libraryToasts(toasts))
+            return AnyView(
+                SearchCategoryPage(model: search.model, category: String(key.dropFirst("search-category:".count)))
+                    .environment(\.songMenuActions, search.songActions)
+                    .libraryToasts(toasts)
+            )
         }
         return AnyView((artists?.destination(route) ?? home?.destination(for: route) ?? detailDestination(route)).libraryToasts(toasts))
     }

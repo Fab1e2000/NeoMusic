@@ -223,7 +223,10 @@ import SwiftUI
                 let matches = currentHome?.userID == self.effectiveOwnerID
                 self.model.isLoading = matches && (currentHome?.refreshingSources.contains(.feed) == true)
             }
+            let shouldRevalidate = self.account.validationState == .unverified && self.effectiveOwnerID != nil
+            async let revalidation: Void = shouldRevalidate ? self.account.revalidate(refreshHome: false) : ()
             await home.refresh()
+            await revalidation
         }
         model.retryIssue = { [weak self] id in
             guard let self, let source = NeteaseHomeStore.RetrySource(rawValue: id),
@@ -581,7 +584,7 @@ import SwiftUI
                 switch key.domain {
                 case .home:
                     guard let remote = key.remoteURL else { return nil }
-                    return await home.cachedArtworkFile(remote)
+                    return await home.resolveArtworkFile(remote, cachedOnly: cachedOnly)
                 case .homePlaylist:
                     guard let number = key.playlistID else { return nil }
                     if cachedOnly {
@@ -707,6 +710,30 @@ import SwiftUI
         syncCachedSongs(values, home: account.home?.userID == effectiveOwnerID ? account.home : nil, preferAsync: allowAsync)
         refreshRetainedArtwork(contentChanged: true)
         onWidgetContentChange?()
+    }
+
+    func triggerRevalidationForPendingActionIfNeeded() {
+        guard effectiveOwnerID != nil, account.validationState == .unverified else { return }
+        let expectedOwner = effectiveOwnerID
+        Task { @MainActor [weak self] in
+            guard let self, self.effectiveOwnerID == expectedOwner,
+                  self.account.validationState == .unverified else { return }
+            await self.account.revalidate(refreshHome: false)
+            guard !Task.isCancelled else { return }
+            if self.authenticatedOwnerID != nil {
+                self.resumePendingActions()
+            } else if self.account.validationState == .requiresLogin || self.effectiveOwnerID == nil {
+                self.showsLogin = true
+            } else if self.pendingAction != nil,
+                      self.account.validationState == .unverified,
+                      !self.showsLogin {
+                self.pendingAction = nil
+                let message = (self.account.error?.isEmpty == false)
+                    ? self.account.error!
+                    : "网络连接异常，暂时无法验证账号状态"
+                self.container.toasts.show(.error(message))
+            }
+        }
     }
 
     func resumePendingActions() {

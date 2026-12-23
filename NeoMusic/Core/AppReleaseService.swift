@@ -21,15 +21,28 @@ nonisolated enum AppReleaseEndpoints {
 }
 
 nonisolated struct SemanticVersion: Comparable, Equatable, Sendable {
+    enum PrereleaseIdentifier: Equatable, Sendable {
+        case numeric(Int)
+        case textual(String)
+    }
+
     let components: [Int]
+    let prerelease: [PrereleaseIdentifier]
 
     init?(_ raw: String) {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("v") || value.hasPrefix("V") {
             value.removeFirst()
         }
-        if let separator = value.firstIndex(where: { $0 == "-" || $0 == "+" }) {
-            value = String(value[..<separator])
+        if let buildStart = value.firstIndex(of: "+") {
+            let buildMeta = value[value.index(after: buildStart)...]
+            guard !buildMeta.isEmpty else { return nil }
+            value = String(value[..<buildStart])
+        }
+        var prereleasePart: Substring?
+        if let hyphen = value.firstIndex(of: "-") {
+            prereleasePart = value[value.index(after: hyphen)...]
+            value = String(value[..<hyphen])
         }
         guard !value.isEmpty else { return nil }
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
@@ -37,10 +50,30 @@ nonisolated struct SemanticVersion: Comparable, Equatable, Sendable {
         var parsed: [Int] = []
         parsed.reserveCapacity(parts.count)
         for part in parts {
-            guard !part.isEmpty, let number = Int(part), number >= 0 else { return nil }
+            guard !part.isEmpty, part.allSatisfy(\.isASCII), let number = Int(part), number >= 0 else { return nil }
             parsed.append(number)
         }
+        var parsedPrerelease: [PrereleaseIdentifier] = []
+        if let prereleasePart {
+            guard !prereleasePart.isEmpty else { return nil }
+            let identifiers = prereleasePart.split(separator: ".", omittingEmptySubsequences: false)
+            parsedPrerelease.reserveCapacity(identifiers.count)
+            for token in identifiers {
+                guard !token.isEmpty,
+                      token.unicodeScalars.allSatisfy({
+                          (48...57).contains($0.value) || (65...90).contains($0.value)
+                              || (97...122).contains($0.value) || $0.value == 45
+                      }) else { return nil }
+                if token.unicodeScalars.allSatisfy({ (48...57).contains($0.value) }),
+                   let num = Int(token) {
+                    parsedPrerelease.append(.numeric(num))
+                } else {
+                    parsedPrerelease.append(.textual(String(token)))
+                }
+            }
+        }
         self.components = parsed
+        self.prerelease = parsedPrerelease
     }
 
     static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
@@ -52,7 +85,23 @@ nonisolated struct SemanticVersion: Comparable, Equatable, Sendable {
                 return left < right
             }
         }
-        return false
+        if lhs.prerelease.isEmpty && rhs.prerelease.isEmpty { return false }
+        if lhs.prerelease.isEmpty { return false }
+        if rhs.prerelease.isEmpty { return true }
+        let commonCount = min(lhs.prerelease.count, rhs.prerelease.count)
+        for index in 0..<commonCount {
+            switch (lhs.prerelease[index], rhs.prerelease[index]) {
+            case let (.numeric(a), .numeric(b)):
+                if a != b { return a < b }
+            case (.numeric, .textual):
+                return true
+            case (.textual, .numeric):
+                return false
+            case let (.textual(a), .textual(b)):
+                if a != b { return a < b }
+            }
+        }
+        return lhs.prerelease.count < rhs.prerelease.count
     }
 
     static func == (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
@@ -144,8 +193,9 @@ nonisolated enum AppUpdateSourceParser {
 
     static func parse(data: Data) throws -> AppUpdateInfo {
         let payload = try JSONDecoder().decode(SourcePayload.self, from: data)
-        guard let app = payload.apps.first(where: { $0.bundleIdentifier == AppReleaseEndpoints.bundleIdentifier })
-            ?? payload.apps.first else {
+        let matchedApp = payload.apps.first { $0.bundleIdentifier == AppReleaseEndpoints.bundleIdentifier }
+            ?? (payload.apps.count == 1 && payload.apps[0].bundleIdentifier == nil ? payload.apps[0] : nil)
+        guard let app = matchedApp else {
             throw AppReleaseError.missingAppEntry
         }
 
@@ -161,10 +211,15 @@ nonisolated enum AppUpdateSourceParser {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let releaseDate = latestEntry?.date ?? app.versionDate
         let downloadURLString = latestEntry?.downloadURL ?? app.downloadURL
-        let downloadURL = downloadURLString.flatMap(URL.init(string:))
+        let downloadURL = downloadURLString.flatMap(URL.init(string:)).flatMap { url -> URL? in
+            guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty else { return nil }
+            return url
+        }
         let releaseURLString = latestEntry?.releaseURL ?? app.releaseURL
-        let releasePageURL = releaseURLString.flatMap(URL.init(string:))
-            ?? AppReleaseEndpoints.githubReleasePageURL(for: version)
+        let releasePageURL = releaseURLString.flatMap(URL.init(string:)).flatMap { url -> URL? in
+            guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty else { return nil }
+            return url
+        } ?? AppReleaseEndpoints.githubReleasePageURL(for: version)
         let size = latestEntry?.size ?? app.size
 
         return AppUpdateInfo(
@@ -217,13 +272,49 @@ nonisolated enum AppReleaseDateFormatter {
         let isoStandard = ISO8601DateFormatter()
         isoStandard.formatOptions = [.withInternetDateTime]
 
+        if let dateOnlyRegex = try? NSRegularExpression(pattern: #"^(\d{4})-(\d{2})-(\d{2})$"#),
+           let match = dateOnlyRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)) {
+            let ns = trimmed as NSString
+            if let y = Int(ns.substring(with: match.range(at: 1))),
+               let m = Int(ns.substring(with: match.range(at: 2))), (1...12).contains(m),
+               let d = Int(ns.substring(with: match.range(at: 3))), (1...31).contains(d) {
+                var cal = Calendar(identifier: .gregorian)
+                cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+                if let validDate = cal.date(from: DateComponents(year: y, month: m, day: d)),
+                   cal.component(.month, from: validDate) == m,
+                   cal.component(.day, from: validDate) == d {
+                    return "\(y)年\(m)月\(d)日"
+                }
+            }
+        }
+
         let date = isoWithFractional.date(from: trimmed) ?? isoStandard.date(from: trimmed)
         guard let date else { return trimmed }
 
         let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = extractISOTimeZone(from: trimmed)
+            ?? TimeZone(identifier: "Asia/Shanghai")
+            ?? .gmt
         formatter.dateFormat = "yyyy年M月d日"
         return formatter.string(from: date)
+    }
+
+    private static func extractISOTimeZone(from isoString: String) -> TimeZone? {
+        if isoString.hasSuffix("Z") || isoString.hasSuffix("z") {
+            return TimeZone(secondsFromGMT: 0)
+        }
+        let ns = isoString as NSString
+        guard let regex = try? NSRegularExpression(pattern: #"([+-])(\d{2}):?(\d{2})$"#),
+              let match = regex.firstMatch(in: isoString, range: NSRange(location: 0, length: ns.length)),
+              let hours = Int(ns.substring(with: match.range(at: 2))),
+              let minutes = Int(ns.substring(with: match.range(at: 3))),
+              hours <= 14, minutes < 60 else {
+            return nil
+        }
+        let sign = ns.substring(with: match.range(at: 1)) == "-" ? -1 : 1
+        return TimeZone(secondsFromGMT: sign * (hours * 3600 + minutes * 60))
     }
 }
 

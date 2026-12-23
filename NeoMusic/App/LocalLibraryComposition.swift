@@ -424,17 +424,30 @@ extension AppContainer {
 
     func resolvingFavorite(_ song: LibrarySongItem) -> LibrarySongItem {
         if let favorite = favoriteForAccountSong?(song) { return favorite.applying(to: song) }
-        guard let owner = song.onlineOwnerID, owner == playbackAccountID, player.hasCurrent,
-              player.current.id == song.id, player.current.unavailabilityReason == nil else { return song }
-        return OnlineSongFavorite(isFavorite: player.current.isFavorite, addedAt: player.current.favoriteAddedAt).applying(to: song)
+        guard let owner = song.onlineOwnerID, owner == playbackAccountID else { return song }
+        if player.hasCurrent, player.current.id == song.id, player.current.unavailabilityReason == nil {
+            return OnlineSongFavorite(isFavorite: player.current.isFavorite, addedAt: player.current.favoriteAddedAt).applying(to: song)
+        }
+        if let queued = player.occurrences.first(where: { $0.song.id == song.id && $0.song.unavailabilityReason == nil })?.song {
+            return OnlineSongFavorite(isFavorite: queued.isFavorite, addedAt: queued.favoriteAddedAt).applying(to: song)
+        }
+        return song
     }
 
     func playerNavigationSong(id: String) -> LibrarySongItem? {
         if let indexed = visibleLibrarySong(id: id) { return indexed }
-        let current = player.current
-        guard player.hasCurrent, current.id == id, current.unavailabilityReason == nil,
-              let owner = current.onlineOwnerID, owner == playbackAccountID else { return nil }
-        return current
+        let candidate: LibrarySongItem? = if player.hasCurrent, player.current.id == id {
+            player.current
+        } else if let queued = player.occurrences.first(where: { $0.song.id == id })?.song {
+            queued
+        } else {
+            player.playbackHistory.first(where: { $0.song.id == id })?.song
+        }
+        guard let candidate, candidate.unavailabilityReason == nil else { return nil }
+        if let owner = candidate.onlineOwnerID {
+            guard owner == playbackAccountID || player.canPlayOffline(candidate) else { return nil }
+        }
+        return candidate
     }
 
     func localArtistRoutes(for song: LibrarySongItem) -> [(name: String, route: LibraryRoute)] {

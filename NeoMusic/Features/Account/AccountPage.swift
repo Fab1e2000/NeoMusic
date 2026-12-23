@@ -182,7 +182,7 @@ struct AccountPage: View {
             AppLogger.navigation.notice("nav.account.route page=\(destination, privacy: .public)")
         }
         .onChange(of: account.profile?.userID) { previous, current in
-            if previous != nil, current == nil { path.removeAll() }
+            if previous != nil, current == nil, path.last != .login { path.removeAll() }
         }
     }
 
@@ -380,7 +380,9 @@ private struct AccountDiagnosticsExportRow: View {
         .disabled(isCollecting || isPresentingShareSheet)
         .accessibilityIdentifier("account.exportDiagnostics")
         .task(id: isCollecting) {
-            guard isCollecting, !Task.isCancelled else { return }
+            guard isCollecting else { return }
+            defer { if isCollecting { isCollecting = false } }
+            guard !Task.isCancelled else { return }
             let environment = makeEnvironment()
             do {
                 let fileURL = try await DiagnosticsLogExporter.writeTemporaryReport(environment: environment)
@@ -405,7 +407,6 @@ private struct AccountDiagnosticsExportRow: View {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                isCollecting = false
                 exportFailed = true
             }
         }
@@ -585,26 +586,25 @@ private struct AccountHomeBlocksProbeSheet: View {
             }
             .task(id: reloadToken) {
                 guard !Task.isCancelled else { return }
+                let activeToken = reloadToken
                 isLoading = true
+                defer { if reloadToken == activeToken { isLoading = false } }
                 errorMessage = nil
                 guard let home = account.home else {
                     errorMessage = "主页服务尚未初始化。"
-                    isLoading = false
                     return
                 }
                 do {
                     let report = try await home.rawFeedDiagnosticReport()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, reloadToken == activeToken else { return }
                     reportText = report
-                    isLoading = false
                 } catch is CancellationError {
                     return
                 } catch let urlError as URLError where urlError.code == .cancelled {
                     return
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, reloadToken == activeToken else { return }
                     errorMessage = error.localizedDescription
-                    isLoading = false
                 }
             }
         }
@@ -705,11 +705,11 @@ private struct AccountSettingsPage: View {
 }
 
 private struct TabOrderPage: View {
-    @Environment(PlaylistLibrary.self) private var playlistLibrary
+    @Environment(PlaylistLibrary.self) private var playlistLibrary: PlaylistLibrary?
     @AppStorage(AppTabOrder.storageKey) private var storedOrder = AppTabOrder.defaultRaw
     @AppStorage(AppTabOrder.hiddenKey) private var storedHidden: String?
     private var playlistIDs: [String] {
-        playlistLibrary.playlists.compactMap { item in
+        (playlistLibrary?.playlists ?? []).compactMap { item in
             guard !item.isSystem, !item.isDownloadedSnapshot, !item.id.isEmpty, !item.id.contains(",") else { return nil }
             return item.id
         }
@@ -732,7 +732,7 @@ private struct TabOrderPage: View {
         let currentHiddenInOrder = currentOrder.filter { currentHidden.contains($0) }
         let canRemove = currentShown.count > 1
         let canAdd = currentShown.count < AppTabOrder.maxVisible
-        let playlistTitles = Dictionary(uniqueKeysWithValues: playlistLibrary.playlists.map { ($0.id, $0.title) })
+        let playlistTitles = Dictionary(uniqueKeysWithValues: (playlistLibrary?.playlists ?? []).map { ($0.id, $0.title) })
         func titleForTab(_ tab: AppTab) -> String {
             if case .playlist(let id) = tab { return playlistTitles[id] ?? "播放列表" }
             return tab.title

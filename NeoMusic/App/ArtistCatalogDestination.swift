@@ -26,7 +26,7 @@ struct ArtistCatalogDestination: View {
                         Text(error)
                     } actions: {
                         Button("重试") {
-                            Task { await integration.retryArtistDetail(route, key: NeteaseArtistStore.ArtistDetailPart.profile.key(for: id)) }
+                            Task { await integration.load(route) }
                         }
                     }
                 } else if case .artist = route {

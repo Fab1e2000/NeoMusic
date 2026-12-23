@@ -210,7 +210,44 @@ enum HeroArtistCreditsFormatter {
                     break
                 }
             }
-            result = best ?? ""
+            if let best {
+                result = best
+            } else {
+                let first = cleaned[0]
+                let chars = Array(first)
+                let suffix = cleaned.count > 1 ? "…" + overflowSuffix : "…"
+                var truncated: String?
+                if !chars.isEmpty,
+                   lineCount(of: prefix + String(chars[0]) + "…", width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+                    var low = 1
+                    var high = chars.count
+                    while low <= high {
+                        let mid = (low + high) / 2
+                        let candidate = String(chars.prefix(mid)) + (mid < chars.count ? suffix : (cleaned.count > 1 ? overflowSuffix : ""))
+                        if lineCount(of: prefix + candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+                            truncated = candidate
+                            low = mid + 1
+                        } else {
+                            high = mid - 1
+                        }
+                    }
+                    if truncated == nil {
+                        var lowEllipsis = 1
+                        var highEllipsis = chars.count
+                        while lowEllipsis <= highEllipsis {
+                            let mid = (lowEllipsis + highEllipsis) / 2
+                            let candidate = String(chars.prefix(mid)) + "…"
+                            if lineCount(of: prefix + candidate, width: maxWidth, font: font, lineSpacing: lineSpacing) <= maxLines {
+                                truncated = candidate
+                                lowEllipsis = mid + 1
+                            } else {
+                                highEllipsis = mid - 1
+                            }
+                        }
+                    }
+                }
+                result = truncated ?? ""
+            }
         }
         if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
         cache[key] = result

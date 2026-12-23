@@ -447,8 +447,12 @@ final class OnlineLibraryIntegration {
         if let playlistSourceID {
             return (ownerID, songID, playlistSourceID, .list)
         }
-        if collection?.kind == .daily || collection?.kind == .favorites {
-            return (ownerID, songID, song.onlineAlbumID, .list)
+        if collection?.kind == .favorites {
+            let favoritesPlaylistID = account.music.flatMap { Self.playlistID("favorites", music: $0) }
+            return (ownerID, songID, favoritesPlaylistID, .list)
+        }
+        if collection?.kind == .daily {
+            return (ownerID, songID, nil, .list)
         }
         if let albumID = song.onlineAlbumID, albumID > 0 {
             return (ownerID, songID, albumID, .album)
@@ -821,6 +825,10 @@ final class OnlineLibraryIntegration {
     }
 
     func cachedArtworkFile(for id: String) async -> URL? {
+        await resolveArtworkFile(for: id, cachedOnly: true)
+    }
+
+    func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
         guard let music = account.music, let owner = music.userID else { return nil }
         let revision = music.sessionRevision
         let allowStale = isSameOwnerMusicArtworkKey(id, music: music, owner: owner)
@@ -828,7 +836,7 @@ final class OnlineLibraryIntegration {
             allowStaleSession: allowStale,
             isCurrent: { revision == music.sessionRevision && music.userID == owner && account.profile?.userID == owner }) { key in
                 guard let url = key.remoteURL else { return nil }
-                return await music.cachedArtworkFile(url)
+                return await music.resolveArtworkFile(url, cachedOnly: cachedOnly)
             }
     }
 

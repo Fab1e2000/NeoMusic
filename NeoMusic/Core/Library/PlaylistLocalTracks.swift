@@ -21,9 +21,8 @@ struct PlaylistLocalTrack: Codable, Equatable, Sendable {
         var route: [String] = []
         var placedLocal = Set<String>()
         for id in remote {
-            for entry in buckets[id, default: []] {
+            for entry in buckets[id, default: []] where placedLocal.insert(entry.id).inserted {
                 route.append(entry.id)
-                placedLocal.insert(entry.id)
             }
             route.append(id)
         }

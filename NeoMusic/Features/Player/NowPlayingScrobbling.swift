@@ -16,7 +16,13 @@ extension NowPlayingModel {
         to targetPosition: Double,
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
-        let clampedTarget = targetPosition.isFinite ? max(0, targetPosition) : 0
+        let rawTarget = targetPosition.isFinite ? max(0, targetPosition) : 0
+        let clampedTarget: Double
+        if let audioDur = audio?.duration, audioDur > 0 {
+            clampedTarget = min(audioDur, rawTarget)
+        } else {
+            clampedTarget = rawTarget
+        }
         guard var session = activeReportingSession,
               session.generation == playbackGeneration,
               session.entryID == currentEntryID else {
@@ -34,6 +40,7 @@ extension NowPlayingModel {
         session.lastObservedElapsed = clampedTarget
         session.lastSampleUptime = uptime
         session.awaitingSeekTarget = clampedTarget
+        session.awaitingSeekUptime = uptime
         activeReportingSession = session
     }
 
@@ -74,17 +81,20 @@ extension NowPlayingModel {
         let baselineElapsed = reportingLoadPosition
         let baselineUptime = min(reportingLoadUptime, uptime)
         let isDownloaded = loadedResourceURL?.isFileURL == true
+        let effectiveCollection: PlaybackCollectionReference? =
+            (currentEntryWasUserQueued || recommendedEntries.contains(entry)) ? nil : activeCollection
         var session = ActiveReportingSession(
             generation: playbackGeneration,
             entryID: entry,
             song: reportedSong,
-            collection: activeCollection,
+            collection: effectiveCollection,
             isDownloaded: isDownloaded,
             accumulatedSeconds: 0,
             lastObservedElapsed: baselineElapsed,
             lastSampleUptime: baselineUptime,
             isSegmentActive: isActivelyPlaying,
-            awaitingSeekTarget: nil
+            awaitingSeekTarget: nil,
+            awaitingSeekUptime: nil
         )
         if isActivelyPlaying {
             accumulateContinuousDelta(into: &session, observedElapsed: observed, uptime: uptime)
@@ -94,7 +104,7 @@ extension NowPlayingModel {
         }
         activeReportingSession = session
         clearReportingDraftIfNeeded()
-        onPlaybackConfirmed?(reportedSong, activeCollection)
+        onPlaybackConfirmed?(reportedSong, effectiveCollection)
     }
 
     func sampleActiveReportingSession(
@@ -108,10 +118,20 @@ extension NowPlayingModel {
         let observed = currentElapsed.isFinite ? max(0, currentElapsed) : 0
 
         if let seekTarget = session.awaitingSeekTarget {
-            guard abs(observed - seekTarget) <= 2.0 else { return }
+            let nearTarget = abs(observed - seekTarget) <= 2.0
+            let clampedAtEnd: Bool = {
+                if let audioDur = audio?.duration, audioDur > 0, seekTarget >= audioDur {
+                    return observed >= max(0, audioDur - 1.0)
+                }
+                return false
+            }()
+            let settledByTimeout = isActivelyPlaying
+                && session.awaitingSeekUptime.map { uptime - $0 >= 1.5 } == true
+            guard nearTarget || clampedAtEnd || settledByTimeout else { return }
             session.awaitingSeekTarget = nil
-            session.lastObservedElapsed = seekTarget
-            session.lastSampleUptime = min(session.lastSampleUptime, uptime)
+            session.awaitingSeekUptime = nil
+            session.lastObservedElapsed = nearTarget ? seekTarget : observed
+            session.lastSampleUptime = nearTarget ? min(session.lastSampleUptime, uptime) : uptime
         }
 
         if isActivelyPlaying {

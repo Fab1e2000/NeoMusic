@@ -77,8 +77,8 @@ nonisolated enum DownloadedAudioTags {
         }
         let lyrics = value("LYRICS")
         return Metadata(title: value("TITLE"), artist: value("ARTIST"), album: value("ALBUM"),
-                        albumArtist: value("ALBUMARTIST"), trackNumber: Int(value("TRACKNUMBER")) ?? 0,
-                        discNumber: Int(value("DISCNUMBER")) ?? 0, artwork: cover,
+                        albumArtist: value("ALBUMARTIST"), trackNumber: LocalAudioMetadataReader.number(value("TRACKNUMBER")),
+                        discNumber: LocalAudioMetadataReader.number(value("DISCNUMBER")), artwork: cover,
                         lyrics: lyrics.isEmpty ? nil : lyrics)
     }
 

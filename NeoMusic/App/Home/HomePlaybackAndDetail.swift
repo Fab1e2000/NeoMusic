@@ -543,7 +543,13 @@ extension HomeMusicIntegration {
         }
         if givesFeedback { LibraryHaptics.impact() }
         pendingAction = .collection(request)
-        if owner == nil { showsLogin = true } else { resumePendingPlayback() }
+        if owner == nil {
+            showsLogin = true
+        } else if authenticatedOwnerID == nil {
+            triggerRevalidationForPendingActionIfNeeded()
+        } else {
+            resumePendingPlayback()
+        }
     }
 
     func cancelPendingPlayback() {

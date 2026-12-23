@@ -26,9 +26,12 @@ actor PlayerLyricsStoreAdapter {
     private let root: URL
     private var remoteLyrics: (@MainActor @Sendable (String) async throws -> LyricsDocument)?
     private var cache: [(id: String, document: LyricsDocument)] = []
+    private var importRevisions: [String: UInt64] = [:]
+    private var configurationRevision: UInt64 = 0
     private static let cacheLimit = 16
 
     func configureRemoteLyrics(_ load: @escaping @MainActor @Sendable (String) async throws -> LyricsDocument) {
+        configurationRevision &+= 1
         remoteLyrics = load
         cache.removeAll()
     }
@@ -52,27 +55,59 @@ actor PlayerLyricsStoreAdapter {
             cache.append(entry)
             return entry.document
         }
+        let startConfigRev = configurationRevision
+        let startImportRev = importRevisions[trackID, default: 0]
         let document: LyricsDocument
         if OnlineSongIdentity.parseOwnerAndSong(trackID) != nil {
             let imported = try await reader.loadImported(songID: trackID)
             try Task.checkCancellation()
             if let imported {
                 document = imported
-            } else if let remoteLyrics {
-                let result = try await remoteLyrics(trackID)
-                try Task.checkCancellation()
-                document = result
-            } else if let audioURL = await resolve(trackID) {
-                document = try await reader.load(songID: trackID, audioURL: audioURL, root: root)
             } else {
-                document = LyricsDocument()
+                var resolved = LyricsDocument()
+                var remoteError: Error?
+                if let remoteLyrics {
+                    do {
+                        resolved = try await remoteLyrics(trackID)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        remoteError = error
+                        resolved = LyricsDocument()
+                    }
+                    try Task.checkCancellation()
+                }
+                if !resolved.playerLyrics.hasDisplayableText, let audioURL = await resolve(trackID) {
+                    try Task.checkCancellation()
+                    if let localDoc = try? await reader.load(songID: trackID, audioURL: audioURL, root: root),
+                       localDoc.playerLyrics.hasDisplayableText || (remoteError == nil && resolved.isEmpty) {
+                        resolved = localDoc
+                    }
+                }
+                if !resolved.playerLyrics.hasDisplayableText, let remoteError {
+                    if importRevisions[trackID, default: 0] != startImportRev,
+                       let latestImported = try? await reader.loadImported(songID: trackID) {
+                        return latestImported
+                    }
+                    throw remoteError
+                }
+                document = resolved
             }
         } else if let audioURL = await resolve(trackID) {
             document = try await reader.load(songID: trackID, audioURL: audioURL, root: root)
         } else {
             document = LyricsDocument()
         }
-        if !document.isEmpty { remember(document, for: trackID) }
+        try Task.checkCancellation()
+        if importRevisions[trackID, default: 0] != startImportRev {
+            if let latestImported = try? await reader.loadImported(songID: trackID) {
+                return latestImported
+            }
+            return document
+        }
+        if !document.isEmpty, configurationRevision == startConfigRev {
+            remember(document, for: trackID)
+        }
         return document
     }
     func loadPlayerLyrics(trackID: String) async throws -> PlayerLyrics {
@@ -81,8 +116,15 @@ actor PlayerLyricsStoreAdapter {
         return document.playerLyrics
     }
     func importFile(_ url: URL, trackID: String) async throws {
+        importRevisions[trackID, default: 0] &+= 1
+        let rev = importRevisions[trackID, default: 0]
         try await reader.importFile(url, songID: trackID)
         cache.removeAll { $0.id == trackID }
+        if let imported = try? await reader.loadImported(songID: trackID),
+           !imported.isEmpty,
+           importRevisions[trackID, default: 0] == rev {
+            remember(imported, for: trackID)
+        }
     }
 }
 

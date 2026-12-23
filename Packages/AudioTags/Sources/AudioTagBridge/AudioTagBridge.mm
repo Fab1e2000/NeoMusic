@@ -49,7 +49,13 @@ static std::unique_ptr<TagLib::File> openFile(FileStream &stream, const char *pa
     return nullptr;
 }
 static bool valid(const std::unique_ptr<TagLib::File> &file) {
-    return file && file->isValid() && file->audioProperties() && file->audioProperties()->lengthInMilliseconds() > 0;
+    if (!file || !file->isValid() || !file->audioProperties()) return false;
+    const auto *props = file->audioProperties();
+    if (props->lengthInMilliseconds() > 0) return true;
+    if (dynamic_cast<FLAC::File *>(file.get()) != nullptr) {
+        return props->sampleRate() > 0 && props->channels() > 0;
+    }
+    return false;
 }
 static int frontCover(const List<VariantMap> &pictures) {
     int index = 0;
@@ -178,7 +184,7 @@ static char *writeTagsInternal(const char *path, const char *json, const uint8_t
                     if (auto *flac = dynamic_cast<FLAC::File *>(file.get())) {
                         const List<FLAC::Picture *> existingPictures(flac->pictureList());
                         for (auto *picture : existingPictures) {
-                            if (picture && picture->type() == FLAC::Picture::FrontCover) {
+                            if (picture && (picture->type() == FLAC::Picture::FrontCover || picture->type() == FLAC::Picture::Other)) {
                                 flac->removePicture(picture);
                             }
                         }
@@ -193,7 +199,7 @@ static char *writeTagsInternal(const char *path, const char *json, const uint8_t
                         const ID3v2::FrameList frames(id3->frameList("APIC"));
                         for (auto *frame : frames) {
                             auto *picture = frame ? dynamic_cast<ID3v2::AttachedPictureFrame *>(frame) : nullptr;
-                            if (picture && picture->type() == ID3v2::AttachedPictureFrame::FrontCover) {
+                            if (picture && (picture->type() == ID3v2::AttachedPictureFrame::FrontCover || picture->type() == ID3v2::AttachedPictureFrame::Other)) {
                                 id3->removeFrame(frame);
                             }
                         }

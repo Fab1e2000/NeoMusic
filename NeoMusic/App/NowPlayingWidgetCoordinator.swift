@@ -13,6 +13,7 @@ actor NowPlayingWidgetDiskCommitter {
     struct PreparedCover: Sendable {
         let fileName: String
         let jpegData: Data?
+        let sourceData: Data?
     }
 
     private var latestCommittedGeneration: UInt64 = 0
@@ -27,14 +28,25 @@ actor NowPlayingWidgetDiskCommitter {
         guard generation >= latestCommittedGeneration else { return false }
         latestCommittedGeneration = generation
 
-        if let cover, let artworkDir = NowPlayingWidgetStore.artworkDirectoryURL(baseURL: baseURL) {
-            try? FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
-            let destination = artworkDir.appending(path: cover.fileName, directoryHint: .notDirectory)
-            if !FileManager.default.fileExists(atPath: destination.path), let jpegData = cover.jpegData {
-                try? jpegData.write(
-                    to: destination,
-                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-                )
+        if let cover {
+            guard let artworkDir = NowPlayingWidgetStore.artworkDirectoryURL(baseURL: baseURL) else {
+                return false
+            }
+            do {
+                try FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
+                let destination = artworkDir.appending(path: cover.fileName, directoryHint: .notDirectory)
+                if !FileManager.default.fileExists(atPath: destination.path) {
+                    guard let dataToWrite = cover.jpegData
+                        ?? cover.sourceData.flatMap({ NowPlayingWidgetCoordinator.makeThumbnailJPEG(from: $0, maxPixelSize: 384) }) else {
+                        return false
+                    }
+                    try dataToWrite.write(
+                        to: destination,
+                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                    )
+                }
+            } catch {
+                return false
             }
         }
 
@@ -229,7 +241,10 @@ final class NowPlayingWidgetCoordinator {
 
         let built = prepared.snapshot
         let fingerprint = VisualFingerprint(built)
-        if !forceCommit, fingerprint == lastPublishedFingerprint { return }
+        if !forceCommit, fingerprint == lastPublishedFingerprint,
+           hasPersistedFiles(for: built, baseURL: baseURL) {
+            return
+        }
 
         let committed = await diskCommitter.commit(
             generation: expectedGeneration,
@@ -245,11 +260,20 @@ final class NowPlayingWidgetCoordinator {
         reloadTimelines()
     }
 
+    private func hasPersistedFiles(for snapshot: NowPlayingWidgetSnapshot, baseURL: URL) -> Bool {
+        guard let snapURL = NowPlayingWidgetStore.snapshotURL(baseURL: baseURL),
+              FileManager.default.fileExists(atPath: snapURL.path) else { return false }
+        if let fileName = snapshot.current?.artworkFileName {
+            return NowPlayingWidgetStore.artworkFileURL(named: fileName, baseURL: baseURL) != nil
+        }
+        return true
+    }
+
     private func isEligibleForWidget(_ song: LibrarySongItem, activeOwner: String?, player: NowPlayingModel) -> Bool {
         guard song.unavailabilityReason == nil else { return false }
         guard let owner = song.onlineOwnerID else { return true }
         if let activeOwner, owner == activeOwner { return true }
-        return activeOwner != nil && player.canPlayOffline(song)
+        return player.canPlayOffline(song)
     }
 
     @MainActor
@@ -421,10 +445,10 @@ final class NowPlayingWidgetCoordinator {
 
             if let existingURL, FileManager.default.fileExists(atPath: existingURL.path) {
                 fileName = candidateName
-                preparedCover = .init(fileName: candidateName, jpegData: nil)
+                preparedCover = .init(fileName: candidateName, jpegData: nil, sourceData: sourceData)
             } else if let thumbnailData = makeThumbnailJPEG(from: sourceData, maxPixelSize: 384) {
                 fileName = candidateName
-                preparedCover = .init(fileName: candidateName, jpegData: thumbnailData)
+                preparedCover = .init(fileName: candidateName, jpegData: thumbnailData, sourceData: nil)
             }
 
             if backdrop == nil, !Task.isCancelled,
@@ -474,7 +498,7 @@ final class NowPlayingWidgetCoordinator {
         return nil
     }
 
-    private nonisolated static func makeThumbnailJPEG(from data: Data, maxPixelSize: Int) -> Data? {
+    nonisolated static func makeThumbnailJPEG(from data: Data, maxPixelSize: Int) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

@@ -62,8 +62,8 @@ extension HomeMusicIntegration {
         let matches = home?.userID == effectiveOwnerID
         let loading = matches && (home?.refreshingSources.contains(.feed) == true)
         if model.isLoading != loading { model.isLoading = loading }
-        let displayBlocks = home?.displayFeedBlocks ?? []
-        let displayFeed = home != nil ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
+        let displayBlocks = matches ? (home?.displayFeedBlocks ?? []) : []
+        let displayFeed = (matches && home != nil) ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(
             matches ? displayFeed : nil,
@@ -473,6 +473,7 @@ extension HomeMusicIntegration {
         guard authenticatedOwnerID != nil else {
             pendingAction = .feedPlayback(selection)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, sourceOwnerID: owner, givesFeedback: selection.givesFeedback)
