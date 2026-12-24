@@ -134,6 +134,9 @@ struct AppShell<Library: View>: View {
             .environment(playlistLibrary)
             .environment(\.libraryToastCenter, toasts)
             .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
+            .onChange(of: immersiveModeEnabled) { _, _ in
+                nowPlaying?.updateNowPlaying()
+            }
             .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login).presentationSizing(.page)) })
             .environment(playerActionsCache.resolve(
                 hasAudioQuality: account.music != nil,

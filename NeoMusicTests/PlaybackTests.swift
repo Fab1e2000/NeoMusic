@@ -960,6 +960,115 @@ final class PlaybackTests: XCTestCase {
         await model.flushQueuePersistence()
     }
 
+    func testImmersiveLockScreen3x4StaticArtworkPublishesAndClears() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { context in
+            UIColor.systemPink.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let pngData = try XCTUnwrap(image.pngData())
+        let session = PlaybackMediaSession(play: {}, pause: {}, next: {}, previous: {}, seek: { _ in })
+        defer { session.shutdown() }
+
+        // Let the test-host app finish its initial launch/restoration before asserting on the shared
+        // MPNowPlayingInfoCenter singleton so startup queue restoration does not overwrite this test.
+        try await Task.sleep(for: .milliseconds(350))
+
+        let base = PlaybackMediaSession.Metadata(
+            id: "immersive-track",
+            title: "Track",
+            artist: "Artist",
+            album: "Album",
+            artwork: pngData,
+            immersiveLockScreenArtwork: true
+        )
+        session.update(base, elapsed: 1, duration: 120, playing: true)
+        // Must attach 3:4 animated artwork synchronously on track change to prevent Lock Screen
+        // from falling back to the traditional rounded-square placeholder card while loading.
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+        for _ in 0..<100 where MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String,
+            "immersive-track"
+        )
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+
+        var noCover = base
+        noCover.id = "no-cover-track"
+        noCover.artwork = nil
+        session.update(noCover, elapsed: 0, duration: 120, playing: true)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork])
+
+        session.update(base, elapsed: 1, duration: 120, playing: true)
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+
+        var disabled = base
+        disabled.immersiveLockScreenArtwork = false
+        session.update(disabled, elapsed: 2, duration: 120, playing: true)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork])
+
+        // Verify adjacent artwork preloading makes the next track's artwork + 3:4 immediately synchronous.
+        let nextImage = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let nextPNG = try XCTUnwrap(nextImage.pngData())
+        session.preloadAdjacentArtwork([.init(artwork: nextPNG, artworkURL: nil)], immersiveLockScreenArtwork: true)
+        await session.waitForArtworkPreloadForTesting()
+        let nextTrack = PlaybackMediaSession.Metadata(
+            id: "preloaded-next",
+            title: "Next",
+            artist: "Artist",
+            album: "Album",
+            artwork: nextPNG,
+            immersiveLockScreenArtwork: true
+        )
+        session.update(nextTrack, elapsed: 0, duration: 120, playing: true)
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+
+        // Verify 3:4 renderer produces exact 1200x1600 aspect-filled center-cropped artwork.
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200), format: format).image { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 25, height: 200))
+            UIColor(red: 0.25, green: 0.65, blue: 0.55, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 25, y: 0, width: 150, height: 200))
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x: 175, y: 0, width: 25, height: 200))
+        }
+        let rendered = await PlaybackMediaSession.renderExtended3x4Artwork(from: sample)
+        let extended = try XCTUnwrap(rendered)
+        XCTAssertEqual(extended.size, CGSize(width: 1200, height: 1600))
+        let cgExtended = try XCTUnwrap(extended.cgImage)
+        XCTAssertEqual(cgExtended.width, 1200)
+        XCTAssertEqual(cgExtended.height, 1600)
+        var rgba = [UInt8](repeating: 0, count: 1200 * 1600 * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: &rgba, width: 1200, height: 1600, bitsPerComponent: 8, bytesPerRow: 1200 * 4,
+            space: colorSpace, bitmapInfo: bitmapInfo
+        ))
+        ctx.draw(cgExtended, in: CGRect(x: 0, y: 0, width: 1200, height: 1600))
+        for y in [10, 800, 1590] {
+            let off = (y * 1200 + 600) * 4
+            XCTAssertGreaterThan(Int(rgba[off + 1]), 140, "Center-cropped 3:4 artwork should fill full height from top to bottom")
+            XCTAssertLessThan(Int(rgba[off]), 100, "Center column should stay within the center teal region")
+        }
+    }
+
     func testTransientResourceFailureAutoRetriesAndSucceedsSilently() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let url = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("tone.wav"), seconds: 4)

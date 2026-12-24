@@ -188,9 +188,9 @@ struct AccountPage: View {
 
     private var immersiveModeDescription: String {
         if horizontalSizeClass == .regular {
-            return "开启沉浸模式后，全屏播放器将展示铺满顶部的沉浸式封面（iPad 专辑与播放列表保持宽屏分栏布局）。"
+            return "开启沉浸模式后，全屏播放器与锁屏将展示沉浸式封面（iPad 专辑与播放列表保持宽屏分栏布局）。"
         }
-        return "开启沉浸模式后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面。"
+        return "开启沉浸模式后，专辑、播放列表、播放器与锁屏将展示沉浸式全屏封面。"
     }
 
     private var displayedTabCount: Int {

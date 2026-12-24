@@ -93,14 +93,43 @@ extension NowPlayingModel {
         bufferingPublishTask = nil
         lastPublishedPlaybackRate = playbackRate
         lastPublishedEntryID = currentEntryID
+        let immersiveEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.immersiveModeEnabled)
         mediaSession.update(
             .init(id: current.id, title: current.title, artist: current.artist, album: current.album,
                   artwork: current.artworkData, artworkURL: current.artworkURL,
-                  queueIndex: currentIndex, queueCount: occurrences.count),
+                  queueIndex: currentIndex, queueCount: occurrences.count,
+                  immersiveLockScreenArtwork: immersiveEnabled),
             elapsed: liveElapsed,
             duration: duration,
             playbackRate: playbackRate
         )
+        let adjacentHints = adjacentArtworkHintsForNowPlaying()
+        mediaSession.preloadAdjacentArtwork(adjacentHints, immersiveLockScreenArtwork: immersiveEnabled)
         refreshRemoteFavoriteState()
+    }
+
+    private func adjacentArtworkHintsForNowPlaying() -> [PlaybackMediaSession.ArtworkHint] {
+        guard occurrences.count > 1 else { return [] }
+        var indices: [Int] = []
+        func appendIndex(_ index: Int) {
+            guard occurrences.indices.contains(index), index != currentIndex, !indices.contains(index) else { return }
+            indices.append(index)
+        }
+        if let nextIndex = nextPlaybackIndex {
+            appendIndex(nextIndex)
+            appendIndex(nextIndex + 1)
+        } else {
+            appendIndex(currentIndex + 1)
+            appendIndex(currentIndex + 2)
+        }
+        if currentIndex > 0 {
+            appendIndex(currentIndex - 1)
+        } else if repeatMode == .all {
+            appendIndex(occurrences.count - 1)
+        }
+        return indices.map { index in
+            let song = occurrences[index].song
+            return PlaybackMediaSession.ArtworkHint(artwork: song.artworkData, artworkURL: song.artworkURL)
+        }
     }
 }
