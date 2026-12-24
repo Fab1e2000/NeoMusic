@@ -2,26 +2,36 @@ import Foundation
 import MediaPlayer
 
 extension NowPlayingModel {
+    var nowPlayingTarget: (song: LibrarySongItem, index: Int, entryID: UUID, timeline: PlaybackTimelineAnchor)? {
+        guard hasCurrent else { return nil }
+        if let destination = activeAutoMixDestination {
+            let entry = occurrences[destination.index]
+            return (entry.song, destination.index, entry.id, destination.timing.incomingTimeline)
+        }
+        guard let entryID = currentEntryID else { return nil }
+        return (current, currentIndex, entryID, timelineAnchor)
+    }
+
     func refreshRemoteFavoriteState() {
         guard let mediaSession else { return }
-        guard hasCurrent, toggleFavoriteAction != nil else {
+        guard let target = nowPlayingTarget, toggleFavoriteAction != nil else {
             mediaSession.setFavoriteState(enabled: false, isFavorite: false)
             return
         }
         if let resolveFavoriteState {
-            if let isFavorite = resolveFavoriteState(current) {
+            if let isFavorite = resolveFavoriteState(target.song) {
                 mediaSession.setFavoriteState(enabled: true, isFavorite: isFavorite)
             } else {
                 mediaSession.setFavoriteState(enabled: false, isFavorite: false)
             }
         } else {
-            mediaSession.setFavoriteState(enabled: true, isFavorite: current.isFavorite)
+            mediaSession.setFavoriteState(enabled: true, isFavorite: target.song.isFavorite)
         }
     }
 
     func toggleCurrentFavoriteFromRemote() {
-        guard hasCurrent, let toggleFavoriteAction else { return }
-        toggleFavoriteAction(current)
+        guard let target = nowPlayingTarget, let toggleFavoriteAction else { return }
+        toggleFavoriteAction(target.song)
         refreshRemoteFavoriteState()
     }
 
@@ -44,11 +54,11 @@ extension NowPlayingModel {
         }
     }
 
-    private func isTransientMidTrackBuffering(playbackRate: Double) -> Bool {
+    private func isTransientMidTrackBuffering(playbackRate: Double, entryID: UUID) -> Bool {
         guard playbackRate == 0,
               hasCurrent,
-              let entry = currentEntryID,
-              entry == lastPublishedEntryID,
+              activeAutoMixDestination == nil,
+              entryID == lastPublishedEntryID,
               (lastPublishedPlaybackRate ?? 0) > 0,
               isPlaying,
               !resolvingResource,
@@ -64,7 +74,7 @@ extension NowPlayingModel {
 
     func updateNowPlaying(allowBufferingGrace: Bool = true) {
         defer { onWidgetStateChange?() }
-        guard hasCurrent else {
+        guard let target = nowPlayingTarget else {
             clearSystemNowPlayingInfo()
             return
         }
@@ -73,57 +83,60 @@ extension NowPlayingModel {
             bufferingPublishTask = nil
             return
         }
-        let playbackRate = timelineAnchor.rate
-        if allowBufferingGrace, isTransientMidTrackBuffering(playbackRate: playbackRate) {
+        let playbackRate = target.timeline.rate
+        if allowBufferingGrace, isTransientMidTrackBuffering(playbackRate: playbackRate, entryID: target.entryID) {
             if bufferingPublishTask == nil {
-                let entry = currentEntryID
+                let entry = target.entryID
                 let delay = bufferingPublishGracePeriod
                 bufferingPublishTask = Task { [weak self] in
                     do { try await Task.sleep(for: delay) } catch { return }
                     guard !Task.isCancelled, let self else { return }
                     self.bufferingPublishTask = nil
-                    guard self.currentEntryID == entry else { return }
+                    guard self.nowPlayingTarget?.entryID == entry else { return }
                     self.updateNowPlaying(allowBufferingGrace: false)
                 }
             }
+            mediaSession.setCanSkipForward(canSkipForward)
             refreshRemoteFavoriteState()
             return
         }
         bufferingPublishTask?.cancel()
         bufferingPublishTask = nil
         lastPublishedPlaybackRate = playbackRate
-        lastPublishedEntryID = currentEntryID
+        lastPublishedEntryID = target.entryID
+        let targetDuration = target.timeline.duration > 0 ? target.timeline.duration : duration
         let immersiveEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.immersiveModeEnabled)
         mediaSession.update(
-            .init(id: current.id, title: current.title, artist: current.artist, album: current.album,
-                  artwork: current.artworkData, artworkURL: current.artworkURL,
-                  queueIndex: currentIndex, queueCount: occurrences.count,
+            .init(id: target.song.id, title: target.song.title, artist: target.song.artist, album: target.song.album,
+                  artwork: target.song.artworkData, artworkURL: target.song.artworkURL,
+                  queueIndex: target.index, queueCount: occurrences.count,
                   immersiveLockScreenArtwork: immersiveEnabled),
-            elapsed: liveElapsed,
-            duration: duration,
+            elapsed: target.timeline.elapsed(),
+            duration: targetDuration,
             playbackRate: playbackRate
         )
-        let adjacentHints = adjacentArtworkHintsForNowPlaying()
+        let adjacentHints = adjacentArtworkHintsForNowPlaying(around: target.index)
         mediaSession.preloadAdjacentArtwork(adjacentHints, immersiveLockScreenArtwork: immersiveEnabled)
+        mediaSession.setCanSkipForward(canSkipForward)
         refreshRemoteFavoriteState()
     }
 
-    private func adjacentArtworkHintsForNowPlaying() -> [PlaybackMediaSession.ArtworkHint] {
+    private func adjacentArtworkHintsForNowPlaying(around anchorIndex: Int) -> [PlaybackMediaSession.ArtworkHint] {
         guard occurrences.count > 1 else { return [] }
         var indices: [Int] = []
         func appendIndex(_ index: Int) {
-            guard occurrences.indices.contains(index), index != currentIndex, !indices.contains(index) else { return }
+            guard occurrences.indices.contains(index), index != anchorIndex, !indices.contains(index) else { return }
             indices.append(index)
         }
-        if let nextIndex = nextPlaybackIndex {
+        if anchorIndex == currentIndex, let nextIndex = nextPlaybackIndex {
             appendIndex(nextIndex)
             appendIndex(nextIndex + 1)
         } else {
-            appendIndex(currentIndex + 1)
-            appendIndex(currentIndex + 2)
+            appendIndex(anchorIndex + 1)
+            appendIndex(anchorIndex + 2)
         }
-        if currentIndex > 0 {
-            appendIndex(currentIndex - 1)
+        if anchorIndex > 0 {
+            appendIndex(anchorIndex - 1)
         } else if repeatMode == .all {
             appendIndex(occurrences.count - 1)
         }

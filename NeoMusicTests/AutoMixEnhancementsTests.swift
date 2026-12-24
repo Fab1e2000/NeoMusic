@@ -1,6 +1,8 @@
 import AVFoundation
 import Foundation
 import FrontAMPages
+import MediaPlayer
+import UIKit
 import XCTest
 @testable import NeoMusic
 
@@ -427,5 +429,171 @@ final class AutoMixEnhancementsTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertNil(engine.error, "After enabling AutoMix on fresh track error: \(engine.error ?? "")")
         XCTAssertTrue(engine.isPlaying, "Should keep playing after enabling AutoMix on fresh track")
+    }
+
+    private func solidCoverPNG(_ color: UIColor) throws -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { ctx in
+            color.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        return try XCTUnwrap(image.pngData())
+    }
+
+    @MainActor
+    func testLockScreenSyncsMetadataArtworkFavoriteAndSeekDuringAutoMixHandoff() async throws {
+        // Let the test-host app settle initial startup restoration before asserting on shared Now Playing state.
+        try await Task.sleep(for: .milliseconds(350))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let urlA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 6)
+        let urlB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 6)
+
+        let defaults = UserDefaults.standard
+        let previousImmersive = defaults.object(forKey: AppDefaultsKey.immersiveModeEnabled)
+        defaults.set(true, forKey: AppDefaultsKey.immersiveModeEnabled)
+        defer {
+            if let previousImmersive {
+                defaults.set(previousImmersive, forKey: AppDefaultsKey.immersiveModeEnabled)
+            } else {
+                defaults.removeObject(forKey: AppDefaultsKey.immersiveModeEnabled)
+            }
+        }
+
+        let songA = LibrarySongItem(
+            id: "first", title: "First", artist: "Artist A", album: "Album A", albumArtist: "Artist A",
+            trackNumber: 1, artwork: .missing, artworkData: try solidCoverPNG(.systemPink), isFavorite: false
+        )
+        let songB = LibrarySongItem(
+            id: "second", title: "Second", artist: "Artist B", album: "Album B", albumArtist: "Artist B",
+            trackNumber: 2, artwork: .missing, artworkData: try solidCoverPNG(.systemTeal), isFavorite: true
+        )
+
+        let model = NowPlayingModel(queue: [songA, songB], currentIndex: 0, isPlaying: true)
+        model.repeatMode = .off
+        model.isSongTransitionEnabled = true
+        var favoriteToggles: [String] = []
+        var favorites: [String: Bool] = ["first": false, "second": true]
+        model.resolveFavoriteState = { favorites[$0.id] }
+        model.toggleFavoriteAction = { song in
+            favoriteToggles.append(song.id)
+            favorites[song.id] = !(favorites[song.id] ?? false)
+        }
+
+        let stateURL = root.appendingPathComponent("queue.json")
+        model.configurePlayback(
+            resolveURL: { id in id == "first" ? urlA : (id == "second" ? urlB : nil) },
+            persistenceURL: stateURL
+        )
+        defer { model.shutdownPlayback() }
+        model.startCurrent()
+
+        for _ in 0..<100 where !(model.isPlaying && model.audio?.isPlaybackConfirmed == true) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await model.mediaSession?.waitForArtworkPreloadForTesting()
+
+        let center = MPNowPlayingInfoCenter.default()
+        let commands = MPRemoteCommandCenter.shared()
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "First")
+        XCTAssertFalse(commands.likeCommand.isActive)
+        XCTAssertTrue(commands.nextTrackCommand.isEnabled)
+
+        // Simulate active AutoMix visual handoff from First -> Second while outgoing deck is still fading out.
+        let now = ProcessInfo.processInfo.systemUptime
+        let handoff = AutoMixHandoff(
+            startedAt: now,
+            outgoingFraction: 0.4,
+            incomingTimeline: PlaybackTimelineAnchor(baseElapsed: 3.5, hostTimestamp: now, rate: 1.0, duration: 6.0)
+        )
+        model.audio?.setAutoMixHandoffForTesting(handoff)
+
+        // Lock Screen metadata, preloaded 3:4 artwork, favorite state, and next-track availability
+        // must immediately switch to Second in sync with the in-app player.
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Second")
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String, "second")
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 1)
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyPlaybackDuration] as? Double ?? 0, 6.0, accuracy: 0.1)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? 0, 3.5, accuracy: 0.5)
+        XCTAssertNotNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork)
+        XCTAssertTrue(commands.likeCommand.isActive, "Lock Screen favorite indicator must reflect incoming AutoMix track")
+        XCTAssertFalse(commands.nextTrackCommand.isEnabled, "Next command must reflect destination track being last in queue")
+
+        // Tapping Lock Screen favorite during AutoMix handoff must toggle Second, not First.
+        model.toggleCurrentFavoriteFromRemote()
+        XCTAssertEqual(favoriteToggles, ["second"])
+        XCTAssertFalse(commands.likeCommand.isActive)
+
+        // Scrubbing Lock Screen progress bar during AutoMix handoff must seek cleanly into Second.
+        model.seek(to: 2.0, source: .remote)
+        XCTAssertEqual(model.current.id, "second")
+        XCTAssertEqual(model.currentIndex, 1)
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Second")
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, 2.0, accuracy: 0.5)
+        XCTAssertTrue(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork)
+        await model.flushQueuePersistence()
+    }
+
+    @MainActor
+    func testAutoMixNaturalCompletionUpdatesLockScreenWithImmersiveArtwork() async throws {
+        try await Task.sleep(for: .milliseconds(350))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let urlA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 3)
+        let urlB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 4)
+
+        let defaults = UserDefaults.standard
+        let previousImmersive = defaults.object(forKey: AppDefaultsKey.immersiveModeEnabled)
+        defaults.set(true, forKey: AppDefaultsKey.immersiveModeEnabled)
+        defer {
+            if let previousImmersive {
+                defaults.set(previousImmersive, forKey: AppDefaultsKey.immersiveModeEnabled)
+            } else {
+                defaults.removeObject(forKey: AppDefaultsKey.immersiveModeEnabled)
+            }
+        }
+
+        let songA = LibrarySongItem(
+            id: "auto-a", title: "Auto A", artist: "Artist A", album: "Album A", albumArtist: "Artist A",
+            trackNumber: 1, artwork: .missing, artworkData: try solidCoverPNG(.systemOrange)
+        )
+        let songB = LibrarySongItem(
+            id: "auto-b", title: "Auto B", artist: "Artist B", album: "Album B", albumArtist: "Artist B",
+            trackNumber: 2, artwork: .missing, artworkData: try solidCoverPNG(.systemIndigo)
+        )
+
+        let model = NowPlayingModel(queue: [songA, songB], currentIndex: 0, isPlaying: true)
+        model.repeatMode = .off
+        model.isSongTransitionEnabled = true
+        let stateURL = root.appendingPathComponent("queue.json")
+        model.configurePlayback(
+            resolveURL: { id in id == "auto-a" ? urlA : (id == "auto-b" ? urlB : nil) },
+            persistenceURL: stateURL
+        )
+        defer { model.shutdownPlayback() }
+        model.startCurrent()
+
+        for _ in 0..<100 where !(model.isPlaying && model.audio?.isPlaybackConfirmed == true) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await model.mediaSession?.waitForArtworkPreloadForTesting()
+
+        // Seek near end of track 1 so AutoMix / gapless transition naturally advances to track 2.
+        model.seek(to: 2.1, source: .remote)
+        for _ in 0..<200 where model.current.id != "auto-b" {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        XCTAssertEqual(model.current.id, "auto-b", "Playback should advance smoothly into Auto B with AutoMix enabled")
+        let center = MPNowPlayingInfoCenter.default()
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Auto B")
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String, "auto-b")
+        XCTAssertNotNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork)
+        await model.flushQueuePersistence()
     }
 }

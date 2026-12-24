@@ -258,6 +258,7 @@ struct PlaybackResource: Sendable {
         let previousDuration = duration
         let previousLoading = isLoading
         let previousCrossfading = isCrossfading
+        let previousAutoMixHandoff = autoMixHandoff
         let previousError = error
 
         isLoading = snapshot.isLoading
@@ -295,11 +296,19 @@ struct PlaybackResource: Sendable {
             hostTimestamp: snapshot.hostTimestamp
         )
 
-        if previousDuration != duration || previousLoading != isLoading || previousCrossfading != isCrossfading || previousError != error {
+        let autoMixHandoffChanged = (previousAutoMixHandoff == nil) != (autoMixHandoff == nil)
+            || previousAutoMixHandoff?.startedAt != autoMixHandoff?.startedAt
+        if previousDuration != duration || previousLoading != isLoading || previousCrossfading != isCrossfading
+            || autoMixHandoffChanged || previousError != error {
             onStateChange?()
         } else {
             onTimeChange?()
         }
+    }
+
+    func setAutoMixHandoffForTesting(_ handoff: AutoMixHandoff?) {
+        autoMixHandoff = handoff
+        onStateChange?()
     }
 
     private func handleBackendAdvanced(previousGeneration: Int, nextGeneration: Int, snapshot: PlaybackBackendSnapshot) {

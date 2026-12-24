@@ -622,11 +622,13 @@ extension NowPlayingModel {
         }
         if resolveResource != nil { prepareNext() }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
-        let rate = timelineAnchor.rate
+        let target = nowPlayingTarget
+        let rate = target?.timeline.rate ?? timelineAnchor.rate
         let rateChanged = lastPublishedPlaybackRate.map { last in
             (rate == 0) != (last == 0) || abs(rate - last) > 0.08
         } ?? true
-        if publishNowPlaying || rateChanged { updateNowPlaying() }
+        let entryChanged = target?.entryID != lastPublishedEntryID
+        if publishNowPlaying || rateChanged || entryChanged { updateNowPlaying() }
     }
 
     private func handleEnginePlaybackError(_ error: String, audio: LocalPlaybackEngine) {
@@ -684,6 +686,12 @@ extension NowPlayingModel {
 
     func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {
         guard position.isFinite else { return }
+        if let destination = activeAutoMixDestination {
+            let limit = destination.timing.incomingTimeline.duration
+            let target = limit > 0 ? min(limit, max(0, position)) : max(0, position)
+            select(destination.index, at: target)
+            return
+        }
         lastAutoMixHandoff = nil
         let raw = max(0, position)
         let target: Double
