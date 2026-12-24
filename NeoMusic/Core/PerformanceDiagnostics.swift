@@ -61,7 +61,9 @@ enum PerformanceDiagnostics {
 
 extension DiagnosticsLogExporter {
     static func recentEntries(from start: Date, through end: Date, limit: Int) throws -> [Entry] {
-        guard limit > 0, start <= end else { return [] }
+        let startTime = start.timeIntervalSinceReferenceDate
+        let endTime = end.timeIntervalSinceReferenceDate
+        guard limit > 0, startTime <= endTime else { return [] }
         let store = try OSLogStore(scope: .currentProcessIdentifier)
         let entries = try store.getEntries(at: store.position(date: start))
         var retained: [Entry] = []
@@ -69,7 +71,8 @@ extension DiagnosticsLogExporter {
         var next = 0
         for case let entry as OSLogEntryLog in entries {
             try Task.checkCancellation()
-            guard entry.subsystem == AppLogger.subsystem, (start...end).contains(entry.date) else { continue }
+            let entryTime = entry.date.timeIntervalSinceReferenceDate
+            guard entry.subsystem == AppLogger.subsystem, entryTime >= startTime, entryTime <= endTime else { continue }
             let level = switch entry.level {
             case .debug: "debug"
             case .info: "info"

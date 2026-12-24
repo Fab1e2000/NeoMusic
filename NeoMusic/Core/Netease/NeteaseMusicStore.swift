@@ -855,8 +855,8 @@ final class NeteaseMusicStore {
             if edit.liked {
                 let wasPresent = order.contains(id)
                 if !wasPresent {
-                    let date = edit.date ?? .distantPast
-                    let index = order.firstIndex { (times[$0] ?? .distantPast) <= date } ?? order.endIndex
+                    let date = (edit.date ?? .distantPast).timeIntervalSinceReferenceDate
+                    let index = order.firstIndex { (times[$0] ?? .distantPast).timeIntervalSinceReferenceDate <= date } ?? order.endIndex
                     order.insert(id, at: index)
                 }
                 if existing[id] != nil || songs[id] != nil {

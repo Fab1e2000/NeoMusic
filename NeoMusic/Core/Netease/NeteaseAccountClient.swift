@@ -521,7 +521,7 @@ final class NeteaseAccountClient: Sendable {
             }
             lock.withLock {
                 for cookie in cookies {
-                    if cookie.value.isEmpty || cookie.expiresDate.map({ $0 <= Date() }) == true {
+                    if cookie.value.isEmpty || cookie.expiresDate.map({ $0.timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate }) == true {
                         for existing in jar.cookies ?? []
                             where existing.name == cookie.name && existing.domain == cookie.domain && existing.path == cookie.path {
                             jar.deleteCookie(existing)
