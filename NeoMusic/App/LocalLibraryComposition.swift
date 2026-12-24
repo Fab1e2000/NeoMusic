@@ -55,9 +55,13 @@ extension AppContainer {
         return song
     }
 
+    func favoriteSourceSongID(for id: String) -> Int64? {
+        favoriteDownloadedSongID?(id) ?? catalog.downloadedOnlineSongID?(id)
+    }
+
     var favorites: [LibrarySongItem] {
         Self.favoriteRows(online: songLibrary.onlineSongs, favorites: songLibrary.favoriteSongs,
-                     downloadedSongID: { catalog.downloadedOnlineSongID?($0) })
+                     downloadedSongID: { favoriteSourceSongID(for: $0) })
             .filter { $0.isOnline || !deletedAlbums.ids.contains($0.albumID) }
     }
 

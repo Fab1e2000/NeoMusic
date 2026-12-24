@@ -718,7 +718,7 @@ final class OnlineLibraryIntegration {
             }
         }
         let localFavoritesCount = container.songLibrary.localSongs.filter {
-            $0.isFavorite && container.catalog.downloadedOnlineSongID?($0.id) == nil
+            $0.isFavorite && container.favoriteSourceSongID(for: $0.id) == nil
         }.count
         for item in container.playlistLibrary.playlists where item.sourceOwnerID == ownerID || item.id == "favorites" {
             guard let id = Self.playlistID(item.id, music: music) else {

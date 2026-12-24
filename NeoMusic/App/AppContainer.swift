@@ -8,6 +8,7 @@ struct OnlineBridge {
     var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? = { $0 }
     var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)?
     var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)?
+    var favoriteDownloadedSongID: ((String) -> Int64?)?
     var playSimilarSongs: ((LibrarySongItem) -> Void)?
     var supportsSimilarSongs: ((LibrarySongItem) -> Bool)?
 }
@@ -41,6 +42,7 @@ final class AppContainer {
     var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? { onlineBridge.resolveQueueDownload }
     var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)? { onlineBridge.prepareSongForLibraryAction }
     var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)? { onlineBridge.favoriteForAccountSong }
+    var favoriteDownloadedSongID: ((String) -> Int64?)? { onlineBridge.favoriteDownloadedSongID }
     var playSimilarSongs: ((LibrarySongItem) -> Void)? { onlineBridge.playSimilarSongs }
     var supportsSimilarSongs: ((LibrarySongItem) -> Bool)? { onlineBridge.supportsSimilarSongs }
     var playbackAccountID: String?

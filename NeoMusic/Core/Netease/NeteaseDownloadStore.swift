@@ -470,19 +470,23 @@ final class NeteaseDownloadStore {
         await stop(songIDs: songIDs)
         var removedFiles: [URL] = []
         var removedRecords: [NeteaseDownloadRecord] = []
-        defer {
-            let missing = Set(songIDs).filter { resource(songID: $0) == nil }
-            for id in missing { states.removeValue(forKey: id) }
-            if !availableFileIDs.isDisjoint(with: missing) { availableFileIDs.subtract(missing) }
+        var finalized = false
+        let finalizeRemovals: () -> Void = {
+            guard !finalized else { return }
+            finalized = true
+            let missing = Set(songIDs).filter { self.resource(songID: $0) == nil }
+            for id in missing { self.states.removeValue(forKey: id) }
+            if !self.availableFileIDs.isDisjoint(with: missing) { self.availableFileIDs.subtract(missing) }
             if !removedRecords.isEmpty {
-                onRecordsRemoved?(removedRecords)
+                self.onRecordsRemoved?(removedRecords)
             }
             if !removedFiles.isEmpty {
-                onFilesRemoved?(removedFiles)
+                self.onFilesRemoved?(removedFiles)
                 NotificationCenter.default.post(name: .neomusicLocalAudioFilesInvalidated, object: removedFiles)
             }
-            onRecordsChanged?(); onChange?()
+            self.onRecordsChanged?(); self.onChange?()
         }
+        defer { finalizeRemovals() }
         for id in Set(songIDs) {
             guard let record = records[id] else { continue }
             for path in [record.relativePath, Self.indexedLyricsPath(record)].compactMap({ $0 }) {
@@ -494,6 +498,7 @@ final class NeteaseDownloadStore {
             records.removeValue(forKey: id)
             states.removeValue(forKey: id)
         }
+        finalizeRemovals()
         try await persist()
     }
 

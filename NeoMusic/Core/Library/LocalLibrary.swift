@@ -308,6 +308,16 @@ final class SongLibrary {
         if setLocalSongs(updated) { rebuildCatalog() }
     }
 
+    func removeLocalSongs(ids: Set<String>, forceCatalogRefresh: Bool = false) {
+        guard !ids.isEmpty || forceCatalogRefresh else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            let updated = ids.isEmpty ? songs : songs.filter { !ids.contains($0.id) }
+            if setLocalSongs(updated) || forceCatalogRefresh { rebuildCatalog() }
+        }
+    }
+
     func applyBatch(localMetadata: [String: LibrarySongItem]? = nil,
                     externalSongs externalValues: [LibrarySongItem]? = nil,
                     externalSource: String = "home",
