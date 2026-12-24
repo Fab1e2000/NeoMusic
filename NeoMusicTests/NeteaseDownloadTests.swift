@@ -587,6 +587,62 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    @MainActor func testSharedProgressDoesNotConferOwnershipAndOnlyLastPlaylistCanStopAJob() async throws {
+        let root = try directory()
+        let metadata = #"{"code":200,"songs":[{"id":12,"name":"Shared"},{"id":13,"name":"Single"},{"id":14,"name":"Only A"}]}"#
+        let store = store(root, responses: [metadata, metadata, metadata])
+        let record = NeteaseDownloadRecord(metadata: song(15), relativePath: "网易云/done.flac",
+            lyricsRelativePath: nil, quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        let file = store.musicDirectory.appending(path: record.relativePath)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("done".utf8).write(to: file)
+        try persist(Saved(records: [record]), root: root)
+        await store.activate(try saved())
+        store.changingNetwork = true
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+        let library = app.playlistLibrary
+        let a = try XCTUnwrap(library.createPlaylist(named: "A", artwork: .playlist, in: nil)).id
+        let b = try XCTUnwrap(library.createPlaylist(named: "B", artwork: .playlist, in: nil)).id
+        let songs = (12...15).map { id in
+            LibrarySongItem(id: "netease:1:\(id)", title: "Track", artist: "Artist", album: "Album",
+                            albumArtist: "Artist", trackNumber: id, artwork: .missing)
+        }
+        library.addSongs(songs, to: a)
+        library.addSongs(songs, to: b)
+        await integration.restore()
+        try await store.enqueue(songIDs: [13])
+        try await store.enqueue(songIDs: [12, 13, 14], localPlaylistID: a)
+        XCTAssertTrue(app.downloads.collectionState(of: .playlist(b))?.isActive == true)
+
+        // B shows progress but has never requested a download.
+        library.savePlaylist(b, title: "B", description: "", showsOnProfile: false, artwork: .playlist,
+                             songs: [songs[0]])
+        await integration.publishMetadataAsync()
+        XCTAssertEqual(store.states[14], .queued)
+        XCTAssertNotNil(store.resource(songID: 15))
+
+        try await store.enqueue(songIDs: [12], localPlaylistID: b)
+        library.savePlaylist(a, title: "A", description: "", showsOnProfile: false, artwork: .playlist, songs: [])
+        for _ in 0..<40 where store.states[14] != nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNil(store.states[14])
+        XCTAssertEqual(store.states[12], .queued)
+        XCTAssertEqual(store.states[13], .queued)
+        XCTAssertTrue(store.isSongSelection(13))
+        library.removeSong(songs[0].id, from: b)
+        for _ in 0..<40 where store.states[12] != nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNil(store.states[12])
+        XCTAssertEqual(store.states[13], .queued)
+        library.deletePlaylist(b)
+        await store.activate(nil)
+        await integration.finishPendingMetadataPublication()
+        XCTAssertEqual(try Data(contentsOf: file), Data("done".utf8))
+        XCTAssertNotNil(store.resource(songID: 15))
+    }
+
     @MainActor func testPlaylistDownloadAdoptsInFlightSongWithoutCreatingAnotherJob() async throws {
         let root = try directory(), gate = DownloadProcessingGate()
         var job = try stage(root)
@@ -605,7 +661,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await store.activate(try saved())
         await gate.waitUntilStarted()
         do {
-            try await store.enqueue(songIDs: [12], forLocalPlaylist: true)
+            try await store.enqueue(songIDs: [12], localPlaylistID: "list")
             XCTAssertFalse(store.isSongSelection(12))
             let snapshot = try XCTUnwrap(AtomicJSONStore.read(Saved.self, from: root.appending(path: "index.json")))
             XCTAssertEqual(snapshot.jobs.map(\.id), [job.id])
@@ -812,10 +868,10 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
             $0.holdNext = true
             $0.onRequest = { started.fulfill() }
         }
-        let preparation = Task { try await store.enqueue(songIDs: [12, 99, 12], forLocalPlaylist: true) }
+        let preparation = Task { try await store.enqueue(songIDs: [12, 99, 12], localPlaylistID: "list") }
         await fulfillment(of: [started], timeout: 2)
 
-        await store.stopSongSelection(songIDs: [99, 12], forLocalPlaylist: true)
+        await store.stopSongSelection(songIDs: [99, 12], localPlaylistID: "list")
 
         switch await preparation.result {
         case .success: XCTFail("Cancelled selection published jobs")

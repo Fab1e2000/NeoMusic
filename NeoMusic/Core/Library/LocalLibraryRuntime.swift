@@ -265,7 +265,7 @@ final class LocalLibraryRuntime {
     }
 
     func importFile(_ path: String) async {
-        removedPathRevisions.removeValue(forKey: path)
+        // Older scans still need the deletion revision. The queued import takes a new baseline.
         pendingImports.insert(path)
         await importPendingFiles()
     }
@@ -320,7 +320,9 @@ final class LocalLibraryRuntime {
             }
             let writeRevision = removalRevision
             let merged = cachedTracks.filter { !imported.contains($0.id) && !absent.contains($0.id) } + importedTracks
-            var tracks = try await cache.write(merged, to: trackIndexURL)
+            var tracks = try await cache.write(merged, to: trackIndexURL) {
+                self.pathsPurgedSince(writeRevision)
+            }
             let purgedDuringWrite = pathsPurgedSince(writeRevision)
             if !purgedDuringWrite.isEmpty {
                 tracks.removeAll { purgedDuringWrite.contains($0.id) }
@@ -402,7 +404,9 @@ final class LocalLibraryRuntime {
         let previouslyPublished = cachedTracks
         let previousFailed = failedIDs
         let writeRevision = removalRevision
-        var tracks = try await cache.write(scannedTracks, to: trackIndexURL)
+        var tracks = try await cache.write(scannedTracks, to: trackIndexURL) {
+            self.pathsPurgedSince(writeRevision)
+        }
         let purgedDuringWrite = pathsPurgedSince(writeRevision)
         if !purgedDuringWrite.isEmpty {
             tracks.removeAll { purgedDuringWrite.contains($0.id) }
@@ -640,7 +644,8 @@ actor LocalLibraryTrackCache {
     }
 
     @discardableResult
-    func write(_ tracks: [LocalTrack], to url: URL) async throws -> [LocalTrack] {
+    func write(_ tracks: [LocalTrack], to url: URL,
+               excludingPurgedPaths: (@MainActor @Sendable () -> Set<String>)? = nil) async throws -> [LocalTrack] {
         if let beforeWrite { await beforeWrite() }
         let previous = saved?.url == url ? saved?.tracks : nil
         if let previous, previous == tracks,
@@ -648,7 +653,11 @@ actor LocalLibraryTrackCache {
            FileManager.default.fileExists(atPath: url.path) {
             return tracks
         }
-        let normalized = try await externalizeArtwork(tracks, at: url)
+        var normalized = try await externalizeArtwork(tracks, at: url)
+        // Artwork preparation may suspend after a scan has already captured deleted tracks.
+        if let purged = await excludingPurgedPaths?(), !purged.isEmpty {
+            normalized.removeAll { purged.contains($0.id) }
+        }
         try Task.checkCancellation()
         _ = try sqliteStore.applyDiff(previous: previous, next: normalized, at: url)
         if let legacyURL = Self.legacyJSONURL(for: url),

@@ -101,14 +101,23 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
             library.releaseRetainedOnlinePlaylist(route)
             return 0
         case .add(let songs): request = .add(songs.map(\.id))
-        case .remove(let song):
-            onPlaylistSongsRemoving?(.playlist(route), [song])
-            request = .remove(song)
+        case .remove(let song): request = .remove(song)
         case let .order(original, tracks):
-            let desiredSet = Set(tracks.map(\.id))
-            let removed = original.filter { !desiredSet.contains($0) }
-            if !removed.isEmpty { onPlaylistSongsRemoving?(.playlist(route), removed) }
             request = .order(original: original, desired: tracks.map(\.id))
+        }
+
+        func notifyConfirmedRemovals() {
+            guard let confirmed = music.fullTrackIDs(id) else { return }
+            let candidates: [String]
+            switch request {
+            case .add: return
+            case .remove(let song): candidates = [song]
+            case .order(let original, let desired):
+                let retained = Set(desired)
+                candidates = original.filter { !retained.contains($0) }
+            }
+            let removed = Set(candidates.compactMap { OnlineSongIdentity.parse($0)?.song }).subtracting(confirmed)
+            if !removed.isEmpty { music.onPlaylistTracksRemoved?(owner, id, removed) }
         }
 
         func checkLocalTrackBaseline() throws {
@@ -157,6 +166,7 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
             try checkSession()
             history.edits.removeValue(forKey: route)
             publish()
+            notifyConfirmedRemovals()
             return edit.addedCount
         }
 
@@ -226,6 +236,7 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
             publish()
         }
         history.edits.removeValue(forKey: route)
+        notifyConfirmedRemovals()
         return count
     }
 }

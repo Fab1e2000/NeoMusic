@@ -64,6 +64,7 @@ final class PlaylistLibrary {
     @ObservationIgnored var loadMoreOnlinePlaylist: (@MainActor (String) async -> Void)?
     @ObservationIgnored var completeOnlinePlaylist: (@MainActor (String) async -> Bool)?
     @ObservationIgnored var unsubscribeOnlinePlaylist: (@MainActor (String) -> Void)?
+    @ObservationIgnored var onLocalTracksRemoved: ((String, Set<String>) -> Void)?
     @ObservationIgnored var removeDownloadedPlaylist: (@MainActor (Int64) -> Void)?
     var receivedPlaylistDetails: Set<String> = []
     var onlineHasMore: Set<String> = []
@@ -630,6 +631,7 @@ final class PlaylistLibrary {
             let remaining = songs.filter { !songIDs.contains($0.id) }
             guard remaining.count != songs.count else { continue }
             contents[id] = remaining
+            onLocalTracksRemoved?(id, songIDs.intersection(songs.map(\.id)))
             changed = true
             markUpdated(id)
         }
@@ -664,6 +666,7 @@ final class PlaylistLibrary {
     func removeSong(_ songID: String, from id: String) {
         guard canDelete(id), contents[id]?.contains(where: { $0.id == songID }) == true else { return }
         contents[id]?.removeAll { $0.id == songID }
+        onLocalTracksRemoved?(id, [songID])
         pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
@@ -672,8 +675,9 @@ final class PlaylistLibrary {
     func removeSong(at index: Int, from id: String, expectedSongIDs: [String]) -> Bool {
         guard canDelete(id), var tracks = contents[id], tracks.indices.contains(index),
               tracks.map(\.id) == expectedSongIDs else { return false }
-        tracks.remove(at: index)
+        let removed = tracks.remove(at: index)
         contents[id] = tracks
+        onLocalTracksRemoved?(id, [removed.id])
         pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
@@ -734,6 +738,8 @@ final class PlaylistLibrary {
             return true
         }
         contents[id] = acceptedSongs
+        let removed = previousIDs.subtracting(acceptedSongs.map(\.id))
+        if !removed.isEmpty { onLocalTracksRemoved?(id, removed) }
         let now = Date()
         for song in acceptedSongs where !previousIDs.contains(song.id) {
             songAddedAt[song.id] = now

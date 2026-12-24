@@ -438,6 +438,7 @@ extension NeteaseDownloadStore {
             if jobIDsBySong[songID]?.isEmpty == true { jobIDsBySong.removeValue(forKey: songID) }
         }
         jobs[id] = job
+        if job == nil { jobSources[id] = nil }
         if let job { jobIDsBySong[job.metadata.song.id, default: []].insert(id) }
     }
 

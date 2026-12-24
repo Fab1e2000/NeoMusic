@@ -29,9 +29,6 @@ final class DownloadMusicIntegration {
     private var progressAliases: [Int64: Set<String>] = [:]
     private var progressIndex = ProgressIndex()
     private var pendingRemovedPaths: Set<String> = []
-    private var activeDownloadRoutes: Set<LibraryRoute> = []
-    private var activeDownloadPlaylistSongs: [LibraryRoute: Set<Int64>] = [:]
-    private var activeDownloadSessionRevision: UUID?
     var requestLogin: (() -> Void)?
 
     convenience init(account: NeteaseAccount) {
@@ -53,6 +50,16 @@ final class DownloadMusicIntegration {
         let container = container, runtime = runtime
         seedPublishedLocalSourceIDs(from: store.records)
         observePlaylists()
+        account.music?.onPlaylistTracksRemoved = { [weak store] owner, playlist, ids in
+            guard let store, store.userID == owner else { return }
+            store.playlistTracksRemoved(key: "playlist:\(playlist)", songIDs: ids)
+        }
+        container.playlistLibrary.onLocalTracksRemoved = { [weak self, weak store] playlist, removed in
+            guard let self, let store else { return }
+            let remaining = Set(self.localPlaylistIDs(.playlist(playlist)) ?? [])
+            let ids = Set(removed.compactMap { self.songID($0) }).subtracting(remaining)
+            store.playlistTracksRemoved(key: "local:\(playlist)", songIDs: ids)
+        }
         store.onProgressChanged = { [weak self] in self?.publishProgress($0) }
         store.onFileCommitted = { [weak self, weak store] path in
             guard let self else { return }
@@ -210,8 +217,8 @@ final class DownloadMusicIntegration {
                 let preparation = self.resolving[route]
                 preparation?.task.cancel()
                 if let key = self.collectionKey(route) { Task { await store.stopCollection(key: key) } }
-                else if let ids = preparation?.songIDs ?? self.localPlaylistIDs(route) {
-                    Task { await store.stopSongSelection(songIDs: ids, forLocalPlaylist: true) }
+                else if case .playlist(let playlist) = route, let ids = preparation?.songIDs ?? self.localPlaylistIDs(route) {
+                    Task { await store.stopSongSelection(songIDs: ids, localPlaylistID: playlist) }
                 }
             }
         )
@@ -668,10 +675,47 @@ final class DownloadMusicIntegration {
     }
 
     private func removalIDs(_ route: LibraryRoute) -> [Int64]? {
+        if case .playlist(let id) = route {
+            let identity = PlaylistRouteIdentity(id)
+            if case .downloaded = identity { return collectionIDs(route) }
+            let library = container.playlistLibrary
+            if identity == .favorites {
+                let current = currentPlaylistSongIDs(route) ?? []
+                guard let music = account.music else { return current }
+                let extra: [Int64]
+                if music.hasCompleteLikes {
+                    extra = []
+                } else if let favorites = music.playlists.first(where: \.isFavorites),
+                          let full = music.fullTrackIDs(favorites.id) {
+                    extra = full
+                } else if library.onlineHasMore.contains(id) || (music.isOffline && !library.hasReceivedPlaylistDetail(for: id)) {
+                    extra = collectionIDs(route) ?? []
+                } else {
+                    extra = []
+                }
+                return Self.mergedUniqueSongIDs(current, extra).filter { music.knownFavorite(songID: $0) != false }
+            }
+            guard let number = identity.onlinePlaylistNumber else { return localPlaylistIDs(route) }
+            // A complete ID list is authoritative even when only one page of metadata is visible.
+            if let ids = account.music?.fullTrackIDs(number) {
+                let local = library.onlinePreferences[id]?.localTracks?.compactMap { songID($0.id) } ?? []
+                return Self.mergedUniqueSongIDs(ids, local)
+            }
+            let songs = library.songs(in: id)
+            let current = songs.compactMap { songID($0.id) }
+            if !library.onlineHasMore.contains(id), library.onlineErrors[id] == nil,
+               !library.loadingPlaylistIDs.contains(id), songs.count >= (library.onlineTrackCounts[id] ?? 0),
+               !songs.isEmpty || library.hasReceivedPlaylistDetail(for: id) || library.loadedOnlinePlaylistIDs.contains(id) {
+                return current
+            }
+            if case .homePlaylist = identity, let detail = account.home?.cachedDetail(id: number) {
+                if detail.orderedTrackIDs.count >= detail.playlist.trackCount { return detail.orderedTrackIDs }
+                return Self.mergedUniqueSongIDs(current, detail.orderedTrackIDs, collectionIDs(route) ?? [])
+            }
+            return Self.mergedUniqueSongIDs(current, collectionIDs(route) ?? [])
+        }
         var groups: [[Int64]] = []
-        if let ids = currentPlaylistSongIDs(route) { groups.append(ids) }
         if let ids = collectionIDs(route) { groups.append(ids) }
-        if let ids = localPlaylistIDs(route) { groups.append(ids) }
         if let key = collectionKey(route), let store = account.downloads,
            key.hasPrefix("album:"), let id = Int64(key.dropFirst(6)), id > 0 {
             let ids = store.records.values.filter { $0.song.albumID == id }.map(\.songID)
@@ -698,9 +742,9 @@ final class DownloadMusicIntegration {
 
     private func download(_ route: LibraryRoute) -> Bool {
         guard let store = account.downloads else { return false }
-        if collectionKey(route) == nil, let ids = localPlaylistIDs(route), !ids.isEmpty {
+        if case .playlist(let playlist) = route, collectionKey(route) == nil, let ids = localPlaylistIDs(route), !ids.isEmpty {
             guard container.downloads.beginDownload() else { return true }
-            enqueue(route: route, songIDs: ids) { try await store.enqueue(songIDs: ids, forLocalPlaylist: true) }
+            enqueue(route: route, songIDs: ids) { try await store.enqueue(songIDs: ids, localPlaylistID: playlist) }
             return true
         }
         guard let key = collectionKey(route),
@@ -745,7 +789,6 @@ final class DownloadMusicIntegration {
             }
         }
         if let route {
-            activeDownloadRoutes.insert(route)
             resolving[route] = Preparation(id: id, songIDs: songIDs, task: task)
             publishStates()
         }
@@ -951,7 +994,6 @@ final class DownloadMusicIntegration {
         let summaries = progressIndex.values
         container.downloads.publish(states: values, managedSongIDs: managed, individualSongIDs: individualAliases)
         container.downloads.publishCollections(summaries)
-        reconcileActivePlaylistRemovals(store: store, summaries: summaries, collections: collections)
     }
 
     private func livePlaylistCollection(for route: LibraryRoute,
@@ -984,151 +1026,6 @@ final class DownloadMusicIntegration {
         return collection
     }
 
-    func handleImmediatePlaylistTrackRemovals(route: LibraryRoute, songIDs rawIDs: [String]) {
-        guard let store = account.downloads else { return }
-        let removed = Set(rawIDs.compactMap { songID($0) })
-        guard !removed.isEmpty else { return }
-        let isActive = activeDownloadPlaylistSongs[route] != nil
-            || activeDownloadRoutes.contains(route)
-            || resolving[route] != nil
-            || container.downloads.collectionState(of: route)?.isActive == true
-        guard isActive else { return }
-        let key = collectionKey(route)
-        let summaries = progressIndex.values
-        let toRemove = removed.filter { id in
-            (store.records[id] != nil || store.states[id] != nil)
-                && !store.isSongSelection(id)
-                && !isReferencedByOtherDownloadedCollection(
-                    songID: id, excluding: route, excludingKey: key,
-                    store: store, summaries: summaries
-                )
-        }
-        if resolving[route] == nil, var tracked = activeDownloadPlaylistSongs[route] {
-            tracked.subtract(removed)
-            activeDownloadPlaylistSongs[route] = tracked
-        }
-        guard key != nil || !toRemove.isEmpty else { return }
-        let revision = store.sessionRevision
-        Task { @MainActor [weak store] in
-            guard let store, store.sessionRevision == revision else { return }
-            if let key { await store.pruneCollection(key: key, removing: removed) }
-            if !toRemove.isEmpty {
-                try? await store.remove(songIDs: Array(toRemove))
-            }
-        }
-    }
-
-    private func reconcileActivePlaylistRemovals(store: NeteaseDownloadStore,
-                                                 summaries: [LibraryRoute: LibraryDownloads.CollectionState],
-                                                 collections: [LibraryRoute: ProgressIndex.Collection]) {
-        if activeDownloadSessionRevision != store.sessionRevision {
-            activeDownloadSessionRevision = store.sessionRevision
-            activeDownloadPlaylistSongs = [:]
-            activeDownloadRoutes = []
-        }
-        activeDownloadRoutes = activeDownloadRoutes.filter { route in
-            resolving[route] != nil || summaries[route]?.isActive == true
-        }
-        var liveSongsByRoute: [LibraryRoute: Set<Int64>] = [:]
-        for playlist in container.playlistLibrary.playlists where !playlist.isDownloadedSnapshot {
-            let route = LibraryRoute.playlist(playlist.id)
-            if playlist.id == "favorites" {
-                liveSongsByRoute[route] = Set(currentPlaylistSongIDs(route) ?? [])
-                continue
-            }
-            let current = Set(currentPlaylistSongIDs(route) ?? [])
-            if playlist.isReadOnly {
-                let onlineNumber = PlaylistRouteIdentity(playlist.id).onlinePlaylistNumber
-                let hasLoaded = !current.isEmpty
-                    || container.playlistLibrary.loadedOnlinePlaylistIDs.contains(playlist.id)
-                    || onlineNumber.flatMap { account.music?.fullTrackIDs($0) } != nil
-                guard hasLoaded else { continue }
-            }
-            liveSongsByRoute[route] = current
-        }
-
-        let revision = store.sessionRevision
-        for route in Set(activeDownloadPlaylistSongs.keys).union(liveSongsByRoute.keys) {
-            let isActive = summaries[route]?.isActive == true
-            let isResolving = resolving[route] != nil
-            if let previous = activeDownloadPlaylistSongs[route] {
-                guard let current = liveSongsByRoute[route] else {
-                    if !isActive { activeDownloadPlaylistSongs.removeValue(forKey: route) }
-                    continue
-                }
-                let removed = previous.subtracting(current)
-                var deferredDuringResolving: Set<Int64> = []
-                if !removed.isEmpty {
-                    let key = collectionKey(route)
-                    var toRemove: [Int64] = []
-                    for id in removed {
-                        let hasTrackedDownload = store.records[id] != nil || store.states[id] != nil
-                        if !hasTrackedDownload {
-                            if isResolving { deferredDuringResolving.insert(id) }
-                            continue
-                        }
-                        guard !store.isSongSelection(id),
-                              !isReferencedByOtherDownloadedCollection(
-                                songID: id, excluding: route, excludingKey: key,
-                                store: store, summaries: summaries
-                              ) else { continue }
-                        toRemove.append(id)
-                    }
-                    if key != nil || !toRemove.isEmpty {
-                        Task { @MainActor [weak store] in
-                            guard let store, store.sessionRevision == revision else { return }
-                            if let key { await store.pruneCollection(key: key, removing: removed) }
-                            if !toRemove.isEmpty {
-                                try? await store.remove(songIDs: toRemove)
-                            }
-                        }
-                    }
-                }
-                if isActive || !deferredDuringResolving.isEmpty {
-                    activeDownloadPlaylistSongs[route] = current.union(deferredDuringResolving)
-                } else {
-                    activeDownloadPlaylistSongs.removeValue(forKey: route)
-                }
-            } else if isActive, let current = liveSongsByRoute[route] {
-                activeDownloadPlaylistSongs[route] = current
-            }
-        }
-    }
-
-    private func isReferencedByOtherDownloadedCollection(songID: Int64,
-                                                         excluding route: LibraryRoute,
-                                                         excludingKey: String?,
-                                                         store: NeteaseDownloadStore,
-                                                         summaries: [LibraryRoute: LibraryDownloads.CollectionState]) -> Bool {
-        for collection in store.collections.values where collection.key != excludingKey {
-            guard collection.orderedSongIDs.contains(songID) else { continue }
-            if collection.kind == .album {
-                let albumRoute = LibraryRoute.album("catalog:album:\(collection.id)")
-                if store.records[songID] != nil || activeDownloadRoutes.contains(albumRoute) {
-                    return true
-                }
-            } else {
-                let otherRoute: LibraryRoute
-                if let music = account.music, music.userID == collection.ownerID,
-                   music.playlists.first(where: \.isFavorites)?.id == collection.id {
-                    otherRoute = .playlist("favorites")
-                } else {
-                    otherRoute = .playlist("netease-playlist:\(collection.ownerID):\(collection.id)")
-                }
-                if otherRoute == route { continue }
-                if activeDownloadRoutes.contains(otherRoute) { return true }
-                if store.records[songID] != nil, summaries[otherRoute]?.isComplete == true { return true }
-            }
-        }
-        for playlist in container.playlistLibrary.playlists where !playlist.isReadOnly && playlist.id != "favorites" {
-            let otherRoute = LibraryRoute.playlist(playlist.id)
-            guard otherRoute != route else { continue }
-            guard container.playlistLibrary.songs(in: playlist.id).contains(where: { self.songID($0.id) == songID }) else { continue }
-            if activeDownloadRoutes.contains(otherRoute) { return true }
-            if store.records[songID] != nil, summaries[otherRoute]?.isComplete == true { return true }
-        }
-        return false
-    }
 }
 
 final class DownloadBackgroundDelegate: NSObject, UIApplicationDelegate {

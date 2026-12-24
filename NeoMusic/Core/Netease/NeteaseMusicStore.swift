@@ -11,7 +11,7 @@ final class NeteaseMusicStore {
     private(set) var likedSongRevision = 0
     private(set) var likedIDs: Set<Int64> = []
     private(set) var likedAt: [Int64: Date] = [:]
-    private var hasCompleteLikes = false
+    private(set) var hasCompleteLikes = false
     private var individuallyKnownLikes: Set<Int64> = []
     @ObservationIgnored private var confirmedLikes: Set<Int64> = []
     @ObservationIgnored private var confirmedLikeDates: [Int64: Date] = [:]
@@ -49,6 +49,7 @@ final class NeteaseMusicStore {
     var isImmediateCellular = false
     var playbackQuality: NeteaseMusicQuality { isCellular ? cellularQuality : wifiQuality }
     @ObservationIgnored var onChange: (() -> Void)?
+    @ObservationIgnored var onPlaylistTracksRemoved: ((Int64, Int64, Set<Int64>) -> Void)?
     @ObservationIgnored var onArtworkChange: ((Set<URL>) -> Void)?
     var sessionRevision: UUID { generation }
     @ObservationIgnored var onSessionInvalidated: (() -> Void)?
@@ -750,6 +751,9 @@ final class NeteaseMusicStore {
             }
             if failure == nil {
                 commitFavorite(edit)
+                if latest, !edit.liked, let playlist = playlists.first(where: \.isFavorites) {
+                    onPlaylistTracksRemoved?(userID, playlist.id, [songID])
+                }
                 AppLogger.library.notice("action.favorite.ok song_id=\(songID) liked=\(liked)")
             } else {
                 publishFavorites()
