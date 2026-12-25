@@ -108,4 +108,51 @@ final class TimedLyricsTests: XCTestCase {
         XCTAssertLessThan(settled, 115)
         XCTAssertLessThanOrEqual(Int(peak) - Int(settled), 5)
     }
+
+    func testPlainTextLyricsPreservesStanzaBreaksAndCredits() {
+        let raw = """
+        [ar:浜田省吾]
+
+        夕日のひと滴
+        作詞・作曲: 浜田省吾・中嶋ユキノ
+
+
+        飛べる気がした 両手ひろげ 屋上の上 青空の下 遠く
+        今日は昨日より少し楽だな 息をするのが
+
+        創作者: Shogo Hamada、Yukino Nakajima
+
+        """
+        let doc = LyricsDocument.decodeStored(raw)
+        XCTAssertTrue(doc.lines.isEmpty)
+        XCTAssertEqual(doc.plainText, """
+        夕日のひと滴
+        作詞・作曲: 浜田省吾・中嶋ユキノ
+
+        飛べる気がした 両手ひろげ 屋上の上 青空の下 遠く
+        今日は昨日より少し楽だな 息をするのが
+
+        創作者: Shogo Hamada、Yukino Nakajima
+        """)
+        XCTAssertTrue(LyricsDocument.decodeStored("\n  \n[ti:Title]\n").isEmpty)
+    }
+
+    func testPlainTextFlattensNeteaseJSONCreditsWithoutTimestamp() {
+        let raw = #"""
+        {"c":[{"tx":"作词: "},{"tx":"Rockflos123","li":"http://p1.music.126.net/example.jpg","or":"orpheus://nm/artist/home?id=53284123&type=artist"}]}
+        {"c":[{"tx":"作曲: "},{"tx":"Rockflos123"}]}
+        {"t":0,"c":[{"tx":"带时间戳的元数据"}]}
+        {"c":[]}
+        潮濕的四季
+        賭博的音響
+        """#
+        let doc = LyricsDocument.decodeStored(raw)
+        XCTAssertTrue(doc.lines.isEmpty)
+        XCTAssertEqual(doc.plainText, """
+        作词: Rockflos123
+        作曲: Rockflos123
+        潮濕的四季
+        賭博的音響
+        """)
+    }
 }

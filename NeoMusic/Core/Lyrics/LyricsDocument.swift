@@ -175,9 +175,21 @@ struct LyricsDocument: Equatable, Sendable {
             let lines = entries.enumerated().map { index, entry in
                 LyricsLine(id: index, time: entry.time, text: entry.text, words: entry.words)
             }
-            let plain = lines.isEmpty ? tokens[rows].compactMap { token in
-                token.times.isEmpty && !token.metadataOnly && !token.remainder.isEmpty ? token.remainder : nil
-            } : lines.map(\.text)
+            let plain: [String]
+            if lines.isEmpty {
+                var kept: [String] = []
+                for token in tokens[rows] where token.times.isEmpty && !token.metadataOnly {
+                    if token.remainder.isEmpty {
+                        if let last = kept.last, !last.isEmpty { kept.append("") }
+                    } else {
+                        kept.append(token.remainder)
+                    }
+                }
+                while kept.last?.isEmpty == true { kept.removeLast() }
+                plain = kept
+            } else {
+                plain = lines.map(\.text)
+            }
             return LyricsDocument(lines: lines, plainText: plain.joined(separator: "\n"), source: source)
         }
 
@@ -271,13 +283,26 @@ struct LyricsDocument: Equatable, Sendable {
         pattern: #"<[ \t]*\d{1,3}:\d{2}(?:[:.]\d{1,3}){0,2}[ \t]*>"#
     )
 
-    private static func isNeteaseJSONMetadataLine(_ text: Substring) -> Bool {
-        guard text.first == "{", text.last == "}" else { return false }
+    private enum NeteaseJSONLine {
+        case metadata
+        case text(String)
+    }
+
+    private static func parseNeteaseJSONLine(_ text: Substring) -> NeteaseJSONLine? {
+        guard text.first == "{", text.last == "}" else { return nil }
         guard let data = String(text).data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let components = json["c"] as? [Any] else {
+            return nil
         }
-        return json["c"] is [Any] && (json["t"] is NSNumber || json["t"] is String)
+        if json["t"] is NSNumber || json["t"] is String {
+            return .metadata
+        }
+        let flattened = components
+            .compactMap { ($0 as? [String: Any])?["tx"] as? String }
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return flattened.isEmpty ? .metadata : .text(flattened)
     }
 
     private static func stripInlineWordTags(_ text: Substring) -> String {
@@ -304,8 +329,13 @@ struct LyricsDocument: Equatable, Sendable {
 
     private static func parseLineTokens(_ raw: Substring) -> ParsedLineTokens {
         var remainder = trimWhitespace(raw)
-        if isNeteaseJSONMetadataLine(remainder) {
-            return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: nil)
+        if let netease = parseNeteaseJSONLine(remainder) {
+            switch netease {
+            case .metadata:
+                return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: nil)
+            case .text(let text):
+                return ParsedLineTokens(times: [], remainder: text, metadataOnly: false, offsetSeconds: nil)
+            }
         }
         var times: [TimeInterval] = []
         var metadataOnly = false
@@ -328,8 +358,13 @@ struct LyricsDocument: Equatable, Sendable {
             } else { break }
             remainder = trimWhitespace(remainder[remainder.index(after: end)...])
         }
-        if isNeteaseJSONMetadataLine(remainder) {
-            return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: offsetSeconds)
+        if let netease = parseNeteaseJSONLine(remainder) {
+            switch netease {
+            case .metadata:
+                return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: offsetSeconds)
+            case .text(let text):
+                return ParsedLineTokens(times: times, remainder: text, metadataOnly: false, offsetSeconds: offsetSeconds)
+            }
         }
         let cleanedRemainder = stripInlineWordTags(remainder)
         let words = remainder.contains("<") ? inlineWords(String(remainder), matching: cleanedRemainder) : []
