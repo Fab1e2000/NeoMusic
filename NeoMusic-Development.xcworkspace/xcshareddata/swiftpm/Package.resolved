@@ -1,5 +1,5 @@
 {
-  "originHash" : "b6568b4b86e906e613cec0b20abe981d8c6a27c1eca2c8feb2a1870b29fe2aee",
+  "originHash" : "97dd0410b35c4441f0f0c19cbe0b80ae07fc0728b5dc2d6d4e887b13d38d74ea",
   "pins" : [
     {
       "identity" : "cxxtaglib",
@@ -35,6 +35,15 @@
       "state" : {
         "revision" : "a87c80c36e8cc84f05a691da33c838a8e93015f6",
         "version" : "0.1.2"
+      }
+    },
+    {
+      "identity" : "melismakit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/kmgcc/melismakit.git",
+      "state" : {
+        "revision" : "789f87a938ec155f43f879278bd81441ac66d8bc",
+        "version" : "1.2.0"
       }
     },
     {
