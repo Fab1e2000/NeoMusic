@@ -339,6 +339,41 @@ final class OnlineLibraryIntegration {
         }
     }
 
+    static func resolveAMLLFallbackIfNeeded(
+        songID: Int64,
+        baseDocument: LyricsDocument,
+        neteaseTranslation: String = "",
+        enabled: Bool,
+        client: AMLLLyricsClient = .shared,
+        isOffline: Bool = false
+    ) async -> LyricsDocument {
+        // Priority 1: Official NetEase word-by-word lyrics always win.
+        if baseDocument.hasWordTimings { return baseDocument }
+        guard enabled else { return baseDocument }
+        // Priority 2: Community AMLL word-by-word lyrics when available.
+        guard var amll = await client.wordTimedLyrics(songID: songID, cachedOnly: isOffline),
+              amll.hasWordTimings else {
+            // Priority 3: Fall back to ordinary NetEase lyrics.
+            return baseDocument
+        }
+        if !amll.hasTranslation {
+            let translationLines: [LyricsLine]
+            if !neteaseTranslation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                translationLines = LyricsDocument.parse(neteaseTranslation).lines
+            } else {
+                translationLines = baseDocument.lines.enumerated().compactMap { index, line in
+                    let trimmed = line.translation.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    return LyricsLine(id: index, time: line.time, text: trimmed)
+                }
+            }
+            if !translationLines.isEmpty {
+                amll.lines = LyricsDocument.attachTranslations(amll.lines, from: translationLines, toleranceMS: 600)
+            }
+        }
+        return amll
+    }
+
     func connectLyrics() async {
         guard let music = account.music else { return }
         let downloads = account.downloads
@@ -347,9 +382,15 @@ final class OnlineLibraryIntegration {
             guard let parts = OnlineSongIdentity.parse(id) else {
                 throw NeteaseAccountError.authenticationRequired
             }
+            let amllEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.amllLyricsEnabled)
             if let file = downloads?.lyricsURL(songID: parts.song),
                let lyrics = try? await LyricsReader.loadDownloadedFile(file) {
-                return lyrics
+                return await Self.resolveAMLLFallbackIfNeeded(
+                    songID: parts.song,
+                    baseDocument: lyrics,
+                    enabled: amllEnabled,
+                    isOffline: music?.isOffline ?? false
+                )
             }
             try Task.checkCancellation()
             guard let music, music.userID == parts.owner else {
@@ -359,7 +400,15 @@ final class OnlineLibraryIntegration {
             let lyrics = try await music.lyrics(songID: parts.song)
             let document = try await LyricsDocument.onlineLyrics(original: lyrics.original, translation: lyrics.translation)
             guard revision == music.sessionRevision else { throw CancellationError() }
-            return document
+            let resolved = await Self.resolveAMLLFallbackIfNeeded(
+                songID: parts.song,
+                baseDocument: document,
+                neteaseTranslation: lyrics.translation,
+                enabled: amllEnabled,
+                isOffline: music.isOffline
+            )
+            guard revision == music.sessionRevision else { throw CancellationError() }
+            return resolved
         }
     }
 
@@ -447,8 +496,12 @@ final class OnlineLibraryIntegration {
         if let playlistSourceID {
             return (ownerID, songID, playlistSourceID, .list)
         }
-        if collection?.kind == .daily || collection?.kind == .favorites {
-            return (ownerID, songID, song.onlineAlbumID, .list)
+        if collection?.kind == .favorites {
+            let favoritesPlaylistID = account.music.flatMap { Self.playlistID("favorites", music: $0) }
+            return (ownerID, songID, favoritesPlaylistID, .list)
+        }
+        if collection?.kind == .daily {
+            return (ownerID, songID, nil, .list)
         }
         if let albumID = song.onlineAlbumID, albumID > 0 {
             return (ownerID, songID, albumID, .album)
@@ -713,7 +766,7 @@ final class OnlineLibraryIntegration {
             }
         }
         let localFavoritesCount = container.songLibrary.localSongs.filter {
-            $0.isFavorite && container.catalog.downloadedOnlineSongID?($0.id) == nil
+            $0.isFavorite && container.favoriteSourceSongID(for: $0.id) == nil
         }.count
         for item in container.playlistLibrary.playlists where item.sourceOwnerID == ownerID || item.id == "favorites" {
             guard let id = Self.playlistID(item.id, music: music) else {
@@ -821,6 +874,10 @@ final class OnlineLibraryIntegration {
     }
 
     func cachedArtworkFile(for id: String) async -> URL? {
+        await resolveArtworkFile(for: id, cachedOnly: true)
+    }
+
+    func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
         guard let music = account.music, let owner = music.userID else { return nil }
         let revision = music.sessionRevision
         let allowStale = isSameOwnerMusicArtworkKey(id, music: music, owner: owner)
@@ -828,7 +885,7 @@ final class OnlineLibraryIntegration {
             allowStaleSession: allowStale,
             isCurrent: { revision == music.sessionRevision && music.userID == owner && account.profile?.userID == owner }) { key in
                 guard let url = key.remoteURL else { return nil }
-                return await music.cachedArtworkFile(url)
+                return await music.resolveArtworkFile(url, cachedOnly: cachedOnly)
             }
     }
 

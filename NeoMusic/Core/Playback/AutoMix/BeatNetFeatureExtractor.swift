@@ -11,6 +11,7 @@ nonisolated struct BeatNetFeatures: Sendable {
     let highFrequencyRatios: [Float]
     let spectralNovelty: [Float]
     let chromaTotals: [Double]
+    var validFrameCount: Int = BeatNetFeatureExtractor.frameCount
 }
 
 nonisolated enum BeatNetFeatureExtractorError: Error { case unableToCreateFFT }
@@ -138,6 +139,7 @@ nonisolated final class BeatNetFeatureExtractor {
         var imaginary = [Float](repeating: 0, count: Self.fftBinCount)
         var magnitudes = [Float](repeating: 0, count: Self.fftBinCount)
         var chromaTotals = [Double](repeating: 0, count: 12)
+        var validFrameCount = 0
         let chromaBins = self.chromaBins
 
         let bandCount = Self.bandCount
@@ -178,6 +180,7 @@ nonisolated final class BeatNetFeatureExtractor {
                                         if frameIndex.isMultiple(of: 16) { try checkCancellation() }
                                         let startSample = frameIndex * Self.hopSize - Self.frameSize / 2
                                         guard sampleCount > 0, startSample < sampleCount else { break }
+                                        validFrameCount = frameIndex + 1
                                         let winLower = max(0, -startSample)
                                         let winUpper = min(Self.frameSize, sampleCount - startSample)
                                         let copyLen = winUpper - winLower
@@ -268,7 +271,7 @@ nonisolated final class BeatNetFeatureExtractor {
             }
         }
 
-        let normalizedEnergy = Self.normalizeEnergy(rawEnergy)
+        let normalizedEnergy = Self.normalizeEnergy(rawEnergy, validCount: validFrameCount)
         let loudnessDecibels = Self.vectorDecibels(rawEnergy)
         let valuesCopy = includeValuesCopy
             ? Array(UnsafeBufferPointer(start: featureDestination, count: Self.frameCount * Self.featureCount))
@@ -278,8 +281,9 @@ nonisolated final class BeatNetFeatureExtractor {
             lowFrequencyRatios: lowFrequencyRatios, midFrequencyRatios: midFrequencyRatios,
             highFrequencyRatios: highFrequencyRatios,
             spectralNovelty: Self.makeSpectralNovelty(
-                spectralFlux: rawSpectralFlux, normalizedEnergy: normalizedEnergy),
-            chromaTotals: chromaTotals)
+                spectralFlux: rawSpectralFlux, normalizedEnergy: normalizedEnergy, validCount: validFrameCount),
+            chromaTotals: chromaTotals,
+            validFrameCount: validFrameCount)
     }
 
     private static func makeChromaBins() -> [ChromaBinWeight] {
@@ -371,16 +375,20 @@ nonisolated final class BeatNetFeatureExtractor {
             highRange: midEnd..<bandCount)
     }
 
-    private static func makeSpectralNovelty(spectralFlux: [Float], normalizedEnergy: [Float]) -> [Float] {
-        let normalizedFlux = normalizeEnergy(spectralFlux)
-        let smoothedEnergy = movingAverage(normalizedEnergy, radius: 10)
+    private static func makeSpectralNovelty(spectralFlux: [Float], normalizedEnergy: [Float], validCount: Int) -> [Float] {
+        let activeCount = min(max(validCount, 0), spectralFlux.count)
+        guard activeCount > 0 else { return [Float](repeating: 0, count: spectralFlux.count) }
+        let normalizedFlux = normalizeEnergy(spectralFlux, validCount: activeCount)
+        let activeEnergy = Array(normalizedEnergy.prefix(activeCount))
+        let smoothedEnergy = movingAverage(activeEnergy, radius: 10)
         let comparisonOffset = 25
-        let combined = normalizedFlux.indices.map { index in
+        var combined = [Float](repeating: 0, count: spectralFlux.count)
+        for index in 0..<activeCount {
             let previousIndex = max(index - comparisonOffset, 0)
             let energyChange = abs(smoothedEnergy[index] - smoothedEnergy[previousIndex])
-            return normalizedFlux[index] * 0.72 + energyChange * 0.28
+            combined[index] = normalizedFlux[index] * 0.72 + energyChange * 0.28
         }
-        return normalizeEnergy(combined)
+        return normalizeEnergy(combined, validCount: activeCount)
     }
 
     private static func movingAverage(_ values: [Float], radius: Int) -> [Float] {
@@ -412,17 +420,19 @@ nonisolated final class BeatNetFeatureExtractor {
         return result
     }
 
-    private static func normalizeEnergy(_ values: [Float]) -> [Float] {
-        let sorted = values.sorted()
+    private static func normalizeEnergy(_ values: [Float], validCount: Int? = nil) -> [Float] {
+        let activeCount = min(max(validCount ?? values.count, 0), values.count)
+        guard activeCount > 0 else { return [Float](repeating: 0, count: values.count) }
+        let sorted = values.prefix(activeCount).sorted()
         guard let maximum = sorted.last, maximum > 0 else { return values }
         let highIndex = min(Int(Double(sorted.count - 1) * 0.9), sorted.count - 1)
         let reference = max(sorted[highIndex], maximum * 0.25, .leastNonzeroMagnitude)
         var result = [Float](repeating: 0, count: values.count)
         var invRef = 1.0 / reference
-        vDSP_vsmul(values, 1, &invRef, &result, 1, vDSP_Length(values.count))
+        vDSP_vsmul(values, 1, &invRef, &result, 1, vDSP_Length(activeCount))
         var lo: Float = 0
         var hi: Float = 1
-        vDSP_vclip(result, 1, &lo, &hi, &result, 1, vDSP_Length(values.count))
+        vDSP_vclip(result, 1, &lo, &hi, &result, 1, vDSP_Length(activeCount))
         return result
     }
 }

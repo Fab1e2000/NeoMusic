@@ -407,7 +407,13 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
             do {
                 _ = try await client.requestWeb(path: "/api/test", fields: [:], credential: credential())
                 XCTFail("Accepted URLSession failure")
-            } catch { XCTAssertEqual((error as? URLError)?.code, code) }
+            } catch {
+                if code == .cancelled {
+                    XCTAssertTrue(error is CancellationError)
+                } else {
+                    XCTAssertEqual((error as? URLError)?.code, code)
+                }
+            }
         }
     }
 
@@ -474,11 +480,48 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [secondStopped], timeout: 2)
     }
 
+    func testEmptyEmbeddedPrivilegeDoesNotMaskExternalUnavailablePrivilege() throws {
+        struct Payload: Decodable {
+            let songs: [NeteaseSongPayload.Music]
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
+        let json = """
+        {
+            "songs": [
+                {"id": 1001, "name": "Unavailable", "status": 0, "privilege": {}},
+                {"id": 1002, "name": "Cloud", "status": 0, "privilege": {}},
+                {"id": 1003, "name": "EmbeddedCloud", "status": 0, "privilege": {"cs": true}},
+                {"id": 1004, "name": "StatusFallback", "status": -200, "privilege": {}}
+            ],
+            "privileges": [
+                {"id": 1001, "st": -200},
+                {"id": 1002, "st": -200, "cs": true},
+                {"id": 1003, "st": -200}
+            ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(Payload.self, from: Data(json.utf8))
+        let privileges = NeteaseSongPayload.privilegeMap([decoded.privileges])
+        let songsByID = Dictionary(uniqueKeysWithValues: decoded.songs.map { ($0.id, $0.model(privileges: privileges)) })
+
+        XCTAssertEqual(songsByID[1001]?.unavailable, true)
+        XCTAssertEqual(songsByID[1002]?.unavailable, false)
+        XCTAssertEqual(songsByID[1003]?.unavailable, false)
+        XCTAssertEqual(songsByID[1004]?.unavailable, true)
+    }
+
+    private func offlineArtworkSession() -> URLSession {
+        let s = PlayerTestFixtures.makeOfflineURLSession()
+        addTeardownBlock { s.invalidateAndCancel() }
+        return s
+    }
+
     @MainActor private func makeClient(body: String = "", status: Int = 200, error: URLError? = nil) -> (NeteaseAccountClient, URLSession) {
         NeteaseAccountURLProtocol.state.withLock { $0 = .init(body: Data(body.utf8), status: status, error: error) }
         let configuration = NeteaseAccountClient.sessionConfiguration()
         configuration.protocolClasses = [NeteaseAccountURLProtocol.self]
         let session = URLSession(configuration: configuration)
+        addTeardownBlock { session.invalidateAndCancel() }
         return (NeteaseAccountClient(session: session, deviceID: "fixture-device"), session)
     }
 
@@ -582,6 +625,12 @@ private final class NeteaseAccountURLProtocol: URLProtocol, @unchecked Sendable 
 
 @MainActor
 final class NeteaseHomeDynamicFeedTests: XCTestCase {
+    private func offlineArtworkSession() -> URLSession {
+        let s = PlayerTestFixtures.makeOfflineURLSession()
+        addTeardownBlock { s.invalidateAndCancel() }
+        return s
+    }
+
     private func makeSong(_ id: Int64, title: String, artist: String = "Artist") -> NeteaseMusicSong {
         .init(
             id: id,
@@ -746,7 +795,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         }
         try await saveDetail(101)
         try await saveDetail(102)
-        let store = NeteaseHomeStore(directory: directory)
+        let store = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession())
         var published: [Int64] = []
         store.onDetailChange = { published.append($0) }
         await store.activate(session, refresh: false)
@@ -815,7 +864,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await cache.save(fallbackNewSongs, scope: "7", key: "home-new-songs")
         try await cache.save(fallbackCharts, scope: "7", key: "home-charts")
 
-        let sparseStore = NeteaseHomeStore(directory: directory)
+        let sparseStore = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession())
         await sparseStore.activate(saved, refresh: false)
         XCTAssertEqual(
             sparseStore.displayFeedBlocks.map(\.title),
@@ -852,7 +901,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         )
         try await cache.save(richNativeFeed, scope: "7", key: "feed")
 
-        let richStore = NeteaseHomeStore(directory: directory)
+        let richStore = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession())
         await richStore.activate(saved, refresh: false)
         XCTAssertEqual(
             richStore.displayFeedBlocks.map(\.title),
@@ -893,7 +942,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await cache.save(followedBlock, scope: "9", key: "home-followed")
         try await cache.save(nativeFeed, scope: "9", key: "feed")
 
-        let homeStore = NeteaseHomeStore(directory: directory, now: { fixedNow })
+        let homeStore = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession(), now: { fixedNow })
         let account = NeteaseAccount(
             readSession: { saved },
             saveSession: { _ in },
@@ -984,8 +1033,10 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         let response = [makeSong(902, title: "before light"), makeSong(903, title: "Next"), makeSong(904, title: "Later")]
         liveIntegration.applySimilarStation(response, songIDs: [902], stationKey: key,
                                             stationTitle: "", requestedAt: livePlayer.playbackToken)
-        XCTAssertEqual(livePlayer.currentEntryID, entry)
-        XCTAssertEqual(livePlayer.upcoming.compactMap(\.onlineSongID), [903, 904])
+        XCTAssertNotEqual(livePlayer.currentEntryID, entry)
+        XCTAssertEqual(livePlayer.queue.compactMap(\.onlineSongID), [902, 903, 904])
+        XCTAssertEqual(livePlayer.current.onlineSongID, 903)
+        XCTAssertEqual(livePlayer.upcoming.compactMap(\.onlineSongID), [904])
         XCTAssertEqual(liveIntegration.activeHeroStation?.key, key)
         XCTAssertEqual(liveIntegration.activeHeroStation?.queueGeneration, livePlayer.queueGeneration)
         XCTAssertEqual(liveIntegration.heroStationSessions[key]?.sourceTitle, "相似歌曲")
@@ -1678,6 +1729,176 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             interestSection.items.map(\.title),
             ["怀旧精选", "今天从《暗闇》听起", "反复聆听", "今天从《夜航星》听起", "80年代怀旧老歌精选"]
         )
+        XCTAssertTrue(radarSection.items.allSatisfy { RadarPlaylistArtworkStore.isRadarArtwork($0.artwork) })
+        XCTAssertTrue(interestSection.items.allSatisfy { !RadarPlaylistArtworkStore.isRadarArtwork($0.artwork) })
+    }
+
+    @MainActor
+    func testNonRadarPlaylistKeepsOriginalArtworkInsteadOfSwitchingToRadarStyle() throws {
+        // 1. 雷达栏目内仍完整支持核心雷达、衍生主题与兜底样式
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "私人雷达", creator: "云音乐私人雷达", category: .radarPlaylists), .privateRadar)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "青春回声", creator: "云音乐官方歌单", category: .radarPlaylists), .youthEcho)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "每周精选", creator: "云音乐官方歌单", category: .radarPlaylists), .weeklyPicks)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "今天从《暗闇》听起", creator: "云音乐私人雷达", category: .radarPlaylists), .genericRadar)
+
+        // 2. 非雷达栏目/无栏目来源：仅标题明确带“雷达”的官方雷达才匹配；普通官方歌单与无“雷达”字样的衍生标题一律不套自绘
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "私人雷达 | 根据你的红心歌曲每日更新", creator: "云音乐私人雷达", category: nil), .privateRadar)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "时光雷达", creator: "云音乐私人雷达", category: .scenePlaylists), .timeRadar)
+        XCTAssertEqual(RadarPlaylistTheme.match(title: "华语私人雷达", creator: "云音乐私人雷达", category: nil), .mandopopRadar)
+        XCTAssertNil(RadarPlaylistTheme.match(title: "80年代怀旧老歌精选", creator: "云音乐官方歌单", category: .recommendedPlaylists))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "怀旧精选", creator: "云音乐官方歌单", category: nil))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "重温经典影视原声", creator: "云音乐官方歌单", category: .scenePlaylists))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "青春回声", creator: "云音乐官方歌单", category: .recommendedPlaylists))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "本周为你精选", creator: "云音乐VIP", category: nil))
+        XCTAssertNil(RadarPlaylistTheme.match(title: "今天从《夜航星》听起", creator: "云音乐私人雷达", category: .recommendedPlaylists))
+
+        // 3. isRadarArtwork 准确区分自绘封面与普通歌曲封面
+        let radarArtwork = RadarPlaylistArtworkStore.cardArtwork(for: .privateRadar)
+        let songCoverURL = try XCTUnwrap(URL(string: "https://p1.music.126.net/song-cover.jpg"))
+        let songDeferredArtwork = Artwork.deferred(id: "home:test:\(songCoverURL.absoluteString)", placeholder: .playlist)
+        let songFileArtwork = Artwork.file(URL(fileURLWithPath: "/tmp/song-cover.jpg"))
+        XCTAssertTrue(RadarPlaylistArtworkStore.isRadarArtwork(radarArtwork))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(songDeferredArtwork))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(songFileArtwork))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(.playlist))
+
+        // 3b. 资料库转场把已缓存的正方形雷达封面替换为内存图片后，仍可通过原始封面文件识别为雷达歌单；普通封面依然保留原样
+        let radarFileURL = RadarPlaylistArtworkStore.targetCardFileURL(for: .treasureRadar)
+        let radarInMemoryPreview = LibraryNavigationPreview(
+            route: .playlist("account:1:playlist:9001"),
+            ownerID: "1",
+            title: "宝藏雷达",
+            subtitle: "NeoMusic 私人雷达",
+            artwork: .image(Image(systemName: "diamond")),
+            originalArtwork: .file(radarFileURL)
+        )
+        XCTAssertTrue(RadarPlaylistArtworkStore.isRadarArtwork(radarInMemoryPreview))
+
+        let nonRadarInMemoryPreview = LibraryNavigationPreview(
+            route: .playlist("account:1:playlist:9002"),
+            ownerID: "1",
+            title: "宝藏雷达",
+            subtitle: "普通创建者",
+            artwork: .image(Image(systemName: "photo")),
+            originalArtwork: songFileArtwork
+        )
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(nonRadarInMemoryPreview))
+
+        // 4. 非雷达栏目即使已有详情缓存且详情原名为雷达，首页卡片也不改为自绘封面
+        let cachedDetail = NeteasePlaylistDetail(
+            playlist: NeteaseMusicPlaylist(
+                id: 9002,
+                title: "私人雷达 | 今天从《暗闇》听起",
+                creator: "云音乐私人雷达",
+                creatorID: 1,
+                artworkURL: songCoverURL,
+                trackCount: 1,
+                isFavorites: false
+            ),
+            songs: [],
+            addedTimes: [:],
+            trackIDs: [101],
+            loadedTrackCount: 1
+        )
+        let nonRadarBlock = NeteaseHomeFeed.Block(
+            blockCode: "PAGE_RECOMMEND_SPECIAL_CLOUD_VILLAGE_PLAYLIST",
+            uiElement: .init(mainTitle: nil, subTitle: .init(title: "推荐歌单"), image: nil),
+            creatives: [
+                .init(
+                    creativeId: "c1",
+                    creativeType: nil,
+                    uiElement: nil,
+                    resources: [
+                        .init(
+                            resourceType: "list",
+                            resourceID: "9002",
+                            title: "今天从《暗闇》听起",
+                            subtitle: nil,
+                            image: songCoverURL.absoluteString
+                        )
+                    ]
+                )
+            ]
+        )
+        let sections = HomeMusicIntegration.feedSections(
+            NeteaseHomeFeed(blocks: [nonRadarBlock], hasMore: false, cursor: nil),
+            playlistCreator: { _ in "云音乐私人雷达" },
+            playlistDetail: { _ in cachedDetail },
+            artwork: { _ in songDeferredArtwork },
+            playlistArtwork: { _, _ in songDeferredArtwork }
+        )
+        let card = try XCTUnwrap(sections.first?.items.first)
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(card.artwork))
+
+        // 5. 从非雷达歌曲封面入口进入详情页（例如“日语经典”），加载到详情后既不改自绘样式，也不被网易云官方封面覆盖；从雷达入口进入则切换回自绘样式
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("neomusic-nonradar-cover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let homeStore = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession())
+        let account = NeteaseAccount(
+            readSession: { nil },
+            saveSession: { _ in },
+            deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.invalidResponse },
+            cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() },
+            clearAvatarCache: {},
+            home: homeStore
+        )
+        let app = AppContainer()
+        let integration = HomeMusicIntegration(account: account, container: app)
+        let routeID = "home:playlist:9002"
+        let officialBannerURL = try XCTUnwrap(URL(string: "https://p1.music.126.net/netease-official-banner.jpg"))
+        let japaneseClassicDetail = NeteasePlaylistDetail(
+            playlist: NeteaseMusicPlaylist(
+                id: 9002,
+                title: "日语经典",
+                creator: "云音乐官方歌单",
+                creatorID: 1,
+                artworkURL: officialBannerURL,
+                trackCount: 1,
+                isFavorites: false
+            ),
+            songs: [],
+            addedTimes: [:],
+            trackIDs: [101],
+            loadedTrackCount: 1
+        )
+        let homeCardDeferred = integration.artwork(songCoverURL)
+
+        // 首页缓存解析也优先保留首页卡片原封面，不被详情里的官方封面覆盖
+        homeStore.setDetail(japaneseClassicDetail, id: 9002)
+        XCTAssertEqual(homeStore.resolvedPlaylistArtworkURL(id: 9002, fallback: songCoverURL), songCoverURL)
+        XCTAssertEqual(homeStore.resolvedPlaylistArtworkURL(id: 9002, fallback: nil), officialBannerURL)
+
+        integration.prepareNavigation(LibraryNavigationPreview(
+            route: .playlist(routeID),
+            ownerID: nil,
+            title: "日语经典",
+            subtitle: nil,
+            artwork: homeCardDeferred
+        ))
+        integration.applyDetail(japaneseClassicDetail, id: routeID, clearError: true)
+        let japaneseClassicItem = try XCTUnwrap(integration.detailLibrary.playlist(routeID))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(japaneseClassicItem.artwork))
+        XCTAssertEqual(japaneseClassicItem.artwork, homeCardDeferred)
+
+        // 即使详情原名是雷达，从非雷达歌曲封面入口进入也保持原封面
+        integration.applyDetail(cachedDetail, id: routeID, clearError: true)
+        let nonRadarItem = try XCTUnwrap(integration.detailLibrary.playlist(routeID))
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(nonRadarItem.artwork))
+        XCTAssertEqual(nonRadarItem.artwork, homeCardDeferred)
+
+        integration.prepareNavigation(LibraryNavigationPreview(
+            route: .playlist(routeID),
+            ownerID: nil,
+            title: "私人雷达",
+            subtitle: "NeoMusic 私人雷达",
+            artwork: radarArtwork
+        ))
+        integration.applyDetail(cachedDetail, id: routeID, clearError: true)
+        let radarItem = try XCTUnwrap(integration.detailLibrary.playlist(routeID))
+        XCTAssertTrue(RadarPlaylistArtworkStore.isRadarArtwork(radarItem.artwork))
     }
 
     func testMusicFMListParsesCoverCardsEnrichesMissingArtworkAndResolvesRoamingStation() throws {
@@ -1864,7 +2085,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseReportDrop-\(UUID().uuidString)"))
+            let suiteName = "NeteaseReportDrop-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let session = NeteaseReplySequenceProtocol.session([
                 #"{"code":400}"#,
                 #"{"code":200}"#
@@ -1903,7 +2126,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseReportRisk-\(UUID().uuidString)"))
+            let suiteName = "NeteaseReportRisk-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let session = NeteaseFavoriteRouteProtocol.session(routes: [
                 "/eapi/feedback/weblog": #"{"code":-460}"#
             ])
@@ -1940,7 +2165,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseFavoriteFallback-\(UUID().uuidString)"))
+            let suiteName = "NeteaseFavoriteFallback-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let session = NeteaseFavoriteRouteProtocol.session(routes: [
                 "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
                 "/eapi/song/like/get": #"{"code":200,"ids":[88001]}"#,
@@ -1948,6 +2175,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                 "/eapi/radio/like": #"{"code":400}"#,
                 "/weapi/playlist/manipulate/tracks": #"{"code":200}"#
             ])
+            defer { session.invalidateAndCancel() }
             let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
             let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
             let saved = NeteaseSavedSession(
@@ -1971,7 +2199,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseFavoriteRisk-\(UUID().uuidString)"))
+            let suiteName = "NeteaseFavoriteRisk-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let session = NeteaseFavoriteRouteProtocol.session(routes: [
                 "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
                 "/eapi/song/like/get": #"{"code":200,"ids":[88001]}"#,
@@ -1979,6 +2209,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                 "/eapi/radio/like": #"{"code":-460}"#,
                 "/weapi/playlist/manipulate/tracks": #"{"code":200}"#
             ])
+            defer { session.invalidateAndCancel() }
             let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
             let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
             let saved = NeteaseSavedSession(
@@ -2004,7 +2235,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseFavoriteRollback-\(UUID().uuidString)"))
+            let suiteName = "NeteaseFavoriteRollback-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let session = NeteaseFavoriteRouteProtocol.session(routes: [
                 "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
                 "/eapi/song/like/get": #"{"code":200,"ids":[88001]}"#,
@@ -2012,6 +2245,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                 "/eapi/radio/like": #"{"code":400}"#,
                 "/weapi/playlist/manipulate/tracks": #"{"code":500}"#
             ])
+            defer { session.invalidateAndCancel() }
             let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
             let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
             let saved = NeteaseSavedSession(
@@ -2057,7 +2291,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteaseSubTrust-\(UUID().uuidString)"))
+            let suiteName = "NeteaseSubTrust-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let session = NeteaseFavoriteRouteProtocol.session(routes: [
                 "/eapi/user/playlist": Self.favoriteTestPlaylistsResponse,
                 "/eapi/song/like/get": #"{"code":200,"ids":[]}"#,
@@ -2082,7 +2318,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             await musicStore.activate(saved, refresh: false)
             try await musicStore.setPlaylistSubscribed(id: 555, subscribed: true)
 
-            let artistStore = NeteaseArtistStore(client: client, directory: tempDir.appending(path: "artists"))
+            let artistStore = NeteaseArtistStore(client: client, directory: tempDir.appending(path: "artists"), artworkSession: self.offlineArtworkSession())
             await artistStore.activate(saved, refresh: false)
             try await artistStore.setArtistSubscribed(id: 77, subscribed: true)
             XCTAssertEqual(artistStore.subscribedArtists.first?.id, 77)
@@ -2114,7 +2350,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             )
 
             let dir = tempDir.appending(path: "artists")
-            let artistStore = NeteaseArtistStore(client: client, directory: dir)
+            let artistStore = NeteaseArtistStore(client: client, directory: dir, artworkSession: self.offlineArtworkSession())
             await artistStore.activate(saved, refresh: false)
             try await artistStore.setArtistSubscribed(id: 77, subscribed: true)
             try await artistStore.setAlbumSubscribed(id: 88, subscribed: true)
@@ -2125,7 +2361,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             XCTAssertTrue(artistStore.isArtistSubscribed(77))
             XCTAssertTrue(artistStore.isAlbumSubscribed(88))
 
-            let reloaded = NeteaseArtistStore(client: client, directory: dir)
+            let reloaded = NeteaseArtistStore(client: client, directory: dir, artworkSession: self.offlineArtworkSession())
             await reloaded.activate(saved, refresh: false)
             XCTAssertTrue(reloaded.subscribedArtists.isEmpty)
             XCTAssertTrue(reloaded.subscribedAlbums.isEmpty)
@@ -2136,7 +2372,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteasePlaylistRenamePreserve-\(UUID().uuidString)"))
+            let suiteName = "NeteasePlaylistRenamePreserve-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let initialDetail = """
             {
                 "code": 200,
@@ -2217,7 +2455,9 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         try await Task { @MainActor in
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: "NeteasePlaylistStaleAdd-\(UUID().uuidString)"))
+            let suiteName = "NeteasePlaylistStaleAdd-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
             let initialDetail = """
             {
                 "code": 200,
@@ -2271,8 +2511,6 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                 initialDetail,
                 staleBefore,
                 #"{"code":200}"#,
-                staleBefore,
-                #"{"code":200}"#,
                 initialDetail,
                 addedSongReply
             ])
@@ -2297,8 +2535,37 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
 
             XCTAssertEqual(store.playlistTracks[902], [103, 101, 102])
             XCTAssertEqual(store.details[902]?.orderedTrackIDs, [103, 101, 102])
+            XCTAssertEqual(store.details[902]?.songs.map(\.id), [103, 101, 102])
             XCTAssertEqual(store.details[902]?.loadedTrackCount, 3)
             XCTAssertTrue(store.details[902]?.isComplete == true)
+
+            // Companion verification: if /api/v3/song/detail omits "songs" (empty {"code":200}),
+            // the unresolved prepended ID must NOT be marked loaded or make isComplete == true.
+            let emptySongDetailDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: emptySongDetailDir) }
+            let emptySession = NeteaseReplySequenceProtocol.session([
+                initialDetail,
+                staleBefore,
+                #"{"code":200}"#,
+                initialDetail,
+                #"{"code":200}"#
+            ])
+            defer { emptySession.invalidateAndCancel() }
+            let emptyStore = NeteaseMusicStore(
+                client: NeteaseMusicClient(transport: NeteaseAccountClient(session: emptySession, deviceID: "FIXEDDEVICE12345678901234567890123456")),
+                directory: emptySongDetailDir,
+                defaults: defaults
+            )
+            await emptyStore.activate(saved, refresh: false)
+            emptyStore.playlists = store.playlists
+            await emptyStore.loadPlaylist(id: 902, force: true)
+            try await emptyStore.changeAccountPlaylist(902, change: .tracks(.prepend([104])))
+            await emptyStore.waitForCacheWrites()
+
+            XCTAssertEqual(emptyStore.details[902]?.orderedTrackIDs, [104, 101, 102])
+            XCTAssertEqual(emptyStore.details[902]?.songs.map(\.id), [101, 102])
+            XCTAssertEqual(emptyStore.details[902]?.loadedTrackCount, 2)
+            XCTAssertEqual(emptyStore.details[902]?.isComplete, false)
         }.value
     }
 
@@ -2344,7 +2611,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
             credential: try NeteaseCredential(musicU: "fixture-session")
         )
-        let store = NeteaseHomeStore(directory: directory)
+        let store = NeteaseHomeStore(directory: directory, artworkSession: self.offlineArtworkSession())
         await store.activate(session, refresh: false)
         XCTAssertFalse(store.canRequestHeartRecommendations)
 
@@ -2519,7 +2786,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "single"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "single"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2564,7 +2831,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "multi"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "multi"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2606,7 +2873,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "obscure"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "obscure"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2643,7 +2910,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "source-only"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "source-only"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2686,7 +2953,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "relay-batches"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "relay-batches"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2724,7 +2991,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "exhausted"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "exhausted"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2798,7 +3065,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-signed-in"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-signed-in"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2844,7 +3111,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-fallback"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-fallback"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2907,7 +3174,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-relay"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-relay"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -2950,7 +3217,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
             let client = NeteaseMusicClient(
                 transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
             )
-            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-parent-fallback"))
+            let store = NeteaseHomeStore(client: client, directory: directory.appending(path: "artist-parent-fallback"), artworkSession: self.offlineArtworkSession())
             let saved = NeteaseSavedSession(
                 profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
                 credential: try NeteaseCredential(musicU: "fixture-session")
@@ -3020,7 +3287,7 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         let client = NeteaseMusicClient(
             transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
         )
-        let artistStore = NeteaseArtistStore(client: client, directory: directory)
+        let artistStore = NeteaseArtistStore(client: client, directory: directory, artworkSession: self.offlineArtworkSession())
         let account = NeteaseAccount(
             readSession: { nil },
             saveSession: { _ in },

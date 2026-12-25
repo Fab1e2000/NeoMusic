@@ -3,6 +3,27 @@ import SQLite3
 
 actor NeteasePageCache {
     private static let databaseName = "content.sqlite"
+    private static let touchThrottleInterval: TimeInterval = 60
+    private static let protectedExactKeys: Set<String> = [
+        "library",
+        "feed",
+        "subscriptions",
+        "home-charts",
+        "home-roaming",
+        "home-followed",
+        "home-new-songs",
+        "style-categories",
+        "recommendations"
+    ]
+    private static let protectedKeyPrefixes: [String] = [
+        "daily:",
+        "style-daily:"
+    ]
+
+    private static func isProtectedKey(_ key: String) -> Bool {
+        if protectedExactKeys.contains(key) { return true }
+        return protectedKeyPrefixes.contains { key.hasPrefix($0) }
+    }
     private let directory: URL
     private let legacyDirectoryToDiscard: URL?
     private let capacity: Int
@@ -18,35 +39,87 @@ actor NeteasePageCache {
         self.legacyDirectoryToDiscard = legacyDirectoryToDiscard
     }
 
-    func load<Value: Decodable & Sendable>(_ type: Value.Type, scope: String, key: String) throws -> Value? {
-        try Task.checkCancellation()
-        let conn = try openConnection()
-        let query = try conn.loadStatement()
-        defer {
-            sqlite3_reset(query)
-            sqlite3_clear_bindings(query)
+    private static func isCorruptionCode(_ code: Int32) -> Bool {
+        let primary = code & 0xFF
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB
+    }
+
+    private func resetCorruptedDatabase() {
+        connection = nil
+        rowCount = nil
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let url = directory.appendingPathComponent(Self.databaseName + suffix)
+            try? FileManager.default.removeItem(at: url)
         }
-        try bind(scope, at: 1, to: query, database: conn.handle)
-        try bind(key, at: 2, to: query, database: conn.handle)
-        let status = sqlite3_step(query)
-        if status == SQLITE_DONE { return nil }
-        guard status == SQLITE_ROW else { throw failure(conn.handle, code: status) }
-        let data = zeroCopyPayload(query, column: 0)
-        try Task.checkCancellation()
+    }
+
+    private func withCorruptionRecovery<T>(_ operation: () throws -> T) throws -> T {
         do {
-            let value = try decoder.decode(type, from: data)
+            return try operation()
+        } catch let error as CacheError where Self.isCorruptionCode(error.code) {
+            resetCorruptedDatabase()
+            return try operation()
+        }
+    }
+
+    func load<Value: Decodable & Sendable>(_ type: Value.Type, scope: String, key: String) throws -> Value? {
+        try withCorruptionRecovery {
             try Task.checkCancellation()
-            return value
-        } catch {
-            if error is CancellationError { throw error }
-            sqlite3_reset(query)
-            sqlite3_clear_bindings(query)
-            try remove(scope: scope, key: key)
-            return nil
+            let conn = try openConnection()
+            let query = try conn.loadStatement()
+            var needsReset = true
+            defer {
+                if needsReset {
+                    sqlite3_reset(query)
+                    sqlite3_clear_bindings(query)
+                }
+            }
+            try bind(scope, at: 1, to: query, database: conn.handle)
+            try bind(key, at: 2, to: query, database: conn.handle)
+            let status = sqlite3_step(query)
+            if status == SQLITE_DONE { return nil }
+            guard status == SQLITE_ROW else { throw failure(conn.handle, code: status) }
+            let data = zeroCopyPayload(query, column: 0)
+            let updatedAt = sqlite3_column_double(query, 1)
+            try Task.checkCancellation()
+            do {
+                let value = try decoder.decode(type, from: data)
+                try Task.checkCancellation()
+                sqlite3_reset(query)
+                sqlite3_clear_bindings(query)
+                needsReset = false
+                let now = Date().timeIntervalSince1970
+                if !Self.isProtectedKey(key),
+                   now - updatedAt >= Self.touchThrottleInterval,
+                   let touch = try? conn.touchStatement() {
+                    defer {
+                        sqlite3_reset(touch)
+                        sqlite3_clear_bindings(touch)
+                    }
+                    _ = sqlite3_bind_double(touch, 1, now)
+                    try? bind(scope, at: 2, to: touch, database: conn.handle)
+                    try? bind(key, at: 3, to: touch, database: conn.handle)
+                    try? finish(touch, database: conn.handle)
+                }
+                return value
+            } catch {
+                if error is CancellationError { throw error }
+                sqlite3_reset(query)
+                sqlite3_clear_bindings(query)
+                needsReset = false
+                try remove(scope: scope, key: key)
+                return nil
+            }
         }
     }
 
     func loadRawBatch(scope: String, keys: [String]) throws -> [String: Data] {
+        try withCorruptionRecovery {
+            try loadRawBatchOnce(scope: scope, keys: keys)
+        }
+    }
+
+    private func loadRawBatchOnce(scope: String, keys: [String]) throws -> [String: Data] {
         try Task.checkCancellation()
         guard !keys.isEmpty else { return [:] }
         let conn = try openConnection()
@@ -74,6 +147,12 @@ actor NeteasePageCache {
     func save<Value: Encodable & Sendable>(_ value: Value, scope: String, key: String) throws {
         try Task.checkCancellation()
         let data = try encoder.encode(value)
+        try withCorruptionRecovery {
+            try saveEncoded(data, scope: scope, key: key)
+        }
+    }
+
+    private func saveEncoded(_ data: Data, scope: String, key: String) throws {
         try Task.checkCancellation()
         let conn = try openConnection()
         let database = conn.handle
@@ -124,6 +203,7 @@ actor NeteasePageCache {
         } else {
             currentCount = try queryRowCount(database: database)
         }
+        let nextRowCount: Int
         if currentCount > capacity {
             let trim = try conn.trimStatement()
             defer {
@@ -133,13 +213,14 @@ actor NeteasePageCache {
             try check(sqlite3_bind_int(trim, 1, Int32(capacity)), database: database)
             try finish(trim, database: database)
             let deleted = max(0, Int(sqlite3_changes(database)))
-            rowCount = max(0, currentCount - deleted)
+            nextRowCount = max(0, currentCount - deleted)
         } else {
-            rowCount = currentCount
+            nextRowCount = currentCount
         }
         try Task.checkCancellation()
         try execute("COMMIT", database: database)
         committed = true
+        rowCount = nextRowCount
     }
 
     func entries<Value: Decodable & Sendable>(_ type: Value.Type, scope: String, prefix: String) throws -> [String: Value] {
@@ -161,6 +242,15 @@ actor NeteasePageCache {
     }
 
     func reduceEntries<Value: Decodable & Sendable, Result: Sendable>(
+        _ type: Value.Type, scope: String, prefix: String, into initial: Result,
+        while shouldContinue: @Sendable (inout Result, String, Value) -> Bool
+    ) throws -> Result {
+        try withCorruptionRecovery {
+            try reduceEntriesOnce(type, scope: scope, prefix: prefix, into: initial, while: shouldContinue)
+        }
+    }
+
+    private func reduceEntriesOnce<Value: Decodable & Sendable, Result: Sendable>(
         _ type: Value.Type, scope: String, prefix: String, into initial: Result,
         while shouldContinue: @Sendable (inout Result, String, Value) -> Bool
     ) throws -> Result {
@@ -215,6 +305,12 @@ actor NeteasePageCache {
     }
 
     func remove(scope: String, key: String) throws {
+        try withCorruptionRecovery {
+            try removeOnce(scope: scope, key: key)
+        }
+    }
+
+    private func removeOnce(scope: String, key: String) throws {
         try Task.checkCancellation()
         let conn = try openConnection()
         let deletion = try conn.removeStatement()
@@ -231,6 +327,12 @@ actor NeteasePageCache {
     }
 
     func removeAll(scope: String) throws {
+        try withCorruptionRecovery {
+            try removeAllOnce(scope: scope)
+        }
+    }
+
+    private func removeAllOnce(scope: String) throws {
         try Task.checkCancellation()
         let conn = try openConnection()
         let deletion = try conn.removeAllStatement()
@@ -353,6 +455,7 @@ actor NeteasePageCache {
     private final class Connection {
         let handle: OpaquePointer
         private var cachedLoad: OpaquePointer?
+        private var cachedTouch: OpaquePointer?
         private var cachedUpdate: OpaquePointer?
         private var cachedInsert: OpaquePointer?
         private var cachedTrim: OpaquePointer?
@@ -374,7 +477,11 @@ actor NeteasePageCache {
         }
 
         func loadStatement() throws -> OpaquePointer {
-            try preparePersistent("SELECT payload FROM pageContent WHERE scope = ? AND cacheKey = ?", slot: &cachedLoad)
+            try preparePersistent("SELECT payload, updatedAt FROM pageContent WHERE scope = ? AND cacheKey = ?", slot: &cachedLoad)
+        }
+
+        func touchStatement() throws -> OpaquePointer {
+            try preparePersistent("UPDATE pageContent SET updatedAt = ? WHERE scope = ? AND cacheKey = ?", slot: &cachedTouch)
         }
 
         func updateStatement() throws -> OpaquePointer {
@@ -393,7 +500,15 @@ actor NeteasePageCache {
 
         func trimStatement() throws -> OpaquePointer {
             try preparePersistent("""
-                DELETE FROM pageContent WHERE rowid NOT IN (
+                DELETE FROM pageContent
+                WHERE cacheKey NOT IN (
+                    'library', 'feed', 'subscriptions', 'home-charts',
+                    'home-roaming', 'home-followed', 'home-new-songs',
+                    'style-categories', 'recommendations'
+                )
+                AND cacheKey NOT LIKE 'daily:%'
+                AND cacheKey NOT LIKE 'style-daily:%'
+                AND rowid NOT IN (
                     SELECT rowid FROM pageContent ORDER BY updatedAt DESC, rowid DESC LIMIT ?
                 )
                 """, slot: &cachedTrim)
@@ -409,6 +524,7 @@ actor NeteasePageCache {
 
         deinit {
             if let s = cachedLoad { sqlite3_finalize(s) }
+            if let s = cachedTouch { sqlite3_finalize(s) }
             if let s = cachedUpdate { sqlite3_finalize(s) }
             if let s = cachedInsert { sqlite3_finalize(s) }
             if let s = cachedTrim { sqlite3_finalize(s) }

@@ -1035,8 +1035,11 @@ final class NeteaseAccountTests: XCTestCase {
         }
         let storage = AccountTestStorage()
         storage.saved = NeteaseSavedSession(profile: first, credential: try credential("first"))
-        let music = NeteaseMusicStore(directory: directory, defaults: defaults)
-        let search = NeteaseSearchStore(defaults: defaults)
+        let artworkSession = PlayerTestFixtures.makeOfflineURLSession()
+        defer { artworkSession.invalidateAndCancel() }
+        let artworkCache = NeteaseArtworkCache(directory: directory.appendingPathComponent("Artwork"), session: artworkSession)
+        let music = NeteaseMusicStore(directory: directory, defaults: defaults, artworkCache: artworkCache)
+        let search = NeteaseSearchStore(defaults: defaults, artworkCache: artworkCache)
         let account = NeteaseAccount(readSession: { try await storage.read() },
             saveSession: { try await storage.save($0) }, deleteSession: { try await storage.delete() },
             validateCredential: { _ in self.first }, cachedAvatar: { _ in nil },

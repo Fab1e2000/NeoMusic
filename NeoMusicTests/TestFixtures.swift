@@ -41,6 +41,12 @@ import XCTest
             root: root, resolveAudioURL: { _ in nil }))
     }
 
+    nonisolated static func makeOfflineURLSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineTestURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
     static func artwork() -> UIImage {
         UIGraphicsImageRenderer(size: CGSize(width: 120, height: 120)).image { context in
             UIColor.systemBlue.setFill()
@@ -79,4 +85,13 @@ actor SessionActivation {
         await fulfillment(of: [activation], timeout: 10)
         return try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
     }
+}
+
+final class OfflineTestURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+    override func stopLoading() {}
 }

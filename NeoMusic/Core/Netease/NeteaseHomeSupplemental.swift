@@ -63,13 +63,35 @@ enum NeteaseHomeSupplemental {
         }
         let data: Payload
         var block: NeteaseHomeFeed.Block {
-            var seen = Set<Int64>()
+            var seen = Set<String>()
             let resources = data.newWorks.compactMap { work -> NeteaseHomeFeed.Resource? in
-                guard ["album", "song"].contains(work.blockType) else { return nil }
-                let id = work.albumId ?? (work.blockType == "album" ? work.blockTitle.resourceId : 0)
-                guard id > 0, !work.blockTitle.resourceName.isEmpty, seen.insert(id).inserted else { return nil }
-                return .init(type: "album", id: id, title: work.blockTitle.resourceName,
-                             artist: work.blockTitle.artistName, image: work.blockTitle.resourcePicUrl)
+                guard ["album", "song"].contains(work.blockType),
+                      !work.blockTitle.resourceName.isEmpty else { return nil }
+                if let albumID = work.albumId, albumID > 0 {
+                    guard seen.insert("album:\(albumID)").inserted else { return nil }
+                    return .init(type: "album", id: albumID, title: work.blockTitle.resourceName,
+                                 artist: work.blockTitle.artistName, image: work.blockTitle.resourcePicUrl)
+                }
+                if work.blockType == "album", work.blockTitle.resourceId > 0 {
+                    let albumID = work.blockTitle.resourceId
+                    guard seen.insert("album:\(albumID)").inserted else { return nil }
+                    return .init(type: "album", id: albumID, title: work.blockTitle.resourceName,
+                                 artist: work.blockTitle.artistName, image: work.blockTitle.resourcePicUrl)
+                }
+                if work.blockType == "song", work.blockTitle.resourceId > 0 {
+                    let songID = work.blockTitle.resourceId
+                    guard seen.insert("song:\(songID)").inserted else { return nil }
+                    let song = NeteaseMusicSong(
+                        id: songID,
+                        title: work.blockTitle.resourceName,
+                        artist: work.blockTitle.artistName,
+                        album: "",
+                        artworkURL: NeteaseMusicClient.url(work.blockTitle.resourcePicUrl),
+                        duration: 0
+                    )
+                    return NeteaseHomeFeed.Resource(song: song)
+                }
+                return nil
             }
             return NeteaseHomeSupplemental.block(code: "NEOMUSIC_FOLLOWED_RELEASES", title: "你关注的艺人新动向", resources: resources)
         }
@@ -181,8 +203,13 @@ extension NeteaseMusicClient {
         }
         var missingIDs: [Int64] = []
         var seenMissing = Set<Int64>()
+        var missingSongIDs: [Int64] = []
+        var seenMissingSongs = Set<Int64>()
         for resource in block.resources where resource.artworkURL == nil {
-            if let id = resource.numericID, covers[id] == nil, seenMissing.insert(id).inserted {
+            if let song = resource.song, song.id > 0 {
+                if seenMissingSongs.insert(song.id).inserted { missingSongIDs.append(song.id) }
+            } else if resource.resourceType == "album",
+                      let id = resource.numericID, covers[id] == nil, seenMissing.insert(id).inserted {
                 missingIDs.append(id)
             }
         }
@@ -214,9 +241,20 @@ extension NeteaseMusicClient {
             }
             for (id, url) in fetched { covers[id] = url }
         }
+        var fetchedSongs: [Int64: NeteaseMusicSong] = [:]
+        if !missingSongIDs.isEmpty,
+           let details = try? await songs(ids: missingSongIDs, credential: credential) {
+            for item in details { fetchedSongs[item.id] = item }
+        }
         try Task.checkCancellation()
-        let resources = block.resources.map { resource in
-            NeteaseHomeFeed.Resource(type: "album", id: resource.numericID ?? 0,
+        let resources = block.resources.map { resource -> NeteaseHomeFeed.Resource in
+            if let song = resource.song {
+                if let enriched = fetchedSongs[song.id] {
+                    return NeteaseHomeFeed.Resource(song: enriched)
+                }
+                return resource
+            }
+            return NeteaseHomeFeed.Resource(type: resource.resourceType ?? "album", id: resource.numericID ?? 0,
                 title: resource.uiElement?.mainTitle?.title ?? "",
                 artist: resource.uiElement?.subTitle?.title ?? "",
                 image: (resource.artworkURL ?? resource.numericID.flatMap { covers[$0] })?.absoluteString)

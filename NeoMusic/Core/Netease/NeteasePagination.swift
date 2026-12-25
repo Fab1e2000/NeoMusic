@@ -17,6 +17,7 @@ enum NeteasePagination {
             let previousCount = result.count
             result += page.items.filter { seen.insert(id($0)).inserted }
             if !page.hasMore { return result }
+            if page.items.isEmpty, offset > 0 { return result }
             guard result.count > previousCount, page.advance > 0 else { throw NeteaseAccountError.invalidResponse }
             offset += page.advance
         }

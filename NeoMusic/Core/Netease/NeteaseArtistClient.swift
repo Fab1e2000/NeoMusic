@@ -40,15 +40,25 @@ struct NeteaseArtistAlbumDetail: Codable, Sendable {
 
 extension NeteaseMusicClient {
     @concurrent func songDetail(id: Int64, credential: NeteaseCredential?) async throws -> NeteaseMusicSong {
-        struct Response: Decodable { let songs: [Song] }
+        struct Response: Decodable {
+            let songs: [Song]
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         let response: Response = try await read("/api/v3/song/detail", ["c": "[{\"id\":\(id)}]"], credential)
         guard let song = response.songs.first(where: { $0.id == id }) else { throw NeteaseAccountError.invalidResponse }
-        return song.model
+        let privileges = NeteaseSongPayload.privilegeMap([response.privileges])
+        return song.model(privileges: privileges)
     }
     @concurrent func artistDetail(id: Int64, credential: NeteaseCredential?) async throws -> NeteaseArtistDetail {
-        struct Response: Decodable { let artist: ArtistDTO; let hotSongs: [Song] }
+        struct Response: Decodable {
+            let artist: ArtistDTO
+            let hotSongs: [Song]
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         let response: Response = try await read("/api/v1/artist/\(id)", [:], credential)
-        return .init(artist: response.artist.model, biography: response.artist.briefDesc ?? "", songs: response.hotSongs.map(\.model))
+        let privileges = NeteaseSongPayload.privilegeMap([response.privileges])
+        return .init(artist: response.artist.model, biography: response.artist.briefDesc ?? "",
+                     songs: response.hotSongs.map { $0.model(privileges: privileges) })
     }
     @concurrent func artistPortraitURL(id: Int64, credential: NeteaseCredential?) async throws -> URL? {
         struct Response: Decodable {
@@ -81,9 +91,14 @@ extension NeteaseMusicClient {
         return response.artists.map(\.model)
     }
     @concurrent func albumDetail(id: Int64, credential: NeteaseCredential?) async throws -> NeteaseArtistAlbumDetail {
-        struct Response: Decodable { let album: AlbumDTO; let songs: [Song] }
+        struct Response: Decodable {
+            let album: AlbumDTO
+            let songs: [Song]
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         let response: Response = try await read("/api/v1/album/\(id)", [:], credential)
-        return .init(album: response.album.model, songs: response.songs.map(\.model))
+        let privileges = NeteaseSongPayload.privilegeMap([response.privileges])
+        return .init(album: response.album.model, songs: response.songs.map { $0.model(privileges: privileges) })
     }
     @concurrent func subscribedArtists(credential: NeteaseCredential) async throws -> [NeteaseArtistReference] {
         struct Response: Decodable { let data: [ArtistDTO]; let hasMore: Bool }

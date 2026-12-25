@@ -64,17 +64,43 @@ import AVFoundation
 
     func reset() {
         pitch.rate = 1
+        pitch.bypass = true
         overlapGain = 1
         updateOutputVolume()
         for band in eq.bands { band.gain = 0 }
         eq.bypass = true
     }
 
+    func prepareForTransition(_ plan: AutoMixTransitionPlan, deck: Deck) {
+        let outgoing = deck == .outgoing
+        let rates = outgoing ? (1.0, plan.outgoingEndPlaybackRate) : (plan.incomingStartPlaybackRate, 1.0)
+        let needsPitch = abs(rates.0 - 1.0) > 0.0001 || abs(rates.1 - 1.0) > 0.0001
+        if needsPitch {
+            pitch.rate = Float(rates.0)
+            if pitch.bypass { pitch.bypass = false }
+        } else {
+            pitch.rate = 1
+            if !pitch.bypass { pitch.bypass = true }
+        }
+    }
+
     func apply(_ plan: AutoMixTransitionPlan, deck: Deck, progress: Double) {
         let outgoing = deck == .outgoing
         let rates = outgoing ? (1.0, plan.outgoingEndPlaybackRate) : (plan.incomingStartPlaybackRate, 1.0)
-        if rates.0 != 1 || rates.1 != 1, pitch.bypass { pitch.bypass = false }
-        pitch.rate = AutoMixTempoEnvelope.playbackRate(at: progress, startRate: rates.0, endRate: rates.1)
+        let targetRate = AutoMixTempoEnvelope.playbackRate(at: progress, startRate: rates.0, endRate: rates.1)
+        let needsPitch = abs(rates.0 - 1.0) > 0.0001 || abs(rates.1 - 1.0) > 0.0001
+        if needsPitch {
+            if !outgoing && progress >= 1.0 && abs(Double(targetRate) - 1.0) <= 0.0005 {
+                pitch.rate = 1
+                if !pitch.bypass { pitch.bypass = true }
+            } else {
+                if pitch.bypass { pitch.bypass = false }
+                pitch.rate = targetRate
+            }
+        } else {
+            pitch.rate = 1
+            if !pitch.bypass { pitch.bypass = true }
+        }
         let gains = AutoMixFadeEnvelope.gains(at: progress)
         let clampedProgress = Float(min(max(progress, 0), 1))
         let smooth = clampedProgress * clampedProgress * (3 - 2 * clampedProgress)

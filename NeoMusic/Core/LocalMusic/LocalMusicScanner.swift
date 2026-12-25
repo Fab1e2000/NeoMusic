@@ -66,13 +66,45 @@ actor LocalMusicScanner {
         return root
     }
 
-    private static func folderDisc(_ name: String) -> Int {
+    private static func explicitDiscFolderNumber(_ name: String) -> Int? {
         let lower = name.lowercased()
         for prefix in ["disc", "disk", "cd"] where lower.hasPrefix(prefix) {
             let number = lower.dropFirst(prefix.count).trimmingCharacters(in: Self.folderDiscTrimCharacters)
             if !number.isEmpty, number.allSatisfy(\.isNumber), let value = Int(number), value > 0 { return value }
         }
-        return 1
+        return nil
+    }
+
+    private static func folderDisc(_ name: String) -> Int {
+        explicitDiscFolderNumber(name) ?? 1
+    }
+
+    private static func resolveAlbumIdentity(
+        taggedAlbum: String,
+        directoryID: String,
+        leafDirectoryName: String
+    ) -> (album: String, albumDirectory: String?) {
+        let trimmedTag = taggedAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validTag = (!trimmedTag.isEmpty && trimmedTag != "——") ? trimmedTag : nil
+        guard !directoryID.isEmpty else {
+            return (validTag ?? "", nil)
+        }
+        var effectiveDirectory = directoryID
+        var fallbackFolderAlbum = leafDirectoryName
+        if explicitDiscFolderNumber(leafDirectoryName) != nil,
+           let slash = directoryID.lastIndex(of: "/"),
+           slash > directoryID.startIndex {
+            let parentDirectory = String(directoryID[..<slash])
+            if !parentDirectory.isEmpty {
+                effectiveDirectory = parentDirectory
+                if let parentSlash = parentDirectory.lastIndex(of: "/") {
+                    fallbackFolderAlbum = String(parentDirectory[parentDirectory.index(after: parentSlash)...])
+                } else {
+                    fallbackFolderAlbum = parentDirectory
+                }
+            }
+        }
+        return (validTag ?? fallbackFolderAlbum, effectiveDirectory)
     }
 
     static func storeArtwork(_ data: Data, in directory: URL) throws -> String {
@@ -267,7 +299,10 @@ actor LocalMusicScanner {
             } else {
                 let components = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
                 guard components.starts(with: rootComponents), components.count > rootComponents.count else {
-                    throw CocoaError(.fileReadInvalidFileName)
+                    let invalidName = url.lastPathComponent
+                    result.failures.append(invalidName)
+                    result.issues.append("\(invalidName)：文件路径不在音乐目录中。")
+                    continue
                 }
                 relative = components.dropFirst(rootComponents.count).joined(separator: "/")
                 directoryID = components.dropFirst(rootComponents.count).dropLast().joined(separator: "/")
@@ -308,7 +343,7 @@ actor LocalMusicScanner {
                     cover = (coverFiles, signature)
                     directoryCover = (directoryID, coverFiles, signature)
                 }
-                let fingerprint = LocalFileFingerprint(version: 2, size: values.fileSize ?? 0, modified: values.contentModificationDate, covers: cover.signature)
+                let fingerprint = LocalFileFingerprint(version: 3, size: values.fileSize ?? 0, modified: values.contentModificationDate, covers: cover.signature)
                 if let old = previous[relative], old.fingerprint == fingerprint {
                     orderedSlots.append(try artworkStorage.externalize(old))
                     result.reusedCount += 1
@@ -391,15 +426,20 @@ actor LocalMusicScanner {
                             checkedCoverArtwork = (item.directoryID, metadata.artworkData, artworkKey)
                         }
                     }
+                    let resolvedAlbum = Self.resolveAlbumIdentity(
+                        taggedAlbum: metadata.album,
+                        directoryID: item.directoryID,
+                        leafDirectoryName: item.directory.lastPathComponent
+                    )
                     orderedSlots[item.slotIndex] = LocalTrack(
                         id: item.relative,
                         title: metadata.title.isEmpty ? item.url.deletingPathExtension().lastPathComponent : metadata.title,
                         artist: metadata.artist.isEmpty ? "未知艺人" : metadata.artist,
-                        album: item.directory.lastPathComponent,
+                        album: resolvedAlbum.album,
                         albumArtist: metadata.albumArtist.isEmpty ? (metadata.artist.isEmpty ? "未知艺人" : metadata.artist) : metadata.albumArtist,
                         trackNumber: metadata.trackNumber, duration: metadata.duration, artworkData: metadata.artworkData,
                         addedDate: previous[item.relative]?.addedDate ?? item.creationDate ?? .distantPast,
-                        albumDirectory: item.directoryID,
+                        albumDirectory: resolvedAlbum.albumDirectory,
                         discNumber: metadata.discNumber > 0 ? metadata.discNumber : Self.folderDisc(item.directory.lastPathComponent),
                         fingerprint: item.fingerprint, artworkKey: artworkKey, year: metadata.year)
                 } catch is CancellationError { throw CancellationError() }

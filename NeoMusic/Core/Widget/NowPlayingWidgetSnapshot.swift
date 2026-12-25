@@ -60,6 +60,18 @@ enum NowPlayingWidgetStore {
     private static let directoryName = "NowPlayingWidget"
     private static let snapshotFileName = "snapshot.json"
     private static let artworkDirectoryName = "Artwork"
+    private final class LegacyCleanupTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cleanedPaths: Set<String> = []
+
+        func markFirstAttempt(path: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cleanedPaths.insert(path).inserted
+        }
+    }
+
+    private static let legacyCleanupTracker = LegacyCleanupTracker()
 
     static func sharedContainerURL(appGroupID: String = NowPlayingWidgetConstants.appGroupID,
                                    fileManager: FileManager = .default) -> URL? {
@@ -71,8 +83,27 @@ enum NowPlayingWidgetStore {
         guard let root = baseURL ?? sharedContainerURL(fileManager: fileManager) else { return nil }
         return root
             .appending(path: "Library", directoryHint: .isDirectory)
+            .appending(path: "Application Support", directoryHint: .isDirectory)
+            .appending(path: directoryName, directoryHint: .isDirectory)
+    }
+
+    private static func legacyWidgetDirectoryURL(baseURL: URL? = nil,
+                                                 fileManager: FileManager = .default) -> URL? {
+        guard let root = baseURL ?? sharedContainerURL(fileManager: fileManager) else { return nil }
+        return root
+            .appending(path: "Library", directoryHint: .isDirectory)
             .appending(path: "Caches", directoryHint: .isDirectory)
             .appending(path: directoryName, directoryHint: .isDirectory)
+    }
+
+    private static func removeLegacyDirectoryIfNeeded(baseURL: URL?, fileManager: FileManager) {
+        guard let legacyDirectory = legacyWidgetDirectoryURL(baseURL: baseURL, fileManager: fileManager) else {
+            return
+        }
+        let path = legacyDirectory.standardizedFileURL.path
+        let shouldClean = legacyCleanupTracker.markFirstAttempt(path: path)
+        guard shouldClean, fileManager.fileExists(atPath: path) else { return }
+        try? fileManager.removeItem(at: legacyDirectory)
     }
 
     static func snapshotURL(baseURL: URL? = nil, fileManager: FileManager = .default) -> URL? {
@@ -117,10 +148,15 @@ enum NowPlayingWidgetStore {
         }
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            var dirToExclude = directory
+            var resourceValues = URLResourceValues()
+            resourceValues.isExcludedFromBackup = true
+            try? dirToExclude.setResourceValues(resourceValues)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(snapshot)
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            removeLegacyDirectoryIfNeeded(baseURL: baseURL, fileManager: fileManager)
             return true
         } catch {
             return false

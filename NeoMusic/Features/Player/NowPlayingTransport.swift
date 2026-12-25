@@ -98,7 +98,8 @@ extension NowPlayingModel {
               requestedNext?.needsNetwork == true else { return }
         if let audio {
             if audio.isCrossfading || audio.autoMixHandoff != nil { return }
-            if audio.duration > 0, audio.duration - audio.elapsed <= 6 { return }
+            let guardWindow = max(6.0, isConservativeCrossfadeEnabled ? crossfadeDuration + 2.0 : 6.0)
+            if audio.duration > 0, audio.duration - audio.elapsed <= guardWindow { return }
         }
         clearNextPreparation()
         prepareNext()
@@ -127,8 +128,15 @@ extension NowPlayingModel {
             let song = suspended[index].song
             if let offline = offlineSong?(song.id) {
                 suspended[index].song = mergingFavorite(into: offline, from: pendingRestoredSongs[song.id]?.song ?? song)
-            } else if song.onlineOwnerID == ownerID, let snapshot = pendingRestoredSongs[song.id] {
+                unavailableIDs.remove(song.id)
+                offlineSongIDs.insert(song.id)
+            } else if let owner = song.onlineOwnerID, owner == ownerID, let snapshot = pendingRestoredSongs[song.id] {
                 suspended[index].song = snapshot.song
+                if suspended[index].song.unavailabilityReason == nil {
+                    unavailableIDs.remove(song.id)
+                }
+            } else if let owner = song.onlineOwnerID, owner == ownerID, song.unavailabilityReason == nil {
+                unavailableIDs.remove(song.id)
             }
         }
         pendingRestoredSongs = [:]
@@ -245,9 +253,12 @@ extension NowPlayingModel {
                         onReplacementFailure: ((String) -> Void)? = nil) {
         guard hasCurrent, let resolveResource else { return }
         let trackTag = Self.diagnosticTrackTag(current)
+        let isSeamlessDownloadSwap = replacing && requiringDownloadedFile
         AppLogger.playback.notice("player.resource.request track=\(trackTag, privacy: .public) replacing=\(replacing) resume=\(position > 0) target=\(Int(position))")
         cancelPlaybackRetry(resetCount: resetRetries)
-        clearNextPreparation()
+        if !isSeamlessDownloadSwap {
+            clearNextPreparation()
+        }
         if offlineSong?(current.id) == nil, let owner = current.onlineOwnerID,
            (hasResolvedOnlineIdentity ? owner != resolvedOnlineOwnerID : unavailableIDs.contains(current.id)) {
             resourceRevision = UUID()
@@ -366,6 +377,11 @@ extension NowPlayingModel {
                         self.isPlaying = false
                         self.configuringAudio = false
                     }
+                    if isSeamlessDownloadSwap, !replacementSwapped, playbackError == nil {
+                        AppLogger.playback.notice("player.resource.hot_swap_skipped track=\(trackTag, privacy: .public)")
+                        self.syncTransport()
+                        return
+                    }
                     if let onReplacementFailure, !replacementSwapped, playbackError == nil {
                         onReplacementFailure(actionableMessage ?? "请稍后重试。")
                     } else {
@@ -381,10 +397,8 @@ extension NowPlayingModel {
     func ensureAudioEngine() -> LocalPlaybackEngine {
         if let audio { return audio }
         let engine = makeAudioEngine()
-        engine.autoMixThreshold = autoMixThreshold
-        engine.autoMixEnabled = isAutoMixEnabled
-        engine.crossfadeEnabled = false
         audio = engine
+        syncSongTransitionToAudio()
         engine.onStateChange = { [weak self] in self?.syncTransport() }
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
         engine.onAdvancedResource = { [weak self] advancedResource, handoff in
@@ -458,7 +472,7 @@ extension NowPlayingModel {
         preparedEntry = nil
         requestedNext = nil
         currentIndex = index
-        userQueuedIDs.remove(entry)
+        currentEntryWasUserQueued = userQueuedIDs.remove(entry) != nil
         playbackGeneration &+= 1
         lastAutoMixHandoff = handoff.map { (outgoing, $0, playbackGeneration) }
         history.carryRecording(for: entry, to: playbackGeneration)
@@ -529,7 +543,7 @@ extension NowPlayingModel {
                               disablesAutoMix: disablesAutoMix)
             return
         }
-        guard !resolvingResource, hasCurrent, loadedEntry == currentEntryID, let next,
+        guard (!resolvingResource || loadedEntry == currentEntryID), hasCurrent, loadedEntry == currentEntryID, let next,
               !unavailableIDs.contains(occurrences[next].song.id), !Self.blocksPlayback(occurrences[next].song) else {
             clearNextPreparation()
             return
@@ -608,16 +622,21 @@ extension NowPlayingModel {
         }
         if resolveResource != nil { prepareNext() }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
-        let rate = timelineAnchor.rate
+        let target = nowPlayingTarget
+        let rate = target?.timeline.rate ?? timelineAnchor.rate
         let rateChanged = lastPublishedPlaybackRate.map { last in
             (rate == 0) != (last == 0) || abs(rate - last) > 0.08
         } ?? true
-        if publishNowPlaying || rateChanged { updateNowPlaying() }
+        let entryChanged = target?.entryID != lastPublishedEntryID
+        if publishNowPlaying || rateChanged || entryChanged { updateNowPlaying() }
     }
 
     private func handleEnginePlaybackError(_ error: String, audio: LocalPlaybackEngine) {
         pauseReportingSegment()
-        let resumePosition = max(0, audio.elapsed)
+        let rawResumePosition = max(0, audio.elapsed)
+        let resumePosition: Double = (audio.duration > 2 && rawResumePosition >= audio.duration - 1.5)
+            ? max(0, audio.duration - 2.0)
+            : rawResumePosition
         if abs(elapsed - resumePosition) > 0.0001 {
             updatingTime = true
             elapsed = resumePosition
@@ -667,8 +686,20 @@ extension NowPlayingModel {
 
     func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {
         guard position.isFinite else { return }
+        if let destination = activeAutoMixDestination {
+            let limit = destination.timing.incomingTimeline.duration
+            let target = limit > 0 ? min(limit, max(0, position)) : max(0, position)
+            select(destination.index, at: target)
+            return
+        }
         lastAutoMixHandoff = nil
-        let target = max(0, position)
+        let raw = max(0, position)
+        let target: Double
+        if let audioDur = audio?.duration, audioDur > 0 {
+            target = min(audioDur, raw)
+        } else {
+            target = raw
+        }
         AppLogger.playback.notice("action.playback.seek target=\(Int(target))")
         recordReportingSeek(to: target)
         storedElapsed = target

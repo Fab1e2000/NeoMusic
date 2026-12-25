@@ -7,6 +7,7 @@
 #include <libavutil/opt.h>
 #include <libavutil/channel_layout.h>
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,10 @@ struct FFAudioDecoder {
 
     int out_sample_rate;
     int out_channels;
+
+    int swr_in_sample_rate;
+    enum AVSampleFormat swr_in_sample_fmt;
+    AVChannelLayout swr_in_ch_layout;
 
     // Overflow staging buffer for decoded Float32 interleaved samples
     float *staging;
@@ -93,6 +98,9 @@ static void close_internal(FFAudioDecoder *decoder) {
     if (decoder->swr_ctx) {
         swr_free(&decoder->swr_ctx);
     }
+    av_channel_layout_uninit(&decoder->swr_in_ch_layout);
+    decoder->swr_in_sample_rate = 0;
+    decoder->swr_in_sample_fmt = AV_SAMPLE_FMT_NONE;
     if (decoder->codec_ctx) {
         avcodec_free_context(&decoder->codec_ctx);
     }
@@ -135,6 +143,7 @@ FFAudioDecoder *ff_audio_create(void) {
     FFAudioDecoder *decoder = (FFAudioDecoder *)calloc(1, sizeof(FFAudioDecoder));
     if (!decoder) return NULL;
     decoder->audio_stream_index = -1;
+    decoder->swr_in_sample_fmt = AV_SAMPLE_FMT_NONE;
     atomic_init(&decoder->interrupted, 0);
     av_log_set_level(AV_LOG_ERROR);
     return decoder;
@@ -166,6 +175,68 @@ static int ensure_staging_capacity(FFAudioDecoder *decoder, int required_frames)
     if (!buf) return AVERROR(ENOMEM);
     decoder->staging = buf;
     decoder->staging_capacity_frames = new_cap;
+    return 0;
+}
+
+static int configure_resampler(
+    FFAudioDecoder *decoder,
+    int in_sample_rate,
+    enum AVSampleFormat in_sample_fmt,
+    const AVChannelLayout *in_layout
+) {
+    if (!decoder) return AVERROR(EINVAL);
+    int effective_rate = in_sample_rate > 0 ? in_sample_rate : decoder->out_sample_rate;
+    enum AVSampleFormat effective_fmt = (in_sample_fmt != AV_SAMPLE_FMT_NONE) ? in_sample_fmt : AV_SAMPLE_FMT_FLTP;
+
+    AVChannelLayout out_ch_layout = {0};
+    av_channel_layout_default(&out_ch_layout, decoder->out_channels);
+
+    AVChannelLayout resolved_in_layout = {0};
+    if (in_layout && in_layout->nb_channels > 0) {
+        int copy_ret = av_channel_layout_copy(&resolved_in_layout, in_layout);
+        if (copy_ret < 0) {
+            av_channel_layout_uninit(&out_ch_layout);
+            return copy_ret;
+        }
+    } else {
+        av_channel_layout_default(&resolved_in_layout, 2);
+    }
+
+    SwrContext *new_swr = NULL;
+    int ret = swr_alloc_set_opts2(
+        &new_swr,
+        &out_ch_layout,
+        AV_SAMPLE_FMT_FLT,
+        decoder->out_sample_rate,
+        &resolved_in_layout,
+        effective_fmt,
+        effective_rate,
+        0,
+        NULL
+    );
+    av_channel_layout_uninit(&out_ch_layout);
+
+    if (ret < 0 || !new_swr) {
+        av_channel_layout_uninit(&resolved_in_layout);
+        if (new_swr) swr_free(&new_swr);
+        return ret < 0 ? ret : AVERROR(ENOMEM);
+    }
+
+    ret = swr_init(new_swr);
+    if (ret < 0) {
+        av_channel_layout_uninit(&resolved_in_layout);
+        swr_free(&new_swr);
+        return ret;
+    }
+
+    if (decoder->swr_ctx) {
+        swr_free(&decoder->swr_ctx);
+    }
+    av_channel_layout_uninit(&decoder->swr_in_ch_layout);
+    decoder->swr_ctx = new_swr;
+    decoder->swr_in_sample_rate = effective_rate;
+    decoder->swr_in_sample_fmt = effective_fmt;
+    decoder->swr_in_ch_layout = resolved_in_layout;
     return 0;
 }
 
@@ -290,36 +361,12 @@ int ff_audio_open(
         return ret;
     }
 
-    AVChannelLayout out_ch_layout;
-    av_channel_layout_default(&out_ch_layout, out_channels);
-
-    AVChannelLayout in_ch_layout;
-    if (decoder->codec_ctx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&in_ch_layout, &decoder->codec_ctx->ch_layout);
-    } else {
-        av_channel_layout_default(&in_ch_layout, 2);
-    }
-
-    ret = swr_alloc_set_opts2(
-        &decoder->swr_ctx,
-        &out_ch_layout,
-        AV_SAMPLE_FMT_FLT,
-        out_sample_rate,
-        &in_ch_layout,
+    ret = configure_resampler(
+        decoder,
+        decoder->codec_ctx->sample_rate,
         decoder->codec_ctx->sample_fmt,
-        decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : out_sample_rate,
-        0,
-        NULL
+        &decoder->codec_ctx->ch_layout
     );
-    av_channel_layout_uninit(&out_ch_layout);
-    av_channel_layout_uninit(&in_ch_layout);
-
-    if (ret < 0 || !decoder->swr_ctx) {
-        close_internal(decoder);
-        return ret < 0 ? ret : AVERROR(ENOMEM);
-    }
-
-    ret = swr_init(decoder->swr_ctx);
     if (ret < 0) {
         close_internal(decoder);
         return ret;
@@ -359,8 +406,8 @@ int ff_audio_seek(FFAudioDecoder *decoder, double target_seconds) {
             ret = av_seek_frame(decoder->fmt_ctx, decoder->audio_stream_index, target_ts, AVSEEK_FLAG_BACKWARD);
         }
     }
-    if (ret < 0 && (target_seconds > 0.0 || tb_sec <= 0.0)) {
-        // Fallback to AV_TIME_BASE seek if stream-indexed seek fails or time_base is invalid.
+    if (ret < 0) {
+        // Fallback to AV_TIME_BASE seek (including target_seconds == 0.0 replay) if stream-indexed seek fails.
         int64_t fallback_ts = (int64_t)llround(target_seconds * (double)AV_TIME_BASE);
         ret = av_seek_frame(decoder->fmt_ctx, -1, fallback_ts, AVSEEK_FLAG_BACKWARD);
     }
@@ -393,9 +440,11 @@ static int flush_resampler_into_staging(FFAudioDecoder *decoder) {
         return FF_AUDIO_EOF;
     }
     decoder->draining_resampler = true;
-    int in_sample_rate = (decoder->codec_ctx && decoder->codec_ctx->sample_rate > 0)
-        ? decoder->codec_ctx->sample_rate
-        : decoder->out_sample_rate;
+    int in_sample_rate = decoder->swr_in_sample_rate > 0
+        ? decoder->swr_in_sample_rate
+        : ((decoder->codec_ctx && decoder->codec_ctx->sample_rate > 0)
+            ? decoder->codec_ctx->sample_rate
+            : decoder->out_sample_rate);
     int64_t delay = swr_get_delay(decoder->swr_ctx, in_sample_rate);
     int max_out = (int)av_rescale_rnd(
         delay + 64,
@@ -432,6 +481,29 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
 
         int ret = avcodec_receive_frame(decoder->codec_ctx, decoder->frame);
         if (ret == 0) {
+            int frame_rate = decoder->frame->sample_rate > 0
+                ? decoder->frame->sample_rate
+                : (decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : decoder->out_sample_rate);
+            enum AVSampleFormat frame_fmt = (decoder->frame->format >= 0)
+                ? (enum AVSampleFormat)decoder->frame->format
+                : decoder->codec_ctx->sample_fmt;
+            const AVChannelLayout *frame_layout = (decoder->frame->ch_layout.nb_channels > 0)
+                ? &decoder->frame->ch_layout
+                : &decoder->codec_ctx->ch_layout;
+
+            bool layout_changed = (frame_layout->nb_channels > 0)
+                && (decoder->swr_in_ch_layout.nb_channels <= 0
+                    || av_channel_layout_compare(frame_layout, &decoder->swr_in_ch_layout) != 0);
+            if (!decoder->swr_ctx
+                || frame_rate != decoder->swr_in_sample_rate
+                || frame_fmt != decoder->swr_in_sample_fmt
+                || layout_changed) {
+                if (configure_resampler(decoder, frame_rate, frame_fmt, frame_layout) < 0) {
+                    av_frame_unref(decoder->frame);
+                    return FF_AUDIO_ERROR;
+                }
+            }
+
             int64_t best_ts = decoder->frame->best_effort_timestamp;
             double frame_pts = decoder->current_pts_seconds;
             double tb_sec = valid_time_base_seconds(decoder->time_base);
@@ -444,7 +516,7 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
                 }
             }
 
-            int in_sample_rate = decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : decoder->out_sample_rate;
+            int in_sample_rate = decoder->swr_in_sample_rate > 0 ? decoder->swr_in_sample_rate : decoder->out_sample_rate;
             int64_t delay = swr_get_delay(decoder->swr_ctx, in_sample_rate);
             int max_out = (int)av_rescale_rnd(
                 delay + decoder->frame->nb_samples,
@@ -663,10 +735,56 @@ struct FFPCMRingBuffer {
     _Atomic uint64_t read_pos;
     _Atomic uint64_t write_pos;
     _Atomic uint64_t active_session_id;
+    _Atomic uint64_t pts_seq;
     _Atomic uint64_t pts_anchor_pos;
     _Atomic uint64_t head_pts_bits;
     _Atomic uint32_t in_read;
+    // Acquired ONLY on non-RT threads (`ff_pcm_ring_write` & `ff_pcm_ring_reset`) to prevent
+    // an exiting previous session's decode thread from racing with a new session's reset.
+    pthread_mutex_t write_mutex;
 };
+
+static inline void ff_pcm_ring_lock_writer(FFPCMRingBuffer *ring) {
+    pthread_mutex_lock(&ring->write_mutex);
+}
+
+static inline void ff_pcm_ring_unlock_writer(FFPCMRingBuffer *ring) {
+    pthread_mutex_unlock(&ring->write_mutex);
+}
+
+static inline void ff_pcm_ring_store_pts_anchor(FFPCMRingBuffer *ring, uint64_t anchor_pos, double pts_seconds) {
+    uint64_t seq = atomic_load_explicit(&ring->pts_seq, memory_order_relaxed);
+    atomic_store_explicit(&ring->pts_seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&ring->pts_anchor_pos, anchor_pos, memory_order_relaxed);
+    atomic_store_explicit(&ring->head_pts_bits, ff_double_to_bits(pts_seconds), memory_order_relaxed);
+    atomic_store_explicit(&ring->pts_seq, seq + 2, memory_order_release);
+}
+
+static inline void ff_pcm_ring_load_pts_anchor(const FFPCMRingBuffer *ring, uint64_t *out_anchor_pos, double *out_anchor_pts) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t seq1 = atomic_load_explicit(&ring->pts_seq, memory_order_acquire);
+        if ((seq1 & 1u) != 0) continue;
+        uint64_t pos = atomic_load_explicit(&ring->pts_anchor_pos, memory_order_acquire);
+        uint64_t bits = atomic_load_explicit(&ring->head_pts_bits, memory_order_acquire);
+        uint64_t seq2 = atomic_load_explicit(&ring->pts_seq, memory_order_acquire);
+        if (seq1 == seq2) {
+            *out_anchor_pos = pos;
+            *out_anchor_pts = ff_bits_to_double(bits);
+            return;
+        }
+    }
+    *out_anchor_pos = atomic_load_explicit(&ring->pts_anchor_pos, memory_order_acquire);
+    *out_anchor_pts = ff_bits_to_double(atomic_load_explicit(&ring->head_pts_bits, memory_order_acquire));
+}
+
+static inline double ff_pcm_ring_compute_pts(double anchor_pts, uint64_t anchor_pos, uint64_t pos, double sample_rate) {
+    if (pos >= anchor_pos) {
+        return anchor_pts + (double)(pos - anchor_pos) / sample_rate;
+    }
+    double rewound = anchor_pts - (double)(anchor_pos - pos) / sample_rate;
+    return rewound > 0.0 ? rewound : 0.0;
+}
 
 FFPCMRingBuffer *ff_pcm_ring_create(int capacity_frames, int channels, double sample_rate) {
     if (capacity_frames <= 0 || channels <= 0 || sample_rate <= 0.0) return NULL;
@@ -684,14 +802,21 @@ FFPCMRingBuffer *ff_pcm_ring_create(int capacity_frames, int channels, double sa
     atomic_init(&ring->read_pos, 0);
     atomic_init(&ring->write_pos, 0);
     atomic_init(&ring->active_session_id, 0);
+    atomic_init(&ring->pts_seq, 0);
     atomic_init(&ring->pts_anchor_pos, 0);
     atomic_init(&ring->head_pts_bits, ff_double_to_bits(0.0));
     atomic_init(&ring->in_read, 0);
+    if (pthread_mutex_init(&ring->write_mutex, NULL) != 0) {
+        free(ring->storage);
+        free(ring);
+        return NULL;
+    }
     return ring;
 }
 
 void ff_pcm_ring_destroy(FFPCMRingBuffer *ring) {
     if (!ring) return;
+    pthread_mutex_destroy(&ring->write_mutex);
     free(ring->storage);
     free(ring);
 }
@@ -713,9 +838,10 @@ int ff_pcm_ring_free_frames(const FFPCMRingBuffer *ring) {
 double ff_pcm_ring_current_pts(const FFPCMRingBuffer *ring) {
     if (!ring) return 0.0;
     uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
-    uint64_t anchor_pos = atomic_load_explicit(&ring->pts_anchor_pos, memory_order_acquire);
-    double anchor_pts = ff_bits_to_double(atomic_load_explicit(&ring->head_pts_bits, memory_order_acquire));
-    return anchor_pts + ((r >= anchor_pos) ? (double)(r - anchor_pos) / ring->sample_rate : 0.0);
+    uint64_t anchor_pos = 0;
+    double anchor_pts = 0.0;
+    ff_pcm_ring_load_pts_anchor(ring, &anchor_pos, &anchor_pts);
+    return ff_pcm_ring_compute_pts(anchor_pts, anchor_pos, r, ring->sample_rate);
 }
 
 void ff_pcm_ring_reset(
@@ -727,7 +853,9 @@ void ff_pcm_ring_reset(
     bool check_matching
 ) {
     if (!ring) return;
+    ff_pcm_ring_lock_writer(ring);
     if (check_matching && atomic_load_explicit(&ring->active_session_id, memory_order_acquire) != matching_session_id) {
+        ff_pcm_ring_unlock_writer(ring);
         return;
     }
     if (set_session) {
@@ -740,11 +868,11 @@ void ff_pcm_ring_reset(
             break;
         }
     }
-    atomic_store_explicit(&ring->pts_anchor_pos, w, memory_order_release);
-    atomic_store_explicit(&ring->head_pts_bits, ff_double_to_bits(pts_seconds), memory_order_release);
+    ff_pcm_ring_store_pts_anchor(ring, w, pts_seconds);
     while (atomic_load_explicit(&ring->in_read, memory_order_acquire) != 0) {
         // Wait (<1us) on non-RT thread if RT callback was mid-memcpy during flush
     }
+    ff_pcm_ring_unlock_writer(ring);
 }
 
 int ff_pcm_ring_write(
@@ -755,22 +883,28 @@ int ff_pcm_ring_write(
     uint64_t session_id
 ) {
     if (!ring || !frames || count <= 0) return 0;
+    ff_pcm_ring_lock_writer(ring);
     if (atomic_load_explicit(&ring->active_session_id, memory_order_acquire) != session_id) {
+        ff_pcm_ring_unlock_writer(ring);
         return 0;
     }
     uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_relaxed);
     uint64_t used = (w > r) ? (w - r) : 0;
-    if (used >= (uint64_t)ring->capacity_frames) return 0;
+    if (used >= (uint64_t)ring->capacity_frames) {
+        ff_pcm_ring_unlock_writer(ring);
+        return 0;
+    }
 
     int available = ring->capacity_frames - (int)used;
     int to_write = count < available ? count : available;
-    if (to_write <= 0) return 0;
-
-    if (used == 0) {
-        atomic_store_explicit(&ring->pts_anchor_pos, w, memory_order_release);
-        atomic_store_explicit(&ring->head_pts_bits, ff_double_to_bits(pts_seconds), memory_order_release);
+    if (to_write <= 0) {
+        ff_pcm_ring_unlock_writer(ring);
+        return 0;
     }
+
+    // Continuously advance the seqlock PTS anchor so skipped corrupt packets never cause permanent drift.
+    ff_pcm_ring_store_pts_anchor(ring, w, pts_seconds);
 
     int write_index = (int)(w % (uint64_t)ring->capacity_frames);
     int first_part = to_write < (ring->capacity_frames - write_index) ? to_write : (ring->capacity_frames - write_index);
@@ -782,10 +916,8 @@ int ff_pcm_ring_write(
         memcpy(ring->storage, frames + first_samples, (size_t)second_part * (size_t)ring->channels * sizeof(float));
     }
 
-    if (atomic_load_explicit(&ring->active_session_id, memory_order_acquire) != session_id) {
-        return 0;
-    }
     atomic_store_explicit(&ring->write_pos, w + (uint64_t)to_write, memory_order_release);
+    ff_pcm_ring_unlock_writer(ring);
     return to_write;
 }
 
@@ -804,11 +936,12 @@ int ff_pcm_ring_read(
     atomic_store_explicit(&ring->in_read, 1, memory_order_seq_cst);
     uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
-    uint64_t anchor_pos = atomic_load_explicit(&ring->pts_anchor_pos, memory_order_acquire);
-    double anchor_pts = ff_bits_to_double(atomic_load_explicit(&ring->head_pts_bits, memory_order_acquire));
+    uint64_t anchor_pos = 0;
+    double anchor_pts = 0.0;
+    ff_pcm_ring_load_pts_anchor(ring, &anchor_pos, &anchor_pts);
 
     if (w <= r) {
-        if (out_new_pts) *out_new_pts = anchor_pts + ((r >= anchor_pos) ? (double)(r - anchor_pos) / ring->sample_rate : 0.0);
+        if (out_new_pts) *out_new_pts = ff_pcm_ring_compute_pts(anchor_pts, anchor_pos, r, ring->sample_rate);
         if (out_remaining) *out_remaining = 0;
         atomic_store_explicit(&ring->in_read, 0, memory_order_release);
         return 0;
@@ -833,16 +966,17 @@ int ff_pcm_ring_read(
     if (!atomic_compare_exchange_strong_explicit(&ring->read_pos, &expected_r, next_r, memory_order_acq_rel, memory_order_acquire)) {
         // Flushed concurrently by seek/stop; zero the slice so stale pre-seek audio never leaks.
         memset(destination, 0, (size_t)to_read * (size_t)ring->channels * sizeof(float));
-        uint64_t cur_anchor = atomic_load_explicit(&ring->pts_anchor_pos, memory_order_acquire);
-        double cur_pts = ff_bits_to_double(atomic_load_explicit(&ring->head_pts_bits, memory_order_acquire));
-        if (out_new_pts) *out_new_pts = cur_pts + ((expected_r >= cur_anchor) ? (double)(expected_r - cur_anchor) / ring->sample_rate : 0.0);
+        uint64_t cur_anchor = 0;
+        double cur_pts = 0.0;
+        ff_pcm_ring_load_pts_anchor(ring, &cur_anchor, &cur_pts);
+        if (out_new_pts) *out_new_pts = ff_pcm_ring_compute_pts(cur_pts, cur_anchor, expected_r, ring->sample_rate);
         if (out_remaining) *out_remaining = 0;
         atomic_store_explicit(&ring->in_read, 0, memory_order_release);
         return 0;
     }
 
     uint64_t latest_w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
-    if (out_new_pts) *out_new_pts = anchor_pts + ((next_r >= anchor_pos) ? (double)(next_r - anchor_pos) / ring->sample_rate : 0.0);
+    if (out_new_pts) *out_new_pts = ff_pcm_ring_compute_pts(anchor_pts, anchor_pos, next_r, ring->sample_rate);
     if (out_remaining) *out_remaining = (latest_w > next_r) ? (int)(latest_w - next_r) : 0;
     atomic_store_explicit(&ring->in_read, 0, memory_order_release);
     return to_read;
@@ -984,16 +1118,28 @@ void ff_render_control_clear_events(FFStreamRenderControl *ctrl) {
     atomic_store_explicit(&ctrl->pending_events, 0, memory_order_release);
 }
 
+void ff_render_control_clear_events_mask(FFStreamRenderControl *ctrl, uint32_t mask) {
+    if (!ctrl) return;
+    atomic_fetch_and_explicit(&ctrl->pending_events, ~mask, memory_order_acq_rel);
+}
+
+// Single-word atomic gate encoding:
+//   0   -> inactive
+//   1   -> active immediately (start_host_time == 0)
+//   >=2 -> active scheduled at `start_host_time == packed_state`
 struct FFAtomicGateControl {
-    atomic_int active;
-    _Atomic uint64_t start_host_time;
+    _Atomic uint64_t packed_state;
 };
+
+static inline uint64_t ff_pack_gate_active_time(uint64_t start_host_time) {
+    if (start_host_time == 0) return 1u;
+    return start_host_time == 1u ? 2u : start_host_time;
+}
 
 FFAtomicGateControl *ff_atomic_gate_create(void) {
     FFAtomicGateControl *gate = (FFAtomicGateControl *)calloc(1, sizeof(FFAtomicGateControl));
     if (!gate) return NULL;
-    atomic_init(&gate->active, 0);
-    atomic_init(&gate->start_host_time, 0);
+    atomic_init(&gate->packed_state, 0);
     return gate;
 }
 
@@ -1003,14 +1149,12 @@ void ff_atomic_gate_destroy(FFAtomicGateControl *gate) {
 
 void ff_atomic_gate_activate(FFAtomicGateControl *gate, uint64_t start_host_time) {
     if (!gate) return;
-    atomic_store_explicit(&gate->start_host_time, start_host_time, memory_order_release);
-    atomic_store_explicit(&gate->active, 1, memory_order_release);
+    atomic_store_explicit(&gate->packed_state, ff_pack_gate_active_time(start_host_time), memory_order_release);
 }
 
 void ff_atomic_gate_deactivate(FFAtomicGateControl *gate) {
     if (!gate) return;
-    atomic_store_explicit(&gate->active, 0, memory_order_release);
-    atomic_store_explicit(&gate->start_host_time, 0, memory_order_release);
+    atomic_store_explicit(&gate->packed_state, 0, memory_order_release);
 }
 
 bool ff_atomic_gate_load(const FFAtomicGateControl *gate, uint64_t *out_start_host_time) {
@@ -1018,24 +1162,29 @@ bool ff_atomic_gate_load(const FFAtomicGateControl *gate, uint64_t *out_start_ho
         if (out_start_host_time) *out_start_host_time = 0;
         return false;
     }
-    bool is_active = atomic_load_explicit(&gate->active, memory_order_acquire) != 0;
-    if (out_start_host_time) {
-        *out_start_host_time = is_active ? atomic_load_explicit(&gate->start_host_time, memory_order_acquire) : 0;
+    uint64_t state = atomic_load_explicit(&gate->packed_state, memory_order_acquire);
+    if (state == 0) {
+        if (out_start_host_time) *out_start_host_time = 0;
+        return false;
     }
-    return is_active;
+    if (out_start_host_time) {
+        *out_start_host_time = (state == 1u) ? 0 : state;
+    }
+    return true;
 }
 
 void ff_atomic_gate_clear_start_time(FFAtomicGateControl *gate, uint64_t expected_host_time) {
-    if (!gate) return;
-    atomic_compare_exchange_strong_explicit(&gate->start_host_time, &expected_host_time, 0, memory_order_acq_rel, memory_order_acquire);
+    if (!gate || expected_host_time == 0) return;
+    uint64_t expected = ff_pack_gate_active_time(expected_host_time);
+    atomic_compare_exchange_strong_explicit(&gate->packed_state, &expected, 1u, memory_order_acq_rel, memory_order_acquire);
 }
 
 void ff_atomic_gate_clear_start_time_if_reached(FFAtomicGateControl *gate, uint64_t slice_end_host_time) {
     if (!gate) return;
-    uint64_t current = atomic_load_explicit(&gate->start_host_time, memory_order_acquire);
-    while (current != 0 && current <= slice_end_host_time) {
+    uint64_t current = atomic_load_explicit(&gate->packed_state, memory_order_acquire);
+    while (current >= 2u && current <= slice_end_host_time) {
         if (atomic_compare_exchange_weak_explicit(
-                &gate->start_host_time, &current, 0,
+                &gate->packed_state, &current, 1u,
                 memory_order_acq_rel, memory_order_acquire)) {
             break;
         }
@@ -1044,10 +1193,11 @@ void ff_atomic_gate_clear_start_time_if_reached(FFAtomicGateControl *gate, uint6
 
 void ff_atomic_gate_update_start_time(FFAtomicGateControl *gate, uint64_t new_start_host_time) {
     if (!gate || new_start_host_time == 0) return;
-    uint64_t current = atomic_load_explicit(&gate->start_host_time, memory_order_acquire);
-    while (current != 0) {
+    uint64_t desired = ff_pack_gate_active_time(new_start_host_time);
+    uint64_t current = atomic_load_explicit(&gate->packed_state, memory_order_acquire);
+    while (current >= 2u) {
         if (atomic_compare_exchange_weak_explicit(
-                &gate->start_host_time, &current, new_start_host_time,
+                &gate->packed_state, &current, desired,
                 memory_order_acq_rel, memory_order_acquire)) {
             break;
         }

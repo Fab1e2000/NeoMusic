@@ -1,3 +1,4 @@
+import CommonCrypto
 import Foundation
 import XCTest
 @testable import NeoMusic
@@ -31,6 +32,101 @@ final class NeteaseDownloadedAudioTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: output), expected)
             XCTAssertEqual(try Data(contentsOf: source), encrypted)
         }
+
+        // Exercise true multi-chunk streaming decryption (> 256 KiB chunkSize, spanning 3 chunks + unaligned tail)
+        // as well as NCM v1 cover framing (coverCapacity == 0, coverLength > 0) and ID3v2-prefixed FLAC.
+        var multiChunkExpected = try Self.fixture("audio-local-tags", extension: "flac")
+        multiChunkExpected.append(contentsOf: (0..<600_013).map { UInt8(($0 * 7 + 13) % 251) })
+        XCTAssertGreaterThan(multiChunkExpected.count, 2 * 256 * 1024)
+        let multiChunkEncrypted = try Self.makeSyntheticNCM(audio: multiChunkExpected, coverCapacity: 0, coverLength: 137)
+        let multiSource = root.appendingPathComponent("source-multichunk-v1.ncm")
+        try multiChunkEncrypted.write(to: multiSource)
+        let multiOutput = try await NeteaseDownloadedAudio.prepare(multiSource, declaredType: "mp3", staging: root)
+        XCTAssertEqual(multiOutput.pathExtension, "flac")
+        XCTAssertEqual(try Data(contentsOf: multiOutput), multiChunkExpected)
+
+        let id3PrefixedFLAC = Self.prependID3v2Padding(payloadLength: 300_000, to: try Self.fixture("audio-local-tags", extension: "flac"))
+        let id3NcmSource = root.appendingPathComponent("source-id3-flac.ncm")
+        try Self.makeSyntheticNCM(audio: id3PrefixedFLAC, coverCapacity: 64, coverLength: 32).write(to: id3NcmSource)
+        let id3NcmOutput = try await NeteaseDownloadedAudio.prepare(id3NcmSource, declaredType: "mp3", staging: root)
+        XCTAssertEqual(id3NcmOutput.pathExtension, "flac")
+        XCTAssertEqual(try Data(contentsOf: id3NcmOutput), id3PrefixedFLAC)
+    }
+
+    func testID3v2EndingNear256KiBChunkBoundariesStillSniffsFLAC() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let baseFLAC = try Self.fixture("audio-local-tags", extension: "flac")
+        // 10-byte ID3v2 header + 262_132 = 262_142 (2 bytes before 256 KiB chunk boundary 262_144),
+        // and 10-byte ID3v2 header + 524_276 = 524_286 (2 bytes before 512 KiB second chunk boundary 524_288).
+        for payloadLength in [262_132, 524_276] {
+            let wrapped = Self.prependID3v2Padding(payloadLength: payloadLength, to: baseFLAC)
+            let source = root.appendingPathComponent("boundary-\(payloadLength).ncm")
+            try Self.makeSyntheticNCM(audio: wrapped, coverCapacity: 32, coverLength: 16).write(to: source)
+            let output = try await NeteaseDownloadedAudio.prepare(source, declaredType: "mp3", staging: root)
+            XCTAssertEqual(output.pathExtension, "flac", "Failed at ID3v2 payloadLength=\(payloadLength)")
+            XCTAssertEqual(try Data(contentsOf: output), wrapped)
+        }
+    }
+
+    private static func prependID3v2Padding(payloadLength: Int, to audio: Data) -> Data {
+        let s0 = UInt8((payloadLength >> 21) & 0x7F)
+        let s1 = UInt8((payloadLength >> 14) & 0x7F)
+        let s2 = UInt8((payloadLength >> 7) & 0x7F)
+        let s3 = UInt8(payloadLength & 0x7F)
+        var header = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, s0, s1, s2, s3])
+        header.append(Data(count: payloadLength))
+        header.append(audio)
+        return header
+    }
+
+    private static func makeSyntheticNCM(audio: Data, coverCapacity: Int, coverLength: Int) throws -> Data {
+        func le32(_ value: Int) -> Data {
+            var v = UInt32(value).littleEndian
+            return Data(bytes: &v, count: 4)
+        }
+        let rc4Key = Array("NeoMusicMultiChunkKey2026".utf8)
+        let keyPlain = Data("neteasecloudmusic".utf8) + Data(rc4Key)
+        let coreKey = Data("hzHRAmso5kInbaxW".utf8)
+        let encryptedKey = try XCTUnwrap(NeteaseAES.crypt(keyPlain, key: coreKey, operation: CCOperation(kCCEncrypt)))
+        let xoredKey = Data(encryptedKey.map { $0 ^ 0x64 })
+
+        var box = Array(UInt8.min...UInt8.max)
+        var previous = 0
+        for index in 0..<256 {
+            let next = (Int(box[index]) + previous + Int(rc4Key[index % rc4Key.count])) & 255
+            box.swapAt(index, next)
+            previous = next
+        }
+        let mask: [UInt8] = (0..<256).map { offset in
+            let j = (offset + 1) & 255
+            return box[(Int(box[j]) + Int(box[(Int(box[j]) + j) & 255])) & 255]
+        }
+
+        var container = Data("CTENFDAM".utf8)
+        container.append(contentsOf: [0x02, 0x00])
+        container.append(le32(xoredKey.count))
+        container.append(xoredKey)
+        container.append(le32(0)) // meta length
+        container.append(Data(count: 5)) // CRC + gap
+        container.append(le32(coverCapacity))
+        container.append(le32(coverLength))
+        let coverSkip = coverCapacity > 0 ? coverCapacity : coverLength
+        if coverSkip > 0 {
+            container.append(Data(repeating: 0xAA, count: coverSkip))
+        }
+        var encryptedAudio = Data(count: audio.count)
+        encryptedAudio.withUnsafeMutableBytes { dstRaw in
+            audio.withUnsafeBytes { srcRaw in
+                let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress!
+                let src = srcRaw.bindMemory(to: UInt8.self).baseAddress!
+                for i in 0..<audio.count {
+                    dst[i] = src[i] ^ mask[i & 255]
+                }
+            }
+        }
+        container.append(encryptedAudio)
+        return container
     }
 
     func testOrdinaryAudioUsesDetectedFormatAndPreservesBytes() async throws {

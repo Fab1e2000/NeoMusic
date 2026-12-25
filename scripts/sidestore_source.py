@@ -26,38 +26,105 @@ APP_DESCRIPTION = (
     "支持本地与在线混合歌单、逐行歌词与桌面小组件。"
 )
 TAG_PATTERN = re.compile(r"^v(\d+\.\d+\.\d+)$")
+VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 TIMESTAMP_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+INFOPLIST_PRIVACY_KEY_PATTERN = re.compile(
+    r"(?m)^\s*INFOPLIST_KEY_(NS[A-Za-z0-9_]+UsageDescription):\s*(.+?)\s*$"
+)
+LEGACY_PERMISSION_TYPES = (
+    ("NSBluetoothAlwaysUsageDescription", "bluetooth"),
+    ("NSBluetoothPeripheralUsageDescription", "bluetooth"),
+    ("NSCameraUsageDescription", "camera"),
+    ("NSMicrophoneUsageDescription", "microphone"),
+    ("NSPhotoLibraryUsageDescription", "photos"),
+    ("NSPhotoLibraryAddUsageDescription", "photos"),
+    ("NSAppleMusicUsageDescription", "music"),
+    ("NSLocalNetworkUsageDescription", "network"),
+)
+IMPLICIT_ENTITLEMENTS = frozenset({
+    "application-identifier",
+    "com.apple.developer.team-identifier",
+    "get-task-allow",
+    "keychain-access-groups",
+})
 
 
-def release_permissions(tag):
+def _git_show_bytes(tag, rel_path):
     result = subprocess.run(
-        ["git", "show", f"refs/tags/{tag}:NeoMusic/Info.plist"],
+        ["git", "show", f"refs/tags/{tag}:{rel_path}"],
         cwd=ROOT,
         capture_output=True,
     )
-    if result.returncode:
+    return result.stdout if result.returncode == 0 else None
+
+
+def _strip_yaml_quotes(raw):
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def release_permission_bundle(tag):
+    raw_info = _git_show_bytes(tag, "NeoMusic/Info.plist")
+    if raw_info is None:
         raise ValueError(f"无法读取发布标签 {tag} 的 Info.plist")
-    info = plistlib.loads(result.stdout)
+    info = plistlib.loads(raw_info)
+
+    privacy = {}
+    for key, value in info.items():
+        if key.startswith("NS") and key.endswith("UsageDescription") and isinstance(value, str) and value.strip():
+            privacy[key] = value.strip()
+
+    raw_project = _git_show_bytes(tag, "project.yml")
+    if raw_project is not None:
+        project_text = raw_project.decode("utf-8", errors="replace")
+        for match in INFOPLIST_PRIVACY_KEY_PATTERN.finditer(project_text):
+            key, raw_val = match.group(1), _strip_yaml_quotes(match.group(2))
+            if raw_val and key not in privacy:
+                privacy[key] = raw_val
+
     permissions = []
     if "audio" in info.get("UIBackgroundModes", []):
         permissions.append(
             {"type": "background-audio", "usageDescription": "在后台和锁屏时继续播放音乐。"}
         )
-    if bluetooth_usage := info.get("NSBluetoothAlwaysUsageDescription"):
-        permissions.append({"type": "bluetooth", "usageDescription": bluetooth_usage})
+    seen_legacy = set()
+    for plist_key, perm_type in LEGACY_PERMISSION_TYPES:
+        if perm_type not in seen_legacy and (desc := privacy.get(plist_key)):
+            permissions.append({"type": perm_type, "usageDescription": desc})
+            seen_legacy.add(perm_type)
+
+    entitlements = set()
+    for ent_path in ("NeoMusic/NeoMusic.entitlements", "NeoMusicWidget/NeoMusicWidget.entitlements"):
+        raw_ent = _git_show_bytes(tag, ent_path)
+        if raw_ent is not None:
+            try:
+                ent_dict = plistlib.loads(raw_ent)
+                for key in ent_dict:
+                    if key not in IMPLICIT_ENTITLEMENTS:
+                        entitlements.add(key)
+            except Exception:
+                pass
+
+    app_permissions = {
+        "entitlements": sorted(entitlements),
+        "privacy": dict(sorted(privacy.items())),
+    }
+    return permissions, app_permissions
+
+
+def release_permissions(tag):
+    permissions, _ = release_permission_bundle(tag)
     return permissions
 
 
 def release_min_os_version(tag):
-    result = subprocess.run(
-        ["git", "show", f"refs/tags/{tag}:project.yml"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode == 0:
-        match = re.search(r'(?m)^\s*iOS:\s*"?(\d+\.\d+(?:\.\d+)?)"?\s*$', result.stdout)
+    raw_project = _git_show_bytes(tag, "project.yml")
+    if raw_project is not None:
+        text = raw_project.decode("utf-8", errors="replace")
+        match = re.search(r'(?m)^\s*iOS:\s*"?(\d+\.\d+(?:\.\d+)?)"?\s*$', text)
         if match:
             return match.group(1)
     return None
@@ -77,7 +144,36 @@ def changelog(notes):
     return text
 
 
-def build_source(tag, size, published_at, notes, sha256=None, min_os_version=None):
+def _version_sort_key(entry):
+    ver = entry.get("version", "")
+    match = VERSION_PATTERN.fullmatch(str(ver))
+    if match:
+        return (1, int(match.group(1)), int(match.group(2)), int(match.group(3)), entry.get("date", ""))
+    return (0, 0, 0, 0, str(ver))
+
+
+def _merge_versions(version_entry, existing_versions):
+    by_version = {}
+    for item in existing_versions or []:
+        if isinstance(item, dict) and isinstance(item.get("version"), str) and item["version"]:
+            by_version[item["version"]] = item
+    by_version[version_entry["version"]] = version_entry
+    return sorted(by_version.values(), key=_version_sort_key, reverse=True)
+
+
+def load_existing_versions(output_path):
+    if output_path is None or not output_path.is_file():
+        return []
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    for app in payload.get("apps", []):
+        if isinstance(app, dict) and app.get("bundleIdentifier") == BUNDLE_IDENTIFIER:
+            versions = app.get("versions")
+            if isinstance(versions, list):
+                return versions
+    return []
+
+
+def build_source(tag, size, published_at, notes, sha256=None, min_os_version=None, existing_versions=None):
     match = TAG_PATTERN.fullmatch(tag)
     if not match:
         raise ValueError(f"标签须为 vX.Y.Z，收到 {tag}")
@@ -110,6 +206,14 @@ def build_source(tag, size, published_at, notes, sha256=None, min_os_version=Non
     if sha256:
         version_entry["sha256"] = sha256
 
+    merged_versions = _merge_versions(version_entry, existing_versions)
+    latest = merged_versions[0]
+    latest_tag = f"v{latest['version']}"
+    try:
+        permissions, app_permissions = release_permission_bundle(latest_tag)
+    except ValueError:
+        permissions, app_permissions = release_permission_bundle(tag)
+
     return {
         "name": "NeoMusic",
         "identifier": "com.elsterlee.NeoMusic.source",
@@ -120,17 +224,18 @@ def build_source(tag, size, published_at, notes, sha256=None, min_os_version=Non
                 "bundleIdentifier": BUNDLE_IDENTIFIER,
                 "developerName": "Elster Lee",
                 "subtitle": SUBTITLE,
-                "version": version,
-                "versionDate": published_at,
-                "versionDescription": description,
-                "downloadURL": download_url,
+                "version": latest["version"],
+                "versionDate": latest["date"],
+                "versionDescription": latest["localizedDescription"],
+                "downloadURL": latest["downloadURL"],
                 "localizedDescription": APP_DESCRIPTION,
                 "iconURL": ICON_URL,
                 "tintColor": TINT_COLOR,
-                "size": size,
+                "size": latest["size"],
                 "screenshotURLs": [],
-                "permissions": release_permissions(tag),
-                "versions": [version_entry],
+                "permissions": permissions,
+                "appPermissions": app_permissions,
+                "versions": merged_versions,
             }
         ],
     }
@@ -193,7 +298,15 @@ def resolve_notes(tag, notes=None, notes_file=None):
 
 def write_source(tag, size, published_at, output, notes=None, notes_file=None, sha256=None):
     resolved_notes = resolve_notes(tag, notes=notes, notes_file=notes_file)
-    payload = build_source(tag, size, published_at, resolved_notes, sha256=sha256)
+    existing_versions = load_existing_versions(output)
+    payload = build_source(
+        tag,
+        size,
+        published_at,
+        resolved_notes,
+        sha256=sha256,
+        existing_versions=existing_versions,
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(dumps(payload), encoding="utf-8")
     return payload

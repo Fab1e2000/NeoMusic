@@ -7,6 +7,7 @@ struct AccountAvatar: View {
     @Environment(\.displayScale) private var displayScale
     @State private var decodedImage: UIImage?
     @State private var decodedTaskKey: AvatarTaskKey?
+    @State private var decodedUserID: Int64?
 
     private struct AvatarTaskKey: Equatable {
         let token: UUID?
@@ -26,7 +27,9 @@ struct AccountAvatar: View {
         if account.startupAvatarData != nil, pixels <= NeteaseAvatarSnapshot.maximumPixelSize {
             return AccountAvatarImages.startupImage(data, token: token, pixels: pixels)
         }
-        return decodedTaskKey == taskKey ? decodedImage : nil
+        if decodedTaskKey == taskKey { return decodedImage }
+        if let userID = account.profile?.userID, decodedUserID == userID { return decodedImage }
+        return nil
     }
 
     var body: some View {
@@ -50,20 +53,31 @@ struct AccountAvatar: View {
         .accessibilityHidden(true)
         .task(id: taskKey) {
             let key = taskKey
+            let currentUserID = account.profile?.userID
             guard let token = key.token, let data = account.avatarData else {
                 decodedImage = nil
                 decodedTaskKey = key
+                decodedUserID = nil
                 return
             }
             if let cached = AccountAvatarImages.cachedImage(token: token, pixels: key.pixels) {
                 decodedImage = cached
                 decodedTaskKey = key
+                decodedUserID = currentUserID
+                return
+            }
+            if account.startupAvatarData != nil, key.pixels <= NeteaseAvatarSnapshot.maximumPixelSize,
+               let startup = AccountAvatarImages.startupImage(data, token: token, pixels: key.pixels) {
+                decodedImage = startup
+                decodedTaskKey = key
+                decodedUserID = currentUserID
                 return
             }
             let image = await AccountAvatarImages.loadImage(data, token: token, pixels: key.pixels)
             guard !Task.isCancelled else { return }
             decodedImage = image
             decodedTaskKey = key
+            decodedUserID = currentUserID
         }
     }
 }

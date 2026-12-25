@@ -67,6 +67,51 @@ enum NeteaseSongPayload {
         let picUrl: String?
     }
 
+    struct Privilege: Decodable, Sendable {
+        let id: Int64?
+        let st: Int?
+        let pl: Int?
+        let fee: Int?
+        let cs: Bool?
+
+        private enum CodingKeys: String, CodingKey { case id, st, pl, fee, cs }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try? values.decodeIfPresent(Int64.self, forKey: .id)
+            st = try? values.decodeIfPresent(Int.self, forKey: .st)
+            pl = try? values.decodeIfPresent(Int.self, forKey: .pl)
+            fee = try? values.decodeIfPresent(Int.self, forKey: .fee)
+            if let flag = try? values.decodeIfPresent(Bool.self, forKey: .cs) {
+                cs = flag
+            } else if let number = try? values.decodeIfPresent(Int.self, forKey: .cs) {
+                cs = number != 0
+            } else {
+                cs = nil
+            }
+        }
+
+        var isUnavailable: Bool {
+            (st ?? 0) < 0 && cs != true
+        }
+    }
+
+    static func privilegeMap(_ lists: [LossyList<Privilege>?]) -> [Int64: Privilege] {
+        var map: [Int64: Privilege] = [:]
+        for list in lists {
+            for item in list?.items ?? [] {
+                if let id = item.id, id > 0 { map[id] = item }
+            }
+        }
+        return map
+    }
+
+    private static func isUnavailable(embedded: Privilege?, external: Privilege?, status: Int?) -> Bool {
+        let st = embedded?.st ?? external?.st ?? status
+        let cs = embedded?.cs ?? external?.cs
+        return (st ?? 0) < 0 && cs != true
+    }
+
     struct Music: Decodable, Sendable {
         let id: Int64
         let name: String?
@@ -75,8 +120,10 @@ enum NeteaseSongPayload {
         let dt: Double?
         let no: Int?
         let cd: String?
+        let privilege: Privilege?
+        let status: Int?
 
-        private enum CodingKeys: String, CodingKey { case id, name, ar, al, dt, no, cd }
+        private enum CodingKeys: String, CodingKey { case id, name, ar, al, dt, no, cd, privilege, status }
 
         init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -86,6 +133,8 @@ enum NeteaseSongPayload {
             al = try? values.decodeIfPresent(Album.self, forKey: .al)
             dt = try? values.decodeIfPresent(Double.self, forKey: .dt)
             no = try? values.decodeIfPresent(Int.self, forKey: .no)
+            privilege = try? values.decodeIfPresent(Privilege.self, forKey: .privilege)
+            status = try? values.decodeIfPresent(Int.self, forKey: .status)
             if let text = try? values.decodeIfPresent(String.self, forKey: .cd) {
                 cd = text
             } else if let number = try? values.decodeIfPresent(Int.self, forKey: .cd) {
@@ -97,10 +146,13 @@ enum NeteaseSongPayload {
 
         var trackNumber: Int { max(0, no ?? 0) }
         var discNumber: Int { max(1, Int(cd ?? "1") ?? 1) }
-        var model: NeteaseMusicSong {
+        var model: NeteaseMusicSong { model(privileges: [:]) }
+
+        func model(privileges: [Int64: Privilege]) -> NeteaseMusicSong {
             let artists = ar ?? []
+            let unavailable = NeteaseSongPayload.isUnavailable(embedded: privilege, external: privileges[id], status: status)
             return NeteaseSongPayload.song(id: id, name: name ?? "", artistNames: artists.compactMap(\.displayName),
-                album: al, duration: dt ?? 0, credits: artists.compactMap(\.reference),
+                album: al, duration: dt ?? 0, unavailable: unavailable, credits: artists.compactMap(\.reference),
                 trackNumber: trackNumber, discNumber: discNumber)
         }
     }
@@ -115,13 +167,16 @@ enum NeteaseSongPayload {
         }
 
         var id: Int64 { item.id }
-        var model: NeteaseDownloadSong {
+        var model: NeteaseDownloadSong { model(privileges: [:]) }
+
+        func model(privileges: [Int64: Privilege]) -> NeteaseDownloadSong {
             let artists = item.ar ?? []
             let names = artists.compactMap(\.displayName)
             let credits = artists.compactMap(\.reference).filter { $0.id > 0 }
+            let unavailable = NeteaseSongPayload.isUnavailable(embedded: item.privilege, external: privileges[id], status: item.status)
             let song = NeteaseSongPayload.song(id: id, name: item.name ?? "", artistNames: names,
                 album: .init(id: albumID, name: item.al?.name, picUrl: item.al?.picUrl),
-                duration: item.dt ?? 0, credits: credits.isEmpty ? nil : credits)
+                duration: item.dt ?? 0, unavailable: unavailable, credits: credits.isEmpty ? nil : credits)
             return .init(song: song, albumArtist: song.artist, trackNumber: item.trackNumber, discNumber: item.discNumber)
         }
     }
@@ -129,10 +184,11 @@ enum NeteaseSongPayload {
     struct Home: Decodable, Sendable {
         let model: NeteaseMusicSong
 
-        private enum CodingKeys: String, CodingKey { case id, name, artists, ar, album, al, duration, dt }
+        private enum CodingKeys: String, CodingKey { case id, name, artists, ar, album, al, duration, dt, privilege, status }
 
         init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
+            let id = try values.decode(Int64.self, forKey: .id)
             let artists = (try? values.decodeIfPresent(LossyList<Artist>.self, forKey: .artists))?.items
                 ?? (try? values.decodeIfPresent(LossyList<Artist>.self, forKey: .ar))?.items
                 ?? []
@@ -142,9 +198,12 @@ enum NeteaseSongPayload {
                 ?? (try? values.decodeIfPresent(Double.self, forKey: .dt))
                 ?? 0
             let title = (try? values.decodeIfPresent(String.self, forKey: .name)) ?? ""
-            model = try NeteaseSongPayload.song(id: values.decode(Int64.self, forKey: .id),
+            let privilege = try? values.decodeIfPresent(Privilege.self, forKey: .privilege)
+            let status = try? values.decodeIfPresent(Int.self, forKey: .status)
+            let unavailable = NeteaseSongPayload.isUnavailable(embedded: privilege, external: nil, status: status)
+            model = NeteaseSongPayload.song(id: id,
                 name: title, artistNames: artists.compactMap(\.displayName),
-                album: album, duration: duration, credits: artists.compactMap(\.reference))
+                album: album, duration: duration, unavailable: unavailable, credits: artists.compactMap(\.reference))
         }
     }
 
@@ -176,13 +235,19 @@ enum NeteaseSongPayload {
         let album: Album?
         let dt: Double?
         let duration: Double?
+        let privilege: Privilege?
+        let status: Int?
 
-        var model: NeteaseMusicSong {
+        var model: NeteaseMusicSong { model(privileges: [:]) }
+
+        func model(privileges: [Int64: Privilege]) -> NeteaseMusicSong {
             let performers = ar ?? artists ?? []
             let release = (al ?? album).map { NeteaseSongPayload.Album(id: $0.id, name: $0.name, picUrl: $0.picUrl) }
             let credits = performers.map(\.reference).filter { $0.id > 0 }
+            let unavailable = NeteaseSongPayload.isUnavailable(embedded: privilege, external: privileges[id], status: status)
             return NeteaseSongPayload.song(id: id, name: name, artistNames: performers.map(\.name),
-                album: release, duration: dt ?? duration ?? 0, credits: credits.isEmpty ? nil : credits)
+                album: release, duration: dt ?? duration ?? 0, unavailable: unavailable,
+                credits: credits.isEmpty ? nil : credits)
         }
     }
 
@@ -214,7 +279,8 @@ enum NeteaseSongPayload {
     }
 
     private static func song(id: Int64, name: String, artistNames: [String], album: Album?,
-        duration: Double, credits: [NeteaseArtistReference]?, trackNumber: Int? = nil, discNumber: Int? = nil) -> NeteaseMusicSong {
+        duration: Double, unavailable: Bool = false, credits: [NeteaseArtistReference]?,
+        trackNumber: Int? = nil, discNumber: Int? = nil) -> NeteaseMusicSong {
         let validArtists = artistNames
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -226,6 +292,7 @@ enum NeteaseSongPayload {
             album: textOrPlaceholder(album?.name),
             artworkURL: NeteaseMusicClient.url(album?.picUrl),
             duration: duration / 1000,
+            unavailable: unavailable,
             artists: validCredits?.isEmpty == false ? validCredits : nil,
             albumID: validCatalogID(album?.id),
             trackNumber: trackNumber,

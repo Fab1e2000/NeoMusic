@@ -15,7 +15,9 @@ struct AccountPage: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(PlaylistLibrary.self) private var playlistLibrary: PlaylistLibrary?
+    @Environment(PlayerLyricsController.self) private var lyricsController: PlayerLyricsController?
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
+    @AppStorage(AppDefaultsKey.amllLyricsEnabled) private var amllLyricsEnabled = false
     @AppStorage(AppTabOrder.storageKey) private var storedTabOrder = AppTabOrder.defaultRaw
     @AppStorage(AppTabOrder.hiddenKey) private var storedTabHidden: String?
     @State private var path: [AccountRoute]
@@ -71,6 +73,20 @@ struct AccountPage: View {
                 }
 
                 Section {
+                    Toggle(isOn: $amllLyricsEnabled) {
+                        SettingsRowLabel(
+                            title: "AMLL 逐词歌词库",
+                            systemImage: "quote.bubble"
+                        )
+                    }
+                    .accessibilityIdentifier("account.amllLyrics")
+                } header: {
+                    Text("歌词")
+                } footer: {
+                    Text("开启后优先使用网易云官方逐词歌词；未提供时自动从开源 AMLL 词库匹配逐词歌词，未命中则回退普通歌词。")
+                }
+
+                Section {
                     NavigationLink(value: AccountRoute.tabs) {
                         SettingsRowLabel(
                             title: "标签页",
@@ -115,7 +131,7 @@ struct AccountPage: View {
                 } header: {
                     Text("关于与支持")
                 } footer: {
-                    Text("诊断日志仅导出最近 15 分钟的脱敏运行记录，不包含登录凭证、手机号或歌名等隐私信息。")
+                    Text("诊断日志仅含最近 15 分钟的脱敏运行记录。")
                 }
 
                 #if DEBUG
@@ -182,15 +198,18 @@ struct AccountPage: View {
             AppLogger.navigation.notice("nav.account.route page=\(destination, privacy: .public)")
         }
         .onChange(of: account.profile?.userID) { previous, current in
-            if previous != nil, current == nil { path.removeAll() }
+            if previous != nil, current == nil, path.last != .login { path.removeAll() }
+        }
+        .onChange(of: amllLyricsEnabled) { _, _ in
+            Task { await lyricsController?.invalidateRemoteLyrics() }
         }
     }
 
     private var immersiveModeDescription: String {
         if horizontalSizeClass == .regular {
-            return "开启沉浸模式后，全屏播放器将展示铺满顶部的沉浸式封面（iPad 专辑与播放列表保持宽屏分栏布局）。"
+            return "全屏播放器与锁屏展示沉浸式封面。"
         }
-        return "开启沉浸模式后，专辑、播放列表与播放器页面将展示铺满顶部的沉浸式封面。"
+        return "专辑、歌单、播放器与锁屏展示全屏封面。"
     }
 
     private var displayedTabCount: Int {
@@ -380,7 +399,9 @@ private struct AccountDiagnosticsExportRow: View {
         .disabled(isCollecting || isPresentingShareSheet)
         .accessibilityIdentifier("account.exportDiagnostics")
         .task(id: isCollecting) {
-            guard isCollecting, !Task.isCancelled else { return }
+            guard isCollecting else { return }
+            defer { if isCollecting { isCollecting = false } }
+            guard !Task.isCancelled else { return }
             let environment = makeEnvironment()
             do {
                 let fileURL = try await DiagnosticsLogExporter.writeTemporaryReport(environment: environment)
@@ -405,7 +426,6 @@ private struct AccountDiagnosticsExportRow: View {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                isCollecting = false
                 exportFailed = true
             }
         }
@@ -585,26 +605,25 @@ private struct AccountHomeBlocksProbeSheet: View {
             }
             .task(id: reloadToken) {
                 guard !Task.isCancelled else { return }
+                let activeToken = reloadToken
                 isLoading = true
+                defer { if reloadToken == activeToken { isLoading = false } }
                 errorMessage = nil
                 guard let home = account.home else {
                     errorMessage = "主页服务尚未初始化。"
-                    isLoading = false
                     return
                 }
                 do {
                     let report = try await home.rawFeedDiagnosticReport()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, reloadToken == activeToken else { return }
                     reportText = report
-                    isLoading = false
                 } catch is CancellationError {
                     return
                 } catch let urlError as URLError where urlError.code == .cancelled {
                     return
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, reloadToken == activeToken else { return }
                     errorMessage = error.localizedDescription
-                    isLoading = false
                 }
             }
         }
@@ -705,11 +724,11 @@ private struct AccountSettingsPage: View {
 }
 
 private struct TabOrderPage: View {
-    @Environment(PlaylistLibrary.self) private var playlistLibrary
+    @Environment(PlaylistLibrary.self) private var playlistLibrary: PlaylistLibrary?
     @AppStorage(AppTabOrder.storageKey) private var storedOrder = AppTabOrder.defaultRaw
     @AppStorage(AppTabOrder.hiddenKey) private var storedHidden: String?
     private var playlistIDs: [String] {
-        playlistLibrary.playlists.compactMap { item in
+        (playlistLibrary?.playlists ?? []).compactMap { item in
             guard !item.isSystem, !item.isDownloadedSnapshot, !item.id.isEmpty, !item.id.contains(",") else { return nil }
             return item.id
         }
@@ -732,7 +751,7 @@ private struct TabOrderPage: View {
         let currentHiddenInOrder = currentOrder.filter { currentHidden.contains($0) }
         let canRemove = currentShown.count > 1
         let canAdd = currentShown.count < AppTabOrder.maxVisible
-        let playlistTitles = Dictionary(uniqueKeysWithValues: playlistLibrary.playlists.map { ($0.id, $0.title) })
+        let playlistTitles = Dictionary(uniqueKeysWithValues: (playlistLibrary?.playlists ?? []).map { ($0.id, $0.title) })
         func titleForTab(_ tab: AppTab) -> String {
             if case .playlist(let id) = tab { return playlistTitles[id] ?? "播放列表" }
             return tab.title

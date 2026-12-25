@@ -39,3 +39,15 @@ XCFrameworks built with --full --enable-gpl (libavformat, libavcodec, libswresam
 libavutil). Used for online audio stream demuxing, decoding and single-channel
 HTTP Range caching. FFmpeg GPL-enabled libraries are distributed under GNU GPL v3.0
 (see GPL-3.0.txt); FFmpegKit wrapper components use GNU LGPL v3.0 (see FFmpegAudioNotices.txt).
+
+MelismaKit (MelismaControls): https://github.com/kmgcc/melismakit,
+version 1.2.0 (revision 789f87a938ec155f43f879278bd81441ac66d8bc), AGPL-3.0-only.
+Copyright (C) 2026 the MelismaKit contributors. Linked by FrontAMPlayer and
+FrontAMPopup for spring-animated playback transport controls. MelismaKit's
+upstream notice attributes AMLL (Apple Music-like Lyrics,
+https://github.com/amll-dev/applemusic-like-lyrics, Copyright (C) AMLL
+contributors, AGPL-3.0-only) and a test oracle referencing the Pushkine spring
+solver (https://github.com/pushkine, MIT). Combined with NeoMusic's GNU GPL v3.0
+code as permitted by Section 13 of both GNU GPL v3.0 and GNU AGPL v3.0. Full
+MelismaKit NOTICE and GNU AGPL v3.0 license text accompany this application in
+ThirdPartyLicenses.txt.

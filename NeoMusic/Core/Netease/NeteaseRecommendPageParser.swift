@@ -248,10 +248,17 @@ nonisolated enum NeteaseRecommendPageParser {
             ?? (songData["duration"] as? Int).map(Double.init)
             ?? (songData["duration"] as? Int64).map(Double.init)
             ?? 0
-        let privilege = playInfo["songPrivilege"] as? [String: Any]
-        let status = (privilege?["st"] as? Int) ?? (privilege?["st"] as? Int64).map(Int.init) ?? 0
-        let fee = (privilege?["fee"] as? Int) ?? (songData["fee"] as? Int) ?? 0
-        let unavailable = status < 0 || (fee == 4 && status < 0)
+        let privilege = (playInfo["songPrivilege"] as? [String: Any]) ?? (songData["privilege"] as? [String: Any])
+        let status = (privilege?["st"] as? Int)
+            ?? (privilege?["st"] as? Int64).map(Int.init)
+            ?? (songData["status"] as? Int)
+            ?? (songData["st"] as? Int)
+            ?? 0
+        let isCloud = (privilege?["cs"] as? Bool == true)
+            || (privilege?["cs"] as? Int ?? 0) != 0
+            || (songData["cs"] as? Bool == true)
+            || (songData["cs"] as? Int ?? 0) != 0
+        let unavailable = status < 0 && !isCloud
         return NeteaseMusicSong(
             id: id,
             title: title,

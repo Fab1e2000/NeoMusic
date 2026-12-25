@@ -226,6 +226,7 @@ extension HomeMusicIntegration {
         if authenticatedOwnerID == nil {
             pendingAction = .similarArtists(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         runSimilarArtistsPlayback(cardID: cardID, artistIDs: artistIDs, stationTitle: stationTitle)
@@ -284,8 +285,8 @@ extension HomeMusicIntegration {
         }
         LibraryHaptics.lightImpact()
         let stationKey = similarSongStationKey(cardID: cardID)
-        // Single-song actions always start from the specified seed, even after a prior station.
-        if authenticatedOwnerID != nil, songIDs.count > 1, tryHandleExistingHeroStation(key: stationKey) { return }
+        let isExplicitSongMenuSeed = cardID.hasPrefix("song:similar:")
+        if authenticatedOwnerID != nil, !isExplicitSongMenuSeed, tryHandleExistingHeroStation(key: stationKey) { return }
         guard LibraryNetworkAccess.allowOnlineAction() else { return }
         cancelPendingPlayback()
         model.quickActionRoute = nil
@@ -293,6 +294,7 @@ extension HomeMusicIntegration {
         if authenticatedOwnerID == nil {
             pendingAction = .similarSongs(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         runSimilarSongsPlayback(cardID: cardID, songIDs: songIDs, stationTitle: stationTitle)
@@ -300,7 +302,7 @@ extension HomeMusicIntegration {
 
     func runSimilarSongsPlayback(cardID: String, songIDs: [Int64], stationTitle: String) {
         let stationKey = similarSongStationKey(cardID: cardID)
-        if songIDs.count > 1, tryHandleExistingHeroStation(key: stationKey) { return }
+        if !cardID.hasPrefix("song:similar:"), tryHandleExistingHeroStation(key: stationKey) { return }
         guard let home = account.home, let userID = authenticatedOwnerID, home.userID == userID else { return }
         let revision = home.sessionRevision
         let playbackID = playbackRevision
@@ -397,6 +399,7 @@ extension HomeMusicIntegration {
         if action != .hotSongs && authenticatedOwnerID == nil && !canOpenCachedSignedIn {
             pendingAction = .quickAction(action)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         if !action.opensDetail && !givesLightFeedback { LibraryHaptics.impact() }
@@ -430,13 +433,13 @@ extension HomeMusicIntegration {
                     let route = LibraryRoute.playlist("home:daily:\(userID):\(snapshot.id)")
                     let sameSnapshotArtwork = snapshot.id == displayedDailyID ? displayedDailyArtwork : nil
                     let cover = sameSnapshotArtwork ?? self.artwork(snapshot.songs.first?.artworkURL)
-                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover, albumBackdrop: HomeMetrics.dailyDetailBackdrop))
+                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "每日推荐", subtitle: snapshot.date, artwork: cover, albumBackdrop: self.ribbonPaletteState.daily.detailBackdrop))
                 case .styleDaily(let snapshot):
                     guard let userID else { return }
                     let route = LibraryRoute.playlist("home:style-daily:\(userID)")
                     let cover = self.artwork(snapshot.songs.first?.artworkURL)
                     let subtitle = snapshot.activeTagLabel.isEmpty ? snapshot.date : snapshot.activeTagLabel
-                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "风格推荐", subtitle: subtitle, artwork: cover, albumBackdrop: HomeMetrics.styleDailyBackdrop))
+                    self.publishNavigation(.init(route: route, ownerID: String(userID), title: "风格推荐", subtitle: subtitle, artwork: cover, albumBackdrop: self.ribbonPaletteState.styleDaily.detailBackdrop))
                 case .playlist(let playlist):
                     let radarTheme: RadarPlaylistTheme? = action == .privateRadar
                         ? (RadarPlaylistTheme.match(title: playlist.title, creator: playlist.creator, category: .radarPlaylists) ?? .privateRadar)
@@ -492,6 +495,32 @@ extension HomeMusicIntegration {
     func prepareNavigation(_ preview: LibraryNavigationPreview) {
         guard preview.ownerID == owner, owner == effectiveOwnerID.map(String.init),
               case .playlist(let id) = preview.route, id.hasPrefix("home:") else { return }
+        if case .homePlaylist = PlaylistRouteIdentity(id) {
+            if RadarPlaylistArtworkStore.isRadarArtwork(preview.artwork) {
+                preservesOriginalArtworkRouteIDs.remove(id)
+                preservedEntryArtwork.removeValue(forKey: id)
+            } else {
+                preservesOriginalArtworkRouteIDs.insert(id)
+                switch preview.artwork {
+                case .file:
+                    preservedEntryArtwork[id] = PreservedEntryArtwork(
+                        artwork: preview.artwork,
+                        remoteURL: preservedRemoteURL(for: preview.artwork)
+                    )
+                case .deferred:
+                    if let remoteURL = preservedRemoteURL(for: preview.artwork) {
+                        preservedEntryArtwork[id] = PreservedEntryArtwork(
+                            artwork: preview.artwork,
+                            remoteURL: remoteURL
+                        )
+                    } else {
+                        preservedEntryArtwork.removeValue(forKey: id)
+                    }
+                default:
+                    preservedEntryArtwork.removeValue(forKey: id)
+                }
+            }
+        }
         var item = detailLibrary.playlist(id) ?? LibraryPlaylistItem(id: id, title: preview.title, artwork: preview.artwork)
         item.title = preview.title
         if let subtitle = preview.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { item.subtitle = NeteaseBrandText.display(subtitle) }

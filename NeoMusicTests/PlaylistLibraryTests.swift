@@ -300,6 +300,59 @@ final class PlaylistLibraryTests: XCTestCase {
         XCTAssertTrue(library.playlists.contains { $0.id == snapshotID })
     }
 
+    func testDownloadedPlaylistFolderPlacementSurvivesOnlineRefreshAndPersistenceReload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("playlists.json")
+
+        let downloadedID = PlaylistRouteIdentity.downloadedID(100)
+        let onlineAliasID = PlaylistRouteIdentity.accountID(owner: "1", playlistID: 100)
+        let otherOnlineID = PlaylistRouteIdentity.accountID(owner: "1", playlistID: 200)
+        let downloaded = LibraryPlaylistItem(id: downloadedID, title: "离线歌单", artwork: .playlist)
+        let aliasedOnline = LibraryPlaylistItem(id: onlineAliasID, title: "在线同名歌单", artwork: .playlist, sourceOwnerID: "1")
+        let otherOnline = LibraryPlaylistItem(id: otherOnlineID, title: "其他在线歌单", artwork: .playlist, sourceOwnerID: "1")
+
+        let library = library()
+        XCTAssertTrue(library.configurePersistence(url: url, songs: []))
+        let folder = library.createFolder(named: "精选文件夹", in: nil)
+        library.replaceDownloadedPlaylists(
+            items: [downloaded],
+            songs: [downloadedID: [song("a")]],
+            onlineAliases: [downloadedID: onlineAliasID]
+        )
+        library.move(playlistID: downloadedID, to: folder.id)
+        await library.flushPersistence()
+        XCTAssertEqual(library.folderID(of: downloadedID), folder.id)
+
+        // Refreshing unrelated online playlists must keep the downloaded playlist in its folder.
+        library.replaceOnlinePlaylists(items: [otherOnline], songs: [otherOnlineID: []], ownerID: "1")
+        XCTAssertTrue(library.playlists.contains { $0.id == downloadedID })
+        XCTAssertEqual(library.folderID(of: downloadedID), folder.id)
+
+        // When the online alias is present, the downloaded snapshot hides and must not retain a stale placement.
+        library.replaceOnlinePlaylists(items: [aliasedOnline], songs: [onlineAliasID: []], ownerID: "1")
+        XCTAssertFalse(library.playlists.contains { $0.id == downloadedID })
+        XCTAssertNil(library.folderID(of: downloadedID))
+
+        // Signing out makes the downloaded snapshot visible again and restores its saved folder placement.
+        library.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
+        XCTAssertTrue(library.playlists.contains { $0.id == downloadedID })
+        XCTAssertEqual(library.folderID(of: downloadedID), folder.id)
+        await library.flushPersistence()
+
+        // Reloading from persistence + re-publishing downloaded and online playlists preserves the folder placement.
+        let restored = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(restored.configurePersistence(url: url, songs: []))
+        restored.replaceDownloadedPlaylists(
+            items: [downloaded],
+            songs: [downloadedID: [song("a")]],
+            onlineAliases: [downloadedID: onlineAliasID]
+        )
+        restored.replaceOnlinePlaylists(items: [otherOnline], songs: [otherOnlineID: []], ownerID: "1")
+        XCTAssertTrue(restored.playlists.contains { $0.id == downloadedID })
+        XCTAssertEqual(restored.folderID(of: downloadedID), folder.id)
+    }
+
     func testAddingASongRecordsWhenItJoinedAndRestoresThatTime() async throws {
         let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

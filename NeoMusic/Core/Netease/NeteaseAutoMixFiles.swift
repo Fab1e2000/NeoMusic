@@ -21,7 +21,11 @@ final class NeteaseAutoMixFiles {
     private var activeTransfer: NeteaseAutoMixTransfer?
     private var transferWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
-    init(directory: URL) { root = directory }
+    init(directory: URL) { root = Self.canonicalFileURL(directory) }
+
+    nonisolated private static func canonicalFileURL(_ url: URL) -> URL {
+        OnlineAudioCacheStore.canonicalFileURL(url)
+    }
 
     var sessionAccess: AutoMixFileAccess { access }
 
@@ -40,8 +44,9 @@ final class NeteaseAutoMixFiles {
 
     func open(owner: Int64) {
         let account = accountDirectory(owner)
-        for directory in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        where directory != account {
+        let accountPath = account.path
+        for directory in (try? FileManager.default.contentsOfDirectory(at: Self.canonicalFileURL(root), includingPropertiesForKeys: nil)) ?? []
+        where Self.canonicalFileURL(directory).path != accountPath {
             try? FileManager.default.removeItem(at: directory)
         }
         try? FileManager.default.removeItem(at: account.appendingPathComponent("Pending", isDirectory: true))
@@ -62,7 +67,7 @@ final class NeteaseAutoMixFiles {
 
         let pending = accountDirectory(owner).appendingPathComponent("Pending", isDirectory: true)
         try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
-        let scratch = pending.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+        let scratch = Self.canonicalFileURL(pending.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext))
         let transfer = NeteaseAutoMixTransfer(destination: scratch, expectedBytes: stream.byteCount,
                                               limit: Self.fileLimit, access: access, expiresAt: stream.expiresAt)
         activeTransfer = transfer
@@ -78,7 +83,7 @@ final class NeteaseAutoMixFiles {
 
         let version = stream.contentVersion ?? stream.quality.rawValue + ":" + digest
         let key = Self.key(songID: songID, version: version)
-        let canonical = directory.appendingPathComponent(key).appendingPathExtension(ext)
+        let canonical = Self.canonicalFileURL(directory.appendingPathComponent(key).appendingPathExtension(ext))
         var url = canonical
         let size = try scratch.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let manager = FileManager.default
@@ -90,12 +95,13 @@ final class NeteaseAutoMixFiles {
                 reuse = existingDigest == digest
             }
             if !reuse {
-                url = directory.appendingPathComponent(key + "-" + UUID().uuidString).appendingPathExtension(ext)
+                url = Self.canonicalFileURL(directory.appendingPathComponent(key + "-" + UUID().uuidString).appendingPathExtension(ext))
             }
         }
         if !reuse {
             try prune(in: directory, reserving: Int64(size), replacing: url)
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            url = Self.canonicalFileURL(url)
             if manager.fileExists(atPath: url.path) {
                 _ = try manager.replaceItemAt(url, withItemAt: scratch, options: .usingNewMetadataOnly)
             } else {
@@ -140,11 +146,12 @@ final class NeteaseAutoMixFiles {
         let directory = audioDirectory(owner)
         if let version = stream.contentVersion {
             let key = Self.key(songID: songID, version: version)
-            let canonical = directory.appendingPathComponent(key).appendingPathExtension(ext)
+            let canonical = Self.canonicalFileURL(directory.appendingPathComponent(key).appendingPathExtension(ext))
             if isUsable(canonical, expectedBytes: stream.byteCount) {
                 return lease(for: canonical, version: version, owner: owner, access: access)
             }
-            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            let files = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
+                .map(Self.canonicalFileURL)
             if let repaired = files.first(where: { $0.lastPathComponent.hasPrefix(key + "-")
                 && $0.pathExtension == ext && isUsable($0, expectedBytes: stream.byteCount) }) {
                 return lease(for: repaired, version: version, owner: owner, access: access)
@@ -152,9 +159,9 @@ final class NeteaseAutoMixFiles {
         } else {
             let source = SourceURL(songID: songID, quality: stream.quality, url: stream.url)
             if let (url, alias) = unknownVersions.first(where: { $0.value.source == source }),
-               url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL,
+               Self.canonicalFileURL(url.deletingLastPathComponent()).path == directory.path,
                isUsable(url, expectedBytes: stream.byteCount) {
-                return lease(for: url, version: alias.version, owner: owner, access: access)
+                return lease(for: Self.canonicalFileURL(url), version: alias.version, owner: owner, access: access)
             }
         }
         return nil
@@ -167,7 +174,8 @@ final class NeteaseAutoMixFiles {
         return Date().timeIntervalSince(values.creationDate ?? .distantPast) < Self.lifetime
     }
 
-    private func lease(for url: URL, version: String, owner: Int64, access: AutoMixFileAccess) -> AutoMixFileLease {
+    private func lease(for rawURL: URL, version: String, owner: Int64, access: AutoMixFileAccess) -> AutoMixFileLease {
+        let url = Self.canonicalFileURL(rawURL)
         leases[url, default: 0] += 1
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         let analysis = accountDirectory(owner).appendingPathComponent(Self.analysisDirectoryName, isDirectory: true)
@@ -182,10 +190,15 @@ final class NeteaseAutoMixFiles {
 
     private func prune(in directory: URL, reserving bytes: Int64, replacing: URL? = nil) throws {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
-        let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? []
+        let rawURLs = (try? FileManager.default.contentsOfDirectory(at: Self.canonicalFileURL(directory), includingPropertiesForKeys: Array(keys))) ?? []
+        let urls = rawURLs.map(Self.canonicalFileURL)
         let present = Set(urls)
-        unknownVersions = unknownVersions.filter { present.contains($0.key) }
-        var files = urls.filter { $0 != replacing }.compactMap { url in
+        unknownVersions = Dictionary(uniqueKeysWithValues: unknownVersions.compactMap { key, value in
+            let canonical = Self.canonicalFileURL(key)
+            return present.contains(canonical) ? (canonical, value) : nil
+        })
+        let canonicalReplacing = replacing.map(Self.canonicalFileURL)
+        var files = urls.filter { $0 != canonicalReplacing }.compactMap { url in
             (try? url.resourceValues(forKeys: keys)).map { (url, $0) }
         }.sorted { ($0.1.contentModificationDate ?? .distantPast) < ($1.1.contentModificationDate ?? .distantPast) }
         for (url, values) in files where leases[url] == nil
@@ -210,8 +223,12 @@ final class NeteaseAutoMixFiles {
         guard self.access === access, access.isValid else { throw CancellationError() }
     }
 
-    private func accountDirectory(_ owner: Int64) -> URL { root.appendingPathComponent(String(owner), isDirectory: true) }
-    private func audioDirectory(_ owner: Int64) -> URL { accountDirectory(owner).appendingPathComponent("Audio", isDirectory: true) }
+    private func accountDirectory(_ owner: Int64) -> URL {
+        Self.canonicalFileURL(root.appendingPathComponent(String(owner), isDirectory: true))
+    }
+    private func audioDirectory(_ owner: Int64) -> URL {
+        Self.canonicalFileURL(accountDirectory(owner).appendingPathComponent("Audio", isDirectory: true))
+    }
 
     static func supports(_ stream: NeteaseMusicStream) -> Bool {
         (try? fileExtension(for: stream)) != nil

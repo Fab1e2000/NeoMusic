@@ -85,6 +85,9 @@ final class AppRuntime {
             }
             search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
             search.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
+            container.songLibrary.onArtworkUpdated = {
+                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+            }
             var bridge = OnlineBridge()
             downloads.connect(into: &bridge)
             onlineLibrary.connect(into: &bridge)
@@ -159,15 +162,15 @@ final class AppRuntime {
         }
         switch DeferredArtworkKey(rawValue: id)?.domain {
         case .music:
-            return await onlineLibrary.cachedArtworkFile(for: id)
+            return await onlineLibrary.resolveArtworkFile(for: id, cachedOnly: cachedOnly)
         case .libraryPlaylist:
             return await onlineLibrary.resolvePlaylistArtworkFile(for: id, cachedOnly: cachedOnly)
         case .home, .homePlaylist:
             return await home.resolveArtworkFile(for: id, cachedOnly: cachedOnly)
         case .artists:
-            return await artists.cachedArtworkFile(for: id)
+            return await artists.resolveArtworkFile(for: id, cachedOnly: cachedOnly)
         case .search:
-            return await search.cachedArtworkFile(for: id)
+            return await search.resolveArtworkFile(for: id, cachedOnly: cachedOnly)
         case nil:
             return nil
         }
@@ -224,6 +227,10 @@ final class AppRuntime {
         let owner: String?
         switch account.restoredPlaybackIdentity {
         case .pending:
+            if container.runtime.completePureLocalPlaybackRestorationIfPossible(songs: container.allSongs) {
+                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+                return
+            }
             PerformanceDiagnostics.restoration("player.waitingForIdentity")
             return
         case .signedOut: owner = nil

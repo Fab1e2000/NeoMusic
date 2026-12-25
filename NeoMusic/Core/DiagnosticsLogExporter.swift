@@ -126,9 +126,10 @@ enum DiagnosticsLogExporter {
 
     private static let unconditionalRedactions = [
         #"(?i)\b(?:set-cookie|cookie|proxy-authorization|authorization)["']?[ \t]*[:=][^\r\n]*(?:(?:\r\n|\r|\n)[ \t]+[^\r\n]*)*"#,
-        #"(?i)(?<![\w/])(?:file:(?:\\?/){2})?(?:\\?/)(?:Users|home|Volumes|private|var|tmp|Applications|Library)(?:\\?/)[^\r\n]*"#,
-        #"(?i)\b[a-z][a-z0-9+.-]*(?::(?:\\?/){2}|%3a(?:%2f){2})[^\r\n]*"#,
-        #"(?i)(?<![\w-])(?:music_u|__csrf|nmtid|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|email|phone|mobile|uid|user_?id|owner_?id|nickname|username|keyword|search_?query)["']?[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]+)?"#,
+        #"(?i)(?<![\w/])(?:file:(?:\\?/){2})?(?:\\?/)(?:Users|home|Volumes|private|var|tmp|Applications|Library)(?:\\?/)(?:(?![ \t]+(?:and\b|or\b|to\b|from\b|[a-z_][a-z0-9_-]*[=:]))[^"'\r\n,;<>|)])*"#,
+        #"(?i)\b[a-z][a-z0-9+.-]*(?::(?:\\?/){2}|%3a(?:%2f){2})[^\s"'<>\]),;]*"#,
+        #"(?i)(?<![\w-])(?:nickname|username|keyword|search_?query)["']?[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?![ \t]+[a-z_][a-z0-9_-]*[=:])[^"'\r\n,;}&])+)?"#,
+        #"(?i)(?<![\w-])(?:music_u|__csrf|nmtid|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|email|phone|mobile|uid|user_?id|owner_?id)["']?[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]+)?"#,
         #"(?i)\b(?:bearer|basic)[ \t]+[a-z0-9_.+/=-]+"#,
         #"(?i)[a-z0-9.!#$%&'*+/=?^_{}|~-]+@[a-z0-9.-]+\.[a-z]{2,}"#,
     ].map { try! NSRegularExpression(pattern: $0) }

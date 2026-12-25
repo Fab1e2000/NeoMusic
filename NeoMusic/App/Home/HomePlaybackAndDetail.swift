@@ -35,8 +35,19 @@ extension HomeMusicIntegration {
             || detail.playlist.isOfficialChart
         let resolvedCoverURL = detail.displayArtworkURL(ownerID: account.home?.userID, isChart: isChart)
             ?? (isChart ? account.home?.chartFirstSongArtworkURL(id: detail.playlist.id, detail: detail) : nil)
-        let matchedRadar = radarTheme(for: detail.playlist.id, title: detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let preservesOriginalArtwork = preservesOriginalArtworkRouteIDs.contains(id)
+        let matchedRadar = preservesOriginalArtwork
+            ? nil
+            : radarTheme(for: detail.playlist.id, title: detail.playlist.title, creator: detail.playlist.creator, category: category)
+        let preservedCover: Artwork? = {
+            guard !isChart, let preserved = preservedEntryArtwork[id] else { return nil }
+            if let remote = preserved.remoteURL {
+                return artwork(remote)
+            }
+            return preserved.artwork
+        }()
         let cover = matchedRadar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
+            ?? preservedCover
             ?? artwork(resolvedCoverURL)
         let rawDisplayTitle = NeteasePlaylistTitle.display(detail.playlist.title, creator: detail.playlist.creator, category: category)
         let title: String
@@ -213,9 +224,10 @@ extension HomeMusicIntegration {
         let fallbackRadarCreator: String?
         let fallbackRadarUpdateFrequency: String?
         let fallbackMemoryDescriptor: NeteaseMemoryPlaylist.Descriptor?
+        let preservesOriginalArtwork = preservesOriginalArtworkRouteIDs.contains(id)
         if case .homePlaylist(let number) = routeIdentity {
             let cached = account.home?.cachedDetail(id: number)
-            fallbackRadarTheme = radarTheme(for: number)
+            fallbackRadarTheme = preservesOriginalArtwork ? nil : radarTheme(for: number)
             fallbackRadarCreator = cached?.playlist.creator
             fallbackRadarUpdateFrequency = cached?.playlist.updateFrequency
             if fallbackRadarTheme == nil, let home = account.home {
@@ -246,6 +258,7 @@ extension HomeMusicIntegration {
                 routeID: id,
                 byline: profileByline,
                 account: account,
+                paletteState: ribbonPaletteState,
                 onSelectTag: { [weak self] tag in self?.switchStyleDailyTag(tag, routeID: id) }
             ) {
                 HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
@@ -262,13 +275,16 @@ extension HomeMusicIntegration {
             nickname: account.profile?.nickname,
             fallbackCreator: fallbackRadarCreator,
             fallbackUpdateFrequency: fallbackRadarUpdateFrequency,
-            disabled: isDaily
+            disabled: isDaily,
+            preservesOriginalArtwork: preservesOriginalArtwork
         ) {
-            HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
-                .environment(\.isHotChartDetail, false)
-                .environment(\.dailyRecommendationByline, featuredByline)
-                .modifier(HomeCollectionLifecycle(id: id, integration: self))
-                .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)
+            DailyDetailPaletteScope(isDaily: isDaily, paletteState: self.ribbonPaletteState) {
+                HomeCollectionDetailView(playlistID: id, library: self.detailLibrary, actions: actions, loadsOnlineDetailOnAppearance: false)
+                    .environment(\.isHotChartDetail, false)
+                    .environment(\.dailyRecommendationByline, featuredByline)
+                    .modifier(HomeCollectionLifecycle(id: id, integration: self))
+                    .environment(\.collectionMenuActions, collection).environment(\.songMenuActions, resolvedSongActions)
+            }
         })
     }
 
@@ -543,7 +559,13 @@ extension HomeMusicIntegration {
         }
         if givesFeedback { LibraryHaptics.impact() }
         pendingAction = .collection(request)
-        if owner == nil { showsLogin = true } else { resumePendingPlayback() }
+        if owner == nil {
+            showsLogin = true
+        } else if authenticatedOwnerID == nil {
+            triggerRevalidationForPendingActionIfNeeded()
+        } else {
+            resumePendingPlayback()
+        }
     }
 
     func cancelPendingPlayback() {
@@ -648,28 +670,40 @@ private struct HomeCollectionLifecycle: ViewModifier {
     }
 }
 
+private struct DailyDetailPaletteScope<Content: View>: View {
+    let isDaily: Bool
+    let paletteState: HomeRibbonPaletteState
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .environment(\.dailyRecommendationPalette, isDaily ? paletteState.daily : nil)
+    }
+}
+
 private struct StyleDailyDetailScope<Content: View>: View {
     let routeID: String
     let byline: String
     let account: NeteaseAccount
+    let paletteState: HomeRibbonPaletteState
     let onSelectTag: (NeteaseStyleTag) -> Void
     @ViewBuilder let content: () -> Content
-
-    private var artistsBackground: Color { Color(.sRGB, red: 107 / 255, green: 67 / 255, blue: 218 / 255) }
 
     var body: some View {
         let home = account.home
         let tagLabel = home?.styleDailyTagLabel ?? ""
         let caption = tagLabel.isEmpty ? "今天更新" : "当前曲风：\(tagLabel) · 今天更新"
+        let palette = paletteState.styleDaily
         let style = FeaturedPlaylistDetailStyle(
             byline: byline,
             updateCaption: caption,
-            backdrop: HomeMetrics.styleDailyBackdrop,
-            artistsBackground: artistsBackground,
+            backdrop: palette.detailBackdrop,
+            artistsBackground: palette.artistsBackground,
             headerArtwork: AnyView(EmptyView()),
             usesRelativeUpdateDate: false,
             allowsCollectAndDownload: false,
             featuredRibbonAction: .styleDailySongs,
+            featuredRibbonPalette: palette,
             headerAccessory: AnyView(
                 StyleDailyTagSwitcherMenu(
                     account: account,

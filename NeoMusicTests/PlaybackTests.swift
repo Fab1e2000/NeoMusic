@@ -260,18 +260,15 @@ final class PlaybackTests: XCTestCase {
         XCTFail("Track playback did not reach the expected audio state")
     }
     func testQueueCrossfadeToggleControlsAutoMixWhileLegacyCrossfadeStaysOff() async throws {
-        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
-        defer {
-            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
-            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
-        }
-        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+        let suite = "PlaybackTests.AutoMix.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("queue.json")
         let engine = LocalPlaybackEngine()
-        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
         defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
         _ = model.ensureAudioEngine()
@@ -307,6 +304,109 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(engine.crossfadeEnabled)
         XCTAssertFalse(model.isAutoMixEnabled)
         XCTAssertFalse(model.isPlaying)
+    }
+
+    func testSongTransitionStyleMutualExclusionPersistenceAndPlayerButtonBinding() {
+        let suite = "NeoMusic.SongTransitionTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        _ = model.ensureAudioEngine()
+        let source = NeoMusicPlaybackSource(model: model)
+
+        // Default: both transitions off, style defaults to AutoMix, crossfade duration defaults to 4s.
+        XCTAssertFalse(model.isSongTransitionEnabled)
+        XCTAssertEqual(model.songTransitionStyle, .autoMix)
+        XCTAssertEqual(model.crossfadeDuration, 4)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+        XCTAssertFalse(source.isCrossfadeEnabled)
+
+        // Switch style to conservative crossfade and enable via Settings master toggle.
+        model.songTransitionStyle = .crossfade
+        model.crossfadeDuration = 7
+        model.isSongTransitionEnabled = true
+        XCTAssertTrue(source.isCrossfadeEnabled)
+        XCTAssertFalse(model.isAutoMixEnabled)
+        XCTAssertTrue(model.isConservativeCrossfadeEnabled)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertTrue(engine.crossfadeEnabled)
+        XCTAssertEqual(engine.crossfadeDuration, 7)
+
+        // Player button toggles off both, then back on -> restores selected crossfade style.
+        source.toggleCrossfade()
+        XCTAssertFalse(model.isSongTransitionEnabled)
+        XCTAssertFalse(source.isCrossfadeEnabled)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        source.toggleCrossfade()
+        XCTAssertTrue(model.isSongTransitionEnabled)
+        XCTAssertEqual(model.songTransitionStyle, .crossfade)
+        XCTAssertFalse(engine.autoMixEnabled)
+        XCTAssertTrue(engine.crossfadeEnabled)
+
+        // Switching style to AutoMix while enabled disables crossfade and enables AutoMix (strict mutual exclusion).
+        model.songTransitionStyle = .autoMix
+        XCTAssertTrue(model.isAutoMixEnabled)
+        XCTAssertFalse(model.isConservativeCrossfadeEnabled)
+        XCTAssertTrue(engine.autoMixEnabled)
+        XCTAssertFalse(engine.crossfadeEnabled)
+
+        // Out-of-range duration clamps cleanly to 1...12.
+        model.crossfadeDuration = 99
+        XCTAssertEqual(model.crossfadeDuration, 12)
+        model.crossfadeDuration = 0
+        XCTAssertEqual(model.crossfadeDuration, 1)
+
+        // Persistence across restart remembers crossfade style, enabled state, and duration.
+        model.songTransitionStyle = .crossfade
+        model.crossfadeDuration = 6
+        model.isSongTransitionEnabled = true
+
+        let restoredEngine = LocalPlaybackEngine()
+        let restored = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { restoredEngine })
+        defer { restored.shutdownPlayback() }
+        _ = restored.ensureAudioEngine()
+        XCTAssertTrue(restored.isSongTransitionEnabled)
+        XCTAssertEqual(restored.songTransitionStyle, .crossfade)
+        XCTAssertEqual(restored.crossfadeDuration, 6)
+        XCTAssertFalse(restoredEngine.autoMixEnabled)
+        XCTAssertTrue(restoredEngine.crossfadeEnabled)
+        XCTAssertEqual(restoredEngine.crossfadeDuration, 6)
+    }
+
+    func testLegacyAutoMixDefaultMigratesToSongTransitionEnabled() {
+        let suite = "NeoMusic.LegacyAutoMixMigration.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(true, forKey: AppDefaultsKey.autoMixEnabled)
+        let model = NowPlayingModel(queue: [song("a")], currentIndex: 0, isPlaying: false, defaults: defaults)
+        defer { model.shutdownPlayback() }
+        XCTAssertTrue(model.isSongTransitionEnabled)
+        XCTAssertEqual(model.songTransitionStyle, .autoMix)
+        XCTAssertTrue(model.isAutoMixEnabled)
+        XCTAssertEqual(model.crossfadeDuration, 4)
+    }
+
+    func testRetryCurrentPlaybackNearEndOfTrackRestartsFromZero() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try PlayerTestFixtures.silentAudio(seconds: 10)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let track = LibrarySongItem(id: "end-retry", title: "End", artist: "A", album: "B", albumArtist: "A", trackNumber: 1, artwork: .missing, duration: 10)
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [track], currentIndex: 0, isPlaying: false, elapsed: 9.8, makeAudioEngine: { engine })
+        defer { model.shutdownPlayback() }
+        model.configurePlayback(resolveURL: { _ in file }, persistenceURL: root.appendingPathComponent("queue.json"))
+        model.retryCurrentPlayback()
+        XCTAssertTrue(model.isPlaying)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.elapsed, 0, accuracy: 0.25)
     }
 
     func testCircularUpcomingReorderPreservesCurrentOccurrence() {
@@ -507,18 +607,15 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testAppendingToQueueAdvancesCleanlyWithLegacyCrossfadeDisabled() async throws {
-        let savedAutoMix = UserDefaults.standard.object(forKey: AppDefaultsKey.autoMixEnabled)
-        defer {
-            if let savedAutoMix { UserDefaults.standard.set(savedAutoMix, forKey: AppDefaultsKey.autoMixEnabled) }
-            else { UserDefaults.standard.removeObject(forKey: AppDefaultsKey.autoMixEnabled) }
-        }
-        UserDefaults.standard.set(false, forKey: AppDefaultsKey.autoMixEnabled)
+        let suite = "PlaybackTests.Append.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let first = try PlayerTestFixtures.silentAudio(at: root.appending(path: "first.wav"), seconds: 2)
         let second = try PlayerTestFixtures.silentAudio(at: root.appending(path: "second.wav"), seconds: 4)
         let engine = LocalPlaybackEngine()
-        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults, makeAudioEngine: { engine })
         defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: root) }
         model.configurePlayback(resolveResource: { id in PlaybackResource(url: id == "first" ? first : second) },
                                 persistenceURL: root.appending(path: "queue.json"))
@@ -544,6 +641,7 @@ final class PlaybackTests: XCTestCase {
         try Data("broken".utf8).write(to: url)
         let state = root.appendingPathComponent("queue.json")
         let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false)
+        defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in url }, persistenceURL: state)
         model.play([song("broken")], from: "test", shuffled: false)
         for _ in 0..<50 where model.errorMessage == nil { try await Task.sleep(for: .milliseconds(100)) }
@@ -696,8 +794,13 @@ final class PlaybackTests: XCTestCase {
         model.elapsed = 2
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 2)
         model.togglePlayback()
-        let resume = try XCTUnwrap(engine.activation)
-        await resume.value
+        if let resume = engine.activation {
+            await resume.value
+        } else {
+            for _ in 0..<100 where !engine.isPlaybackConfirmed {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1)
         model.select(1)
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "second")
@@ -860,6 +963,115 @@ final class PlaybackTests: XCTestCase {
         }
         XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
         await model.flushQueuePersistence()
+    }
+
+    func testImmersiveLockScreen3x4StaticArtworkPublishesAndClears() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { context in
+            UIColor.systemPink.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let pngData = try XCTUnwrap(image.pngData())
+        let session = PlaybackMediaSession(play: {}, pause: {}, next: {}, previous: {}, seek: { _ in })
+        defer { session.shutdown() }
+
+        // Let the test-host app finish its initial launch/restoration before asserting on the shared
+        // MPNowPlayingInfoCenter singleton so startup queue restoration does not overwrite this test.
+        try await Task.sleep(for: .milliseconds(350))
+
+        let base = PlaybackMediaSession.Metadata(
+            id: "immersive-track",
+            title: "Track",
+            artist: "Artist",
+            album: "Album",
+            artwork: pngData,
+            immersiveLockScreenArtwork: true
+        )
+        session.update(base, elapsed: 1, duration: 120, playing: true)
+        // Must attach 3:4 animated artwork synchronously on track change to prevent Lock Screen
+        // from falling back to the traditional rounded-square placeholder card while loading.
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+        for _ in 0..<100 where MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String,
+            "immersive-track"
+        )
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+
+        var noCover = base
+        noCover.id = "no-cover-track"
+        noCover.artwork = nil
+        session.update(noCover, elapsed: 0, duration: 120, playing: true)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork])
+
+        session.update(base, elapsed: 1, duration: 120, playing: true)
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+
+        var disabled = base
+        disabled.immersiveLockScreenArtwork = false
+        session.update(disabled, elapsed: 2, duration: 120, playing: true)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork])
+
+        // Verify adjacent artwork preloading makes the next track's artwork + 3:4 immediately synchronous.
+        let nextImage = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let nextPNG = try XCTUnwrap(nextImage.pngData())
+        session.preloadAdjacentArtwork([.init(artwork: nextPNG, artworkURL: nil)], immersiveLockScreenArtwork: true)
+        await session.waitForArtworkPreloadForTesting()
+        let nextTrack = PlaybackMediaSession.Metadata(
+            id: "preloaded-next",
+            title: "Next",
+            artist: "Artist",
+            album: "Album",
+            artwork: nextPNG,
+            immersiveLockScreenArtwork: true
+        )
+        session.update(nextTrack, elapsed: 0, duration: 120, playing: true)
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork
+        )
+
+        // Verify 3:4 renderer produces exact 1200x1600 aspect-filled center-cropped artwork.
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200), format: format).image { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 25, height: 200))
+            UIColor(red: 0.25, green: 0.65, blue: 0.55, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 25, y: 0, width: 150, height: 200))
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x: 175, y: 0, width: 25, height: 200))
+        }
+        let rendered = await PlaybackMediaSession.renderExtended3x4Artwork(from: sample)
+        let extended = try XCTUnwrap(rendered)
+        XCTAssertEqual(extended.size, CGSize(width: 1200, height: 1600))
+        let cgExtended = try XCTUnwrap(extended.cgImage)
+        XCTAssertEqual(cgExtended.width, 1200)
+        XCTAssertEqual(cgExtended.height, 1600)
+        var rgba = [UInt8](repeating: 0, count: 1200 * 1600 * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: &rgba, width: 1200, height: 1600, bitsPerComponent: 8, bytesPerRow: 1200 * 4,
+            space: colorSpace, bitmapInfo: bitmapInfo
+        ))
+        ctx.draw(cgExtended, in: CGRect(x: 0, y: 0, width: 1200, height: 1600))
+        for y in [10, 800, 1590] {
+            let off = (y * 1200 + 600) * 4
+            XCTAssertGreaterThan(Int(rgba[off + 1]), 140, "Center-cropped 3:4 artwork should fill full height from top to bottom")
+            XCTAssertLessThan(Int(rgba[off]), 100, "Center column should stay within the center teal region")
+        }
     }
 
     func testTransientResourceFailureAutoRetriesAndSucceedsSilently() async throws {
@@ -1395,6 +1607,19 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(badge.kind, .localFile)
         XCTAssertEqual(badge.title, "WAV")
         XCTAssertEqual(badge.detail, "已下载 · 无损")
+        XCTAssertTrue(badge.allowsSettings)
+
+        container.player.play([pureLocalSong], from: "本地歌曲", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let pureLocalTrack = PlayerTrack(id: pureLocalSong.id, title: pureLocalSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
+        let localBadge = try XCTUnwrap(actions.audioQuality(for: pureLocalTrack))
+        XCTAssertEqual(localBadge.kind, .localFile)
+        XCTAssertFalse(localBadge.allowsSettings)
+
+        container.player.play([onlineSong], from: "云端歌单", shuffled: false)
+        for _ in 0..<100 where !container.player.isPlayingDownloadedResource {
+            try await Task.sleep(for: .milliseconds(20))
+        }
 
         XCTAssertTrue(container.player.displaysDownloadedQuality())
         XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（无损）")
@@ -1429,6 +1654,197 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(onlineTitles.contains("播放相似歌曲"))
         XCTAssertTrue(downloadedTitles.contains("播放相似歌曲"))
         XCTAssertFalse(localTitles.contains("播放相似歌曲"))
+    }
+
+    func testPauseMicroFadeCompletesAcrossConcurrentPrepareNextAndEntersStandby() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("a.wav"), seconds: 8)
+        let songB = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("b.wav"), seconds: 8)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: songA, autoplay: true)
+        for _ in 0..<150 {
+            if engine.isPlaybackConfirmed {
+                let masterVolume = await Task { @PlaybackAudioActor in
+                    backend.graph.masterVolume
+                }.value
+                if masterVolume >= 0.99 { break }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Trigger pause and immediately bump backend latestSequence mid-micro-fade via prepareNext & crossfadeDuration.
+        engine.pause()
+        try await Task.sleep(for: .milliseconds(6))
+        engine.prepareNext(url: songB)
+        engine.crossfadeDuration = 5
+
+        // After the 34ms micro-fade finishes, the underlying player node MUST be paused in warm standby (volume == 0).
+        var enteredWarmStandby = false
+        for _ in 0..<40 {
+            let state = await Task { @PlaybackAudioActor in
+                (backend.player.rate, backend.graph.masterVolume, backend.graph.engine.isRunning)
+            }.value
+            if state.0 == 0 && state.1 == 0 && state.2 {
+                enteredWarmStandby = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(enteredWarmStandby, "Concurrent prepareNext during pause micro-fade must not abort player.pause()")
+
+        // Standby timer (3.0s) must stop AVAudioEngine and restore masterVolume to 1.
+        var exitedStandby = false
+        for _ in 0..<180 {
+            let state = await Task { @PlaybackAudioActor in
+                (backend.graph.engine.isRunning, backend.graph.masterVolume)
+            }.value
+            if !state.0 && state.1 == 1 {
+                exitedStandby = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(exitedStandby, "Warm standby must pause AVAudioEngine after timeout and restore masterVolume")
+
+        // Resuming playback must fade back to full volume cleanly.
+        engine.play()
+        var resumedFullVolume = false
+        for _ in 0..<100 {
+            let ok = await Task { @PlaybackAudioActor in
+                backend.player.rate > 0 && backend.graph.masterVolume >= 0.99
+            }.value
+            if ok { resumedFullVolume = true; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(resumedFullVolume)
+    }
+
+    func testSeekDuringPauseMicroFadeStillSchedulesStandbyEngineShutdown() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("a.wav"), seconds: 8)
+        let songB = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("b.wav"), seconds: 8)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: songA, nextURL: songB, autoplay: true)
+        for _ in 0..<150 {
+            if engine.isPlaybackConfirmed {
+                let backendReady = await Task { @PlaybackAudioActor in
+                    backend.graph.masterVolume >= 0.99 && backend.incoming.isReadyForHandoff()
+                }.value
+                if backendReady { break }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Pause and immediately seek within the 34ms micro-fade window.
+        engine.pause()
+        try await Task.sleep(for: .milliseconds(6))
+        engine.seek(to: 2.0)
+        _ = await engine.debugBackendState()
+
+        let afterSeekRate = await Task { @PlaybackAudioActor in backend.player.rate }.value
+        XCTAssertEqual(afterSeekRate, 0)
+
+        // Direct backend advancePrepared(shouldContinuePlaying: true) while masterVolume == 0 in warm standby must fade back to 1.
+        let advanced = await Task { @PlaybackAudioActor in
+            backend.advancePrepared(expectedGeneration: 1, nextGeneration: 2, shouldContinuePlaying: true, sequence: 99)
+        }.value
+        XCTAssertTrue(advanced)
+        var fadedIn = false
+        for _ in 0..<80 {
+            let vol = await Task { @PlaybackAudioActor in backend.graph.masterVolume }.value
+            if vol >= 0.99 { fadedIn = true; break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(fadedIn, "advancePrepared(shouldContinuePlaying: true) from warm standby must ramp masterVolume back to 1")
+
+        // Now verify pause + immediate seek exits warm standby cleanly after 3s timeout.
+        await Task { @PlaybackAudioActor in
+            backend.pause(generation: 2, sequence: 100)
+        }.value
+        try await Task.sleep(for: .milliseconds(6))
+        await Task { @PlaybackAudioActor in
+            backend.seek(to: 1.0, generation: 2, sequence: 101)
+        }.value
+
+        var enginePausedAfterSeek = false
+        for _ in 0..<180 {
+            let state = await Task { @PlaybackAudioActor in
+                (backend.graph.engine.isRunning, backend.graph.masterVolume)
+            }.value
+            if !state.0 && state.1 == 1 {
+                enginePausedAfterSeek = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(enginePausedAfterSeek, "flushPendingPauseIfNeeded during seek must schedule standby engine pause")
+    }
+
+    func testPauseDuringAutoMixDefersEffectResetUntilMicroFadeReachesSilence() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("a.wav"), seconds: 6)
+        let songB = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("b.wav"), seconds: 6)
+
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            AutoMixTransitionPlan(
+                kind: .fallback,
+                outgoingStartTime: 0.85,
+                incomingStartTime: 0,
+                duration: 2.5,
+                outgoingEndPlaybackRate: 1,
+                incomingStartPlaybackRate: 1
+            )
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = true
+
+        let resA = PlaybackResource(url: songA, songID: "local:a", entryID: UUID())
+        let resB = PlaybackResource(url: songB, songID: "local:b", entryID: UUID())
+        engine.load(resource: resA, next: resB, position: 0, autoplay: true)
+
+        var enteredAutoMix = false
+        for _ in 0..<200 {
+            let active = await Task { @PlaybackAudioActor in
+                backend.isCrossfading && backend.mixStartHostTime != nil && backend.graph.masterVolume >= 0.99
+            }.value
+            if active { enteredAutoMix = true; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(enteredAutoMix, "Expected AutoMix crossfade to become active")
+
+        engine.pause()
+        try await Task.sleep(for: .milliseconds(5))
+        let midFade = await Task { @PlaybackAudioActor in
+            (backend.graph.masterVolume, backend.mixStartHostTime != nil)
+        }.value
+        if midFade.0 > 0 {
+            XCTAssertTrue(midFade.1, "AutoMix must not reset outgoing deck back to 100% while masterVolume is still audible")
+        }
+
+        var settled = false
+        for _ in 0..<60 {
+            let state = await Task { @PlaybackAudioActor in
+                (backend.player.rate, backend.incoming.rate, backend.mixStartHostTime == nil, backend.graph.masterVolume)
+            }.value
+            if state.0 == 0 && state.1 == 0 && state.2 && state.3 == 0 {
+                settled = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(settled, "AutoMix must tear down cleanly once pause micro-fade reaches silence")
     }
 }
 

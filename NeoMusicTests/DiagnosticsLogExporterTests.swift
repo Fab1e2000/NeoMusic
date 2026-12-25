@@ -42,7 +42,27 @@ final class DiagnosticsLogExporterTests: XCTestCase {
                 "opaque 0123456789abcdef0123456789abcdef",
                 ["0123456789abcdef0123456789abcdef"]
             ),
+            (
+                "profile nickname=Alice Smith keyword=Jay Chou Live status=200",
+                ["Alice", "Smith", "Jay", "Chou", "Live"]
+            ),
         ]
+
+        let pathWithTrailingFields = DiagnosticsLogExporter.sanitize(
+            "download.fail file=/var/mobile/Containers/Data/Application/1234/Documents/Music/Song.flac status=403 code=-1009"
+        )
+        XCTAssertFalse(pathWithTrailingFields.contains("/var/mobile"))
+        XCTAssertFalse(pathWithTrailingFields.contains("Song.flac"))
+        XCTAssertTrue(pathWithTrailingFields.contains("status=403"))
+        XCTAssertTrue(pathWithTrailingFields.contains("code=-1009"))
+
+        let urlWithTrailingFields = DiagnosticsLogExporter.sanitize(
+            "stream.fail url=https://m7.music.126.net/private/track.flac?token=secret status=403 ms=92"
+        )
+        XCTAssertFalse(urlWithTrailingFields.contains("m7.music.126.net"))
+        XCTAssertFalse(urlWithTrailingFields.contains("secret"))
+        XCTAssertTrue(urlWithTrailingFields.contains("status=403"))
+        XCTAssertTrue(urlWithTrailingFields.contains("ms=92"))
 
         for sample in samples {
             let sanitized = DiagnosticsLogExporter.sanitize(sample.input)

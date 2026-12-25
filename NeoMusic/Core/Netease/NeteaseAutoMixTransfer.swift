@@ -44,7 +44,7 @@ final class NeteaseAutoMixTransfer: NSObject, URLSessionDownloadDelegate {
                         let permitted = await gate.isAllowed
                         guard let self, !Task.isCancelled else { return }
                         guard self.access.isValid else { self.cancel(); return }
-                        if Date() >= self.expiresAt {
+                        if Date().timeIntervalSinceReferenceDate >= self.expiresAt.timeIntervalSinceReferenceDate {
                             self.cancel(with: NeteaseAutoMixFileError.expired)
                             return
                         }

@@ -134,7 +134,7 @@ final class PlaylistPersistenceTests: XCTestCase {
         let playlist = try XCTUnwrap(library.createPlaylist(named: "cover", artwork: .image(Image(uiImage: cover(.red))), in: nil))
         await library.flushPersistence()
         let initial = try XCTUnwrap(savedCover(playlist.id, at: url))
-        XCTAssertEqual(UIImage(data: initial)?.size, CGSize(width: 512, height: 512))
+        XCTAssertEqual(UIImage(data: initial)?.size, CGSize(width: 1024, height: 1024))
         library.renamePlaylist(playlist.id, to: "renamed")
         await library.flushPersistence()
         library.toggleFavorite(playlist.id)
@@ -173,13 +173,69 @@ final class PlaylistPersistenceTests: XCTestCase {
         await library.flushPersistence()
         let replacement = try XCTUnwrap(savedCover(playlist.id, at: url))
         XCTAssertNotEqual(replacement, original)
-        XCTAssertEqual(UIImage(data: replacement)?.size, CGSize(width: 512, height: 512))
+        XCTAssertEqual(UIImage(data: replacement)?.size, CGSize(width: 1024, height: 1024))
         library.togglePin(playlist.id)
         await library.flushPersistence()
         XCTAssertEqual(try savedCover(playlist.id, at: url), replacement)
         library.savePlaylist(playlist.id, title: "no cover", description: "", showsOnProfile: true,
                              artwork: .playlist, songs: [])
         await library.flushPersistence()
+        XCTAssertNil(try savedCover(playlist.id, at: url))
+    }
+
+    func testFavoritesCustomCoverPersistsAcrossAccountChangesAndResetsToDefault() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("playlists.json")
+        let favorites = LibraryPlaylistItem(id: "favorites", title: "喜爱歌曲", artwork: .favorites,
+                                            isFavorite: true, isPinned: true, isSystem: true)
+        let library = PlaylistLibrary(playlists: [favorites])
+        library.configurePersistence(url: url, songs: [])
+        XCTAssertTrue(library.canCustomizeCover("favorites"))
+        XCTAssertFalse(library.hasCustomCover("favorites"))
+
+        library.setPlaylistArtwork("favorites", artwork: .image(Image(uiImage: cover(.purple))))
+        await library.flushPersistence()
+        XCTAssertTrue(library.hasCustomCover("favorites"))
+        let saved = try XCTUnwrap(savedCover("favorites", at: url))
+        XCTAssertEqual(UIImage(data: saved)?.size, CGSize(width: 1024, height: 1024))
+
+        let online = LibraryPlaylistItem(id: "account:1:99", title: "Cloud", artwork: .playlist, sourceOwnerID: "1")
+        library.replaceOnlinePlaylists(items: [online], songs: [:], ownerID: "1")
+        XCTAssertTrue(library.hasCustomCover("favorites"))
+        library.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
+        XCTAssertTrue(library.hasCustomCover("favorites"))
+
+        let restored = PlaylistLibrary(playlists: [favorites])
+        restored.configurePersistence(url: url, songs: [])
+        XCTAssertTrue(restored.hasCustomCover("favorites"))
+
+        restored.resetPlaylistArtwork("favorites")
+        await restored.flushPersistence()
+        XCTAssertFalse(restored.hasCustomCover("favorites"))
+        XCTAssertEqual(restored.playlist("favorites")?.artwork, .favorites)
+        XCTAssertNil(try savedCover("favorites", at: url))
+
+        let afterReset = PlaylistLibrary(playlists: [favorites])
+        afterReset.configurePersistence(url: url, songs: [])
+        XCTAssertFalse(afterReset.hasCustomCover("favorites"))
+        XCTAssertEqual(afterReset.playlist("favorites")?.artwork, .favorites)
+    }
+
+    func testLocalPlaylistResetArtworkRestoresDefaultCover() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("playlists.json")
+        let library = PlaylistLibrary(playlists: [])
+        library.configurePersistence(url: url, songs: [])
+        let playlist = try XCTUnwrap(library.createPlaylist(named: "Mix", artwork: .image(Image(uiImage: cover(.orange))), in: nil))
+        await library.flushPersistence()
+        XCTAssertTrue(library.hasCustomCover(playlist.id))
+
+        library.resetPlaylistArtwork(playlist.id)
+        await library.flushPersistence()
+        XCTAssertFalse(library.hasCustomCover(playlist.id))
+        XCTAssertEqual(library.playlist(playlist.id)?.artwork, .playlist)
         XCTAssertNil(try savedCover(playlist.id, at: url))
     }
 
@@ -204,7 +260,7 @@ final class PlaylistPersistenceTests: XCTestCase {
         XCTAssertNil(library.persistenceError)
         let replacement = try XCTUnwrap(savedCover(playlist.id, at: url))
         XCTAssertNotEqual(replacement, original)
-        XCTAssertEqual(UIImage(data: replacement)?.size, CGSize(width: 512, height: 512))
+        XCTAssertEqual(UIImage(data: replacement)?.size, CGSize(width: 1024, height: 1024))
         let restored = PlaylistLibrary(playlists: [])
         restored.configurePersistence(url: url, songs: [])
         XCTAssertEqual(restored.playlist(playlist.id)?.title, "retry")
@@ -360,14 +416,26 @@ final class CoverSelectionTests: XCTestCase {
         let selection = PlaylistCoverSelection()
         let bytes = png(.red)
         await selection.loadPhoto { bytes }
-        let validDraft = try XCTUnwrap(selection.image)
-        XCTAssertEqual(validDraft.pngData(), UIImage(data: bytes)?.pngData())
+        XCTAssertNil(selection.image, "loadPhoto stages pendingCrop until confirmed")
+        let pending = try XCTUnwrap(selection.pendingCrop)
         XCTAssertFalse(selection.isLoading)
         XCTAssertFalse(selection.photoError)
+
+        selection.cancelCrop()
+        XCTAssertNil(selection.pendingCrop)
+        XCTAssertNil(selection.image)
+
+        await selection.loadPhoto { bytes }
+        let secondPending = try XCTUnwrap(selection.pendingCrop)
+        selection.confirmCrop(secondPending.image)
+        XCTAssertNil(selection.pendingCrop)
+        let validDraft = try XCTUnwrap(selection.image)
+        XCTAssertEqual(validDraft.pngData(), secondPending.image.pngData())
 
         let invalidInputs: [Data?] = [Data("not an image".utf8), nil]
         for invalid in invalidInputs {
             await selection.loadPhoto { invalid }
+            XCTAssertNil(selection.pendingCrop)
             XCTAssertTrue(selection.image === validDraft)
             XCTAssertTrue(selection.photoError)
             XCTAssertFalse(selection.isLoading)
@@ -445,14 +513,19 @@ final class CoverSelectionTests: XCTestCase {
         oldGate.finish(.success(png(.red)))
         await oldTask.value
         XCTAssertTrue(selection.image === original)
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.isLoading)
         XCTAssertFalse(selection.photoError)
 
         let newBytes = png(.blue)
         newGate.finish(.success(newBytes))
         await newTask.value
+        XCTAssertTrue(selection.image === original, "Confirmed draft stays untouched until user confirms crop")
+        let pending = try XCTUnwrap(selection.pendingCrop)
+        selection.confirmCrop(pending.image)
         let newDraft = try XCTUnwrap(selection.image)
-        XCTAssertEqual(newDraft.pngData(), UIImage(data: newBytes)?.pngData())
+        XCTAssertTrue(newDraft === pending.image)
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertFalse(selection.isLoading)
         XCTAssertFalse(selection.photoError)
     }
@@ -468,26 +541,34 @@ final class CoverSelectionTests: XCTestCase {
         let bytes = png(.blue)
         try bytes.write(to: url)
         await selection.importFile(.success(url))
+        XCTAssertNil(selection.image)
+        let pending = try XCTUnwrap(selection.pendingCrop)
+        selection.confirmCrop(pending.image)
         let fileDraft = try XCTUnwrap(selection.image)
-        XCTAssertEqual(fileDraft.pngData(), UIImage(data: bytes)?.pngData())
+        XCTAssertTrue(fileDraft === pending.image)
         gate.finish(.success(png(.red)))
         await oldTask.value
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertFalse(selection.isLoading)
         XCTAssertFalse(selection.photoError)
 
         try Data("not an image".utf8).write(to: url)
         await selection.importFile(.success(url))
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertTrue(selection.photoError)
         await selection.importFile(.failure(CocoaError(.fileReadNoPermission)))
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertTrue(selection.photoError)
 
         await selection.importFile(.failure(CocoaError(.userCancelled)))
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertFalse(selection.photoError)
         XCTAssertFalse(selection.isLoading)
+        _ = pending
     }
 }
 

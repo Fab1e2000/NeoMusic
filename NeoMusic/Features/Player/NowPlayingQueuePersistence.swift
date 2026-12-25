@@ -145,8 +145,9 @@ extension NowPlayingModel {
             hasRecommendationBatch = state.hasRecommendationBatch ?? false
             originalOrder = state.originalOrder ?? entryIDs
             userQueuedIDs = state.userQueuedIDs ?? []
+            currentEntryWasUserQueued = false
             currentIndex = min(max(0, state.index), max(0, occurrences.count - 1))
-            audio?.crossfadeEnabled = false
+            syncSongTransitionToAudio()
             isShuffled = state.shuffled
             savedSourceTitle = state.source
             recommendedEntries = state.recommendedEntries ?? []
@@ -159,16 +160,28 @@ extension NowPlayingModel {
             sourceTitleAwaitingIdentity = !hasResolvedOnlineIdentity && sourceOwnerID != nil
             if hasResolvedOnlineIdentity { discardSourceTitle(unlessOwnedBy: resolvedOnlineOwnerID) }
             continuation = state.continuation
-            if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID { stopAutomaticContinuation(); continuation = nil }
+            var strippedContinuation = false
+            if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID {
+                if isAutomaticContinuationEnabled {
+                    stopAutomaticContinuation()
+                    strippedContinuation = true
+                }
+                if continuation != nil {
+                    continuation = nil
+                    strippedContinuation = true
+                }
+            }
             repeatMode = isRoamingContinuation && state.repeatMode == .all ? .off : state.repeatMode
             isPlaying = false
             elapsed = state.elapsed.isFinite ? max(0, state.elapsed) : 0
             noteReportingTrackLoad(position: elapsed)
-            unavailableIDs = Set(restoredSongs.lazy.filter { $0.unavailabilityReason != nil }.map(\.id))
+            unavailableIDs = Set((occurrences + suspended).lazy.map(\.song).filter { $0.unavailabilityReason != nil }.map(\.id))
             errorMessage = nil
             updateNowPlaying()
             loadedEntry = nil
             preparedEntry = nil
+            applyingState = false
+            if strippedContinuation { saveQueue() }
             PerformanceDiagnostics.restoration("queue.restore.success count=\(occurrences.count) snapshots=\(snapshots.count) current=\(hasCurrent) resume=\(elapsed > 0)")
             return true
         } catch {
@@ -183,8 +196,11 @@ extension NowPlayingModel {
         if artworkQueueIndex?.revision != queueRevision {
             artworkQueueIndex = (queueRevision, Dictionary(grouping: occurrences.indices, by: { occurrences[$0].song.id }))
         }
+        let targetIndex = nowPlayingTarget?.index
+        let targetSongID = nowPlayingTarget?.song.id
         var changed = false
-        var currentChanged = false
+        var queueChanged = false
+        var targetChanged = false
         var historyArtwork: [String: (song: LibrarySongItem, isOffline: Bool)] = [:]
         for (id, incoming) in replacements {
             let queueIndices = artworkQueueIndex?.indices[id]
@@ -204,11 +220,14 @@ extension NowPlayingModel {
             if let indices = queueIndices, let first = indices.first, occurrences.indices.contains(first) {
                 if offline != nil || occurrences[first].song.onlineOwnerID == nil
                     || (hasResolvedOnlineIdentity && occurrences[first].song.onlineOwnerID == resolvedOnlineOwnerID) {
-                    if hasCurrent, current.id == id {
-                        currentChanged = current.publishArtwork(from: replacement) || currentChanged
-                    }
-                    for index in indices where index != currentIndex && occurrences.indices.contains(index) {
-                        changed = occurrences[index].song.publishArtwork(from: replacement) || changed
+                    for index in indices where occurrences.indices.contains(index) {
+                        let entryUpdated = occurrences[index].song.publishArtwork(from: replacement)
+                        if index == targetIndex || id == targetSongID {
+                            targetChanged = entryUpdated || targetChanged
+                        } else if entryUpdated {
+                            queueChanged = true
+                            changed = true
+                        }
                     }
                 }
             }
@@ -220,11 +239,16 @@ extension NowPlayingModel {
             changed = history.updateArtwork(hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID,
                                             lookup: { historyArtwork[$0] }) || changed
         }
-        if changed || currentChanged {
+        if changed || targetChanged {
+            bumpArtworkRevision()
             cachedQueueContent = nil
             onWidgetStateChange?()
         }
-        if currentChanged { updateNowPlaying() }
+        if targetChanged {
+            updateNowPlaying()
+        } else if queueChanged {
+            refreshAdjacentArtworkPreload()
+        }
     }
 
     func mergingFavorite(into item: LibrarySongItem, from previous: LibrarySongItem?) -> LibrarySongItem {

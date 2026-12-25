@@ -22,15 +22,20 @@ final class NeteaseMusicClient: Sendable {
     }
     @concurrent func detail(id: Int64, credential: NeteaseCredential?, trackLimit: Int? = nil,
                             prefetched: [NeteaseMusicSong] = []) async throws -> NeteasePlaylistDetail {
-        struct Response: Decodable { let playlist: Playlist }
+        struct Response: Decodable {
+            let playlist: Playlist
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         let response: Response = try await read("/api/v6/playlist/detail", ["id": id, "n": min(max(trackLimit ?? 100, 0), 100), "s": 0], credential)
         guard let ids = response.playlist.trackIds else { throw NeteaseAccountError.invalidResponse }
+        let privileges = NeteaseSongPayload.privilegeMap([response.privileges, response.playlist.privileges])
         var dates: [Int64: Date] = [:]
         for item in ids { if let at = item.at, at > 0 { dates[item.id] = Date(timeIntervalSince1970: at / 1000) } }
         let detail = NeteasePlaylistDetail(playlist: response.playlist.model, songs: [], addedTimes: dates,
                                            trackIDs: ids.map(\.id), loadedTrackCount: 0)
+        let responseTracks = (response.playlist.tracks?.items ?? []).map { $0.model(privileges: privileges) }
         return try await load(detail, through: min(max(trackLimit ?? ids.count, 0), ids.count),
-                              prefetched: prefetched.filter { !$0.unavailable } + (response.playlist.tracks?.items ?? []).map(\.model),
+                              prefetched: prefetched.filter { !$0.unavailable } + responseTracks,
                               credential: credential)
     }
     @concurrent func loadMore(_ detail: NeteasePlaylistDetail, credential: NeteaseCredential?, limit: Int = 100) async throws -> NeteasePlaylistDetail {
@@ -75,7 +80,10 @@ final class NeteaseMusicClient: Sendable {
     }
 
     @concurrent func songs(ids: [Int64], credential: NeteaseCredential?) async throws -> [NeteaseMusicSong] {
-        struct Response: Decodable { let songs: NeteaseSongPayload.LossyList<Song>? }
+        struct Response: Decodable {
+            let songs: NeteaseSongPayload.LossyList<Song>?
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         try Task.checkCancellation()
         let data = try JSONSerialization.data(withJSONObject: ids.map { ["id": $0] })
         let fields: [String: any Sendable] = ["c": String(decoding: data, as: UTF8.self)]
@@ -86,7 +94,8 @@ final class NeteaseMusicClient: Sendable {
             let webData = try await transport.requestWeb(path: "/api/v3/song/detail", fields: fields, credential: credential, retryTLS: true)
             response = try JSONDecoder().decode(Response.self, from: webData)
         }
-        return (response.songs?.items ?? []).map(\.model)
+        let privileges = NeteaseSongPayload.privilegeMap([response.privileges])
+        return (response.songs?.items ?? []).map { $0.model(privileges: privileges) }
     }
 
     @concurrent func homeRecommendations(credential: NeteaseCredential?) async throws -> [NeteaseMusicPlaylist] {
@@ -113,7 +122,10 @@ final class NeteaseMusicClient: Sendable {
         }
     }
     @concurrent func dailyRecommendations(credential: NeteaseCredential) async throws -> [NeteaseMusicSong] {
-        struct Payload: Decodable { let dailySongs: [Song] }
+        struct Payload: Decodable {
+            let dailySongs: [Song]
+            let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
+        }
         struct Response: Decodable { let data: Payload }
         let response: Response
         do {
@@ -122,8 +134,9 @@ final class NeteaseMusicClient: Sendable {
             let webData = try await transport.requestWeb(path: "/api/v3/discovery/recommend/songs", fields: [:], credential: credential, retryTLS: true)
             response = try JSONDecoder().decode(Response.self, from: webData)
         }
+        let privileges = NeteaseSongPayload.privilegeMap([response.data.privileges])
         var seen = Set<Int64>()
-        return response.data.dailySongs.filter { seen.insert($0.id).inserted }.map(\.model)
+        return response.data.dailySongs.filter { seen.insert($0.id).inserted }.map { $0.model(privileges: privileges) }
     }
     @concurrent func styleDailyRecommendations(credential: NeteaseCredential) async throws -> (tags: [NeteaseStyleTag], songs: [NeteaseMusicSong]) {
         struct SongsWrapper: Decodable {
@@ -205,6 +218,8 @@ final class NeteaseMusicClient: Sendable {
     private nonisolated static func extractCategories(from node: Any) -> [NeteaseStyleCategory] {
         var collected: [(id: Int64, name: String, tags: [NeteaseStyleTag])] = []
         var seenTags = Set<String>()
+        var syntheticCategoryIDsByName: [String: Int64] = [:]
+        var nextSyntheticCategoryID: Int64 = 1000
 
         func appendCategory(id: Int64, name: String, rawTags: [[String: Any]]) {
             var parsed: [NeteaseStyleTag] = []
@@ -241,13 +256,25 @@ final class NeteaseMusicClient: Sendable {
                 return
             }
             guard let dict = current as? [String: Any] else { return }
-            let catID = parseInt64(dict["categoryId"] ?? dict["id"]) ?? 1000
             let catName = ((dict["categoryName"] ?? dict["name"] ?? dict["title"]) as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let explicitCatID = parseInt64(dict["categoryId"] ?? dict["id"])
 
             for tagListKey in ["tagVOList", "tagList", "tags", "subTagList", "children"] {
                 if let tagDicts = dict[tagListKey] as? [[String: Any]],
                    tagDicts.contains(where: { $0["tagId"] != nil || $0["tagName"] != nil }) {
+                    let catID: Int64
+                    if let explicitCatID {
+                        catID = explicitCatID
+                    } else if !catName.isEmpty, let existingID = syntheticCategoryIDsByName[catName] {
+                        catID = existingID
+                    } else {
+                        catID = nextSyntheticCategoryID
+                        nextSyntheticCategoryID += 1
+                        if !catName.isEmpty {
+                            syntheticCategoryIDsByName[catName] = catID
+                        }
+                    }
                     appendCategory(id: catID, name: catName, rawTags: tagDicts)
                 }
             }
@@ -383,7 +410,33 @@ final class NeteaseMusicClient: Sendable {
     }
     @concurrent func lyrics(id: Int64, credential: NeteaseCredential) async throws -> NeteaseMusicLyrics {
         struct Text: Decodable { let lyric: String? }
-        struct Response: Decodable { let lrc: Text?; let tlyric: Text? }
+        struct Response: Decodable { let lrc: Text?; let tlyric: Text?; let yrc: Text?; let ytlrc: Text? }
+        do {
+            let response: Response = try await read("/api/song/lyric/v1",
+                ["id": id, "lv": -1, "tv": -1, "yv": -1, "rv": -1, "kv": -1], credential)
+            let augmented = LyricsDocument.augmentWithClock(response.lrc?.lyric ?? "", yrc: response.yrc?.lyric ?? "")
+            let lrcTranslation = response.tlyric?.lyric ?? ""
+            let yrcTranslation = response.ytlrc?.lyric ?? ""
+            let hasLRCTranslation = !lrcTranslation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasYRCTranslation = !yrcTranslation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let translation: String
+            switch augmented.clock {
+            case .originalLRC:
+                translation = hasLRCTranslation ? lrcTranslation : yrcTranslation
+            case .standaloneYRC:
+                translation = hasYRCTranslation ? yrcTranslation : lrcTranslation
+            }
+            return .init(
+                original: augmented.text,
+                translation: translation,
+                timingChecked: true,
+                timingVersion: NeteaseMusicLyrics.currentTimingVersion
+            )
+        } catch NeteaseAccountError.authenticationRequired {
+            throw NeteaseAccountError.authenticationRequired
+        } catch {
+            try Task.checkCancellation()
+        }
         let response: Response = try await read("/api/song/lyric", ["id": id, "lv": -1, "tv": -1], credential)
         return .init(original: response.lrc?.lyric ?? "", translation: response.tlyric?.lyric ?? "")
     }
@@ -404,6 +457,7 @@ final class NeteaseMusicClient: Sendable {
         struct Track: Decodable { let id: Int64; let at: Double? }
         let id: Int64; let name: String?; let creator: Creator?; let coverImgUrl: String?; let trackCount: Int?; let specialType: Int?; let subscribed: Bool?; let trackIds: [Track]?; let tracks: NeteaseSongPayload.LossyList<Song>?; let createTime: Double?; let updateTime: Double?
         let description: String?; let updateFrequency: String?; let privacy: Int?; let coverImgId: Int64?
+        let privileges: NeteaseSongPayload.LossyList<NeteaseSongPayload.Privilege>?
         var model: NeteaseMusicPlaylist { .init(id: id, title: name ?? "", creator: creator?.nickname ?? "", creatorID: creator?.userId ?? 0, artworkURL: NeteaseMusicClient.url(coverImgUrl), trackCount: trackCount ?? 0, isFavorites: specialType == 5, createTime: createTime.map { Date(timeIntervalSince1970: $0 / 1000) }, updateTime: updateTime.map { Date(timeIntervalSince1970: $0 / 1000) }, description: description, updateFrequency: updateFrequency, privacy: privacy, specialType: specialType, coverID: coverImgId) }
     }
     typealias Song = NeteaseSongPayload.Music

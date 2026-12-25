@@ -103,7 +103,7 @@ import Observation
                 recommendRankFallback: isRecommendRankFallback ? fallback : nil
             )
         }
-        return resolvedDetail?.playlist.artworkURL ?? fallback
+        return fallback ?? resolvedDetail?.playlist.artworkURL
     }
 
     var displayFeedBlocks: [NeteaseHomeFeed.Block] {
@@ -242,6 +242,7 @@ import Observation
     @ObservationIgnored var actionSongs: [NeteaseMusicSong] = []
     @ObservationIgnored var referencedSongs: [Int64: NeteaseMusicSong] = [:]
     @ObservationIgnored var roamingTask: Task<RoamingCache, Error>?
+    @ObservationIgnored var roamingWaiters: Set<UUID> = []
     @ObservationIgnored var roamingCache: RoamingCache?
     struct RoamingCache: Codable, Sendable {
         let id: UUID
@@ -256,6 +257,11 @@ import Observation
     var artworkCache: NeteaseArtworkCache { artworkLoader.cache }
     @ObservationIgnored let pageCache: NeteasePageCache
     @ObservationIgnored var cache = Cache()
+    private(set) var detailsRevision: UInt64 = 0
+    var cachedDetails: [Int64: NeteasePlaylistDetail] {
+        _ = detailsRevision
+        return cache.details
+    }
     var restored = false
     @ObservationIgnored var refreshedDetails: [Int64: Date] = [:]
     @ObservationIgnored private var lastRefresh: Date?
@@ -280,7 +286,7 @@ import Observation
         let cacheLocation = cacheDirectory ?? directory ?? AppStoragePaths.neteaseHomeCache
         pageCache = NeteasePageCache(directory: cacheLocation,
                                      legacyDirectoryToDiscard: archiveLocation)
-        let artwork = artworkCache ?? artworkSession.map { NeteaseArtworkCache(directory: cacheLocation.appendingPathComponent("Artwork"), session: $0) } ?? .shared
+        let artwork = artworkCache ?? ((artworkSession != nil || directory != nil || cacheDirectory != nil) ? NeteaseArtworkCache(directory: cacheLocation.appendingPathComponent("Artwork"), session: artworkSession) : .shared)
         artworkLoader = ScopedArtworkLoader(cache: artwork, session: sessionScope)
         cacheWriter = KeyedPageCacheWriter(cache: pageCache, session: sessionScope)
         artworkLoader.scope = { [weak self] in self?.scope }
@@ -305,6 +311,7 @@ import Observation
     var scope: String { userID.map(String.init) ?? "public" }
     func setDetail(_ detail: NeteasePlaylistDetail, id: Int64) {
         cache.details[id] = detail
+        detailsRevision &+= 1
         // Chart covers come from the first song in the corresponding playlist.
         if officialChartIDSet.contains(id) { cachedDisplayBlocks = nil }
     }
@@ -379,7 +386,7 @@ import Observation
             quickActionStates = [:]; similarArtistStates = [:]; likedPlaylistID = nil; likedSongIDs = []; likedSeedID = nil; likedSongs = [:]; actionSongs = []; referencedSongs = [:]
             detailTasks = [:]; queueArtworkTasks = [:]
             userID = nil; credential = nil; restored = false
-            cache = Cache(); recommendations = []; daily = nil; styleDaily = nil; styleCategories = []; isSwitchingStyleTag = false
+            cache = Cache(); detailsRevision &+= 1; recommendations = []; daily = nil; styleDaily = nil; styleCategories = []; isSwitchingStyleTag = false
             songCatalog = []; feed = nil; feedError = nil
             charts = nil; followedReleases = nil; chartsError = nil; followedReleasesError = nil
             newSongs = nil; newSongsError = nil

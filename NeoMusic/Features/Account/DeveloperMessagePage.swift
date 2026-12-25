@@ -6,6 +6,8 @@ struct DeveloperMessagePage: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
 
+    @State private var loadToken = UUID()
+
     init() {
         let cached = AppReleaseService.cachedDeveloperMessage()
         _message = State(initialValue: cached)
@@ -96,23 +98,24 @@ struct DeveloperMessagePage: View {
 
     private func load() async {
         guard !isLoading, !Task.isCancelled else { return }
+        let token = UUID()
+        loadToken = token
         isLoading = true
+        defer { if loadToken == token { isLoading = false } }
         errorMessage = nil
 
         do {
             let fetched = try await AppReleaseService.fetchDeveloperMessage()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadToken == token else { return }
             message = fetched
             renderedMessageBody = Self.renderedBody(fetched.body)
-            isLoading = false
         } catch is CancellationError {
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadToken == token else { return }
             errorMessage = error.localizedDescription
-            isLoading = false
         }
     }
 

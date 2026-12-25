@@ -23,9 +23,11 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
                         ?? environment.artworkLoadAction.provider.cachedBackdrop(for: preview.artwork) {
                         page.chrome.setAlbumBackdrop(backdrop)
                     } else if case .playlist = preview.route,
+                              RadarPlaylistArtworkStore.isRadarArtwork(preview),
                               let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
                         page.chrome.setAlbumBackdrop(radar.detailBackdrop)
                     } else if case .downloadedPlaylist = preview.route,
+                              RadarPlaylistArtworkStore.isRadarArtwork(preview),
                               let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
                         page.chrome.setAlbumBackdrop(radar.detailBackdrop)
                     }

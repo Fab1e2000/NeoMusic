@@ -62,8 +62,8 @@ extension HomeMusicIntegration {
         let matches = home?.userID == effectiveOwnerID
         let loading = matches && (home?.refreshingSources.contains(.feed) == true)
         if model.isLoading != loading { model.isLoading = loading }
-        let displayBlocks = home?.displayFeedBlocks ?? []
-        let displayFeed = home != nil ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
+        let displayBlocks = matches ? (home?.displayFeedBlocks ?? []) : []
+        let displayFeed = (matches && home != nil) ? NeteaseHomeFeed(blocks: displayBlocks, hasMore: nil, cursor: nil) : nil
         let issues = matches ? Self.feedIssues(home) : []
         let sections = Self.feedSections(
             matches ? displayFeed : nil,
@@ -179,7 +179,9 @@ extension HomeMusicIntegration {
                         let cached = home.cachedDetail(id: id)
                         let creator = cached?.playlist.creator ?? resource.uiElement?.subTitle?.title ?? ""
                         let radarTheme = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: block.category)
-                            ?? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: block.category) }
+                            ?? (block.category == .radarPlaylists
+                                ? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: block.category) }
+                                : nil)
                         if radarTheme == nil {
                             let remote = home.resolvedPlaylistArtworkURL(
                                 id: id,
@@ -347,7 +349,9 @@ extension HomeMusicIntegration {
                         }
                         let title = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
                         let radarTheme = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
-                            ?? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: category) }
+                            ?? (category == .radarPlaylists
+                                ? cached.flatMap { RadarPlaylistTheme.match(title: $0.playlist.title, creator: creator, category: category) }
+                                : nil)
                         let cover = radarTheme.map(RadarPlaylistArtworkStore.cardArtwork(for:))
                             ?? playlistArtwork?(id, resource.artworkURL)
                             ?? artwork(resource.artworkURL)
@@ -473,6 +477,7 @@ extension HomeMusicIntegration {
         guard authenticatedOwnerID != nil else {
             pendingAction = .feedPlayback(selection)
             if effectiveOwnerID == nil { showsLogin = true }
+            else { triggerRevalidationForPendingActionIfNeeded() }
             return
         }
         player.requestPlay(selection.songs.map(mapSong), startingAt: selection.index, from: selection.title, sourceOwnerID: owner, givesFeedback: selection.givesFeedback)
@@ -540,7 +545,7 @@ extension HomeMusicIntegration {
             ?? ""
         let cleanTitle = NeteasePlaylistTitle.display(resource.title, creator: creator, category: category)
         let radar = RadarPlaylistTheme.match(title: resource.title, creator: creator, category: category)
-        let remote = home.cachedDetail(id: playlistID)?.playlist.artworkURL ?? resource.artworkURL
+        let remote = resource.artworkURL ?? home.cachedDetail(id: playlistID)?.playlist.artworkURL
         let cover = radar.map(RadarPlaylistArtworkStore.cardArtwork(for:))
             ?? feedPlaylistArtwork(id: playlistID, fallback: resource.artworkURL, home: home)
         let cleanCreator = NeteaseBrandText.display(creator)
@@ -573,9 +578,53 @@ extension HomeMusicIntegration {
         return (card, playlistID, remote, radar != nil)
     }
 
+    func resolveRibbonPalette(for action: HomeQuickAction, home: NeteaseHomeStore?) -> HomeRibbonPalette {
+        guard action == .dailySongs || action == .styleDailySongs else {
+            return HomeRibbonPalette.defaultPalette(for: action)
+        }
+        guard let home, let remoteURL = home.quickActionArtwork(action.neteaseAction) else {
+            ribbonPaletteTasks[action]?.task.cancel()
+            ribbonPaletteTasks.removeValue(forKey: action)
+            return .graphiteSilver
+        }
+        if let cached = HomeRibbonPaletteCache.cached(for: remoteURL) {
+            ribbonPaletteTasks[action]?.task.cancel()
+            ribbonPaletteTasks.removeValue(forKey: action)
+            return cached
+        }
+        if let fileURL = home.cachedArtworkURL(remote: remoteURL) {
+            if ribbonPaletteTasks[action]?.remote != remoteURL {
+                ribbonPaletteTasks[action]?.task.cancel()
+                let session = home.sessionRevision
+                let ownerID = home.userID
+                let task = Task { @MainActor [weak self] in
+                    let resolved = await HomeRibbonPaletteCache.resolve(remoteURL: remoteURL, fileURL: fileURL)
+                    guard let self, !Task.isCancelled,
+                          let currentHome = self.account.home,
+                          currentHome.sessionRevision == session,
+                          currentHome.userID == ownerID else { return }
+                    self.ribbonPaletteTasks.removeValue(forKey: action)
+                    if resolved != nil {
+                        self.publishQuickActions()
+                    }
+                }
+                ribbonPaletteTasks[action] = (remoteURL, task)
+            }
+        } else {
+            home.requestArtwork([remoteURL])
+        }
+        return .graphiteSilver
+    }
+
     func publishQuickActions() {
         let home = account.home
         let matches = home?.userID == effectiveOwnerID
+        let activeHome = matches ? home : nil
+        let dailyPalette = resolveRibbonPalette(for: .dailySongs, home: activeHome)
+        let stylePalette = resolveRibbonPalette(for: .styleDailySongs, home: activeHome)
+        ribbonPaletteState.set(dailyPalette, for: .dailySongs)
+        ribbonPaletteState.set(stylePalette, for: .styleDailySongs)
+
         var quickItemsByAction: [HomeQuickAction: HomeQuickActionItem] = Dictionary(uniqueKeysWithValues:
             Self.featuredCards.map { card -> (HomeQuickAction, HomeQuickActionItem) in
                 let action = card.action.neteaseAction
@@ -594,7 +643,14 @@ extension HomeMusicIntegration {
                 default:
                     subtitle = card.subtitle
                 }
-                return (card.action, .init(action: card.action, artwork: cover, subtitle: subtitle, artworkExpiresAt: expiration))
+                let palette: HomeRibbonPalette? = card.action == .dailySongs ? dailyPalette : nil
+                return (card.action, .init(
+                    action: card.action,
+                    artwork: cover,
+                    subtitle: subtitle,
+                    artworkExpiresAt: expiration,
+                    ribbonPalette: palette
+                ))
             }
         )
         if matches, let home {
@@ -617,7 +673,8 @@ extension HomeMusicIntegration {
                 action: .styleDailySongs,
                 artwork: styleCover,
                 subtitle: styleSubtitle,
-                artworkExpiresAt: styleCover != nil ? home.dailyArtworkExpiresAt : nil
+                artworkExpiresAt: styleCover != nil ? home.dailyArtworkExpiresAt : nil,
+                ribbonPalette: stylePalette
             )
         }
         let items = Self.featuredCards.compactMap { quickItemsByAction[$0.action] }
@@ -680,7 +737,7 @@ extension HomeMusicIntegration {
                                 route: .playlist("home:playlist:\(playlistID)")
                             )))
                         } else {
-                            let remote = cachedDetail?.playlist.artworkURL ?? card.artworkURL
+                            let remote = card.artworkURL ?? cachedDetail?.playlist.artworkURL
                             let cover = feedPlaylistArtwork(id: playlistID, fallback: card.artworkURL, home: home)
                             let cleanCardTitle = NeteasePlaylistTitle.display(
                                 card.title,

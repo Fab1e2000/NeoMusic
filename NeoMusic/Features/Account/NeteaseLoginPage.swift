@@ -67,7 +67,7 @@ struct NeteaseLoginPage: View {
                 for try await _ in browser.page.load(URLRequest(url: URL(string: "https://music.163.com/#")!)) { }
             } catch is CancellationError { }
             catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !Self.isCancelledNavigationError(error) else { return }
                 pageError = "无法打开网易云音乐官网：\(error.localizedDescription)"
             }
         }
@@ -79,9 +79,26 @@ struct NeteaseLoginPage: View {
         }
     }
 
+    @State private var loginAttemptID = UUID()
+
+    private static func isCancelledNavigationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return true }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSURLErrorDomain && underlying.code == NSURLErrorCancelled {
+            return true
+        }
+        return false
+    }
+
     private func finishLogin() async {
         guard !Task.isCancelled else { return }
+        let attempt = UUID()
+        loginAttemptID = attempt
         checking = true
+        defer { if loginAttemptID == attempt { checking = false } }
         error = nil
         errorTechnicalDetails = nil
         do {
@@ -90,15 +107,13 @@ struct NeteaseLoginPage: View {
             let credential = try NeteaseCredential(cookies: cookies)
             try await account.completeLogin(credential: credential)
             try Task.checkCancellation()
-            checking = false
             completed()
         } catch is CancellationError {
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
             return
         } catch {
-            guard !Task.isCancelled else { return }
-            checking = false
+            guard !Task.isCancelled, loginAttemptID == attempt else { return }
             self.error = error.localizedDescription
             errorTechnicalDetails = (error as? NeteaseAccountError)?.technicalDetails
         }

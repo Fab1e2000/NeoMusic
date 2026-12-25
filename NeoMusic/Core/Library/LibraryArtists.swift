@@ -64,8 +64,13 @@ final class LibraryArtistPreferences {
 
     private static let creditLocale = Locale(identifier: "en_US_POSIX")
 
+    static func matchesCredit(_ lhs: String, _ rhs: String) -> Bool {
+        creditKey(lhs) == creditKey(rhs)
+    }
+
     private static func creditKey(_ credit: String) -> String {
-        credit.precomposedStringWithCanonicalMapping
+        credit.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
             .folding(options: [.caseInsensitive, .widthInsensitive], locale: creditLocale)
     }
 
@@ -98,18 +103,19 @@ final class LibraryArtistPreferences {
         }
         if let first = albumCredits.first { return catalogArtist(first.id) }
         guard let albumArtist = tracks.first?.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines),
-              !albumArtist.isEmpty else { return nil }
+              !albumArtist.isEmpty, !LibraryMetadataPlaceholder.isMissing(albumArtist) else { return nil }
         let references = tracks.flatMap(\.artistReferences)
         let credit: String
-        if references.contains(where: { $0.name == albumArtist }) {
+        if references.contains(where: { Self.matchesCredit($0.name, albumArtist) }) {
             credit = albumArtist
         } else {
             credit = albumArtist.components(separatedBy: " / ")[0].trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let catalogIDs = Set(references.filter { $0.name == credit }.map(\.id))
+        guard !credit.isEmpty, !LibraryMetadataPlaceholder.isMissing(credit) else { return nil }
+        let catalogIDs = Set(references.filter { Self.matchesCredit($0.name, credit) }.map(\.id))
         if let id = catalogIDs.first { return catalogIDs.count == 1 ? catalogArtist(id) : nil }
         guard tracks.contains(where: {
-            $0.artistReferences.isEmpty && Self.localCredits(for: $0).contains(credit)
+            $0.artistReferences.isEmpty && Self.localCredits(for: $0).contains { Self.matchesCredit($0, credit) }
         }) else { return nil }
         return localIdentity(for: credit)
     }
@@ -265,7 +271,8 @@ enum LibraryArtistCatalog {
                     }
                     return known
                 }
-                guard let first = ordered.first else { return nil }
+                guard let first = ordered.first,
+                      !LibraryMetadataPlaceholder.isMissing(first.album) else { return nil }
                 let cover = ordered.first { $0.artwork != .missing } ?? first
                 return LibraryShelfItem(id: id, title: first.album, subtitle: first.albumArtist,
                     artwork: cover.artwork, route: .album(id),
@@ -273,8 +280,9 @@ enum LibraryArtistCatalog {
                     sourceOwnerID: first.onlineOwnerID, albumBackdrop: cover.artworkBackdrop)
             }
             let matches = trackAlbums + creditedAlbums[entry.id, default: []]
-            result.albums = matches.filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seenAlbums.insert($0.id).inserted }
-                .sorted(byName: \.title)
+            result.albums = matches.filter {
+                !LibraryMetadataPlaceholder.isMissing($0.title) && seenAlbums.insert($0.id).inserted
+            }.sorted(byName: \.title)
             result.songs = orderedSongs
             return result
         }

@@ -86,6 +86,7 @@ final class NeteaseArtworkCache {
     }
     private let dataLoader: DataLoader
     private let storage: NeteaseArtworkFiles
+    private let usesCustomSession: Bool
     private let keys: NSCache<NSString, NSString> = {
         let cache = NSCache<NSString, NSString>()
         cache.countLimit = 4_096
@@ -101,6 +102,7 @@ final class NeteaseArtworkCache {
 
     init(directory: URL, session: URLSession? = nil,
          byteLimit: Int = 192 * 1_024 * 1_024, countLimit: Int = 512) {
+        usesCustomSession = session != nil
         let configuration = session?.configuration ?? NeteaseAccountClient.sessionConfiguration()
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
@@ -165,6 +167,9 @@ final class NeteaseArtworkCache {
         await restore(scope: scope)
         try Task.checkCancellation()
         if let cached = cachedURL(for: remote, scope: scope, maxPixelSize: maxPixelSize) { return cached }
+        if !usesCustomSession, Self.isReservedDocumentationHost(remote.host) {
+            throw URLError(.unsupportedURL)
+        }
 
         let targetSize = resolvedPixelSize(maxPixelSize)
         let key = key(remote, scope: scope, pixelSize: targetSize)
@@ -204,6 +209,14 @@ final class NeteaseArtworkCache {
         guard let url = index.files[key] else { throw URLError(.cannotWriteToFile) }
         resources[key] = Resource(scope: scope, remote: remote)
         return url
+    }
+
+    private nonisolated static func isReservedDocumentationHost(_ host: String?) -> Bool {
+        guard let lower = host?.lowercased() else { return false }
+        return lower == "example.com" || lower.hasSuffix(".example.com")
+            || lower == "example.org" || lower.hasSuffix(".example.org")
+            || lower == "example.net" || lower.hasSuffix(".example.net")
+            || lower.hasSuffix(".invalid") || lower.hasSuffix(".test")
     }
 
     struct FileIndex {

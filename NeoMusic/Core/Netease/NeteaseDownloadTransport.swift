@@ -7,17 +7,27 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
     }
     static let identifier = "com.elsterlee.NeoMusic.downloads"
     private static var backgroundCompletions: [() -> Void] = []
+    private static weak var activeBackgroundTransport: NeteaseDownloadTransport?
     static func handleEvents(identifier: String, completion: @escaping () -> Void) {
         guard identifier == Self.identifier else { completion(); return }
         backgroundCompletions.append(completion)
+        if let transport = activeBackgroundTransport {
+            _ = transport.ensureSession()
+            if let delivery = transport.takeBackgroundDelivery(requiresFinishedEvents: true) {
+                Task { @MainActor in await delivery() }
+            }
+        }
     }
 
     var onEvent: ((Event) -> Void)?
     var onFinishedEvents: ((Set<UUID>) async -> Void)?
     private var deliveredIDs: Set<UUID> = []
+    private var pendingFinishedEvents = false
     nonisolated let spool: URL
     private let configuration: URLSessionConfiguration
-    private lazy var session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    private let isBackgroundSession: Bool
+    private var _session: URLSession?
+    private var session: URLSession { ensureSession() }
     private var activeTasks: [Int: URLSessionTask] = [:]
     private var completedBeforeRestore: Set<Int> = []
     private var hasRestoredTasks = false
@@ -41,12 +51,36 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
         value.httpMaximumConnectionsPerHost = 3
         value.timeoutIntervalForResource = 7 * 24 * 60 * 60
         self.configuration = value
+        self.isBackgroundSession = value.identifier == Self.identifier
         super.init()
+        if isBackgroundSession {
+            Self.activeBackgroundTransport = self
+            if !Self.backgroundCompletions.isEmpty {
+                _ = ensureSession()
+            }
+        }
+    }
+
+    @discardableResult
+    func ensureSession() -> URLSession {
+        if let existing = _session { return existing }
+        let created = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        _session = created
+        return created
+    }
+
+    func invalidate() {
+        _session?.invalidateAndCancel()
+        _session = nil
+        activeTasks.removeAll()
+        for id in Array(cancellationBatches.keys) {
+            cancellationBatches.removeValue(forKey: id)?.continuation.resume()
+        }
     }
 
     func activeTransferPolicies() async -> [UUID: Bool?] {
         let tasks = await session.allTasks
-        for task in tasks where !completedBeforeRestore.contains(task.taskIdentifier) {
+        for task in tasks where task.state != .completed && !completedBeforeRestore.contains(task.taskIdentifier) {
             if task.taskDescription.flatMap(UUID.init(uuidString:)) != nil { activeTasks[task.taskIdentifier] = task }
         }
         hasRestoredTasks = true
@@ -67,14 +101,23 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
     }
 
     func cancel(ids: Set<UUID>) async {
-        // A terminal delegate event can still be en route after the session stops enumerating its task.
-        let tasks = activeTasks.values.filter {
+        // A terminal delegate event can still be en route after the session stops enumerating its task,
+        // whereas an already-.completed task will never emit another didCompleteWithError callback.
+        let matched = activeTasks.values.filter {
             $0.taskDescription.flatMap(UUID.init(uuidString:)).map(ids.contains) == true
         }
-        guard !tasks.isEmpty else { return }
+        var liveTasks: [URLSessionTask] = []
+        for task in matched {
+            if task.state == .completed {
+                activeTasks.removeValue(forKey: task.taskIdentifier)
+            } else {
+                liveTasks.append(task)
+            }
+        }
+        guard !liveTasks.isEmpty else { return }
         await withCheckedContinuation { continuation in
-            cancellationBatches[UUID()] = .init(remaining: Set(tasks.map(\.taskIdentifier)), continuation: continuation)
-            for task in tasks { task.cancel() }
+            cancellationBatches[UUID()] = .init(remaining: Set(liveTasks.map(\.taskIdentifier)), continuation: continuation)
+            for task in liveTasks { task.cancel() }
         }
     }
 
@@ -158,15 +201,19 @@ final class NeteaseDownloadTransport: NSObject, URLSessionDownloadDelegate, @unc
 
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         DispatchQueue.main.async { [weak self] in
-            guard let delivery = self?.takeBackgroundDelivery() else { return }
+            guard let self else { return }
+            self.pendingFinishedEvents = true
+            guard let delivery = self.takeBackgroundDelivery() else { return }
             Task { @MainActor in await delivery() }
         }
     }
 
-    func takeBackgroundDelivery() -> (@MainActor () async -> Void)? {
+    func takeBackgroundDelivery(requiresFinishedEvents: Bool = false) -> (@MainActor () async -> Void)? {
+        if requiresFinishedEvents, !pendingFinishedEvents { return nil }
+        guard !Self.backgroundCompletions.isEmpty else { return nil }
+        pendingFinishedEvents = false
         let ids = deliveredIDs
         deliveredIDs.removeAll()
-        guard !Self.backgroundCompletions.isEmpty else { return nil }
         let completions = Self.backgroundCompletions
         Self.backgroundCompletions.removeAll()
         let finish = onFinishedEvents

@@ -52,10 +52,10 @@ extension AppContainer {
                 guard let song = self.playerNavigationSong(id: id) else { return }
                 guard NeteaseSongPayload.realText(name) != nil else { return }
                 if let ref = song.artistReferences.first(where: {
-                    (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && $0.name == name
+                    (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && LibraryArtistPreferences.matchesCredit($0.name, name)
                 }) { openRoute(.artist(ref.id)) }
                 else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, name, openRoute) }
-                else if let route = self.localArtistRoutes(for: song).first(where: { $0.name == name })?.route { openRoute(route) }
+                else if let route = self.localArtistRoutes(for: song).first(where: { LibraryArtistPreferences.matchesCredit($0.name, name) })?.route { openRoute(route) }
             }, prepareFavoriteFeedback: { LibraryHaptics.prepareSuccess() }, feedback: { LibraryHaptics.success() }, notify: { self.toasts.show(LibraryToast($0)) }, completesFavoriteSynchronously: { id in
                 guard let song = self.visibleLibrarySong(id: id) else { return false }
                 return !self.favoriteRequiresAccount(song)
@@ -75,13 +75,14 @@ extension AppContainer {
                     }
                     let qualityTitle = self.player.actualQuality.flatMap { NeteaseMusicQuality(rawValue: $0)?.title }
                     let detail = isDownloaded ? (qualityTitle.map { "已下载 · \($0)" } ?? "已下载") : nil
-                    if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail) {
+                    if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail, allowsSettings: isDownloaded) {
                         return localQuality
                     }
                     if isDownloaded {
                         return PlayerAudioQuality(title: qualityTitle ?? "已下载",
                                                   detail: qualityTitle != nil ? "已下载" : nil,
-                                                  kind: .localFile)
+                                                  kind: .localFile,
+                                                  allowsSettings: true)
                     }
                     return nil
                 }
@@ -261,6 +262,22 @@ extension AppContainer {
                 default: false
                 }
             },
+            canCustomizeCover: { route in
+                guard case .playlist(let id) = route else { return false }
+                return self.playlistLibrary.canCustomizeCover(id)
+            },
+            hasCustomCover: { route in
+                guard case .playlist(let id) = route else { return false }
+                return self.playlistLibrary.hasCustomCover(id)
+            },
+            customizeCover: { route, source in
+                guard case .playlist(let id) = route, self.playlistLibrary.canCustomizeCover(id) else { return }
+                self.playlistLibrary.pendingCoverEdit = .init(playlistID: id, source: source)
+            },
+            requestResetCover: { route in
+                guard case .playlist(let id) = route, self.playlistLibrary.canCustomizeCover(id) else { return }
+                self.playlistLibrary.pendingCoverReset = self.playlistLibrary.playlist(id)
+            },
             isDownloaded: { route in
                 if let value = self.collectionDownloads.downloadedState?(route) { return value }
                 if case .album(let id) = route { return self.isAlbumDownloaded(id) }
@@ -349,6 +366,7 @@ extension AppContainer {
                     guard NeteaseSongPayload.realText(song.artist) != nil else { return }
                     self.catalog.openSongArtist?(song, nil, open)
                 }
+                else if let route = self.localArtistRoutes(for: song).first?.route { open(route) }
             },
             notify: { self.toasts.show($0) },
             isAsynchronousFavorite: favoriteRequiresAccount,
@@ -369,7 +387,7 @@ extension AppContainer {
         }
         actions.playAfterPreparation = actions.play
         switch route {
-        case .downloadedAlbum, .downloadedPlaylist, .downloadedCategory(.songs):
+        case .downloadedAlbum, .downloadedPlaylist, .downloadedCategory(.songs), .downloadedArtist:
             actions.openAlbum = { song, open in
                 guard self.downloadedAlbumDetail(song.albumID) != nil else { return }
                 open(.downloadedAlbum(song.albumID))
@@ -608,7 +626,7 @@ private struct LocalDestination: View {
 
     @ViewBuilder var body: some View {
         switch route {
-        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist:
+        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist, .downloadedArtist:
             container.destination(route)
                 .environment(\.songMenuActions, container.songActions(for: route))
                 #if DEBUG

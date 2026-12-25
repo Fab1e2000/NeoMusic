@@ -196,7 +196,9 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
 
         var expandedMusicBlocks: [Block] {
             guard !isNonMusicBlock else { return [] }
-            guard blockCode == "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG",
+            let hasMixedCovers = blockCode != "PAGE_RECOMMEND_ARTIST_TREND"
+                && (creatives?.contains { $0.creativeId?.hasSuffix("#covers") == true } == true)
+            guard blockCode == "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG" || hasMixedCovers,
                   let creatives, !creatives.isEmpty else {
                 return hasDisplayableResources ? [self] : []
             }
@@ -227,7 +229,9 @@ struct NeteaseHomeFeed: Codable, Sendable, Equatable {
                     creatives: songCreatives
                 )
                 let coverBlock = Block(
-                    blockCode: "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG_ALBUM",
+                    blockCode: blockCode == "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG"
+                        ? "HOMEPAGE_BLOCK_NEW_ALBUM_NEW_SONG_ALBUM"
+                        : "\(blockCode)_COVERS",
                     uiElement: Element(mainTitle: nil, subTitle: .init(title: coverTitle), image: nil),
                     creatives: coverCreatives
                 )

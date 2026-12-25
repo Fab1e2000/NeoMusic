@@ -1,4 +1,5 @@
 import AVFoundation
+import FrontAMPages
 import Synchronization
 import XCTest
 @testable import NeoMusic
@@ -47,6 +48,123 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         try await reader.importFile(file, songID: "song")
         let imported = try await reader.loadImported(songID: "song")
         XCTAssertEqual(imported?.lines, [LyricsLine(id: 0, time: 1.25, text: "词")])
+    }
+
+    func testLyricsTimestampParsesColonCentisecondsAndExplicitHours() {
+        let lrc = """
+        [00:01:25]Intro
+        [01:02:45]Verse
+        [01:05:75]Chorus
+        [02:15:30]Bridge
+        [01:02:125]Millis
+        [01:03,45]CommaMinute
+        [01:02:03.45]HourDot
+        [01:02:04,45]HourComma
+        [01:02:05:45]HourColon
+        """
+        let doc = LyricsDocument.parse(lrc)
+        let byText = Dictionary(uniqueKeysWithValues: doc.lines.map { ($0.text, $0.time) })
+        XCTAssertEqual(byText["Intro"] ?? -1, 1.25, accuracy: 0.001)
+        XCTAssertEqual(byText["Millis"] ?? -1, 62.125, accuracy: 0.001)
+        XCTAssertEqual(byText["Verse"] ?? -1, 62.45, accuracy: 0.001)
+        XCTAssertEqual(byText["CommaMinute"] ?? -1, 63.45, accuracy: 0.001)
+        XCTAssertEqual(byText["Chorus"] ?? -1, 65.75, accuracy: 0.001)
+        XCTAssertEqual(byText["Bridge"] ?? -1, 135.30, accuracy: 0.001)
+        XCTAssertEqual(byText["HourDot"] ?? -1, 3723.45, accuracy: 0.001)
+        XCTAssertEqual(byText["HourComma"] ?? -1, 3724.45, accuracy: 0.001)
+        XCTAssertEqual(byText["HourColon"] ?? -1, 3725.45, accuracy: 0.001)
+        XCTAssertEqual(
+            doc.lines.map(\.text),
+            ["Intro", "Millis", "Verse", "CommaMinute", "Chorus", "Bridge", "HourDot", "HourComma", "HourColon"]
+        )
+    }
+
+    @MainActor
+    func testRootUntaggedSingleDoesNotCreateBlankAlbumCardInLibraryOrArtists() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeWave(root.appending(path: "single.wav"))
+        let scan = try await LocalMusicScanner().scan(root: root)
+        let scannedTrack = try XCTUnwrap(scan.tracks.first)
+        XCTAssertEqual(scannedTrack.album, "")
+        XCTAssertNil(scannedTrack.albumDirectory)
+        XCTAssertTrue(LibraryMetadataPlaceholder.isMissing(""))
+        XCTAssertTrue(LibraryMetadataPlaceholder.isMissing("  \n\t "))
+        XCTAssertTrue(LibraryMetadataPlaceholder.isMissing(LibraryMetadataPlaceholder.missing))
+        XCTAssertFalse(LibraryMetadataPlaceholder.isMissing("Real Album"))
+
+        let suite = "LocalMusicScanTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let rootSingle = LibrarySongItem(
+            id: scannedTrack.id,
+            title: "Root Single",
+            artist: "Solo Artist",
+            album: scannedTrack.album,
+            albumArtist: "Solo Artist",
+            trackNumber: 1,
+            artwork: .missing,
+            albumDirectory: scannedTrack.albumDirectory
+        )
+        let whitespaceSingle = LibrarySongItem(
+            id: "whitespace.wav",
+            title: "Whitespace Single",
+            artist: "Solo Artist",
+            album: "   ",
+            albumArtist: "Solo Artist",
+            trackNumber: 1,
+            artwork: .missing
+        )
+        let albumTrack = LibrarySongItem(
+            id: "Real Album/track.wav",
+            title: "Album Track",
+            artist: "Solo Artist",
+            album: "Real Album",
+            albumArtist: "Solo Artist",
+            trackNumber: 1,
+            artwork: .missing,
+            albumDirectory: "Real Album"
+        )
+        let songLibrary = SongLibrary(songs: [rootSingle, whitespaceSingle, albumTrack], defaults: defaults)
+        XCTAssertEqual(songLibrary.albumIndex.items.map(\.title), ["Real Album"])
+
+        let preferences = LibraryArtistPreferences(defaults: defaults)
+        preferences.registerLocalCredits(in: songLibrary.localSongs)
+        let bogusBlankAlbum = LibraryShelfItem(
+            id: rootSingle.albumID,
+            title: "",
+            subtitle: "Solo Artist",
+            artwork: .missing,
+            route: .album(rootSingle.albumID)
+        )
+        let onlineBlankAlbumTrack = LibrarySongItem(
+            id: "netease:1:500",
+            title: "Online Untitled Album Track",
+            artist: "Online Artist",
+            album: "",
+            albumArtist: "Online Artist",
+            trackNumber: 1,
+            artwork: .missing,
+            onlineAlbumID: 999,
+            artistReferences: [.init(id: "catalog:artist:77", name: "Online Artist")]
+        )
+        let entries = LibraryArtistCatalog.make(
+            local: songLibrary.localSongs,
+            online: [onlineBlankAlbumTrack],
+            subscribed: [],
+            albums: songLibrary.albumIndex.items + [bogusBlankAlbum],
+            owner: "1",
+            preferences: preferences,
+            downloadedID: { _ in nil }
+        )
+        let localArtist = try XCTUnwrap(entries.first { $0.name == "Solo Artist" })
+        XCTAssertEqual(localArtist.songs.count, 3)
+        XCTAssertEqual(localArtist.albums.map(\.title), ["Real Album"])
+
+        let onlineArtist = try XCTUnwrap(entries.first { $0.name == "Online Artist" })
+        XCTAssertEqual(onlineArtist.songs.map(\.id), [onlineBlankAlbumTrack.id])
+        XCTAssertTrue(onlineArtist.albums.isEmpty)
     }
 
     func testKnownFileScanDoesNotReadOtherAudioFiles() async throws {

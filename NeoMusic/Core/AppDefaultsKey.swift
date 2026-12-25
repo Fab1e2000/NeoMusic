@@ -1,6 +1,9 @@
 enum AppDefaultsKey {
     static let autoMixThreshold = "playback.autoMixThreshold"
     static let autoMixEnabled = "playback.autoMixEnabled"
+    static let songTransitionEnabled = "playback.songTransitionEnabled"
+    static let songTransitionStyle = "playback.songTransitionStyle"
+    static let crossfadeDuration = "playback.crossfadeDuration"
     static let pinnedAlbums = "pinnedAlbums"
     static let favoriteAlbums = "favoriteAlbums"
     static let favoriteArtists = "favoriteArtists"
@@ -21,6 +24,7 @@ enum AppDefaultsKey {
     static let onlineAudioCacheLimitMB = "playback.onlineCache.limitMB"
     static let onlineAudioCacheCellular = "playback.onlineCache.cellular"
     static let immersiveModeEnabled = "appearance.immersiveModeEnabled"
+    static let amllLyricsEnabled = "lyrics.amll.enabled"
     static let cachedDeveloperMessage = "account.developerMessage.cache.v1"
 
     static func onlineSearchHistory(owner: String) -> String {

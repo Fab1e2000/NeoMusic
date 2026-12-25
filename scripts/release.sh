@@ -29,7 +29,7 @@ xcodebuild -project NeoMusic.xcodeproj -scheme NeoMusic -configuration Release \
 app="$derived_data/Build/Products/Release-iphoneos/NeoMusic.app"
 python3 - "$app" "$version" <<'PY'
 from pathlib import Path
-import plistlib, sys
+import plistlib, subprocess, sys
 app = Path(sys.argv[1])
 info = plistlib.loads((app / "Info.plist").read_bytes())
 assert info["CFBundleShortVersionString"] == sys.argv[2]
@@ -45,6 +45,14 @@ for name in ("AccountReference", "embedded.mobileprovision", "_CodeSignature"):
 assert not list(app.rglob("*.xctest")), "发布包不应包含测试插件"
 for name in ("GPL-3.0.txt", "Nuke-LICENSE.txt", "ThirdPartyLicenses.txt", "PlayerSourceNotices.txt", "PlayerSourceManifest.json", "FFmpegAudioNotices.txt", "NeteaseSourceNotices.txt"):
     assert (app / name).is_file(), f"缺少许可或来源资源：{name}"
+forbidden_weak = {
+    "_$s10Foundation4DateV2leoiySbAC_ACtFZ": "Date.<=(_:_:)",
+    "_$s10Foundation4DateV2geoiySbAC_ACtFZ": "Date.>=(_:_:)",
+}
+for binary in (app / "NeoMusic", widget / "NeoMusicWidget"):
+    out = subprocess.check_output(["nm", "-u", "-m", str(binary)], text=True)
+    for sym, label in forbidden_weak.items():
+        assert sym not in out, f"{binary.name} 引入了不兼容 iOS 27.2 早期测试版的弱符号：{label}"
 PY
 
 staging=$(mktemp -d build/release/package.XXXXXX)

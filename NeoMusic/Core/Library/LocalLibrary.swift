@@ -108,7 +108,7 @@ final class LocalAlbumIndex {
         var artistAlbums: [String: [String]] = [:]
         for id in groups.keys.sorted() {
             let members = groups[id, default: []].sorted(by: LibrarySongItem.albumOrder)
-            guard let first = members.first else { continue }
+            guard let first = members.first, !LibraryMetadataPlaceholder.isMissing(first.album) else { continue }
             var credits: [String] = []
             var seenCredits: Set<String>?
             var ids: [String] = []
@@ -273,6 +273,7 @@ final class SongLibrary {
     }
     @ObservationIgnored private var externalSources: [String: ExternalSongSource] = [:]
     @ObservationIgnored var onExternalArtworkCandidate: (() -> Void)?
+    @ObservationIgnored var onArtworkUpdated: (() -> Void)?
     private let retained = SongCatalogPartition()
     private let browsing = SongCatalogPartition()
     @ObservationIgnored private var mergedSongs: [LibrarySongItem]?
@@ -305,6 +306,16 @@ final class SongLibrary {
     func updateLocalMetadata(_ replacements: [String: LibrarySongItem]) {
         let updated = songs.map { replacements[$0.id] ?? $0 }
         if setLocalSongs(updated) { rebuildCatalog() }
+    }
+
+    func removeLocalSongs(ids: Set<String>, forceCatalogRefresh: Bool = false) {
+        guard !ids.isEmpty || forceCatalogRefresh else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            let updated = ids.isEmpty ? songs : songs.filter { !ids.contains($0.id) }
+            if setLocalSongs(updated) || forceCatalogRefresh { rebuildCatalog() }
+        }
     }
 
     func applyBatch(localMetadata: [String: LibrarySongItem]? = nil,
@@ -433,19 +444,34 @@ final class SongLibrary {
 
     func updateOnlineArtwork(_ replacements: [String: LibrarySongItem], source: String? = nil) {
         guard !replacements.isEmpty else { return }
+        var changed = false
         if let source {
-            guard let snapshot = externalSources[source] else { return }
-            for (id, replacement) in replacements {
-                for index in snapshot.indexes[id] ?? [] {
-                    onExternalArtworkCandidate?()
-                    snapshot.songs[index].publishArtwork(from: replacement)
+            if let snapshot = externalSources[source] {
+                for (id, replacement) in replacements {
+                    for index in snapshot.indexes[id] ?? [] {
+                        onExternalArtworkCandidate?()
+                        changed = snapshot.songs[index].publishArtwork(from: replacement) || changed
+                    }
+                    changed = browsing[id]?.song.publishArtwork(from: replacement) == true || changed
+                    changed = retained[id]?.song.publishArtwork(from: replacement) == true || changed
+                    changed = onlineSongsByID[id]?.publishArtwork(from: replacement) == true || changed
+                }
+            } else {
+                for (id, replacement) in replacements {
+                    changed = browsing[id]?.song.publishArtwork(from: replacement) == true || changed
+                    changed = retained[id]?.song.publishArtwork(from: replacement) == true || changed
+                    changed = onlineSongsByID[id]?.publishArtwork(from: replacement) == true || changed
                 }
             }
+            if changed { onArtworkUpdated?() }
             return
         }
         for (id, replacement) in replacements {
-            onlineSongsByID[id]?.publishArtwork(from: replacement)
+            changed = onlineSongsByID[id]?.publishArtwork(from: replacement) == true || changed
+            changed = retained[id]?.song.publishArtwork(from: replacement) == true || changed
+            changed = browsing[id]?.song.publishArtwork(from: replacement) == true || changed
         }
+        if changed { onArtworkUpdated?() }
     }
 
     static func orderedFavorites(_ songs: [LibrarySongItem]) -> [LibrarySongItem] {

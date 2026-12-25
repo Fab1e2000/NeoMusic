@@ -14,7 +14,7 @@ settings:
 packages:
   FrontAM:
     url: https://github.com/Fab1e2000/FrontAM.git
-    from: "0.4.4"
+    from: "0.4.9"
   FFmpegAudio:
     path: Packages/FFmpegAudio
   AudioTags:
@@ -69,6 +69,7 @@ targets:
           UISceneConfigurations: {}
         UIBackgroundModes: [audio]
         NSBluetoothAlwaysUsageDescription: 读取当前耳机型号，以显示对应的音频设备图标。
+        NSCameraUsageDescription: 拍摄照片作为播放列表封面。
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleShortVersionString: $(MARKETING_VERSION)
@@ -80,9 +81,8 @@ targets:
         CODE_SIGN_ENTITLEMENTS: NeoMusic/NeoMusic.entitlements
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: NeoMusic
-        INFOPLIST_KEY_NSCameraUsageDescription: 拍摄照片作为播放列表封面。
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
-        MARKETING_VERSION: 0.3.2
+        MARKETING_VERSION: 0.3.3
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: NeoMusic/NeoMusic-Bridging-Header.h
@@ -109,7 +109,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
-        MARKETING_VERSION: 0.3.2
+        MARKETING_VERSION: 0.3.3
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1,2"
   NeoMusicTests:

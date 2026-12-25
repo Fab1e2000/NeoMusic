@@ -29,15 +29,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     // 通用雷达兜底（1）
     case genericRadar = "generic_radar"
 
-    private static let dedicatedRadarCreators: Set<String> = [
-        "云音乐私人雷达", "NeoMusic 私人雷达"
-    ]
-
-    private static let radarCreators: Set<String> = [
-        "云音乐私人雷达", "云音乐官方歌单", "云音乐VIP",
-        "NeoMusic 私人雷达", "NeoMusic 官方歌单", "NeoMusic VIP"
-    ]
-
     /// 网易云官方雷达/同源衍生个性歌单在不带“雷达”字样且尚未拿到创建者信息时的独立标题别名。
     /// 仅用于非雷达首页栏目拦截，按完整标题或竖线分段精确匹配，避免误伤普通歌单。
     private static let standaloneOfficialRadarTitles: Set<String> = [
@@ -72,9 +63,8 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     static func match(title: String, creator: String = "", category: NeteaseHomeCategory? = nil) -> Self? {
         let display = NeteasePlaylistTitle.display(title, creator: creator, category: category)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanCreator = creator.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isRadarSource = category == .radarPlaylists || radarCreators.contains(cleanCreator)
-        guard isRadarSource || display.contains("雷达") else { return nil }
+        let isRadarCategory = category == .radarPlaylists
+        guard isRadarCategory || display.contains("雷达") else { return nil }
 
         // 1. 语种私人雷达（优先于“私人雷达”通用词）
         if display.contains("雷达") {
@@ -99,8 +89,8 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             return .privateRadar
         }
 
-        // 3. 同源衍生个性歌单及官方雷达宣传语标题（限定官方/雷达来源，避免误伤自建歌单）
-        if isRadarSource {
+        // 3. 雷达栏目内的同源衍生/宣传语标题（仅限明确来自雷达栏目，避免误伤非雷达栏目的官方歌单）
+        if isRadarCategory {
             if display.contains("怀旧") || display.contains("许久未听") || display.contains("重温") {
                 return .nostalgiaRadar
             }
@@ -114,8 +104,8 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             if display.contains("本周为你精选") || display.contains("每周精选") { return .weeklyPicks }
         }
 
-        // 4. 通用雷达兜底
-        if category == .radarPlaylists || dedicatedRadarCreators.contains(cleanCreator) || (isRadarSource && display.contains("雷达")) {
+        // 4. 通用雷达兜底（仅限明确来自雷达栏目）
+        if isRadarCategory {
             return .genericRadar
         }
         return nil
@@ -231,21 +221,23 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         detailCreator: String?,
         category: NeteaseHomeCategory?
     ) -> Self? {
-        let creator = detailCreator ?? (cardEyebrow.contains("雷达") ? "云音乐私人雷达" : "")
+        let isRadarHero = playlistID == primaryPrivateRadarID || cardEyebrow.contains("雷达")
+        let effectiveCategory = isRadarHero ? .radarPlaylists : category
+        let creator = detailCreator ?? (isRadarHero ? "云音乐私人雷达" : "")
         if let detailTitle,
-           let matched = match(title: detailTitle, creator: creator, category: category) {
-            if matched == .genericRadar && (playlistID == primaryPrivateRadarID || cardEyebrow.contains("雷达")) {
+           let matched = match(title: detailTitle, creator: creator, category: effectiveCategory) {
+            if matched == .genericRadar && isRadarHero {
                 return .privateRadar
             }
             return matched
         }
-        if let matched = match(title: cardTitle, creator: creator, category: category), matched != .genericRadar {
+        if let matched = match(title: cardTitle, creator: creator, category: effectiveCategory), matched != .genericRadar {
             return matched
         }
-        if playlistID == primaryPrivateRadarID || cardEyebrow.contains("雷达") {
+        if isRadarHero {
             return .privateRadar
         }
-        return match(title: cardEyebrow, creator: creator, category: category)
+        return match(title: cardEyebrow, creator: creator, category: effectiveCategory)
     }
 }
 
@@ -281,6 +273,25 @@ enum RadarPlaylistArtworkStore {
         guard id.hasPrefix(deferredIDPrefix) else { return nil }
         let raw = String(id.dropFirst(deferredIDPrefix.count))
         return RadarPlaylistTheme(rawValue: raw)
+    }
+
+    static func isRadarArtwork(_ artwork: Artwork) -> Bool {
+        switch artwork {
+        case .deferred(let id, _):
+            return theme(forDeferredArtworkID: id) != nil
+        case .file(let url):
+            return url.standardizedFileURL.deletingLastPathComponent() == cacheDirectory.standardizedFileURL
+        default:
+            return false
+        }
+    }
+
+    static func isRadarArtwork(_ preview: LibraryNavigationPreview) -> Bool {
+        if isRadarArtwork(preview.artwork) { return true }
+        if let backdropFile = preview.backdropFile, isRadarArtwork(.file(backdropFile)) {
+            return true
+        }
+        return false
     }
 
     static func targetCardFileURL(for theme: RadarPlaylistTheme) -> URL {
@@ -450,8 +461,23 @@ struct RadarPlaylistDetailScope<Content: View>: View {
     var fallbackCreator: String? = nil
     var fallbackUpdateFrequency: String? = nil
     let disabled: Bool
+    var preservesOriginalArtwork: Bool = false
     @ViewBuilder let content: () -> Content
     @Environment(NeteaseAccount.self) private var account: NeteaseAccount?
+    @Environment(\.libraryNavigationPreview) private var navigationPreview
+
+    private var previewPreservesOriginalArtwork: Bool {
+        guard let preview = navigationPreview else { return false }
+        let matchesRoute: Bool
+        switch preview.route {
+        case .playlist(let id), .downloadedPlaylist(let id):
+            matchesRoute = id == playlistID
+        default:
+            matchesRoute = false
+        }
+        guard matchesRoute else { return false }
+        return !RadarPlaylistArtworkStore.isRadarArtwork(preview)
+    }
 
     var body: some View {
         let routeIdentity = PlaylistRouteIdentity(playlistID)
@@ -461,8 +487,9 @@ struct RadarPlaylistDetailScope<Content: View>: View {
             account?.music?.playlists.first { $0.id == number }
         }
         let item = library.playlist(playlistID)
+        let suppressesRadarStyle = disabled || preservesOriginalArtwork || previewPreservesOriginalArtwork
         let resolvedTheme: RadarPlaylistTheme? = {
-            guard !disabled else { return nil }
+            guard !suppressesRadarStyle else { return nil }
             let resolvedCategory = playlistNumber.flatMap {
                 account?.home?.officialPlaylistCategory(id: $0)
             }

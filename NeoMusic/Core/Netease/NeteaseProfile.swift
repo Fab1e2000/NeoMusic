@@ -12,11 +12,13 @@ struct NeteaseCredential: Codable, Equatable, Sendable {
     let csrf: String?
 
     init(musicU: String, csrf: String? = nil) throws {
-        guard !musicU.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedMusicU = musicU.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMusicU.isEmpty else {
             throw NeteaseAccountError.authenticationRequired
         }
-        self.musicU = musicU
-        self.csrf = csrf?.isEmpty == false ? csrf : nil
+        self.musicU = trimmedMusicU
+        let trimmedCSRF = csrf?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.csrf = trimmedCSRF?.isEmpty == false ? trimmedCSRF : nil
     }
 
     init(cookies: [HTTPCookie]) throws {
@@ -85,17 +87,39 @@ enum NeteaseAccountError: Error, LocalizedError, Equatable, Sendable {
 
     static func shouldReconcileWrite(after error: Error) -> Bool {
         if error is CancellationError { return false }
+        if error is DecodingError { return true }
+        if let webError = error as? NeteaseWebResponseError {
+            return webError.code >= 500 || webError.code == 408
+        }
         let code: URLError.Code
-        if let urlError = error as? URLError { code = urlError.code }
-        else if case .network(let networkCode) = error as? NeteaseAccountError { code = networkCode }
-        else { return true }
+        if let urlError = error as? URLError {
+            code = urlError.code
+        } else if let accountError = error as? NeteaseAccountError {
+            switch accountError {
+            case .authenticationRequired, .requestEncoding, .keychain, .invalidSavedSession:
+                return false
+            case .invalidResponse, .emptyResponse:
+                return true
+            case .http(let status):
+                return status >= 500 || status == 408
+            case .server(let serverCode):
+                return serverCode >= 500 || serverCode == 408
+            case .network(let networkCode):
+                code = networkCode
+            }
+        } else {
+            return false
+        }
         switch code {
-        case .cancelled, .notConnectedToInternet, .timedOut, .networkConnectionLost,
+        case .cancelled, .notConnectedToInternet,
              .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .dataNotAllowed,
              .internationalRoamingOff, .callIsActive, .secureConnectionFailed,
              .serverCertificateHasBadDate, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
              .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired:
             return false
+        case .timedOut, .networkConnectionLost, .badServerResponse, .cannotParseResponse,
+             .zeroByteResource, .cannotDecodeRawData, .cannotDecodeContentData:
+            return true
         default:
             return true
         }

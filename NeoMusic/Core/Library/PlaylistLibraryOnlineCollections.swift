@@ -58,7 +58,10 @@ extension PlaylistLibrary {
         }
         downloadedContents = songs
         downloadedOnlineAliases = onlineAliases
-        for id in oldIDs where !seen.contains(id) { contents[id] = nil }
+        for id in oldIDs where !seen.contains(id) {
+            contents[id] = nil
+            placement[id] = nil
+        }
         let base = playlists.filter { !oldIDs.contains($0.id) && !$0.isDownloadedSnapshot }
         publishDownloadedPlaylists(onto: base)
     }
@@ -71,6 +74,20 @@ extension PlaylistLibrary {
         }
         let updated = base + visible
         if playlists != updated { playlists = updated }
+        let validFolderIDs = Set(folders.map(\.id))
+        let visibleIDs = Set(visible.map(\.id))
+        var nextPlacement = placement
+        for id in downloadedSnapshotItems.map(\.id) where !visibleIDs.contains(id) {
+            nextPlacement[id] = nil
+        }
+        for item in visible {
+            if let folder = downloadedPreferences[item.id]?.folder, validFolderIDs.contains(folder) {
+                nextPlacement[item.id] = folder
+            } else {
+                nextPlacement[item.id] = nil
+            }
+        }
+        if placement != nextPlacement { placement = nextPlacement }
         for item in downloadedSnapshotItems {
             let values = downloadedContents[item.id, default: []]
             if contents[item.id] != values { contents[item.id] = values }
@@ -199,8 +216,8 @@ extension PlaylistLibrary {
                 guard song.isOnline else { return song }
                 return song.onlineOwnerID == ownerID ? song : LibrarySongItem.unavailable(song.id)
             }
-            publishDownloadedPlaylists(onto: updatedPlaylists)
             if placement != updatedPlacement { placement = updatedPlacement }
+            publishDownloadedPlaylists(onto: updatedPlaylists)
             saveOnlinePreferences(force: removedLocalTracks)
             updatePersistenceError()
         }
@@ -249,9 +266,14 @@ extension PlaylistLibrary {
             let updated = existing.map { replacements[$0.id] ?? $0 }
             if existing != updated { downloadedContents[id] = updated }
         }
-        for (id, replacement) in replacements where savedOnlineSongs[id] != nil {
-            savedOnlineSongs.removeValue(forKey: id)
-            if replacement.isOnline, replacement != .unavailable(replacement.id) {
+        for (id, replacement) in replacements {
+            transferSongAddedDate(from: id, to: replacement.id)
+            if savedOnlineSongs[id] != nil {
+                savedOnlineSongs.removeValue(forKey: id)
+                if replacement.isOnline, replacement != .unavailable(replacement.id) {
+                    savedOnlineSongs[replacement.id] = PlaybackSongSnapshot(replacement)
+                }
+            } else if replacement.isOnline, replacement != .unavailable(replacement.id), changedLocalContent {
                 savedOnlineSongs[replacement.id] = PlaybackSongSnapshot(replacement)
             }
         }
@@ -297,8 +319,12 @@ extension PlaylistLibrary {
     }
 
     func updateOnlineSongs(playlistID: String, songs: [LibrarySongItem], error: String?, loading: Bool) {
-        guard playlist(playlistID)?.sourceOwnerID == onlineOwnerID, playlist(playlistID)?.isReadOnly == true else { return }
-        if contents[playlistID] != songs { contents[playlistID] = songs }
+        if playlistID == "favorites" {
+            guard onlineOwnerID != nil else { return }
+        } else {
+            guard playlist(playlistID)?.sourceOwnerID == onlineOwnerID, playlist(playlistID)?.isReadOnly == true else { return }
+            if contents[playlistID] != songs { contents[playlistID] = songs }
+        }
         if onlineErrors[playlistID] != error { onlineErrors[playlistID] = error }
         if loading && !loadingPlaylistIDs.contains(playlistID) { loadingPlaylistIDs.insert(playlistID) }
         else if !loading && loadingPlaylistIDs.contains(playlistID) { loadingPlaylistIDs.remove(playlistID) }
@@ -383,9 +409,50 @@ extension PlaylistLibrary {
     }
 
     func removeOnlineLocalTracks(_ songIDs: Set<String>) {
-        guard let owner = onlineOwnerID else { return }
-        removedOnlineLocalSongIDs[owner, default: []].formUnion(songIDs)
-        if pruneRemovedOnlineLocalTracks() { saveOnlinePreferences(force: true) }
+        guard !songIDs.isEmpty else { return }
+        if let owner = onlineOwnerID {
+            removedOnlineLocalSongIDs[owner, default: []].formUnion(songIDs)
+            if pruneRemovedOnlineLocalTracks() { saveOnlinePreferences(force: true) }
+        }
+        for (otherOwner, var savedPrefs) in preferencesByOwner where otherOwner != onlineOwnerID {
+            var changedOther = false
+            for (playlistID, pref) in savedPrefs {
+                guard let local = pref.localTracks, local.contains(where: { songIDs.contains($0.id) }) else { continue }
+                savedPrefs[playlistID]?.localTracks = local.filter { !songIDs.contains($0.id) }
+                changedOther = true
+            }
+            if changedOther {
+                preferencesByOwner[otherOwner] = savedPrefs
+                if let baseDir = persistenceLocation?.deletingLastPathComponent() {
+                    let fileURL = baseDir.appendingPathComponent("online-playlist-preferences-\(otherOwner).json", isDirectory: false)
+                    enqueuePersistence(savedPrefs, to: fileURL, failureMessage: "无法保存播放列表整理")
+                }
+            }
+        }
+        if let baseDir = persistenceLocation?.deletingLastPathComponent(),
+           let files = try? FileManager.default.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: nil) {
+            let prefix = "online-playlist-preferences-"
+            for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
+                let stem = file.deletingPathExtension().lastPathComponent
+                let fileOwner = String(stem.dropFirst(prefix.count))
+                guard !fileOwner.isEmpty, fileOwner.allSatisfy(\.isNumber),
+                      fileOwner != onlineOwnerID, preferencesByOwner[fileOwner] == nil else { continue }
+                guard var diskPrefs = try? AtomicJSONStore.read([String: OnlinePreference].self, from: file) else {
+                    removedOnlineLocalSongIDs[fileOwner, default: []].formUnion(songIDs)
+                    continue
+                }
+                var changedDisk = false
+                for (playlistID, pref) in diskPrefs {
+                    guard let local = pref.localTracks, local.contains(where: { songIDs.contains($0.id) }) else { continue }
+                    diskPrefs[playlistID]?.localTracks = local.filter { !songIDs.contains($0.id) }
+                    changedDisk = true
+                }
+                if changedDisk {
+                    preferencesByOwner[fileOwner] = diskPrefs
+                    enqueuePersistence(diskPrefs, to: file, failureMessage: "无法保存播放列表整理")
+                }
+            }
+        }
     }
 
     private func pruneRemovedOnlineLocalTracks() -> Bool {
@@ -397,6 +464,7 @@ extension PlaylistLibrary {
             onlinePreferences[id]?.localTracks = local.filter { !removed.contains($0.id) }
             changed = true
         }
+        removedOnlineLocalSongIDs.removeValue(forKey: owner)
         return changed
     }
 

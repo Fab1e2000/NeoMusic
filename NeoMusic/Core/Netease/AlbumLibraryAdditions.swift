@@ -8,6 +8,10 @@ struct AlbumLibraryAdditions: Equatable, Codable, Sendable {
         addedAt[String(id)] = date
     }
 
+    mutating func remove(_ id: Int64) {
+        addedAt.removeValue(forKey: String(id))
+    }
+
     mutating func observe(previous: [Int64], current: [Int64], now: Date) {
         let present = Set(current.map(String.init))
         if !baselineRecorded {

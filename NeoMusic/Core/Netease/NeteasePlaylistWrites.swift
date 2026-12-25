@@ -113,14 +113,20 @@ extension NeteaseMusicClient {
             return nil
         case .tracks(let change):
             let original = before.orderedTrackIDs
-            guard original.count == before.playlist.trackCount, Set(original).count == original.count else {
+            let hasUniqueOriginal = Set(original).count == original.count
+            let requiresUniqueOrder: Bool = {
+                if case .edit = change { return true }
+                return false
+            }()
+            guard original.count == before.playlist.trackCount, (!requiresUniqueOrder || hasUniqueOriginal) else {
                 throw PlaylistWriteFailure.message("网易云返回的曲目列表不完整，请刷新后再编辑。")
             }
             let desired = try change.order(from: original)
             expectedOrder = desired
             if desired != original {
                 let wanted = Set(desired), known = Set(original)
-                let removing = original.filter { !wanted.contains($0) }
+                var seenRemoving = Set<Int64>()
+                let removing = original.filter { !wanted.contains($0) && seenRemoving.insert($0).inserted }
                 let adding = desired.filter { !known.contains($0) }
                 func writeTracks(_ ids: [Int64], operation: String) async throws {
                     let json = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
@@ -135,13 +141,23 @@ extension NeteaseMusicClient {
                     }
                     if !adding.isEmpty {
                         try await writeTracks(adding, operation: "add")
-                        intermediate += adding
+                        intermediate = adding + intermediate
                     }
-                    let current = adding.isEmpty && removing.isEmpty
-                        ? original
-                        : ((try? await readDetail().orderedTrackIDs) ?? intermediate)
-                    if current != desired {
-                        try await writeTracks(desired, operation: "update")
+                    let needsOrderVerification: Bool = switch change {
+                    case .edit: true
+                    case .remove, .prepend: intermediate != desired
+                    }
+                    if needsOrderVerification {
+                        let current = adding.isEmpty && removing.isEmpty
+                            ? original
+                            : ((try? await readDetail().orderedTrackIDs) ?? intermediate)
+                        if current != desired {
+                            if Set(desired).count == desired.count {
+                                try await writeTracks(desired, operation: "update")
+                            } else {
+                                expectedOrder = current
+                            }
+                        }
                     }
                 } catch {
                     try Task.checkCancellation()
@@ -205,8 +221,10 @@ extension NeteaseMusicClient {
             for start in stride(from: 0, to: unresolvedIDs.count, by: 100) {
                 let batch = Array(unresolvedIDs[start..<min(start + 100, unresolvedIDs.count)])
                 if let resolved = try? await songs(ids: batch, credential: credential) {
-                    for song in resolved { songsByID[song.id] = song }
-                    loadedIDs.formUnion(batch)
+                    for song in resolved {
+                        songsByID[song.id] = song
+                        loadedIDs.insert(song.id)
+                    }
                 }
             }
         }

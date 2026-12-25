@@ -53,7 +53,7 @@ final class NeteaseAccount {
     @ObservationIgnored private var startupAvatar: NeteaseAvatarSnapshot? {
         didSet { avatarToken = UUID() }
     }
-    @ObservationIgnored private var session: NeteaseSavedSession?
+    private var session: NeteaseSavedSession?
     private(set) var hasRestored = false
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var credentialRevision = 0
@@ -297,13 +297,20 @@ final class NeteaseAccount {
                     return
                 }
                 guard !Task.isCancelled else { return }
+                let accountError = error as? NeteaseAccountError
                 if restoring, !hasRestored {
                     let status: String
-                    if case let .keychain(code)? = error as? NeteaseAccountError { status = "keychain:\(code)" }
+                    if case let .keychain(code)? = accountError { status = "keychain:\(code)" }
+                    else if accountError == .invalidSavedSession { status = "invalid_saved_session" }
                     else { status = "read" }
                     AppLogger.account.notice("account.read.failed category=\(status, privacy: .public)")
+                    await downloads?.restore()
+                    guard validationID == id, generation == revision, !Task.isCancelled else { return }
+                    if accountError == .invalidSavedSession || accountError == .authenticationRequired {
+                        hasRestored = true
+                    }
                 }
-                if error as? NeteaseAccountError == .authenticationRequired {
+                if accountError == .authenticationRequired || accountError == .invalidSavedSession {
                     AppLogger.account.notice("account.session.rejected")
                     let oldRefresh = postLoginRefresh
                     oldRefresh?.cancel()
@@ -366,10 +373,11 @@ final class NeteaseAccount {
     }
 
     private func transitionStores(to session: NeteaseSavedSession?, clearSignedOutMusic: Bool = true,
+        preserveMusicDiskState: Bool = false,
         whileCurrent: () -> Bool) async -> Bool {
         guard whileCurrent() else { return false }
         if session == nil, clearSignedOutMusic {
-            await music?.activate(nil, refresh: false)
+            await music?.activate(nil, refresh: false, preservePriorOwnerDiskState: preserveMusicDiskState)
             guard whileCurrent() else { return false }
         }
         await home?.activate(session, refresh: false)
@@ -432,7 +440,8 @@ final class NeteaseAccount {
                 avatarID = nil
                 oldValidation?.cancel()
                 oldAvatar?.cancel()
-                let cleared = await transitionStores(to: nil) {
+                let previousOwner = session?.profile.userID
+                let cleared = await transitionStores(to: nil, preserveMusicDiskState: previousOwner != nil) {
                     loginID == id && logoutID == nil && !Task.isCancelled
                 }
                 guard cleared else { throw CancellationError() }
@@ -445,6 +454,9 @@ final class NeteaseAccount {
                 avatarTask = nil
                 let saved = NeteaseSavedSession(profile: candidate, credential: credential)
                 try await persist(saved, replacing: session) { self.loginID == id && self.logoutID == nil }
+                if let previousOwner, previousOwner != candidate.userID {
+                    music?.purgeDiskState(owner: previousOwner)
+                }
                 if session?.profile.userID != candidate.userID { clearAvatarCache() }
                 if session?.credential.musicU != credential.musicU { endCookieSession() }
                 session = saved
@@ -518,7 +530,10 @@ final class NeteaseAccount {
             defer {
                 if logoutID == id { logoutTask = nil; logoutID = nil; isLoggingOut = false }
             }
-            guard await transitionStores(to: nil, whileCurrent: { logoutID == id }) else { return }
+            let previousOwner = session?.profile.userID
+            await music?.flushPendingPlaybackReportsBeforeLogout(whileCurrent: { self.logoutID == id })
+            guard await transitionStores(to: nil, preserveMusicDiskState: previousOwner != nil,
+                                         whileCurrent: { logoutID == id }) else { return }
             _ = await oldLogin?.result
             await oldValidation?.value
             await oldAvatar?.value
@@ -530,6 +545,9 @@ final class NeteaseAccount {
             avatarTask = nil
             do {
                 try await deleteSession()
+                if let previousOwner {
+                    music?.purgeDiskState(owner: previousOwner)
+                }
                 clearAvatarCache()
                 endCookieSession()
                 session = nil
@@ -584,10 +602,25 @@ final class NeteaseAccount {
         }
     }
 
+    private nonisolated static func isValidImageData(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let prefixText = String(decoding: data.prefix(256), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if prefixText.hasPrefix("<!doctype") || prefixText.hasPrefix("<html")
+            || prefixText.hasPrefix("<head") || prefixText.hasPrefix("<body")
+            || prefixText.hasPrefix("<script") || prefixText.hasPrefix("<?xml")
+            || prefixText.hasPrefix("{\"") {
+            return false
+        }
+        return true
+    }
+
     private func refreshAvatar() {
         guard let profile else { return }
+        let hasFullAvatar = startupAvatar == nil && avatarData != nil && avatarDataURL == profile.avatarURL
         if avatarOwner?.userID == profile.userID, avatarOwner?.avatarURL == profile.avatarURL,
-           (avatarData != nil && avatarDataURL == profile.avatarURL) || avatarTask != nil { return }
+           hasFullAvatar || avatarTask != nil { return }
         let oldTask = avatarTask
         oldTask?.cancel()
         let removedAvatar = avatarOwner?.userID == profile.userID && avatarOwner?.avatarURL != nil && profile.avatarURL == nil
@@ -607,7 +640,7 @@ final class NeteaseAccount {
             if removedAvatar { clearAvatarCache() }
             guard let url = profile.avatarURL else { return }
             var savedCached: Data?
-            if let cached = await cachedAvatar(url) {
+            if let cached = await cachedAvatar(url), Self.isValidImageData(cached) {
                 guard !Task.isCancelled, avatarID == id, generation == revision,
                       self.profile?.userID == profile.userID, self.profile?.avatarURL == url else { return }
                 savedCached = cached
@@ -619,6 +652,10 @@ final class NeteaseAccount {
             guard !Task.isCancelled, avatarID == id, generation == revision else { return }
             do {
                 let data = try await loadAvatar(url)
+                guard Self.isValidImageData(data) else {
+                    if savedCached == nil, avatarID == id { avatarOwner = nil }
+                    return
+                }
                 guard !Task.isCancelled, avatarID == id, generation == revision,
                       self.profile?.userID == profile.userID, self.profile?.avatarURL == url else { return }
                 if data != savedCached {
@@ -628,6 +665,7 @@ final class NeteaseAccount {
                     await saveAvatarSnapshot(data, profile)
                 }
             } catch {
+                if savedCached == nil, avatarID == id { avatarOwner = nil }
                 AppLogger.failure(AppLogger.account, "account.avatar.refresh", error: error)
             }
         }

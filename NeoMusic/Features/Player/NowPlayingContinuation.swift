@@ -55,10 +55,13 @@ extension NowPlayingModel {
 
     private func finishOfflineRecommendation() {
         recommendationTask = nil
-        if pendingRecommendation != nil { stopAutomaticContinuation() }
+        let hadPending = pendingRecommendation != nil
+        if hadPending { stopAutomaticContinuation() }
+        let wasPlaying = isPlaying
         if endedWaitingForRecommendations { isPlaying = false }
         advanceAfterRecommendations = nil
         endedWaitingForRecommendations = false
+        if !hadPending && wasPlaying != isPlaying { saveQueue() }
     }
 
     private func requestRecommendations() {

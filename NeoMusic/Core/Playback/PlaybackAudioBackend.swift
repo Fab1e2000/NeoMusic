@@ -31,6 +31,7 @@ struct PlaybackBackendSnapshot: Sendable {
     var autoMixHandoff: AutoMixHandoff? = nil
     var autoMixStatus: String? = nil
     var advancedResource: PlaybackResource? = nil
+    var promotedAlreadyEnded: Bool = false
 }
 
 @PlaybackAudioActor
@@ -47,7 +48,9 @@ final class PlaybackAudioBackend {
     var incoming: StreamingPlaybackDeck!
     var preparedResource: PlaybackResource?
     private var lastCanPreloadNetwork = false
+    private var requestedCrossfadeEnabled = false
     var crossfadeEnabled = false
+    var crossfadeDuration: Double = LocalPlaybackEngine.defaultCrossfadeDuration
     var threshold: AutoMixThreshold = .standard
     var currentResource: PlaybackResource?
     var planID: UUID?
@@ -79,7 +82,17 @@ final class PlaybackAudioBackend {
     private var lastAnchorTimestamp: TimeInterval = 0
     private var lastAnchorRate: Double = 0
     private var monitorTask: Task<Void, Never>?
+    private var outputVolumeRampTask: Task<Void, Never>?
+    private var standbyEnginePauseTask: Task<Void, Never>?
+    private var isFadingOutToPause = false
+    private var transportFadeEpoch: UInt64 = 0
     private var engineConfigurationObserver: NSObjectProtocol?
+
+    private static let transportFadeDuration: TimeInterval = 0.020
+    private static let transportFadeSteps = 5
+    private static let pauseSilenceFlushDuration: TimeInterval = 0.014
+    private static let coldEngineFadeInLeadDuration: TimeInterval = 0.008
+    private static let warmEngineStandbyDuration: TimeInterval = 3.0
 
     var onSnapshot: (@Sendable (PlaybackBackendSnapshot) -> Void)?
     var onAdvanced: (@Sendable (Int, Int, PlaybackBackendSnapshot) -> Void)?
@@ -136,7 +149,106 @@ final class PlaybackAudioBackend {
         pauseForRouteLossInternal()
     }
 
+    private var canAccessMasterVolume: Bool {
+        if graph.engine.isRunning { return true }
+        if let player, player.itemID != nil, (player.localNode != nil || !player.isLoading) {
+            return true
+        }
+        if let incoming, incoming.itemID != nil, (incoming.localNode != nil || !incoming.isLoading) {
+            return true
+        }
+        return false
+    }
+
+    private func cancelOutputFadeAndStandby(restoreVolume: Bool) {
+        transportFadeEpoch &+= 1
+        outputVolumeRampTask?.cancel()
+        outputVolumeRampTask = nil
+        standbyEnginePauseTask?.cancel()
+        standbyEnginePauseTask = nil
+        isFadingOutToPause = false
+        if restoreVolume, canAccessMasterVolume {
+            graph.masterVolume = 1
+        }
+    }
+
+    private func flushPendingPauseIfNeeded() {
+        guard isFadingOutToPause else { return }
+        transportFadeEpoch &+= 1
+        outputVolumeRampTask?.cancel()
+        outputVolumeRampTask = nil
+        isFadingOutToPause = false
+        if canAccessMasterVolume {
+            graph.masterVolume = 0
+        }
+        player?.pause()
+        incoming?.pause()
+        if mixStartHostTime != nil {
+            cancelFade()
+            discardAutoMix()
+            prepareAutoMix()
+        }
+        if !isPlaying {
+            if graph.engine.isRunning {
+                scheduleStandbyEnginePause()
+            } else if canAccessMasterVolume {
+                graph.masterVolume = 1
+            }
+        }
+    }
+
+    private func startFadeIn(afterInitialDelay initialDelay: TimeInterval) {
+        transportFadeEpoch &+= 1
+        let fadeEpoch = transportFadeEpoch
+        outputVolumeRampTask?.cancel()
+        guard canAccessMasterVolume else {
+            outputVolumeRampTask = nil
+            return
+        }
+        let startVolume = graph.masterVolume
+        if startVolume >= 0.999 {
+            graph.masterVolume = 1
+            outputVolumeRampTask = nil
+            return
+        }
+        let steps = Self.transportFadeSteps
+        let stepInterval = Self.transportFadeDuration / Double(steps)
+        outputVolumeRampTask = Task { @PlaybackAudioActor [weak self] in
+            if initialDelay > 0 {
+                try? await Task.sleep(for: .seconds(initialDelay))
+            }
+            for step in 1...steps {
+                guard !Task.isCancelled, let self, self.isPlaying, self.transportFadeEpoch == fadeEpoch, self.canAccessMasterVolume else { return }
+                let progress = Float(step) / Float(steps)
+                let eased = progress * progress * (3 - 2 * progress)
+                self.graph.masterVolume = startVolume + (1 - startVolume) * eased
+                if step < steps {
+                    try? await Task.sleep(for: .seconds(stepInterval))
+                }
+            }
+            guard !Task.isCancelled, let self, self.isPlaying, self.transportFadeEpoch == fadeEpoch, self.canAccessMasterVolume else { return }
+            self.graph.masterVolume = 1
+            self.outputVolumeRampTask = nil
+        }
+    }
+
+    private func scheduleStandbyEnginePause() {
+        standbyEnginePauseTask?.cancel()
+        standbyEnginePauseTask = Task { @PlaybackAudioActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.warmEngineStandbyDuration))
+            guard !Task.isCancelled, let self, !self.isPlaying, !self.isFadingOutToPause else { return }
+            self.standbyEnginePauseTask = nil
+            if self.graph.engine.isRunning {
+                self.graph.pause()
+                self.graph.masterVolume = 1
+            } else if self.canAccessMasterVolume {
+                self.graph.masterVolume = 1
+            }
+        }
+    }
+
     private func pauseForRouteLossInternal() {
+        cancelOutputFadeAndStandby(restoreVolume: true)
         let wasActive = isPlaying || graph.engine.isRunning || (player?.rate ?? 0) > 0
         isPlaying = false
         if mixStartHostTime != nil {
@@ -167,6 +279,8 @@ final class PlaybackAudioBackend {
     }
 
     private func recoverAfterConfigurationChange() {
+        flushPendingPauseIfNeeded()
+        cancelOutputFadeAndStandby(restoreVolume: true)
         if isRouteLossSuppressed {
             pauseForRouteLossInternal()
         }
@@ -186,6 +300,7 @@ final class PlaybackAudioBackend {
     }
 
     func rebuildAfterMediaServicesReset(sequence: UInt64) {
+        cancelOutputFadeAndStandby(restoreVolume: false)
         latestSequence = max(latestSequence, sequence)
         setRouteLossSuppressed(false)
         let savedResource = currentResource
@@ -212,8 +327,7 @@ final class PlaybackAudioBackend {
         if graph.currentAutoMixSampleRate == nil {
             graph.engine = AVAudioEngine()
         } else {
-            let rebuiltGraph = SharedAudioGraph()
-            rebuiltGraph.autoMixEnabled = savedAutoMixEnabled
+            let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: savedAutoMixEnabled)
             replaceGraph(rebuiltGraph)
         }
 
@@ -244,6 +358,7 @@ final class PlaybackAudioBackend {
                 self.cancelGapless()
             }
             if self.isPlaying, self.player.error != nil, !(self.isCrossfading && self.mixStartHostTime != nil) {
+                self.cancelOutputFadeAndStandby(restoreVolume: true)
                 self.isPlaying = false
                 self.player.pause()
                 self.incoming.pause()
@@ -255,40 +370,50 @@ final class PlaybackAudioBackend {
         }
         player.onEnded = { [weak self, weak observed] in
             guard let self, self.player === observed, self.isPlaying else { return }
-            if self.isCrossfading, self.mixStartHostTime != nil, self.player.localNode == nil {
-                return
-            }
-            if self.preparedResource?.isValid == true, self.incoming.itemID != nil, self.incoming.error == nil {
-                if let armedStart = self.gaplessStart {
-                    var effectiveStart = armedStart
-                    if self.player.localNode == nil, self.incoming.localNode == nil,
-                       let refined = self.gaplessLatencyAdjustedEndHostTime() {
-                        self.gaplessStart = refined
-                        self.incoming.updateScheduledHostTime(refined)
-                        effectiveStart = refined
-                    }
-                    let now = self.graph.lastRenderHostTime ?? mach_absolute_time()
-                    let tailMargin = AVAudioTime.hostTime(forSeconds: 0.08 + (self.player.effects?.latency ?? 0))
-                    if now < effectiveStart &+ tailMargin {
-                        self.gaplessOutgoingEnded = true
-                        self.updateMonitorSchedule()
-                        return
-                    }
-                } else if !self.isCrossfading {
-                    self.incoming.play()
-                }
-                self.finishAutomaticHandoff()
-            } else {
-                self.isPlaying = false
-                self.cancelGapless()
-                self.player.pause()
-                self.incoming.pause()
-                self.graph.pause()
-                self.stopMonitor()
-                let snapshot = self.makeSnapshot()
-                self.onFinished?(self.generation, snapshot)
-            }
+            self.handleOutgoingPlaybackEnded()
         }
+    }
+
+    private func handleOutgoingPlaybackEnded() {
+        guard isPlaying else { return }
+        if isCrossfading, mixStartHostTime != nil, player.localNode == nil {
+            return
+        }
+        if (isCrossfading || preparedResource?.isValid == true), incoming.itemID != nil, incoming.error == nil {
+            if let armedStart = gaplessStart {
+                var effectiveStart = armedStart
+                if player.localNode == nil, incoming.localNode == nil,
+                   let refined = gaplessLatencyAdjustedEndHostTime() {
+                    gaplessStart = refined
+                    incoming.updateScheduledHostTime(refined)
+                    effectiveStart = refined
+                }
+                let now = graph.lastRenderHostTime ?? mach_absolute_time()
+                let tailMargin = AVAudioTime.hostTime(forSeconds: 0.08 + (player.effects?.latency ?? 0))
+                if now < effectiveStart &+ tailMargin {
+                    gaplessOutgoingEnded = true
+                    updateMonitorSchedule()
+                    return
+                }
+            } else if !isCrossfading {
+                incoming.play()
+            }
+            finishAutomaticHandoff()
+        } else {
+            stopPlaybackForCompletion()
+            let snapshot = makeSnapshot()
+            onFinished?(generation, snapshot)
+        }
+    }
+
+    private func stopPlaybackForCompletion() {
+        cancelOutputFadeAndStandby(restoreVolume: true)
+        isPlaying = false
+        cancelGapless()
+        player.pause()
+        incoming.pause()
+        graph.pause()
+        stopMonitor()
     }
 
     func finishAutomaticHandoff() {
@@ -298,7 +423,19 @@ final class PlaybackAudioBackend {
         generation += 1
         let promoted = preparedResource
         let handoff = promoteIncomingInternal()
-        onAdvanced?(previous, generation, makeSnapshot(autoMixHandoff: handoff, advancedResource: promoted))
+        let promotedAlreadyEnded = isPlaying && player.hasFinishedPlayback
+        if promotedAlreadyEnded {
+            stopPlaybackForCompletion()
+        }
+        onAdvanced?(
+            previous,
+            generation,
+            makeSnapshot(
+                autoMixHandoff: handoff,
+                advancedResource: promoted,
+                promotedAlreadyEnded: promotedAlreadyEnded
+            )
+        )
     }
 
     private func acceptsTransport(generation: Int, sequence: UInt64) -> Bool {
@@ -334,6 +471,9 @@ final class PlaybackAudioBackend {
     }
 
     private func prepareNextInternal(_ resource: PlaybackResource?) {
+        if isFadingOutToPause && (mixStartHostTime != nil || isCrossfading) {
+            flushPendingPauseIfNeeded()
+        }
         // The old deck is being discarded. Rewinding it would schedule
         // another segment immediately before tearing down the node.
         incoming.volume = 0
@@ -366,13 +506,31 @@ final class PlaybackAudioBackend {
 
     func setCrossfadeEnabled(_ enabled: Bool, sequence: UInt64) {
         latestSequence = max(latestSequence, sequence)
-        crossfadeEnabled = enabled
+        requestedCrossfadeEnabled = enabled
+        crossfadeEnabled = graph.autoMixEnabled ? false : enabled
         if graph.autoMixEnabled || mixStartHostTime != nil { return }
         if !enabled {
+            if isFadingOutToPause && isCrossfading {
+                flushPendingPauseIfNeeded()
+            }
             cancelFade()
-        } else {
-            cancelGapless()
+        } else if isGaplessArmed {
+            // An imminent gapless handoff (<1.5s from track end) is already scheduled or waiting
+            // for tail promotion; never cancel it and leave an exhausted outgoing deck stranded.
+            if gaplessOutgoingEnded || player.hasFinishedPlayback {
+                finishAutomaticHandoff()
+            }
+            updateMonitorSchedule()
+            emitSnapshot(force: true)
+            return
         }
+        updateMonitorSchedule()
+        emitSnapshot(force: true)
+    }
+
+    func setCrossfadeDuration(_ duration: Double, sequence: UInt64) {
+        latestSequence = max(latestSequence, sequence)
+        crossfadeDuration = LocalPlaybackEngine.clampedCrossfadeDuration(duration)
         updateMonitorSchedule()
         emitSnapshot(force: true)
     }
@@ -385,23 +543,104 @@ final class PlaybackAudioBackend {
             emitSnapshot(force: true)
             return
         }
+        let wasFadingOut = isFadingOutToPause
+        let engineWasRunning = graph.engine.isRunning
+        transportFadeEpoch &+= 1
+        outputVolumeRampTask?.cancel()
+        outputVolumeRampTask = nil
+        standbyEnginePauseTask?.cancel()
+        standbyEnginePauseTask = nil
+        isFadingOutToPause = false
+
         isPlaying = true
-        player.play()
-        if isCrossfading { incoming.play() }
+        if wasFadingOut {
+            if isCrossfading { incoming.play() }
+            startFadeIn(afterInitialDelay: 0)
+        } else if !player.isLoading || player.localNode != nil || engineWasRunning {
+            graph.masterVolume = 0
+            player.play()
+            if isCrossfading { incoming.play() }
+            startFadeIn(afterInitialDelay: engineWasRunning ? 0 : Self.coldEngineFadeInLeadDuration)
+        } else {
+            player.play()
+            if isCrossfading { incoming.play() }
+        }
         updateMonitorSchedule()
         emitSnapshot(force: true)
     }
 
-    func pause(generation: Int, sequence: UInt64) {
+    func pause(generation: Int, sequence: UInt64, immediate: Bool = false) {
         guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
+        let shouldSmoothFade = !immediate
+            && graph.engine.isRunning
+            && (isPlaying || isFadingOutToPause)
+            && graph.masterVolume > 0.001
         isPlaying = false
-        if mixStartHostTime != nil { cancelFade(); discardAutoMix(); prepareAutoMix() }
         cancelGapless()
-        player.pause()
-        incoming.pause()
-        graph.pause()
         stopMonitor()
+
+        guard shouldSmoothFade else {
+            player.pause()
+            incoming.pause()
+            if mixStartHostTime != nil {
+                cancelFade()
+                discardAutoMix()
+                prepareAutoMix()
+            }
+            graph.pause()
+            cancelOutputFadeAndStandby(restoreVolume: true)
+            emitSnapshot(force: true)
+            return
+        }
+
+        if mixStartHostTime != nil {
+            mixHandoff = nil
+        }
+        transportFadeEpoch &+= 1
+        let fadeEpoch = transportFadeEpoch
+        outputVolumeRampTask?.cancel()
+        standbyEnginePauseTask?.cancel()
+        standbyEnginePauseTask = nil
+        isFadingOutToPause = true
+        let startVolume = graph.masterVolume
+        let steps = Self.transportFadeSteps
+        let stepInterval = Self.transportFadeDuration / Double(steps)
+        let pauseGeneration = self.generation
+
+        outputVolumeRampTask = Task { @PlaybackAudioActor [weak self] in
+            for step in 1...steps {
+                guard !Task.isCancelled, let self,
+                      !self.isPlaying,
+                      self.generation == pauseGeneration,
+                      self.transportFadeEpoch == fadeEpoch else { return }
+                let progress = Float(step) / Float(steps)
+                let eased = progress * progress * (3 - 2 * progress)
+                self.graph.masterVolume = startVolume * (1 - eased)
+                try? await Task.sleep(for: .seconds(stepInterval))
+            }
+            guard !Task.isCancelled, let self,
+                  !self.isPlaying,
+                  self.generation == pauseGeneration,
+                  self.transportFadeEpoch == fadeEpoch else { return }
+            self.graph.masterVolume = 0
+            try? await Task.sleep(for: .seconds(Self.pauseSilenceFlushDuration))
+            guard !Task.isCancelled,
+                  !self.isPlaying,
+                  self.generation == pauseGeneration,
+                  self.transportFadeEpoch == fadeEpoch else { return }
+            self.isFadingOutToPause = false
+            self.outputVolumeRampTask = nil
+            self.player.pause()
+            self.incoming.pause()
+            if self.mixStartHostTime != nil {
+                self.cancelFade()
+                self.discardAutoMix()
+                self.prepareAutoMix()
+            }
+            self.scheduleStandbyEnginePause()
+            self.emitSnapshot(force: true)
+        }
         emitSnapshot(force: true)
     }
 
@@ -414,6 +653,7 @@ final class PlaybackAudioBackend {
             emitSnapshot(force: true)
             return
         }
+        flushPendingPauseIfNeeded()
         cancelFade()
         cancelGapless()
         discardAutoMix()
@@ -432,6 +672,7 @@ final class PlaybackAudioBackend {
     }
 
     private func stopInternal(resetGeneration: Bool) {
+        cancelOutputFadeAndStandby(restoreVolume: true)
         if resetGeneration { generation += 1 }
         automaticPredecessor = nil
         setRouteLossSuppressed(false)
@@ -471,6 +712,7 @@ final class PlaybackAudioBackend {
               !url.isFileURL || FileManager.default.fileExists(atPath: url.path) else {
             return false
         }
+        flushPendingPauseIfNeeded()
         automaticPredecessor = nil
         self.generation = nextGeneration
         latestSequence = sequence
@@ -478,12 +720,26 @@ final class PlaybackAudioBackend {
         cancelGapless()
         discardAutoMix()
         promoteIncomingInternal()
-        if shouldContinuePlaying {
+        if shouldContinuePlaying && player.error == nil {
+            let engineWasRunning = graph.engine.isRunning
+            cancelOutputFadeAndStandby(restoreVolume: false)
             setRouteLossSuppressed(false)
             isPlaying = true
-            player.play()
+            if !player.isLoading || player.localNode != nil || engineWasRunning {
+                graph.masterVolume = 0
+                player.play()
+                startFadeIn(afterInitialDelay: engineWasRunning ? 0 : Self.coldEngineFadeInLeadDuration)
+            } else {
+                player.play()
+            }
         } else {
             isPlaying = false
+            if graph.engine.isRunning {
+                graph.masterVolume = 0
+                scheduleStandbyEnginePause()
+            } else {
+                cancelOutputFadeAndStandby(restoreVolume: true)
+            }
         }
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -499,6 +755,7 @@ final class PlaybackAudioBackend {
         onSwapped: @escaping @MainActor @Sendable (Double) -> Bool
     ) async throws -> PlaybackBackendSnapshot {
         try Task.checkCancellation()
+        flushPendingPauseIfNeeded()
         cancelFade()
         cancelGapless()
         discardAutoMix()
@@ -528,6 +785,7 @@ final class PlaybackAudioBackend {
             candidate.clear(); prepareAutoMix(); throw CancellationError()
         }
         let wasPlaying = isPlaying
+        cancelOutputFadeAndStandby(restoreVolume: true)
         player.pause()
         let nativePosition = player.currentPlaybackTime
         let position: Double = if !wasPlaying, let nativePosition, abs(nativePosition - fallbackElapsed) < 0.05 {
@@ -659,6 +917,10 @@ final class PlaybackAudioBackend {
                 updateFade(elapsed: elapsed, duration: duration)
             }
             updateGapless(elapsed: elapsed, duration: duration)
+            if isPlaying, !isCrossfading, !isGaplessArmed, mixStartHostTime == nil,
+               player.hasFinishedPlayback {
+                handleOutgoingPlaybackEnded()
+            }
         }
         if player !== monitoredDeck {
             elapsed = player.currentPlaybackTime
@@ -693,7 +955,8 @@ final class PlaybackAudioBackend {
         }
         if preparedResource != nil {
             let remaining = player.exactRemainingTime ?? ((duration ?? 0) > 0 && elapsed != nil ? duration! - elapsed! : nil)
-            if let remaining, remaining <= 4.5 {
+            let fastWindow = max(4.5, crossfadeEnabled ? crossfadeDuration + 1.5 : 4.5)
+            if let remaining, remaining <= fastWindow {
                 return .milliseconds(40)
             }
         }
@@ -704,10 +967,20 @@ final class PlaybackAudioBackend {
     func setAutoMixEnabled(_ enabled: Bool, sequence: UInt64) {
         latestSequence = max(latestSequence, sequence)
         guard graph.autoMixEnabled != enabled else { return }
+        flushPendingPauseIfNeeded()
         graph.autoMixEnabled = enabled
-        if enabled { crossfadeEnabled = false }
+        crossfadeEnabled = enabled ? false : requestedCrossfadeEnabled
         cancelFade()
-        cancelGapless()
+        // If an imminent gapless handoff has already started or the outgoing track already ended,
+        // complete or preserve that handoff before reconfiguring the audio graph so the ended deck
+        // is never left stranded with no completion callback.
+        if isGaplessArmed {
+            if gaplessOutgoingEnded || player.hasFinishedPlayback {
+                finishAutomaticHandoff()
+            } else {
+                cancelGapless()
+            }
+        }
         discardAutoMix()
         if enabled {
             let playerNeeds = player.itemID != nil && player.needsAutoMixAttachment
@@ -719,8 +992,11 @@ final class PlaybackAudioBackend {
                 if playerNeeds { player.attachAutoMixWhileStopped() }
                 if incomingNeeds { incoming.attachAutoMixWhileStopped() }
                 graph.engine.prepare()
-                if player.itemID != nil { player.resumeAfterGraphReconfiguration() }
                 if incoming.itemID != nil { incoming.resumeAfterGraphReconfiguration() }
+                if player.itemID != nil { player.resumeAfterGraphReconfiguration() }
+                if !isPlaying && !graph.engine.isRunning {
+                    cancelOutputFadeAndStandby(restoreVolume: true)
+                }
             }
         }
         prepareAutoMix()
@@ -736,6 +1012,9 @@ final class PlaybackAudioBackend {
             $0.url.isFileURL && standardizedPaths.contains($0.url.standardizedFileURL.path)
         } ?? false
         if preparedMatches || incoming.matchesLocalFile(standardizedPaths: standardizedPaths) {
+            if isFadingOutToPause && (mixStartHostTime != nil || isCrossfading) {
+                flushPendingPauseIfNeeded()
+            }
             invalidatedNextURL = preparedResource?.url ?? incoming.source
             cancelFade()
             cancelGapless()
@@ -745,6 +1024,9 @@ final class PlaybackAudioBackend {
             updateMonitorSchedule()
         } else if let currentAutoMixURL = player.autoMixFile?.url,
                   standardizedPaths.contains(currentAutoMixURL.standardizedFileURL.path) {
+            if isFadingOutToPause && (mixStartHostTime != nil || isCrossfading) {
+                flushPendingPauseIfNeeded()
+            }
             cancelFade()
             discardAutoMix()
         }
@@ -757,7 +1039,8 @@ final class PlaybackAudioBackend {
     private func makeSnapshot(
         autoMixHandoff: AutoMixHandoff? = nil,
         advancedResource: PlaybackResource? = nil,
-        failedNextURLOverride: URL? = nil
+        failedNextURLOverride: URL? = nil,
+        promotedAlreadyEnded: Bool = false
     ) -> PlaybackBackendSnapshot {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = player.currentPlaybackTime
@@ -789,7 +1072,8 @@ final class PlaybackAudioBackend {
             hostTimestamp: now,
             autoMixHandoff: autoMixHandoff ?? activeHandoff,
             autoMixStatus: autoMixStatus,
-            advancedResource: advancedResource
+            advancedResource: advancedResource,
+            promotedAlreadyEnded: promotedAlreadyEnded
         )
     }
 
@@ -812,7 +1096,8 @@ final class PlaybackAudioBackend {
 
     func debugState(prepared: Bool = false) -> PlaybackDeckState {
         let deck: StreamingPlaybackDeck = (prepared ? incoming : player) ?? StreamingPlaybackDeck(graph: graph)
+        let reportedRate: Float = (!prepared && isFadingOutToPause) ? 0 : deck.rate
         return PlaybackDeckState(deckID: ObjectIdentifier(deck), itemID: deck.itemID, currentPlaybackTime: deck.currentPlaybackTime,
-                                 rate: deck.rate, isReady: deck.isReadyForHandoff(), seekCount: deck.seekCount)
+                                 rate: reportedRate, isReady: deck.isReadyForHandoff(), seekCount: deck.seekCount)
     }
 }

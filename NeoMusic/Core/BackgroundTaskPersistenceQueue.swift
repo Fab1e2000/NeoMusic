@@ -41,8 +41,12 @@ final class BackgroundTaskPersistenceQueue {
         schedule: () -> Void
     ) {
         var localIdentifier: UIBackgroundTaskIdentifier = .invalid
+        var expiredDuringBegin = false
         let finishLocalTask: @MainActor () -> Void = { [weak self] in
-            guard localIdentifier != .invalid else { return }
+            guard localIdentifier != .invalid else {
+                expiredDuringBegin = true
+                return
+            }
             let identifier = localIdentifier
             localIdentifier = .invalid
             self?.activeBackgroundTasks.remove(identifier)
@@ -52,7 +56,13 @@ final class BackgroundTaskPersistenceQueue {
             finishLocalTask()
         }
         if localIdentifier != .invalid {
-            activeBackgroundTasks.insert(localIdentifier)
+            if expiredDuringBegin {
+                let identifier = localIdentifier
+                localIdentifier = .invalid
+                endTask(identifier)
+            } else {
+                activeBackgroundTasks.insert(localIdentifier)
+            }
         }
         schedule()
         Task { @MainActor in

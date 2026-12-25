@@ -94,6 +94,9 @@ private enum NeoMusicArtworkBackdropDecoder {
 
     nonisolated static func pixelSize(_ size: CGFloat) -> Int { FrontAMArtworkSize.pixelSize(size) }
     static func cached(_ url: URL, pixels: Int) -> UIImage? { provider.cached(url, pixels: pixels) }
+    static func cachedExactOrLarger(_ url: URL, pixels: Int) -> UIImage? {
+        memory.cached(url, size: .maximumDimension(pixels), allowingSmaller: false)
+    }
     static func cached(_ url: URL, size: ImageSourceThumbnail.Size, allowingSmaller: Bool = false) -> UIImage? {
         memory.cached(url, size: size, allowingSmaller: allowingSmaller)
     }

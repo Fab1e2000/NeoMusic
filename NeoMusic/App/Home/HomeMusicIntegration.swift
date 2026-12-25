@@ -15,8 +15,9 @@ import SwiftUI
         index.upsert(cards, id: playlist, url: remote)
     }
 
-    mutating func update(playlist: Int64, remote: URL?, session: UUID, cover: @autoclosure () -> Artwork) {
+    mutating func update(playlist: Int64, remote: URL?, session: UUID, onlyIfMissing: Bool = false, cover: @autoclosure () -> Artwork) {
         guard self.session == session, let targets = index[playlist] else { return }
+        if onlyIfMissing, index.url(for: playlist) != nil { return }
         index.setURL(remote, for: playlist)
         let replacement = cover()
         for card in targets { card.update(replacement) }
@@ -114,6 +115,7 @@ import SwiftUI
 
     let model = HomeContentModel()
     let heroDeckModel = HomeHeroDeckModel()
+    let ribbonPaletteState = HomeRibbonPaletteState()
     let detailLibrary = PlaylistLibrary(playlists: [], folders: [])
     var showsLogin = false
     var openNowPlaying: () -> Void = {}
@@ -137,7 +139,25 @@ import SwiftUI
     }
     var playbackTask: Task<Void, Never>?
     var playbackRevision = UUID()
+    struct PreservedEntryArtwork {
+        let artwork: Artwork
+        let remoteURL: URL?
+    }
+
     var loaded: [String: LoadedCollection] = [:]
+    @ObservationIgnored var preservesOriginalArtworkRouteIDs: Set<String> = []
+    @ObservationIgnored var preservedEntryArtwork: [String: PreservedEntryArtwork] = [:]
+
+    func preservedRemoteURL(for artwork: Artwork) -> URL? {
+        switch artwork {
+        case .file(let fileURL):
+            return knownFileToRemote[fileURL.standardizedFileURL]
+        case .deferred(let deferredID, _):
+            return DeferredArtworkKey(rawValue: deferredID)?.remoteURL
+        default:
+            return nil
+        }
+    }
 
     var pending: Pending? {
         if case .collection(let request) = pendingAction { return request }
@@ -173,6 +193,7 @@ import SwiftUI
     @ObservationIgnored var heroPlaylistCovers = HomeFeedPlaylistCovers(session: nil)
     @ObservationIgnored var heroArtwork: [URL: [ArtworkResourceState<Artwork>]] = [:]
     @ObservationIgnored private var retainedArtworkIDs: Set<String> = []
+    @ObservationIgnored var ribbonPaletteTasks: [HomeQuickAction: (remote: URL, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var retainedArtworkSession: UUID?
     @ObservationIgnored private var cachedSongsPublishTask: Task<Void, Never>?
     @ObservationIgnored private var cachedSongsGeneration = 0
@@ -223,7 +244,10 @@ import SwiftUI
                 let matches = currentHome?.userID == self.effectiveOwnerID
                 self.model.isLoading = matches && (currentHome?.refreshingSources.contains(.feed) == true)
             }
+            let shouldRevalidate = self.account.validationState == .unverified && self.effectiveOwnerID != nil
+            async let revalidation: Void = shouldRevalidate ? self.account.revalidate(refreshHome: false) : ()
             await home.refresh()
+            await revalidation
         }
         model.retryIssue = { [weak self] id in
             guard let self, let source = NeteaseHomeStore.RetrySource(rawValue: id),
@@ -581,7 +605,7 @@ import SwiftUI
                 switch key.domain {
                 case .home:
                     guard let remote = key.remoteURL else { return nil }
-                    return await home.cachedArtworkFile(remote)
+                    return await home.resolveArtworkFile(remote, cachedOnly: cachedOnly)
                 case .homePlaylist:
                     guard let number = key.playlistID else { return nil }
                     if cachedOnly {
@@ -656,6 +680,8 @@ import SwiftUI
                 detailLibrary.setOnlineHasMore(id, false)
             }
             loaded = [:]
+            preservesOriginalArtworkRouteIDs.removeAll()
+            preservedEntryArtwork.removeAll()
             cachedSongs = []
             cachedSongIndices.removeAll()
             container.songLibrary.replaceExternalSongs([])
@@ -709,6 +735,30 @@ import SwiftUI
         onWidgetContentChange?()
     }
 
+    func triggerRevalidationForPendingActionIfNeeded() {
+        guard effectiveOwnerID != nil, account.validationState == .unverified else { return }
+        let expectedOwner = effectiveOwnerID
+        Task { @MainActor [weak self] in
+            guard let self, self.effectiveOwnerID == expectedOwner,
+                  self.account.validationState == .unverified else { return }
+            await self.account.revalidate(refreshHome: false)
+            guard !Task.isCancelled else { return }
+            if self.authenticatedOwnerID != nil {
+                self.resumePendingActions()
+            } else if self.account.validationState == .requiresLogin || self.effectiveOwnerID == nil {
+                self.showsLogin = true
+            } else if self.pendingAction != nil,
+                      self.account.validationState == .unverified,
+                      !self.showsLogin {
+                self.pendingAction = nil
+                let message = (self.account.error?.isEmpty == false)
+                    ? self.account.error!
+                    : "网络连接异常，暂时无法验证账号状态"
+                self.container.toasts.show(.error(message))
+            }
+        }
+    }
+
     func resumePendingActions() {
         if let pendingPlaybackToken, pendingPlaybackToken != player.playbackToken {
             pendingAction = nil
@@ -759,18 +809,14 @@ import SwiftUI
         guard let home = account.home, home.userID == effectiveOwnerID,
               owner == effectiveOwnerID.map(String.init),
               let detail = home.cachedDetail(id: number) else { return }
-        if let radar = RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) {
-            feedPlaylistCovers.update(playlist: number, remote: nil,
-                                      session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
-            heroPlaylistCovers.update(playlist: number, remote: nil,
-                                      session: home.sessionRevision, cover: RadarPlaylistArtworkStore.cardArtwork(for: radar))
-        } else {
-            let resolvedRemote = home.resolvedPlaylistArtworkURL(id: number, detail: detail)
-            feedPlaylistCovers.update(playlist: number, remote: resolvedRemote,
-                                      session: home.sessionRevision, cover: artwork(resolvedRemote))
-            heroPlaylistCovers.update(playlist: number, remote: resolvedRemote,
-                                      session: home.sessionRevision, cover: artwork(resolvedRemote))
-        }
+        let isChart = home.isChartPlaylist(id: number, playlist: detail.playlist)
+        let resolvedRemote = home.resolvedPlaylistArtworkURL(id: number, detail: detail)
+        feedPlaylistCovers.update(playlist: number, remote: resolvedRemote,
+                                  session: home.sessionRevision, onlyIfMissing: !isChart,
+                                  cover: artwork(resolvedRemote))
+        heroPlaylistCovers.update(playlist: number, remote: resolvedRemote,
+                                  session: home.sessionRevision, onlyIfMissing: !isChart,
+                                  cover: artwork(resolvedRemote))
         let route = "home:playlist:\(number)"
         let hasOpenDetail = detailLibrary.playlist(route) != nil
         if hasOpenDetail { applyDetail(detail, id: route, clearError: detail.hasInitialPage) }
@@ -911,11 +957,19 @@ import SwiftUI
         var covers: [String: Artwork] = [:]
         for (id, value) in loaded {
             if id.hasPrefix("home:playlist:"), let number = Int64(id.split(separator: ":").last ?? ""),
-               let detail = home.cachedDetail(id: number),
-               RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil,
-               let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: home.isChartPlaylist(id: number, playlist: detail.playlist)), urls.contains(remote) {
-                let cover = artwork(remote)
-                if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
+               let detail = home.cachedDetail(id: number) {
+                let isChart = home.isChartPlaylist(id: number, playlist: detail.playlist)
+                if !isChart, let preservedRemote = preservedEntryArtwork[id]?.remoteURL {
+                    if urls.contains(preservedRemote) {
+                        let cover = artwork(preservedRemote)
+                        if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
+                    }
+                } else if (preservesOriginalArtworkRouteIDs.contains(id)
+                    || RadarPlaylistTheme.match(title: detail.playlist.title, creator: detail.playlist.creator, category: home.officialPlaylistCategory(id: number)) == nil),
+                    let remote = detail.displayArtworkURL(ownerID: home.userID, isChart: isChart), urls.contains(remote) {
+                    let cover = artwork(remote)
+                    if value.item.artwork != cover { loaded[id]?.item.artwork = cover; covers[id] = cover }
+                }
             }
             if id.hasPrefix("home:daily:") || id.hasPrefix("home:style-daily:"), let remote = value.songs.first?.artworkURL, urls.contains(remote) {
                 let cover = artwork(remote)
@@ -1022,6 +1076,15 @@ import SwiftUI
             if let url = home.quickActionArtwork(action), urls.contains(url) {
                 item.$artwork.update(artwork(url))
             }
+        }
+        var shouldRefreshRibbonPalettes = false
+        for action in [HomeQuickAction.dailySongs, .styleDailySongs] {
+            if let url = home.quickActionArtwork(action.neteaseAction), urls.contains(url) {
+                shouldRefreshRibbonPalettes = true
+            }
+        }
+        if shouldRefreshRibbonPalettes {
+            publishQuickActions()
         }
         for entry in heroDeckModel.items {
             switch entry {

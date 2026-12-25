@@ -52,7 +52,8 @@ enum LibraryMetadataPlaceholder {
     static let missing = "——"
 
     static func isMissing(_ value: String) -> Bool {
-        value.trimmingCharacters(in: .whitespacesAndNewlines) == missing
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == missing
     }
 }
 

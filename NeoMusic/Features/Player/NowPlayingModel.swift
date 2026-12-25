@@ -8,6 +8,11 @@ protocol PlaybackErrorClassifying: Error {
     var actionablePlaybackMessage: String? { get }
 }
 
+enum SongTransitionStyle: String, CaseIterable, Sendable {
+    case autoMix
+    case crossfade
+}
+
 @MainActor @Observable
 final class NowPlayingModel {
     enum RepeatMode: String, Codable, Sendable { case off, all, one }
@@ -41,8 +46,8 @@ final class NowPlayingModel {
         guard let event = playbackHistory.first(where: { $0.id == eventID }) else { return }
         if hasCurrent {
             insertNext([event.song], userQueued: false)
+            if !isPlaying { isPlaying = true }
             select(currentIndex + 1)
-            if !isPlaying, errorMessage == nil { togglePlayback() }
         } else {
             play([event.song], from: "历史记录", shuffled: false)
         }
@@ -71,6 +76,8 @@ final class NowPlayingModel {
     var queue: [LibrarySongItem] { occurrences.map(\.song) }
     var entryIDs: [UUID] { occurrences.map(\.id) }
     private(set) var queueRevision: UInt64 = 0
+    private(set) var artworkRevision: UInt64 = 0
+    func bumpArtworkRevision() { artworkRevision &+= 1 }
     var playbackGeneration: UInt64 = 0
     var queueGeneration: UInt64 = 0
 
@@ -99,7 +106,13 @@ final class NowPlayingModel {
     var elapsed: Double {
         get { timelineAnchor.elapsed() }
         set {
-            let target = newValue.isFinite ? max(0, newValue) : 0
+            let raw = newValue.isFinite ? max(0, newValue) : 0
+            let target: Double
+            if !updatingTime, !applyingState, let audioDur = audio?.duration, audioDur > 0 {
+                target = min(audioDur, raw)
+            } else {
+                target = raw
+            }
             if !updatingTime && !applyingState {
                 recordReportingSeek(to: target)
             }
@@ -133,7 +146,16 @@ final class NowPlayingModel {
     var isShuffled = false {
         didSet {
             guard !applyingState, oldValue != isShuffled, hasCurrent else { return }
-            if isShuffled { originalOrder = entryIDs + suspended.map(\.id) }
+            if isShuffled {
+                let allIDs = entryIDs + suspended.map(\.id)
+                let activeSet = Set(allIDs)
+                var merged = originalOrder.filter { activeSet.contains($0) }
+                let existing = Set(merged)
+                for id in allIDs where !existing.contains(id) {
+                    merged.append(id)
+                }
+                originalOrder = merged
+            }
             let start = currentIndex + 1
             let order = Dictionary(originalOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
             if isShuffled {
@@ -176,6 +198,7 @@ final class NowPlayingModel {
         }
     }
     var userQueuedIDs: Set<UUID> = []
+    @ObservationIgnored var currentEntryWasUserQueued = false
     var pendingPlay: PendingPlay?
     var onCollectionPlaybackStarted: ((PlaybackCollectionReference) -> Void)?
 
@@ -232,6 +255,7 @@ final class NowPlayingModel {
         var lastSampleUptime: TimeInterval
         var isSegmentActive: Bool
         var awaitingSeekTarget: Double?
+        var awaitingSeekUptime: TimeInterval? = nil
     }
 
     @ObservationIgnored var activeReportingSession: ActiveReportingSession?
@@ -261,15 +285,33 @@ final class NowPlayingModel {
     static let unifiedPlaybackErrorMessage = "暂时无法播放此歌曲，请稍后重试。"
     static let defaultPlaybackRetryDelays: [Duration] = [.milliseconds(350), .milliseconds(800)]
 
+    @ObservationIgnored let defaults: UserDefaults
+
     init(queue: [LibrarySongItem], currentIndex: Int, isPlaying: Bool = true, elapsed: Double = 1,
+         defaults: UserDefaults = .standard,
          playbackRetryDelays: [Duration] = NowPlayingModel.defaultPlaybackRetryDelays,
          makeAudioEngine: @escaping @MainActor () -> LocalPlaybackEngine = { LocalPlaybackEngine() }) {
+        self.defaults = defaults
         self.occurrences = queue.map { QueueOccurrence($0) }
         self.currentIndex = min(max(0, currentIndex), max(0, queue.count - 1))
         self.isPlaying = isPlaying
         self.storedElapsed = elapsed
         self.playbackRetryDelays = playbackRetryDelays
         self.makeAudioEngine = makeAudioEngine
+        self._autoMixThreshold = AutoMixThreshold(rawValue: defaults.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard
+        self._songTransitionStyle = SongTransitionStyle(rawValue: defaults.string(forKey: AppDefaultsKey.songTransitionStyle) ?? "") ?? .autoMix
+        if defaults.object(forKey: AppDefaultsKey.songTransitionEnabled) != nil {
+            self._isSongTransitionEnabled = defaults.bool(forKey: AppDefaultsKey.songTransitionEnabled)
+        } else {
+            self._isSongTransitionEnabled = defaults.bool(forKey: AppDefaultsKey.autoMixEnabled)
+        }
+        if defaults.object(forKey: AppDefaultsKey.crossfadeDuration) != nil {
+            self._crossfadeDuration = LocalPlaybackEngine.clampedCrossfadeDuration(
+                defaults.double(forKey: AppDefaultsKey.crossfadeDuration)
+            )
+        } else {
+            self._crossfadeDuration = LocalPlaybackEngine.defaultCrossfadeDuration
+        }
     }
 
     var hasCurrent: Bool { occurrences.indices.contains(currentIndex) }
@@ -305,17 +347,69 @@ final class NowPlayingModel {
     var spectrumAnalyzer: ThreadSafeSpectrumAnalyzer? { audio?.spectrumAnalyzer }
 
     func spectrumLevels() -> [Float] { audio?.spectrumLevels() ?? Array(repeating: 0, count: 5) }
-    var autoMixThreshold = AutoMixThreshold(rawValue: UserDefaults.standard.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard {
+    var autoMixThreshold: AutoMixThreshold = .standard {
         didSet {
-            UserDefaults.standard.set(autoMixThreshold.rawValue, forKey: AppDefaultsKey.autoMixThreshold)
+            defaults.set(autoMixThreshold.rawValue, forKey: AppDefaultsKey.autoMixThreshold)
             audio?.autoMixThreshold = autoMixThreshold
         }
     }
-    var isAutoMixEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.autoMixEnabled) {
+    var isSongTransitionEnabled: Bool = false {
         didSet {
-            UserDefaults.standard.set(isAutoMixEnabled, forKey: AppDefaultsKey.autoMixEnabled)
-            audio?.crossfadeEnabled = false
-            audio?.autoMixEnabled = isAutoMixEnabled
+            persistSongTransitionSettings()
+            syncSongTransitionToAudio()
+        }
+    }
+    var songTransitionStyle: SongTransitionStyle = .autoMix {
+        didSet {
+            persistSongTransitionSettings()
+            syncSongTransitionToAudio()
+        }
+    }
+    var crossfadeDuration: Double = LocalPlaybackEngine.defaultCrossfadeDuration {
+        didSet {
+            let clamped = LocalPlaybackEngine.clampedCrossfadeDuration(crossfadeDuration)
+            if crossfadeDuration != clamped {
+                crossfadeDuration = clamped
+                return
+            }
+            defaults.set(clamped, forKey: AppDefaultsKey.crossfadeDuration)
+            audio?.crossfadeDuration = clamped
+        }
+    }
+    var isAutoMixEnabled: Bool {
+        get { isSongTransitionEnabled && songTransitionStyle == .autoMix }
+        set {
+            if newValue {
+                songTransitionStyle = .autoMix
+                isSongTransitionEnabled = true
+            } else if songTransitionStyle == .autoMix {
+                isSongTransitionEnabled = false
+            }
+        }
+    }
+    var isConservativeCrossfadeEnabled: Bool {
+        isSongTransitionEnabled && songTransitionStyle == .crossfade
+    }
+
+    private func persistSongTransitionSettings() {
+        defaults.set(isSongTransitionEnabled, forKey: AppDefaultsKey.songTransitionEnabled)
+        defaults.set(songTransitionStyle.rawValue, forKey: AppDefaultsKey.songTransitionStyle)
+        defaults.set(isAutoMixEnabled, forKey: AppDefaultsKey.autoMixEnabled)
+    }
+
+    func syncSongTransitionToAudio() {
+        guard let audio else { return }
+        audio.autoMixThreshold = autoMixThreshold
+        audio.crossfadeDuration = crossfadeDuration
+        if isAutoMixEnabled {
+            audio.crossfadeEnabled = false
+            audio.autoMixEnabled = true
+        } else if isConservativeCrossfadeEnabled {
+            audio.autoMixEnabled = false
+            audio.crossfadeEnabled = true
+        } else {
+            audio.autoMixEnabled = false
+            audio.crossfadeEnabled = false
         }
     }
     var lastAutoMixHandoff: (outgoing: LibrarySongItem, timing: AutoMixHandoff, generation: UInt64)?
@@ -333,15 +427,22 @@ final class NowPlayingModel {
     }
     var autoMixStatus: String? { audio?.autoMixStatus }
 
-    var isCrossfadeEnabled: Bool { isAutoMixEnabled }
-    func toggleCrossfade() { isAutoMixEnabled.toggle() }
+    var isCrossfadeEnabled: Bool { isSongTransitionEnabled }
+    func toggleCrossfade() { isSongTransitionEnabled.toggle() }
 
     var previous: LibrarySongItem? { occurrences.indices.contains(currentIndex - 1) ? occurrences[currentIndex - 1].song : nil }
     var next: LibrarySongItem? { occurrences.indices.contains(currentIndex + 1) ? occurrences[currentIndex + 1].song : nil }
     var tailContinuation: PlaybackQueueContinuation? {
         continuation ?? (repeatMode == .off ? pendingRecommendation : nil)
     }
-    var canSkipForward: Bool { hasCurrent && (next != nil || tailContinuation != nil || repeatMode == .all) }
+    var canSkipForward: Bool {
+        if let destination = activeAutoMixDestination {
+            return occurrences.indices.contains(destination.index + 1)
+                || tailContinuation != nil
+                || repeatMode == .all
+        }
+        return hasCurrent && (next != nil || tailContinuation != nil || repeatMode == .all)
+    }
     var upcoming: [LibrarySongItem] {
         guard hasCurrent else { return [] }
         return occurrences.dropFirst(currentIndex + 1).map(\.song)
@@ -365,6 +466,12 @@ final class NowPlayingModel {
         } else {
             pauseReportingSegment()
             cancelPlaybackRetry()
+            if resolvingResource {
+                resourceRevision = UUID()
+                resourceTask?.cancel()
+                resourceTask = nil
+                resolvingResource = false
+            }
             lastAutoMixHandoff = nil
             advanceAfterRecommendations = nil
             endedWaitingForRecommendations = false
@@ -380,10 +487,29 @@ final class NowPlayingModel {
         playbackIntent &+= 1
         errorMessage = nil
         isPlaying = true
-        startCurrent(at: elapsed)
+        let safePosition: Double = (duration > 2 && elapsed >= duration - 1.5) ? 0 : max(0, elapsed)
+        startCurrent(at: safePosition)
     }
 
     func skipForward() {
+        if let destination = activeAutoMixDestination {
+            playbackIntent &+= 1
+            AppLogger.playback.notice("action.playback.skip dir=forward automix=true")
+            let nextIndex = destination.index + 1
+            if occurrences.indices.contains(nextIndex) {
+                select(nextIndex)
+                if let continuation { replenish(continuation, false, false) }
+            } else if let tailContinuation {
+                let incomingElapsed = destination.timing.incomingTimeline.elapsed()
+                let limit = destination.timing.incomingTimeline.duration
+                let position = limit > 0 ? min(limit, max(0, incomingElapsed)) : max(0, incomingElapsed)
+                select(destination.index, at: position)
+                replenish(tailContinuation, true, false)
+            } else if repeatMode == .all, hasCurrent {
+                select(0)
+            }
+            return
+        }
         playbackIntent &+= 1
         guard canSkipForward else { return }
         AppLogger.playback.notice("action.playback.skip dir=forward")
@@ -397,6 +523,17 @@ final class NowPlayingModel {
     }
 
     func skipBackward() {
+        if let destination = activeAutoMixDestination {
+            playbackIntent &+= 1
+            let restartIncoming = destination.timing.incomingTimeline.elapsed() > 3
+            AppLogger.playback.notice("action.playback.skip dir=backward automix=true restart=\(restartIncoming)")
+            if restartIncoming {
+                select(destination.index, at: 0)
+            } else {
+                select(currentIndex, at: 0)
+            }
+            return
+        }
         playbackIntent &+= 1
         AppLogger.playback.notice("action.playback.skip dir=backward restart=\(self.liveElapsed > 3)")
         if liveElapsed > 3 {
@@ -422,9 +559,7 @@ final class NowPlayingModel {
     func select(_ index: Int, at position: Double = 0) {
         guard occurrences.indices.contains(index) else { return }
         AppLogger.playback.notice("action.playback.select index=\(index) track=\(Self.diagnosticTrackTag(self.occurrences[index].song), privacy: .public)")
-        if index != currentIndex {
-            finishReportingSession(reason: .ui)
-        }
+        finishReportingSession(reason: .ui)
         if position == 0, index != currentIndex, hasCurrent,
            loadedEntry == occurrences[currentIndex].id, preparedEntry == occurrences[index].id,
            activeAutoMixDestination == nil,
@@ -433,7 +568,7 @@ final class NowPlayingModel {
         }
         let selectedEntry = occurrences[index].id
         currentIndex = index
-        userQueuedIDs.remove(selectedEntry)
+        currentEntryWasUserQueued = userQueuedIDs.remove(selectedEntry) != nil
         playbackGeneration &+= 1
         history.carryRecording(for: selectedEntry, to: playbackGeneration)
         lastAutoMixHandoff = nil
@@ -451,6 +586,7 @@ final class NowPlayingModel {
         var reordered = occurrences
         for (slot, entry) in zip(indices, moved) { reordered[slot] = entry }
         occurrences = reordered
+        if !isShuffled { originalOrder = entryIDs + suspended.map(\.id) }
         prepareNext(); saveQueue()
     }
 
@@ -491,6 +627,7 @@ final class NowPlayingModel {
         suspended = []
         originalOrder = []
         userQueuedIDs = []
+        currentEntryWasUserQueued = false
         recommendedEntries = []
         unavailableIDs = []
         offlineSongIDs = []
@@ -612,6 +749,7 @@ final class NowPlayingModel {
         queueRestorationFailed = false
         pendingRestoredSongs = [:]
         userQueuedIDs = []
+        currentEntryWasUserQueued = false
         applyingState = true
         let original = songs.map { QueueOccurrence($0) }
         occurrences = shuffled ? original.shuffled() : original
@@ -641,6 +779,7 @@ final class NowPlayingModel {
         queueRestorationFailed = false
         pendingRestoredSongs = [:]
         userQueuedIDs = []
+        currentEntryWasUserQueued = false
         applyingState = true
         occurrences = songs.map { QueueOccurrence($0) }
         originalOrder = entryIDs
@@ -673,16 +812,31 @@ final class NowPlayingModel {
         queueRestorationFailed = false
         let additions = songs.map { QueueOccurrence($0) }
         let ids = additions.map(\.id)
-        let currentEntry = hasCurrent ? occurrences[currentIndex].id : nil
-        let position = hasCurrent ? min(currentIndex + 1, occurrences.count) : occurrences.count
+        let activeDestination = activeAutoMixDestination
+        let anchorIndex: Int? = if let destination = activeDestination {
+            destination.index
+        } else if hasCurrent {
+            currentIndex
+        } else {
+            nil
+        }
+        let anchorEntry = anchorIndex.map { occurrences[$0].id }
+        let position = anchorIndex.map { min($0 + 1, occurrences.count) } ?? occurrences.count
         occurrences.insert(contentsOf: additions, at: position)
-        if let currentEntry, let anchorIndex = originalOrder.firstIndex(of: currentEntry) {
-            originalOrder.insert(contentsOf: ids, at: anchorIndex + 1)
+        if activeDestination != nil, position <= currentIndex {
+            currentIndex += additions.count
+        }
+        if let anchorEntry, let originalAnchorIndex = originalOrder.firstIndex(of: anchorEntry) {
+            originalOrder.insert(contentsOf: ids, at: originalAnchorIndex + 1)
         } else {
             originalOrder.insert(contentsOf: ids, at: min(position, originalOrder.count))
         }
         if userQueued { userQueuedIDs.formUnion(ids) }
-        prepareNext()
+        if activeDestination == nil {
+            prepareNext()
+        } else {
+            updateNowPlaying()
+        }
         saveQueue()
     }
 

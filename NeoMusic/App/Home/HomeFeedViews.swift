@@ -397,8 +397,16 @@ private struct NeoMusicHomeSongRow: View {
     @Environment(\.dynamicTypeSize) private var textSize
 
     private var menuSong: LibrarySongItem {
-        if let resolvedSong { return resolvedSong }
-        return LibrarySongItem(
+        if var resolvedSong {
+            if case .file(let url) = item.artwork, resolvedSong.artworkURL == nil {
+                resolvedSong.artwork = item.artwork
+                resolvedSong.artworkURL = url
+            } else if resolvedSong.artwork == .missing, item.artwork != .missing {
+                resolvedSong.artwork = item.artwork
+            }
+            return resolvedSong
+        }
+        var fallback = LibrarySongItem(
             id: item.playbackSongID ?? item.id,
             title: item.title,
             artist: item.subtitle,
@@ -407,6 +415,10 @@ private struct NeoMusicHomeSongRow: View {
             trackNumber: 0,
             artwork: item.artwork
         )
+        if case .file(let url) = item.artwork {
+            fallback.artworkURL = url
+        }
+        return fallback
     }
 
     var body: some View {
@@ -436,8 +448,9 @@ private struct NeoMusicHomeSongRow: View {
                             .font(.callout)
                             .foregroundStyle(song.unavailabilityReason == nil ? .primary : .secondary)
                             .lineLimit(textSize.isAccessibilitySize ? nil : 1)
-                        if !item.subtitle.isEmpty {
-                            Text(song.unavailabilityReason ?? item.subtitle)
+                        if let caption = song.unavailabilityReason ?? (item.subtitle.isEmpty ? nil : item.subtitle),
+                           !caption.isEmpty {
+                            Text(caption)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(textSize.isAccessibilitySize ? nil : 1)

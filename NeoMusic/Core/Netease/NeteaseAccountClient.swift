@@ -46,7 +46,14 @@ final class NeteaseAccountClient: Sendable {
     }
 
     @concurrent func uploadCover(_ data: Data, request: URLRequest) async throws {
-        let (_, response) = try await session.upload(for: request, from: data)
+        let response: URLResponse
+        do {
+            (_, response) = try await session.upload(for: request, from: data)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where Task.isCancelled || error.code == .cancelled {
+            throw CancellationError()
+        }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw NeteaseAccountError.invalidResponse
         }
@@ -315,15 +322,20 @@ final class NeteaseAccountClient: Sendable {
                 }
                 return NeteaseAccountError.server(code)
             }
-            if let nonEmptyMessage {
+            if let nonEmptyMessage, !Self.isGenericSuccessMessage(nonEmptyMessage) {
                 return NeteaseWebResponseError(code: code, message: nonEmptyMessage)
             }
             return NeteaseAccountError.invalidResponse
         }
-        if let nonEmptyMessage {
+        if let nonEmptyMessage, (statusCode != 200 || !Self.isGenericSuccessMessage(nonEmptyMessage)) {
             return NeteaseWebResponseError(code: statusCode, message: nonEmptyMessage)
         }
         return NeteaseAccountError.invalidResponse
+    }
+
+    private static func isGenericSuccessMessage(_ message: String) -> Bool {
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "success" || normalized == "ok" || normalized == "成功"
     }
 
     private nonisolated static func decodeErrorSummary(_ error: DecodingError) -> String {
@@ -359,7 +371,12 @@ final class NeteaseAccountClient: Sendable {
     private func validatedData(for request: PreparedRequest, retryTLS: Bool) async throws -> Data {
         let (data, response): (Data, URLResponse)
         do { (data, response) = try await dataWithTLSRetry(for: request, enabled: retryTLS) }
-        catch {
+        catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where Task.isCancelled || error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
             AppLogger.failure(AppLogger.account, "transport.request.failed", error: error)
             throw error
         }
@@ -457,10 +474,15 @@ final class NeteaseAccountClient: Sendable {
         return String(decoding: out, as: UTF8.self)
     }
 
+    private static func sanitizeCookieValue(_ value: String) -> String {
+        String(value.unicodeScalars.filter { scalar in
+            scalar.value > 0x1F && scalar.value != 0x7F && scalar != ";"
+        })
+    }
+
     private static func cookieHeader(fields: [String: String], sessionCookie: HTTPCookie?) -> String {
-        let allowed = cookieAllowedCharacters
         var pairs = fields.sorted { $0.key < $1.key }.map { name, value in
-            "\(name)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+            "\(name)=\(sanitizeCookieValue(value))"
         }
         if let sessionCookie, let pair = HTTPCookie.requestHeaderFields(with: [sessionCookie])["Cookie"] {
             pairs.append(pair)
@@ -499,7 +521,7 @@ final class NeteaseAccountClient: Sendable {
             }
             lock.withLock {
                 for cookie in cookies {
-                    if cookie.value.isEmpty || cookie.expiresDate.map({ $0 <= Date() }) == true {
+                    if cookie.value.isEmpty || cookie.expiresDate.map({ $0.timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate }) == true {
                         for existing in jar.cookies ?? []
                             where existing.name == cookie.name && existing.domain == cookie.domain && existing.path == cookie.path {
                             jar.deleteCookie(existing)

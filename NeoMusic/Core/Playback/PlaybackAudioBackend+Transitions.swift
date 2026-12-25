@@ -149,15 +149,24 @@ extension PlaybackAudioBackend {
                 return false
             }
             mixStartHostTime = start
+            player.effects?.prepareForTransition(plan, deck: .outgoing)
             incomingEffects.apply(plan, deck: .incoming, progress: 0)
+            let latencyCompensation = max(0, incomingEffects.latency - (player.effects?.latency ?? 0))
+            let latencyTicks = AVAudioTime.hostTime(forSeconds: latencyCompensation)
+            let nowHostTime = mach_absolute_time()
+            let scheduledStart = (start > latencyTicks && (start - latencyTicks) > nowHostTime)
+                ? (start - latencyTicks)
+                : start
             incoming.volume = 1
             let started: Bool
             if incoming.autoMixFile != nil {
-                started = incoming.scheduleStagedAutoMixFile(at: start)
+                started = incoming.scheduleStagedAutoMixFile(at: scheduledStart)
             } else {
                 incoming.seek(to: plan.incomingStartTime)
-                incoming.play(atHostTime: start)
-                started = incoming.localNode?.isPlaying == true
+                incoming.play(atHostTime: scheduledStart)
+                started = incoming.localNode != nil
+                    ? (incoming.localNode?.isPlaying == true)
+                    : (incoming.error == nil && incoming.itemID != nil)
             }
             guard started else { cancelFade(); discardAutoMix(); return false }
         }
@@ -177,7 +186,8 @@ extension PlaybackAudioBackend {
         var progress = min(1, seconds / plan.duration)
         if outgoingStalled, mixRecovery == nil { mixRecovery = (now, progress) }
         if let recovery = mixRecovery {
-            let recoveryFraction = min(1, AVAudioTime.seconds(forHostTime: now - recovery.hostTime) / 0.15)
+            let elapsedTicks = now > recovery.hostTime ? (now - recovery.hostTime) : 0
+            let recoveryFraction = min(1, AVAudioTime.seconds(forHostTime: elapsedTicks) / 0.15)
             progress = max(progress, recovery.progress + (1 - recovery.progress) * recoveryFraction)
         }
         if progress >= 1 {
@@ -269,22 +279,23 @@ extension PlaybackAudioBackend {
         guard crossfadeEnabled, !graph.autoMixEnabled, preparedResource?.prefersGaplessTransition != true, !isSelfRepeatPrepared,
               isPlaying, !player.isLoading,
               let elapsed, let duration,
-              duration > 3,
+              duration > 2,
               (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
               let nextDuration = incoming.playbackDuration else { return }
-        let overlap = min(3, nextDuration / 2)
+        let overlap = min(crossfadeDuration, max(0, duration - 1), nextDuration / 2)
         guard overlap > 0 else { return }
         if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed,
-           incoming.isReadyForHandoff(bufferedFor: duration - elapsed) {
+           incoming.isReadyForHandoff(bufferedFor: min(duration - elapsed, 1.5)) {
             fadeStart = elapsed
             isCrossfading = true
             incoming.volume = 0
             incoming.play()
         }
         guard let start = fadeStart else { return }
-        let fraction = Float(min(1, max(0, (elapsed - start) / max(0.01, duration - start))))
-        player.volume = 1 - fraction
-        incoming.volume = fraction
+        let fraction = min(1.0, max(0.0, (elapsed - start) / max(0.01, duration - start)))
+        let gains = AutoMixFadeEnvelope.gains(at: fraction)
+        player.volume = gains.outgoing
+        incoming.volume = gains.incoming
     }
 
     var canPreloadNetwork: Bool { isPlaying && player.hasPreloadHeadroom }

@@ -7,6 +7,8 @@ final class PlaylistLibraryPresentation {
     var pendingDeletion: LibraryPlaylistItem?
     var pendingMove: LibraryPlaylistItem?
     var pendingEdit: LibraryPlaylistItem?
+    var pendingCoverEdit: FrontAMPendingCoverEdit?
+    var pendingCoverReset: LibraryPlaylistItem?
     var pendingAddition: PlaylistLibrary.PendingAddition?
 }
 
