@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Fab1e2000/FrontAM.git",
       "state" : {
-        "revision" : "342a16d5d4ac50446d386b249faff3e80a144525",
-        "version" : "0.4.8"
+        "revision" : "9ae4d58e3407235e2dd20b8ac164b67ea8066590",
+        "version" : "0.4.9"
       }
     },
     {
@@ -44,6 +44,15 @@
       "state" : {
         "revision" : "a87c80c36e8cc84f05a691da33c838a8e93015f6",
         "version" : "0.1.2"
+      }
+    },
+    {
+      "identity" : "melismakit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/kmgcc/melismakit.git",
+      "state" : {
+        "revision" : "789f87a938ec155f43f879278bd81441ac66d8bc",
+        "version" : "1.2.0"
       }
     },
     {
