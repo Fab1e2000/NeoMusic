@@ -196,8 +196,11 @@ extension NowPlayingModel {
         if artworkQueueIndex?.revision != queueRevision {
             artworkQueueIndex = (queueRevision, Dictionary(grouping: occurrences.indices, by: { occurrences[$0].song.id }))
         }
+        let targetIndex = nowPlayingTarget?.index
+        let targetSongID = nowPlayingTarget?.song.id
         var changed = false
-        var currentChanged = false
+        var queueChanged = false
+        var targetChanged = false
         var historyArtwork: [String: (song: LibrarySongItem, isOffline: Bool)] = [:]
         for (id, incoming) in replacements {
             let queueIndices = artworkQueueIndex?.indices[id]
@@ -217,11 +220,14 @@ extension NowPlayingModel {
             if let indices = queueIndices, let first = indices.first, occurrences.indices.contains(first) {
                 if offline != nil || occurrences[first].song.onlineOwnerID == nil
                     || (hasResolvedOnlineIdentity && occurrences[first].song.onlineOwnerID == resolvedOnlineOwnerID) {
-                    if hasCurrent, current.id == id {
-                        currentChanged = current.publishArtwork(from: replacement) || currentChanged
-                    }
-                    for index in indices where index != currentIndex && occurrences.indices.contains(index) {
-                        changed = occurrences[index].song.publishArtwork(from: replacement) || changed
+                    for index in indices where occurrences.indices.contains(index) {
+                        let entryUpdated = occurrences[index].song.publishArtwork(from: replacement)
+                        if index == targetIndex || id == targetSongID {
+                            targetChanged = entryUpdated || targetChanged
+                        } else if entryUpdated {
+                            queueChanged = true
+                            changed = true
+                        }
                     }
                 }
             }
@@ -233,12 +239,16 @@ extension NowPlayingModel {
             changed = history.updateArtwork(hasResolvedIdentity: hasResolvedOnlineIdentity, owner: resolvedOnlineOwnerID,
                                             lookup: { historyArtwork[$0] }) || changed
         }
-        if changed || currentChanged {
+        if changed || targetChanged {
             bumpArtworkRevision()
             cachedQueueContent = nil
             onWidgetStateChange?()
         }
-        if currentChanged { updateNowPlaying() }
+        if targetChanged {
+            updateNowPlaying()
+        } else if queueChanged {
+            refreshAdjacentArtworkPreload()
+        }
     }
 
     func mergingFavorite(into item: LibrarySongItem, from previous: LibrarySongItem?) -> LibrarySongItem {

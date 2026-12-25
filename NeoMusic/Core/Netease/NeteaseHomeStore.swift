@@ -257,6 +257,11 @@ import Observation
     var artworkCache: NeteaseArtworkCache { artworkLoader.cache }
     @ObservationIgnored let pageCache: NeteasePageCache
     @ObservationIgnored var cache = Cache()
+    private(set) var detailsRevision: UInt64 = 0
+    var cachedDetails: [Int64: NeteasePlaylistDetail] {
+        _ = detailsRevision
+        return cache.details
+    }
     var restored = false
     @ObservationIgnored var refreshedDetails: [Int64: Date] = [:]
     @ObservationIgnored private var lastRefresh: Date?
@@ -306,6 +311,7 @@ import Observation
     var scope: String { userID.map(String.init) ?? "public" }
     func setDetail(_ detail: NeteasePlaylistDetail, id: Int64) {
         cache.details[id] = detail
+        detailsRevision &+= 1
         // Chart covers come from the first song in the corresponding playlist.
         if officialChartIDSet.contains(id) { cachedDisplayBlocks = nil }
     }
@@ -380,7 +386,7 @@ import Observation
             quickActionStates = [:]; similarArtistStates = [:]; likedPlaylistID = nil; likedSongIDs = []; likedSeedID = nil; likedSongs = [:]; actionSongs = []; referencedSongs = [:]
             detailTasks = [:]; queueArtworkTasks = [:]
             userID = nil; credential = nil; restored = false
-            cache = Cache(); recommendations = []; daily = nil; styleDaily = nil; styleCategories = []; isSwitchingStyleTag = false
+            cache = Cache(); detailsRevision &+= 1; recommendations = []; daily = nil; styleDaily = nil; styleCategories = []; isSwitchingStyleTag = false
             songCatalog = []; feed = nil; feedError = nil
             charts = nil; followedReleases = nil; chartsError = nil; followedReleasesError = nil
             newSongs = nil; newSongsError = nil

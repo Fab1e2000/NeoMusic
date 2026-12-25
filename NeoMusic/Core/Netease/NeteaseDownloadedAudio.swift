@@ -180,7 +180,8 @@ nonisolated enum NeteaseDownloadedAudio {
         let outFD = output.fileDescriptor
         var offset = 0
         var totalDecrypted = 0
-        var pendingID3EndOffset: Int?
+        var hasID3Header = false
+        var initialHeader = Data()
         var format: String?
 
         try buffer.withUnsafeMutableBytes { rawBuf in
@@ -222,22 +223,16 @@ nonisolated enum NeteaseDownloadedAudio {
                         i += 1
                     }
 
-                    if format == nil {
-                        if let id3End = pendingID3EndOffset {
-                            if totalDecrypted + bytesRead > id3End {
-                                let localStart = max(0, id3End - totalDecrypted)
-                                let tailCount = min(64, bytesRead - localStart)
-                                let tailData = Data(bytesNoCopy: base + localStart, count: tailCount, deallocator: .none)
-                                format = rawMagicFormat(tailData) ?? "mp3"
-                                pendingID3EndOffset = nil
-                            }
-                        } else {
-                            let headerData = Data(bytesNoCopy: base, count: bytesRead, deallocator: .none)
-                            if let tagLen = id3v2TotalLength(headerData), tagLen >= bytesRead {
-                                pendingID3EndOffset = tagLen
-                            } else {
-                                format = audioFormat(headerData)
-                                guard format != nil else { throw Failure.unsupportedAudio }
+                    if initialHeader.count < 64 {
+                        let needed = min(64 - initialHeader.count, bytesRead)
+                        initialHeader.append(base, count: needed)
+                        if !hasID3Header, format == nil, initialHeader.count >= 12 {
+                            if id3v2TotalLength(initialHeader) != nil {
+                                hasID3Header = true
+                            } else if let detected = rawMagicFormat(initialHeader) {
+                                format = detected
+                            } else if initialHeader.count >= 64 {
+                                throw Failure.unsupportedAudio
                             }
                         }
                     }
@@ -256,12 +251,16 @@ nonisolated enum NeteaseDownloadedAudio {
                 }
             }
         }
-        if format == nil, pendingID3EndOffset != nil, totalDecrypted > 0 {
-            format = "mp3"
-        }
-        guard let format else { throw Failure.damagedContainer }
+        guard totalDecrypted > 0 else { throw Failure.damagedContainer }
         try Task.checkCancellation()
         try output.close()
+        if format == nil || hasID3Header {
+            let reader = try FileHandle(forReadingFrom: temporary)
+            defer { try? reader.close() }
+            format = try sniffFileAudioFormat(input: reader, initialHeader: initialHeader)
+            guard format != nil else { throw Failure.unsupportedAudio }
+        }
+        guard let format else { throw Failure.damagedContainer }
         let result = temporary.deletingPathExtension().appendingPathExtension(format)
         try FileManager.default.moveItem(at: temporary, to: result)
         return result

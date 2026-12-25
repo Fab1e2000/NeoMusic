@@ -2489,8 +2489,6 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
                 initialDetail,
                 staleBefore,
                 #"{"code":200}"#,
-                staleBefore,
-                #"{"code":200}"#,
                 initialDetail,
                 addedSongReply
             ])
@@ -2515,8 +2513,37 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
 
             XCTAssertEqual(store.playlistTracks[902], [103, 101, 102])
             XCTAssertEqual(store.details[902]?.orderedTrackIDs, [103, 101, 102])
+            XCTAssertEqual(store.details[902]?.songs.map(\.id), [103, 101, 102])
             XCTAssertEqual(store.details[902]?.loadedTrackCount, 3)
             XCTAssertTrue(store.details[902]?.isComplete == true)
+
+            // Companion verification: if /api/v3/song/detail omits "songs" (empty {"code":200}),
+            // the unresolved prepended ID must NOT be marked loaded or make isComplete == true.
+            let emptySongDetailDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: emptySongDetailDir) }
+            let emptySession = NeteaseReplySequenceProtocol.session([
+                initialDetail,
+                staleBefore,
+                #"{"code":200}"#,
+                initialDetail,
+                #"{"code":200}"#
+            ])
+            defer { emptySession.invalidateAndCancel() }
+            let emptyStore = NeteaseMusicStore(
+                client: NeteaseMusicClient(transport: NeteaseAccountClient(session: emptySession, deviceID: "FIXEDDEVICE12345678901234567890123456")),
+                directory: emptySongDetailDir,
+                defaults: defaults
+            )
+            await emptyStore.activate(saved, refresh: false)
+            emptyStore.playlists = store.playlists
+            await emptyStore.loadPlaylist(id: 902, force: true)
+            try await emptyStore.changeAccountPlaylist(902, change: .tracks(.prepend([104])))
+            await emptyStore.waitForCacheWrites()
+
+            XCTAssertEqual(emptyStore.details[902]?.orderedTrackIDs, [104, 101, 102])
+            XCTAssertEqual(emptyStore.details[902]?.songs.map(\.id), [101, 102])
+            XCTAssertEqual(emptyStore.details[902]?.loadedTrackCount, 2)
+            XCTAssertEqual(emptyStore.details[902]?.isComplete, false)
         }.value
     }
 

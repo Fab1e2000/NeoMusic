@@ -616,9 +616,11 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await integration.restore()
         try await store.enqueue(songIDs: [13])
         try await store.enqueue(songIDs: [12, 13, 14], localPlaylistID: a)
-        XCTAssertTrue(app.downloads.collectionState(of: .playlist(b))?.isActive == true)
+        XCTAssertEqual(app.downloads.collectionState(of: .playlist(a))?.isActive, true)
+        XCTAssertEqual(app.downloads.collectionState(of: .playlist(b))?.isActive, false)
+        XCTAssertEqual(app.downloads.state(of: songs[0].id), .queued)
 
-        // B shows progress but has never requested a download.
+        // B shares per-song row progress, but its header stays inactive because B never requested a download.
         library.savePlaylist(b, title: "B", description: "", showsOnProfile: false, artwork: .playlist,
                              songs: [songs[0]])
         await integration.publishMetadataAsync()
@@ -626,6 +628,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotNil(store.resource(songID: 15))
 
         try await store.enqueue(songIDs: [12], localPlaylistID: b)
+        XCTAssertEqual(app.downloads.collectionState(of: .playlist(b))?.isActive, true)
         library.savePlaylist(a, title: "A", description: "", showsOnProfile: false, artwork: .playlist, songs: [])
         for _ in 0..<40 where store.states[14] != nil { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertNil(store.states[14])
@@ -641,6 +644,98 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         await integration.finishPendingMetadataPublication()
         XCTAssertEqual(try Data(contentsOf: file), Data("done".utf8))
         XCTAssertNotNil(store.resource(songID: 15))
+    }
+
+    @MainActor func testCollectionHeaderAndStopRespectOwnershipAcrossAlbumFavoritesOnlineAndLocalPlaylists() async throws {
+        let root = try directory()
+        let albumReply = #"{"code":200,"album":{"id":10,"name":"Album A","artist":{"id":1,"name":"Artist"},"size":2},"songs":[{"id":12,"name":"Shared","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}},{"id":21,"name":"OnlyAlbum","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}}]}"#
+        let albumSongsMeta = #"{"code":200,"songs":[{"id":12,"name":"Shared","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}},{"id":21,"name":"OnlyAlbum","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}}]}"#
+        let onlineDetailReply = #"{"code":200,"playlist":{"id":88,"name":"Online B","creator":{"userId":1,"nickname":"User"},"specialType":0,"trackCount":2,"trackIds":[{"id":12},{"id":22}]}}"#
+        let onlineSongsMeta = #"{"code":200,"songs":[{"id":12,"name":"Shared","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}},{"id":22,"name":"OnlyOnline","ar":[{"id":1,"name":"Artist"}],"al":{"id":20,"name":"Album B"}}]}"#
+        let onlineAlbumBMeta = #"{"code":200,"album":{"id":20,"name":"Album B","artist":{"id":1,"name":"Artist"},"size":1},"songs":[{"id":22,"name":"OnlyOnline","ar":[{"id":1,"name":"Artist"}],"al":{"id":20,"name":"Album B"}}]}"#
+        let localSongsMeta = #"{"code":200,"songs":[{"id":12,"name":"Shared","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}},{"id":23,"name":"OnlyLocal","ar":[{"id":1,"name":"Artist"}],"al":{"id":30,"name":"Album C"}}]}"#
+        let localAlbumCMeta = #"{"code":200,"album":{"id":30,"name":"Album C","artist":{"id":1,"name":"Artist"},"size":1},"songs":[{"id":23,"name":"OnlyLocal","ar":[{"id":1,"name":"Artist"}],"al":{"id":30,"name":"Album C"}}]}"#
+        let store = store(root, responses: [
+            albumReply, albumSongsMeta, albumReply,
+            onlineDetailReply, onlineSongsMeta, albumReply, onlineAlbumBMeta,
+            localSongsMeta, albumReply, localAlbumCMeta
+        ])
+        await store.restore()
+        await store.activate(try saved())
+        store.changingNetwork = true // Keep jobs queued so we can inspect live states deterministically.
+
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let sharedTrack = LibrarySongItem(id: "netease:1:12", title: "Shared", artist: "Artist", album: "Album A",
+                                          albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
+        let onlineOnlyTrack = LibrarySongItem(id: "netease:1:22", title: "OnlyOnline", artist: "Artist", album: "Album B",
+                                              albumArtist: "Artist", trackNumber: 2, artwork: .missing)
+        let localOnlyTrack = LibrarySongItem(id: "netease:1:23", title: "OnlyLocal", artist: "Artist", album: "Album C",
+                                             albumArtist: "Artist", trackNumber: 3, artwork: .missing)
+
+        app.songLibrary.replaceOnline([sharedTrack, onlineOnlyTrack, localOnlyTrack])
+        let onlineID = "netease-playlist:1:88"
+        let onlineItem = LibraryPlaylistItem(id: onlineID, title: "Online B", artwork: .playlist, sourceOwnerID: "1")
+        app.playlistLibrary.replaceOnlinePlaylists(items: [onlineItem], songs: [onlineID: [sharedTrack, onlineOnlyTrack]], ownerID: "1")
+        let localID = try XCTUnwrap(app.playlistLibrary.createPlaylist(named: "Local C", artwork: .playlist, in: nil)).id
+        app.playlistLibrary.addSongs([sharedTrack, localOnlyTrack], to: localID)
+        await integration.restore()
+
+        let albumRoute = LibraryRoute.album("catalog:album:10")
+        let favoritesRoute = LibraryRoute.playlist("favorites")
+        let onlineRoute = LibraryRoute.playlist(onlineID)
+        let localRoute = LibraryRoute.playlist(localID)
+
+        // 1. Downloading Album A makes Album A's header active, while Favorites, Online B, and Local C remain inactive!
+        try await store.enqueueAlbum(id: 10)
+        XCTAssertEqual(app.downloads.state(of: sharedTrack.id), .queued, "Per-song row state stays shared everywhere")
+        XCTAssertEqual(app.downloads.collectionState(of: albumRoute)?.isActive, true)
+        XCTAssertEqual(app.downloads.collectionState(of: favoritesRoute)?.isActive, false)
+        XCTAssertEqual(app.downloads.collectionState(of: onlineRoute)?.isActive, false)
+        XCTAssertEqual(app.downloads.collectionState(of: localRoute)?.isActive, false)
+        XCTAssertFalse(app.downloads.isDownloading([sharedTrack]), "Un-indexed collection button fallback must not hijack")
+
+        // 2. Tapping Download on Online B and Local C attaches their ownership to Song 12 and activates their headers.
+        try await store.enqueuePlaylist(id: 88)
+        try await store.enqueue(songIDs: [12, 23], localPlaylistID: localID)
+        XCTAssertEqual(app.downloads.collectionState(of: onlineRoute)?.isActive, true)
+        XCTAssertEqual(app.downloads.collectionState(of: localRoute)?.isActive, true)
+        XCTAssertEqual(app.downloads.collectionState(of: favoritesRoute)?.isActive, false)
+        XCTAssertEqual(store.states[12], .queued)
+        XCTAssertEqual(store.states[21], .queued)
+        XCTAssertEqual(store.states[22], .queued)
+        XCTAssertEqual(store.states[23], .queued)
+
+        // 3. Stopping Online B cancels ONLY Song 22 (unique to B), removes B's un-completed collection snapshot,
+        //    and keeps Song 12, Album A, and Local C downloading uninterrupted!
+        await store.stopCollection(key: "playlist:88")
+        XCTAssertNil(store.states[22], "Track owned solely by Online B must be stopped")
+        XCTAssertNil(store.collections["playlist:88"], "Un-downloaded collection snapshot should clear when stopped with 0 files")
+        XCTAssertEqual(store.states[12], .queued, "Shared track still owned by Album A & Local C must keep downloading")
+        XCTAssertEqual(store.states[21], .queued)
+        XCTAssertEqual(store.states[23], .queued)
+        XCTAssertEqual(app.downloads.collectionState(of: onlineRoute)?.isActive, false)
+        XCTAssertEqual(app.downloads.collectionState(of: albumRoute)?.isActive, true)
+        XCTAssertEqual(app.downloads.collectionState(of: localRoute)?.isActive, true)
+
+        // 4. Stopping Local C cancels ONLY Song 23 (unique to C) and keeps Song 12 + Album A downloading uninterrupted!
+        await store.stopSongSelection(songIDs: [12, 23], localPlaylistID: localID)
+        XCTAssertNil(store.states[23], "Track owned solely by Local C must be stopped")
+        XCTAssertEqual(store.states[12], .queued, "Shared track still owned by Album A must keep downloading")
+        XCTAssertEqual(store.states[21], .queued)
+        XCTAssertEqual(app.downloads.collectionState(of: localRoute)?.isActive, false)
+        XCTAssertEqual(app.downloads.collectionState(of: albumRoute)?.isActive, true)
+
+        // 5. Stopping an individual song row stops that song directly.
+        app.downloads.stop([sharedTrack])
+        for _ in 0..<40 where store.states[12] != nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNil(store.states[12])
+        XCTAssertEqual(store.states[21], .queued, "Other track in Album A keeps downloading")
+        withExtendedLifetime(integration) {}
     }
 
     @MainActor func testPlaylistDownloadAdoptsInFlightSongWithoutCreatingAnotherJob() async throws {

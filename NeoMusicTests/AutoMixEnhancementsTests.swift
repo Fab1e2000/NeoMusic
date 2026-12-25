@@ -596,4 +596,205 @@ final class AutoMixEnhancementsTests: XCTestCase {
         XCTAssertTrue(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork)
         await model.flushQueuePersistence()
     }
+
+    @MainActor
+    func testInsertNextDuringActiveAutoMixHandoffAnchorsAfterDestinationAndHandlesRepeatAllWrap() async throws {
+        try await Task.sleep(for: .milliseconds(200))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let urlA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 6)
+        let urlB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 6)
+        let urlC = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("c.wav"), seconds: 6)
+        let urlX = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("x.wav"), seconds: 6)
+
+        func track(_ id: String, _ title: String, _ no: Int) -> LibrarySongItem {
+            LibrarySongItem(id: id, title: title, artist: "Artist", album: "Album", albumArtist: "Artist",
+                            trackNumber: no, artwork: .missing)
+        }
+        let urls = ["a": urlA, "b": urlB, "c": urlC, "x": urlX]
+
+        // Case 1: Normal order [a, b, c], outgoing = a (0), incoming AutoMix destination = b (1).
+        do {
+            let model = NowPlayingModel(queue: [track("a", "A", 1), track("b", "B", 2), track("c", "C", 3)],
+                                        currentIndex: 0, isPlaying: true)
+            model.originalOrder = model.entryIDs
+            model.repeatMode = .off
+            model.isAutoMixEnabled = true
+            model.configurePlayback(resolveURL: { urls[$0] }, persistenceURL: root.appendingPathComponent("q1.json"))
+            defer { model.shutdownPlayback() }
+            model.startCurrent()
+            for _ in 0..<100 where !(model.isPlaying && model.audio?.isPlaybackConfirmed == true) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+
+            let destinationEntryBefore = model.occurrences[1].id
+            let now = ProcessInfo.processInfo.systemUptime
+            let handoff = AutoMixHandoff(
+                startedAt: now,
+                outgoingFraction: 0.5,
+                incomingTimeline: PlaybackTimelineAnchor(baseElapsed: 1.0, hostTimestamp: now, rate: 1.0, duration: 6.0)
+            )
+            model.audio?.setAutoMixHandoffForTesting(handoff)
+            XCTAssertEqual(model.activeAutoMixDestination?.index, 1)
+            XCTAssertEqual(model.preparedEntry, destinationEntryBefore)
+
+            model.insertNext([track("x", "X", 4)])
+
+            XCTAssertEqual(model.queue.map(\.id), ["a", "b", "x", "c"], "insertNext must place X right after incoming destination B")
+            XCTAssertEqual(model.currentIndex, 0, "Outgoing track index must stay on A")
+            XCTAssertEqual(model.activeAutoMixDestination?.index, 1, "Active handoff destination must remain B without tearing down incoming deck")
+            XCTAssertEqual(model.preparedEntry, destinationEntryBefore, "prepareNext() must NOT tear down live incoming deck during handoff")
+            let insertedEntry = model.occurrences[2].id
+            XCTAssertEqual(model.originalOrder, [model.occurrences[0].id, destinationEntryBefore, insertedEntry, model.occurrences[3].id])
+
+            // When handoff completes, B becomes current and X is automatically prepared next.
+            model.handleEngineAdvanced(resource: nil, handoff: handoff)
+            XCTAssertEqual(model.currentIndex, 1)
+            XCTAssertEqual(model.current.id, "b")
+            XCTAssertEqual(model.preparedEntry, insertedEntry)
+            await model.flushQueuePersistence()
+        }
+
+        // Case 2: repeatMode == .all wrap-around [a, b], outgoing = b (1), incoming AutoMix destination = a (0).
+        do {
+            let model = NowPlayingModel(queue: [track("a", "A", 1), track("b", "B", 2)],
+                                        currentIndex: 1, isPlaying: true)
+            model.originalOrder = model.entryIDs
+            model.repeatMode = .all
+            model.isAutoMixEnabled = true
+            model.configurePlayback(resolveURL: { urls[$0] }, persistenceURL: root.appendingPathComponent("q2.json"))
+            defer { model.shutdownPlayback() }
+            model.startCurrent()
+            for _ in 0..<100 where !(model.isPlaying && model.audio?.isPlaybackConfirmed == true) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+
+            let destinationEntryBefore = model.occurrences[0].id
+            let outgoingEntryBefore = model.occurrences[1].id
+            let now = ProcessInfo.processInfo.systemUptime
+            let handoff = AutoMixHandoff(
+                startedAt: now,
+                outgoingFraction: 0.5,
+                incomingTimeline: PlaybackTimelineAnchor(baseElapsed: 1.5, hostTimestamp: now, rate: 1.0, duration: 6.0)
+            )
+            model.audio?.setAutoMixHandoffForTesting(handoff)
+            XCTAssertEqual(model.activeAutoMixDestination?.index, 0)
+            XCTAssertEqual(model.preparedEntry, destinationEntryBefore)
+
+            model.insertNext([track("x", "X", 4)])
+
+            XCTAssertEqual(model.queue.map(\.id), ["a", "x", "b"], "Wrap-around insertNext must place X at index 1 right after destination A (0)")
+            XCTAssertEqual(model.currentIndex, 2, "currentIndex must increment so it still points to outgoing track B")
+            XCTAssertEqual(model.occurrences[model.currentIndex].id, outgoingEntryBefore)
+            XCTAssertEqual(model.activeAutoMixDestination?.index, 0, "Wrap-around handoff destination must remain A (0)")
+            XCTAssertEqual(model.preparedEntry, destinationEntryBefore)
+            let insertedEntry = model.occurrences[1].id
+            XCTAssertEqual(model.originalOrder, [destinationEntryBefore, insertedEntry, outgoingEntryBefore])
+
+            model.handleEngineAdvanced(resource: nil, handoff: handoff)
+            XCTAssertEqual(model.currentIndex, 0)
+            XCTAssertEqual(model.current.id, "a")
+            XCTAssertEqual(model.preparedEntry, insertedEntry)
+            await model.flushQueuePersistence()
+        }
+    }
+
+    @MainActor
+    func testOnlineArtworkArrivalDuringAutoMixHandoffAndAdjacent3x4Preload() async throws {
+        try await Task.sleep(for: .milliseconds(250))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url1 = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("1.wav"), seconds: 6)
+        let url2 = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("2.wav"), seconds: 6)
+        let url3 = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("3.wav"), seconds: 6)
+
+        let defaults = UserDefaults.standard
+        let previousImmersive = defaults.object(forKey: AppDefaultsKey.immersiveModeEnabled)
+        defaults.set(true, forKey: AppDefaultsKey.immersiveModeEnabled)
+        defer {
+            if let previousImmersive {
+                defaults.set(previousImmersive, forKey: AppDefaultsKey.immersiveModeEnabled)
+            } else {
+                defaults.removeObject(forKey: AppDefaultsKey.immersiveModeEnabled)
+            }
+        }
+
+        let cover1URL = root.appendingPathComponent("cover1.png")
+        let cover2URL = root.appendingPathComponent("cover2.png")
+        let cover3URL = root.appendingPathComponent("cover3.png")
+        try solidCoverPNG(.systemRed).write(to: cover1URL)
+        try solidCoverPNG(.systemGreen).write(to: cover2URL)
+        try solidCoverPNG(.systemBlue).write(to: cover3URL)
+
+        let s1 = LibrarySongItem(
+            id: "netease:42:1", title: "Online 1", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 1, artwork: .file(cover1URL), artworkURL: cover1URL
+        )
+        let s2NoCover = LibrarySongItem(
+            id: "netease:42:2", title: "Online 2", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 2, artwork: .missing, artworkURL: nil
+        )
+        let s3NoCover = LibrarySongItem(
+            id: "netease:42:3", title: "Online 3", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 3, artwork: .missing, artworkURL: nil
+        )
+
+        let model = NowPlayingModel(queue: [s1, s2NoCover, s3NoCover], currentIndex: 0, isPlaying: true)
+        model.restoreOnlineIdentity(ownerID: "42")
+        model.repeatMode = .off
+        model.isAutoMixEnabled = true
+        let urls = ["netease:42:1": url1, "netease:42:2": url2, "netease:42:3": url3]
+        model.configurePlayback(resolveURL: { urls[$0] }, persistenceURL: root.appendingPathComponent("queue.json"))
+        defer { model.shutdownPlayback() }
+        model.startCurrent()
+        for _ in 0..<100 where !(model.isPlaying && model.audio?.isPlaybackConfirmed == true) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Start AutoMix handoff into Online 2 while Online 2 still has no cover!
+        let now = ProcessInfo.processInfo.systemUptime
+        let handoff = AutoMixHandoff(
+            startedAt: now,
+            outgoingFraction: 0.4,
+            incomingTimeline: PlaybackTimelineAnchor(baseElapsed: 1.0, hostTimestamp: now, rate: 1.0, duration: 6.0)
+        )
+        model.audio?.setAutoMixHandoffForTesting(handoff)
+        let center = MPNowPlayingInfoCenter.default()
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Online 2")
+        XCTAssertNil(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork])
+
+        // 1. Online 2's cover arrives DURING the active AutoMix handoff -> must immediately update Lock Screen!
+        let s2WithCover = LibrarySongItem(
+            id: "netease:42:2", title: "Online 2", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 2, artwork: .file(cover2URL), artworkURL: cover2URL
+        )
+        let publishesBeforeS2 = model.mediaSessionPublishCountForTesting
+        model.updateArtwork(["netease:42:2": s2WithCover])
+        XCTAssertGreaterThan(model.mediaSessionPublishCountForTesting, publishesBeforeS2)
+        XCTAssertTrue(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork)
+        for _ in 0..<100 where center.nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+
+        // 2. Online 3's cover arrives later while Online 2 is still the target (no target change) ->
+        //    must refresh adjacent 3:4 preload so advancing to Online 3 has synchronous 3:4 artwork immediately!
+        let s3WithCover = LibrarySongItem(
+            id: "netease:42:3", title: "Online 3", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 3, artwork: .file(cover3URL), artworkURL: cover3URL
+        )
+        let publishesBeforeS3 = model.mediaSessionPublishCountForTesting
+        model.updateArtwork(["netease:42:3": s3WithCover])
+        XCTAssertEqual(model.mediaSessionPublishCountForTesting, publishesBeforeS3, "Non-target cover arrival should preload without republishing current Now Playing")
+        await model.mediaSession?.waitForArtworkPreloadForTesting()
+
+        model.select(2)
+        XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Online 3")
+        XCTAssertNotNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+        XCTAssertTrue(center.nowPlayingInfo?[MPNowPlayingInfoProperty3x4AnimatedArtwork] is MPMediaItemAnimatedArtwork,
+                      "Preloaded late-arriving online cover must provide synchronous 3:4 Lock Screen artwork on track advance")
+        await model.flushQueuePersistence()
+    }
 }

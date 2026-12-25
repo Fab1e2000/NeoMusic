@@ -215,9 +215,14 @@ final class DownloadMusicIntegration {
                 guard let self else { return }
                 LibraryHaptics.impact()
                 let preparation = self.resolving[route]
-                preparation?.task.cancel()
+                if let preparation {
+                    self.resolving.removeValue(forKey: route)
+                    preparation.task.cancel()
+                    self.publishStates()
+                }
                 if let key = self.collectionKey(route) { Task { await store.stopCollection(key: key) } }
-                else if case .playlist(let playlist) = route, let ids = preparation?.songIDs ?? self.localPlaylistIDs(route) {
+                else if case .playlist(let playlist) = route {
+                    let ids = preparation?.songIDs ?? self.localPlaylistIDs(route) ?? []
                     Task { await store.stopSongSelection(songIDs: ids, localPlaylistID: playlist) }
                 }
             }
@@ -601,6 +606,31 @@ final class DownloadMusicIntegration {
         return nil
     }
 
+    private func sourceKey(for route: LibraryRoute) -> String {
+        if let key = collectionKey(route) { return key }
+        switch route {
+        case .playlist(let id):
+            let identity = PlaylistRouteIdentity(id)
+            if identity == .favorites { return "favorites" }
+            if case .downloaded(let number) = identity { return "playlist:\(number)" }
+            if let number = identity.onlinePlaylistNumber { return "playlist:\(number)" }
+            return "local:\(id)"
+        case .downloadedPlaylist(let id):
+            if id == "favorites", let favID = account.music?.playlists.first(where: \.isFavorites)?.id {
+                return "playlist:\(favID)"
+            }
+            if let number = PlaylistRouteIdentity(id).onlinePlaylistNumber {
+                return "playlist:\(number)"
+            }
+            return "downloaded:\(id)"
+        case .album(let id), .downloadedAlbum(let id):
+            if let albumID = Self.albumID(id) { return "album:\(albumID)" }
+            return "album:\(id)"
+        default:
+            return String(describing: route)
+        }
+    }
+
     private func collectionIDs(_ route: LibraryRoute) -> [Int64]? {
         guard let key = collectionKey(route), let store = account.downloads else { return nil }
         if let collection = store.collections[key] { return collection.orderedSongIDs }
@@ -671,6 +701,10 @@ final class DownloadMusicIntegration {
             return current
         }
         if let ids = collectionIDs(route), !ids.isEmpty { return ids }
+        if case .album(let id) = route, let albumID = Self.albumID(id),
+           let albumSongs = account.artists?.albums[albumID]?.songs, !albumSongs.isEmpty {
+            return albumSongs.map(\.id)
+        }
         return localPlaylistIDs(route)
     }
 
@@ -799,6 +833,8 @@ final class DownloadMusicIntegration {
             _ = container.songLibrary.onlineSongs
             _ = container.songLibrary.favoriteSongs
             _ = account.music?.likedIDs
+            _ = account.artists?.albums
+            _ = account.home?.detailsRevision
             _ = container.playlistLibrary.onlineHasMore
             for playlist in container.playlistLibrary.playlists where !playlist.isDownloadedSnapshot {
                 _ = container.playlistLibrary.songs(in: playlist.id)
@@ -822,11 +858,13 @@ final class DownloadMusicIntegration {
     struct ProgressIndex {
         struct Collection {
             let members: [Int64: Int]
+            let sourceKey: String?
             var summary: LibraryDownloads.CollectionState
             var progressSum = 0.0
 
-            init(members: [Int64: Int], totalCount: Int, isResolving: Bool) {
+            init(members: [Int64: Int], totalCount: Int, isResolving: Bool, sourceKey: String? = nil) {
                 self.members = members
+                self.sourceKey = sourceKey
                 summary = .init(totalCount: totalCount, completedCount: 0, activeCount: 0,
                                 failedCount: 0, progress: 0, isResolving: isResolving)
             }
@@ -854,29 +892,82 @@ final class DownloadMusicIntegration {
         }
 
         private var states: [Int64: LibraryDownloads.SongState] = [:]
+        private var downloadedSongIDs: Set<Int64> = []
+        private var ownedSources: [Int64: Set<String>] = [:]
         private var collections: [LibraryRoute: Collection] = [:]
         private var routesBySong: [Int64: [LibraryRoute: Int]] = [:]
 
-        init(states: [Int64: LibraryDownloads.SongState] = [:], collections: [LibraryRoute: Collection] = [:]) {
+        init(states: [Int64: LibraryDownloads.SongState] = [:],
+             collections: [LibraryRoute: Collection] = [:],
+             downloadedSongIDs: Set<Int64>? = nil,
+             ownedSources: [Int64: Set<String>] = [:]) {
             self.states = states
+            self.downloadedSongIDs = downloadedSongIDs ?? Set(states.compactMap { $0.value == .downloaded ? $0.key : nil })
+            self.ownedSources = ownedSources
             self.collections = collections
             for (route, collection) in collections {
                 for (songID, count) in collection.members {
                     routesBySong[songID, default: [:]][route] = count
-                    self.collections[route]?.adjust(from: nil, to: states[songID], count: count)
+                    let effective = Self.effectiveState(
+                        for: collection.sourceKey,
+                        raw: states[songID],
+                        isDownloaded: self.downloadedSongIDs.contains(songID),
+                        owners: ownedSources[songID]
+                    )
+                    self.collections[route]?.adjust(from: nil, to: effective, count: count)
                 }
             }
         }
 
+        private static func effectiveState(
+            for sourceKey: String?,
+            raw: LibraryDownloads.SongState?,
+            isDownloaded: Bool,
+            owners: Set<String>?
+        ) -> LibraryDownloads.SongState? {
+            guard let raw else { return nil }
+            guard let sourceKey else { return raw }
+            if raw == .downloaded && isDownloaded { return .downloaded }
+            guard let owners, owners.contains(sourceKey) else { return nil }
+            return raw
+        }
+
         var values: [LibraryRoute: LibraryDownloads.CollectionState] { collections.mapValues(\.summary) }
 
-        mutating func update(_ id: Int64, to new: LibraryDownloads.SongState?) -> [LibraryRoute: LibraryDownloads.CollectionState] {
+        mutating func update(
+            _ id: Int64,
+            to new: LibraryDownloads.SongState?,
+            isDownloadedOnDisk: Bool? = nil,
+            ownedSources nextOwners: Set<String>? = nil
+        ) -> [LibraryRoute: LibraryDownloads.CollectionState] {
             let old = states[id]
+            let wasDownloaded = downloadedSongIDs.contains(id)
+            let previousOwners = ownedSources[id]
+
             states[id] = new
-            guard old != new, let routes = routesBySong[id] else { return [:] }
+            let nowDownloaded = isDownloadedOnDisk ?? (new == .downloaded)
+            if nowDownloaded { downloadedSongIDs.insert(id) }
+            else { downloadedSongIDs.remove(id) }
+            if let nextOwners { ownedSources[id] = nextOwners }
+
+            guard let routes = routesBySong[id] else { return [:] }
             var values: [LibraryRoute: LibraryDownloads.CollectionState] = [:]
             for (route, count) in routes {
-                collections[route]?.adjust(from: old, to: new, count: count)
+                let sourceKey = collections[route]?.sourceKey
+                let previousEffective = Self.effectiveState(
+                    for: sourceKey,
+                    raw: old,
+                    isDownloaded: wasDownloaded,
+                    owners: previousOwners
+                )
+                let nextEffective = Self.effectiveState(
+                    for: sourceKey,
+                    raw: new,
+                    isDownloaded: nowDownloaded,
+                    owners: ownedSources[id]
+                )
+                guard previousEffective != nextEffective else { continue }
+                collections[route]?.adjust(from: previousEffective, to: nextEffective, count: count)
                 values[route] = collections[route]?.summary
             }
             return values
@@ -900,13 +991,21 @@ final class DownloadMusicIntegration {
         var aliases = progressAliases[id, default: []]
         if let owner = store.userID { aliases.insert("netease:\(owner):\(id)") }
         if let record = store.records[id] { aliases.insert(record.relativePath) }
+        let isDownloaded = state == .downloaded || store.availableFileIDs.contains(id)
+        let updatedCollections = progressIndex.update(
+            id,
+            to: shown,
+            isDownloadedOnDisk: isDownloaded,
+            ownedSources: store.ownedSources(for: id)
+        )
         container.downloads.update(states: Dictionary(uniqueKeysWithValues: aliases.map { ($0, shown) }),
-                                   collections: progressIndex.update(id, to: store.isSongSelection(id) ? nil : shown))
+                                   collections: updatedCollections)
     }
 
     private func publishStates() {
         guard let store = account.downloads else { return }
-        let states = store.states.mapValues { Self.projectedState(store.presentationState($0)) }
+        let rawStates = store.states
+        let states = rawStates.mapValues { Self.projectedState(store.presentationState($0)) }
         var values: [String: LibraryDownloads.SongState] = [:]
         var managed: Set<String> = []
         var aliases = stateAliases
@@ -933,10 +1032,12 @@ final class DownloadMusicIntegration {
                     var liveMembers: [Int64: Int] = [:]
                     for id in liveIDs { liveMembers[id, default: 0] += 1 }
                     collections[route] = .init(members: liveMembers, totalCount: liveIDs.count,
-                                               isResolving: resolving[route] != nil)
+                                               isResolving: resolving[route] != nil,
+                                               sourceKey: collection.key)
                 } else {
                     collections[route] = .init(members: members, totalCount: collection.orderedSongIDs.count,
-                                               isResolving: resolving[route] != nil)
+                                               isResolving: resolving[route] != nil,
+                                               sourceKey: collection.key)
                 }
             }
         }
@@ -970,11 +1071,35 @@ final class DownloadMusicIntegration {
             collections[route] = live
             if let onlineNumber {
                 let homeRoute = LibraryRoute.playlist("home:playlist:\(onlineNumber)")
-                if collections[homeRoute] != nil { collections[homeRoute] = live }
+                if collections[homeRoute] != nil {
+                    collections[homeRoute] = livePlaylistCollection(for: homeRoute, songs: songs, extraSongIDs: extraIDs, aliases: &aliases) ?? live
+                }
+            }
+        }
+        if let loadedAlbums = account.artists?.albums {
+            for (albumID, detail) in loadedAlbums where !detail.songs.isEmpty {
+                let route = LibraryRoute.album("catalog:album:\(albumID)")
+                guard collections[route] == nil else { continue }
+                var members: [Int64: Int] = [:]
+                for track in detail.songs { members[track.id, default: 0] += 1 }
+                collections[route] = .init(members: members, totalCount: detail.songs.count,
+                                           isResolving: resolving[route] != nil,
+                                           sourceKey: "album:\(albumID)")
+            }
+        }
+        if let homeDetails = account.home?.cachedDetails {
+            for (playlistID, detail) in homeDetails where !detail.orderedTrackIDs.isEmpty {
+                let route = LibraryRoute.playlist("home:playlist:\(playlistID)")
+                guard collections[route] == nil else { continue }
+                var members: [Int64: Int] = [:]
+                for trackID in detail.orderedTrackIDs { members[trackID, default: 0] += 1 }
+                collections[route] = .init(members: members, totalCount: detail.orderedTrackIDs.count,
+                                           isResolving: resolving[route] != nil,
+                                           sourceKey: "playlist:\(playlistID)")
             }
         }
         for route in resolving.keys where collections[route] == nil {
-            collections[route] = .init(members: [:], totalCount: 0, isResolving: true)
+            collections[route] = .init(members: [:], totalCount: 0, isResolving: true, sourceKey: sourceKey(for: route))
         }
 
         for record in store.records.values {
@@ -988,11 +1113,17 @@ final class DownloadMusicIntegration {
             for alias in aliases[id, default: []] { values[alias] = state; managed.insert(alias) }
         }
         progressAliases = aliases
-        let individual = Set(states.keys.filter(store.isSongSelection))
-        let individualAliases = Set(individual.flatMap { aliases[$0] ?? [] })
-        progressIndex = ProgressIndex(states: states.filter { !individual.contains($0.key) }, collections: collections)
+        let nonCollectionFallbackAliases = Set(states.keys.flatMap { aliases[$0] ?? [] })
+        let downloadedSongIDs = store.availableFileIDs.union(rawStates.compactMap { $0.value == .downloaded ? $0.key : nil })
+        let ownedSources = Dictionary(uniqueKeysWithValues: states.keys.map { ($0, store.ownedSources(for: $0)) })
+        progressIndex = ProgressIndex(
+            states: states,
+            collections: collections,
+            downloadedSongIDs: downloadedSongIDs,
+            ownedSources: ownedSources
+        )
         let summaries = progressIndex.values
-        container.downloads.publish(states: values, managedSongIDs: managed, individualSongIDs: individualAliases)
+        container.downloads.publish(states: values, managedSongIDs: managed, individualSongIDs: nonCollectionFallbackAliases)
         container.downloads.publishCollections(summaries)
     }
 
@@ -1019,7 +1150,8 @@ final class DownloadMusicIntegration {
         }
         guard !members.isEmpty else { return nil }
         var collection = ProgressIndex.Collection(members: members, totalCount: totalCount,
-                                                   isResolving: resolving[route] != nil)
+                                                   isResolving: resolving[route] != nil,
+                                                   sourceKey: sourceKey(for: route))
         for id in localSongIDs {
             collection.adjust(from: nil, to: container.downloads.state(of: id), count: 1)
         }

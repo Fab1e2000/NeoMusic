@@ -416,14 +416,26 @@ final class CoverSelectionTests: XCTestCase {
         let selection = PlaylistCoverSelection()
         let bytes = png(.red)
         await selection.loadPhoto { bytes }
-        let validDraft = try XCTUnwrap(selection.image)
-        XCTAssertEqual(validDraft.pngData(), UIImage(data: bytes)?.pngData())
+        XCTAssertNil(selection.image, "loadPhoto stages pendingCrop until confirmed")
+        let pending = try XCTUnwrap(selection.pendingCrop)
         XCTAssertFalse(selection.isLoading)
         XCTAssertFalse(selection.photoError)
+
+        selection.cancelCrop()
+        XCTAssertNil(selection.pendingCrop)
+        XCTAssertNil(selection.image)
+
+        await selection.loadPhoto { bytes }
+        let secondPending = try XCTUnwrap(selection.pendingCrop)
+        selection.confirmCrop(secondPending.image)
+        XCTAssertNil(selection.pendingCrop)
+        let validDraft = try XCTUnwrap(selection.image)
+        XCTAssertEqual(validDraft.pngData(), secondPending.image.pngData())
 
         let invalidInputs: [Data?] = [Data("not an image".utf8), nil]
         for invalid in invalidInputs {
             await selection.loadPhoto { invalid }
+            XCTAssertNil(selection.pendingCrop)
             XCTAssertTrue(selection.image === validDraft)
             XCTAssertTrue(selection.photoError)
             XCTAssertFalse(selection.isLoading)
@@ -501,14 +513,19 @@ final class CoverSelectionTests: XCTestCase {
         oldGate.finish(.success(png(.red)))
         await oldTask.value
         XCTAssertTrue(selection.image === original)
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.isLoading)
         XCTAssertFalse(selection.photoError)
 
         let newBytes = png(.blue)
         newGate.finish(.success(newBytes))
         await newTask.value
+        XCTAssertTrue(selection.image === original, "Confirmed draft stays untouched until user confirms crop")
+        let pending = try XCTUnwrap(selection.pendingCrop)
+        selection.confirmCrop(pending.image)
         let newDraft = try XCTUnwrap(selection.image)
-        XCTAssertEqual(newDraft.pngData(), UIImage(data: newBytes)?.pngData())
+        XCTAssertTrue(newDraft === pending.image)
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertFalse(selection.isLoading)
         XCTAssertFalse(selection.photoError)
     }
@@ -524,26 +541,34 @@ final class CoverSelectionTests: XCTestCase {
         let bytes = png(.blue)
         try bytes.write(to: url)
         await selection.importFile(.success(url))
+        XCTAssertNil(selection.image)
+        let pending = try XCTUnwrap(selection.pendingCrop)
+        selection.confirmCrop(pending.image)
         let fileDraft = try XCTUnwrap(selection.image)
-        XCTAssertEqual(fileDraft.pngData(), UIImage(data: bytes)?.pngData())
+        XCTAssertTrue(fileDraft === pending.image)
         gate.finish(.success(png(.red)))
         await oldTask.value
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertFalse(selection.isLoading)
         XCTAssertFalse(selection.photoError)
 
         try Data("not an image".utf8).write(to: url)
         await selection.importFile(.success(url))
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertTrue(selection.photoError)
         await selection.importFile(.failure(CocoaError(.fileReadNoPermission)))
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertTrue(selection.photoError)
 
         await selection.importFile(.failure(CocoaError(.userCancelled)))
+        XCTAssertNil(selection.pendingCrop)
         XCTAssertTrue(selection.image === fileDraft)
         XCTAssertFalse(selection.photoError)
         XCTAssertFalse(selection.isLoading)
+        _ = pending
     }
 }
 

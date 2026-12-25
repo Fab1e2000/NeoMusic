@@ -221,8 +221,10 @@ extension NeteaseMusicClient {
             for start in stride(from: 0, to: unresolvedIDs.count, by: 100) {
                 let batch = Array(unresolvedIDs[start..<min(start + 100, unresolvedIDs.count)])
                 if let resolved = try? await songs(ids: batch, credential: credential) {
-                    for song in resolved { songsByID[song.id] = song }
-                    loadedIDs.formUnion(batch)
+                    for song in resolved {
+                        songsByID[song.id] = song
+                        loadedIDs.insert(song.id)
+                    }
                 }
             }
         }

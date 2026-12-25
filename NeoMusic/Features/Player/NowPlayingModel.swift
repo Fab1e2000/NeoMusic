@@ -812,16 +812,31 @@ final class NowPlayingModel {
         queueRestorationFailed = false
         let additions = songs.map { QueueOccurrence($0) }
         let ids = additions.map(\.id)
-        let currentEntry = hasCurrent ? occurrences[currentIndex].id : nil
-        let position = hasCurrent ? min(currentIndex + 1, occurrences.count) : occurrences.count
+        let activeDestination = activeAutoMixDestination
+        let anchorIndex: Int? = if let destination = activeDestination {
+            destination.index
+        } else if hasCurrent {
+            currentIndex
+        } else {
+            nil
+        }
+        let anchorEntry = anchorIndex.map { occurrences[$0].id }
+        let position = anchorIndex.map { min($0 + 1, occurrences.count) } ?? occurrences.count
         occurrences.insert(contentsOf: additions, at: position)
-        if let currentEntry, let anchorIndex = originalOrder.firstIndex(of: currentEntry) {
-            originalOrder.insert(contentsOf: ids, at: anchorIndex + 1)
+        if activeDestination != nil, position <= currentIndex {
+            currentIndex += additions.count
+        }
+        if let anchorEntry, let originalAnchorIndex = originalOrder.firstIndex(of: anchorEntry) {
+            originalOrder.insert(contentsOf: ids, at: originalAnchorIndex + 1)
         } else {
             originalOrder.insert(contentsOf: ids, at: min(position, originalOrder.count))
         }
         if userQueued { userQueuedIDs.formUnion(ids) }
-        prepareNext()
+        if activeDestination == nil {
+            prepareNext()
+        } else {
+            updateNowPlaying()
+        }
         saveQueue()
     }
 

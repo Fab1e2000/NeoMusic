@@ -121,6 +121,13 @@ extension NowPlayingModel {
         refreshRemoteFavoriteState()
     }
 
+    func refreshAdjacentArtworkPreload() {
+        guard let mediaSession, let target = nowPlayingTarget else { return }
+        let immersiveEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.immersiveModeEnabled)
+        let adjacentHints = adjacentArtworkHintsForNowPlaying(around: target.index)
+        mediaSession.preloadAdjacentArtwork(adjacentHints, immersiveLockScreenArtwork: immersiveEnabled)
+    }
+
     private func adjacentArtworkHintsForNowPlaying(around anchorIndex: Int) -> [PlaybackMediaSession.ArtworkHint] {
         guard occurrences.count > 1 else { return [] }
         var indices: [Int] = []

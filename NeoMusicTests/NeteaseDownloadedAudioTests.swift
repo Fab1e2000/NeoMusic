@@ -53,6 +53,22 @@ final class NeteaseDownloadedAudioTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: id3NcmOutput), id3PrefixedFLAC)
     }
 
+    func testID3v2EndingNear256KiBChunkBoundariesStillSniffsFLAC() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let baseFLAC = try Self.fixture("audio-local-tags", extension: "flac")
+        // 10-byte ID3v2 header + 262_132 = 262_142 (2 bytes before 256 KiB chunk boundary 262_144),
+        // and 10-byte ID3v2 header + 524_276 = 524_286 (2 bytes before 512 KiB second chunk boundary 524_288).
+        for payloadLength in [262_132, 524_276] {
+            let wrapped = Self.prependID3v2Padding(payloadLength: payloadLength, to: baseFLAC)
+            let source = root.appendingPathComponent("boundary-\(payloadLength).ncm")
+            try Self.makeSyntheticNCM(audio: wrapped, coverCapacity: 32, coverLength: 16).write(to: source)
+            let output = try await NeteaseDownloadedAudio.prepare(source, declaredType: "mp3", staging: root)
+            XCTAssertEqual(output.pathExtension, "flac", "Failed at ID3v2 payloadLength=\(payloadLength)")
+            XCTAssertEqual(try Data(contentsOf: output), wrapped)
+        }
+    }
+
     private static func prependID3v2Padding(payloadLength: Int, to audio: Data) -> Data {
         let s0 = UInt8((payloadLength >> 21) & 0x7F)
         let s1 = UInt8((payloadLength >> 14) & 0x7F)
