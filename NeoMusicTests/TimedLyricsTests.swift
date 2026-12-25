@@ -33,6 +33,69 @@ final class TimedLyricsTests: XCTestCase {
         XCTAssertEqual(doc.lines.last?.words, [])
     }
 
+    func testYRCRepairsOverlapsZeroDurationAndPunctuationDifferences() throws {
+        let original = """
+        [00:01.00]春风，吹
+        [00:03.20]I'm fine!
+        [00:06.00]坏掉的行
+        """
+        // Line 1: adjacent overlap (1000..1300 vs 1200..1500), 0-duration punctuation, 0-duration last syllable + trailing marker.
+        // Line 2: curly apostrophe, missing exclamation mark, and 800ms line timestamp drift.
+        // Line 3: grossly inverted timestamps (must still be rejected).
+        let yrc = """
+        [1000,1000](1000,300,0)春(1200,300,0)风(1500,0,0)，(1550,0,0)吹(1950,0,0)
+        [4000,900](4000,400,0)I’m (4400,500,0)fine
+        [6000,900](6500,200,0)坏(6100,200,0)掉的行
+        """
+        let tagged = LyricsDocument.augment(original, yrc: yrc)
+        let doc = LyricsDocument.parse(tagged)
+        XCTAssertEqual(doc.lines.count, 3)
+
+        let line1 = doc.lines[0]
+        XCTAssertEqual(line1.text, "春风，吹")
+        XCTAssertEqual(line1.words.map(\.text).joined(), line1.text)
+        XCTAssertEqual(line1.words.count, 3)
+        XCTAssertEqual(line1.words[0], .init(text: "春", start: 1.0, end: 1.2))
+        XCTAssertEqual(line1.words[1], .init(text: "风，", start: 1.2, end: 1.5))
+        XCTAssertEqual(line1.words[2].text, "吹")
+        XCTAssertEqual(line1.words[2].start, 1.55, accuracy: 0.001)
+        XCTAssertGreaterThan(line1.words[2].end, line1.words[2].start)
+        XCTAssertLessThanOrEqual(line1.words[2].end, 1.95)
+
+        let line2 = doc.lines[1]
+        XCTAssertEqual(line2.text, "I'm fine!")
+        XCTAssertEqual(line2.words.map(\.text).joined(), line2.text)
+        XCTAssertEqual(line2.words, [
+            .init(text: "I'm", start: 4.0, end: 4.4),
+            .init(text: " fine!", start: 4.4, end: 4.9),
+        ])
+
+        let line3 = doc.lines[2]
+        XCTAssertEqual(line3.text, "坏掉的行")
+        XCTAssertEqual(line3.words, [])
+    }
+
+    func testEnhancedLRCSupportsImplicitOpeningAndOpenFinalWord() throws {
+        let doc = LyricsDocument.parse("""
+        [00:01.00]春<00:01.50>风<00:02.00>
+        [00:02.50]<00:02.50>慢<00:02.85>走
+        [00:03.00]<00:03.00>吹
+        """)
+        XCTAssertEqual(doc.lines.count, 3)
+        XCTAssertEqual(doc.lines[0].words, [
+            .init(text: "春", start: 1.0, end: 1.5),
+            .init(text: "风", start: 1.5, end: 2.0),
+        ])
+        XCTAssertEqual(doc.lines[1].words.count, 2)
+        XCTAssertEqual(doc.lines[1].words[0], .init(text: "慢", start: 2.5, end: 2.85))
+        XCTAssertEqual(doc.lines[1].words[1].text, "走")
+        XCTAssertEqual(doc.lines[1].words[1].start, 2.85, accuracy: 0.001)
+        XCTAssertEqual(doc.lines[1].words[1].end, 3.0, accuracy: 0.001)
+        XCTAssertEqual(doc.lines[2].words.count, 1)
+        XCTAssertEqual(doc.lines[2].words[0].start, 3.0, accuracy: 0.001)
+        XCTAssertGreaterThan(doc.lines[2].words[0].end, 3.0)
+    }
+
     @MainActor func testServiceResponseKeepsSpacesAndRests() async throws {
         let session = NeteaseReplySequenceProtocol.session([
             #"{"code":200,"lrc":{"lyric":"[00:01]春 风"},"yrc":{"lyric":"[1000,900](1000,150,0)春(1500,400,0)风"}}"#

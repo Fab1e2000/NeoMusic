@@ -39,6 +39,7 @@ struct LyricsDocument: Equatable, Sendable {
         let metadataOnly: Bool
         let offsetSeconds: Double?
         var words: [LyricsWord] = []
+        var hasOpenFinalWord: Bool = false
     }
 
     private static let translationMatchToleranceMS = 50
@@ -155,12 +156,20 @@ struct LyricsDocument: Equatable, Sendable {
         func entries(in rows: Range<Int>) -> [ParsedEntry] {
             let segment = tokens[rows].reduce(into: Segment()) { $0.include($1, latest: true) }
             let offset = segment.appliedOffset
-            return indexed.compactMap { entry in
-                guard rows.contains(entry.row) else { return nil }
+            let scoped = indexed.filter { rows.contains($0.row) }
+            return scoped.enumerated().map { position, entry in
                 let token = tokens[entry.row]
                 let shift = entry.time - (token.times.first ?? entry.time) - offset
-                let words = token.words.map {
+                var words = token.words.map {
                     LyricsWord(text: $0.text, start: max(0, $0.start + shift), end: max(0, $0.end + shift))
+                }
+                if token.hasOpenFinalWord, let last = words.last {
+                    let nextStart: TimeInterval? = scoped[(position + 1)...]
+                        .first { !$0.text.isEmpty && $0.time > entry.time }
+                        .map { max(0, $0.time - offset) }
+                    if let nextStart, nextStart > last.start, last.end > nextStart {
+                        words[words.count - 1] = LyricsWord(text: last.text, start: last.start, end: nextStart)
+                    }
                 }
                 return ParsedEntry(words: words.allSatisfy { $0.end > $0.start } ? words : [],
                                    rawTime: entry.time, time: max(0, entry.time - offset), text: entry.text)
@@ -367,9 +376,12 @@ struct LyricsDocument: Equatable, Sendable {
             }
         }
         let cleanedRemainder = stripInlineWordTags(remainder)
-        let words = remainder.contains("<") ? inlineWords(String(remainder), matching: cleanedRemainder) : []
+        let parsedInline: (words: [LyricsWord], hasOpenFinalWord: Bool) = remainder.contains("<")
+            ? inlineWords(String(remainder), matching: cleanedRemainder, lineStart: times.count == 1 ? times[0] : nil)
+            : ([], false)
         return ParsedLineTokens(times: times, remainder: cleanedRemainder, metadataOnly: metadataOnly,
-                                offsetSeconds: offsetSeconds, words: words)
+                                offsetSeconds: offsetSeconds, words: parsedInline.words,
+                                hasOpenFinalWord: parsedInline.hasOpenFinalWord)
     }
 
     private static func parseDecimalSeconds(_ raw: Substring) -> Double? {
@@ -568,27 +580,209 @@ struct LyricsDocument: Equatable, Sendable {
 }
 
 extension LyricsDocument {
+    private static func estimatedWordDuration(_ text: String) -> TimeInterval {
+        let nonWhitespace = text.filter { !$0.isWhitespace }
+        guard !nonWhitespace.isEmpty else { return 0.12 }
+        let units = max(1, nonWhitespace.reduce(into: 0) { count, char in
+            let scalar = char.unicodeScalars.first?.value ?? 0
+            if (0x2E80...0x9FFF).contains(scalar) || (0xAC00...0xD7AF).contains(scalar) || (0x3040...0x30FF).contains(scalar) {
+                count += 1
+            } else if char.isLetter || char.isNumber {
+                count += 0
+            }
+        })
+        let asciiWords = nonWhitespace.split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }.count
+        let totalUnits = max(1, units == 1 && asciiWords > 0 && !nonWhitespace.contains(where: { !$0.isASCII }) ? asciiWords : units)
+        return min(2.4, max(0.25, Double(totalUnits) * 0.35))
+    }
+
+    private static func isJoinableGlue(_ text: String) -> Bool {
+        !text.isEmpty && text.allSatisfy { $0.isWhitespace || $0.isPunctuation }
+    }
+
     // Empty spans between two timestamps encode a rest, not a longer sung word.
-    private static func inlineWords(_ raw: String, matching text: String) -> [LyricsWord] {
+    // Supports standard A2 enhanced LRC forms: optional opening tag (using line start)
+    // and optional closing tag on the final word (capped later against the next line).
+    private static func inlineWords(
+        _ raw: String,
+        matching text: String,
+        lineStart: TimeInterval? = nil
+    ) -> (words: [LyricsWord], hasOpenFinalWord: Bool) {
         let tags = inlineWordTagRegex.matches(in: raw, range: NSRange(raw.startIndex..., in: raw))
+        guard !tags.isEmpty else { return ([], false) }
         var words: [LyricsWord] = []
         var previous: (end: String.Index, time: Double)?
+        var hasOpenFinalWord = false
+
+        if let firstRange = Range(tags[0].range, in: raw), firstRange.lowerBound > raw.startIndex {
+            let leading = String(raw[raw.startIndex..<firstRange.lowerBound])
+            let trimmedLeading = leading.trimmingCharacters(in: .whitespaces)
+            if !trimmedLeading.isEmpty {
+                guard let lineStart else { return ([], false) }
+                previous = (raw.startIndex, lineStart)
+            }
+        }
+
         for tag in tags {
-            guard let range = Range(tag.range, in: raw) else { return [] }
+            guard let range = Range(tag.range, in: raw) else { return ([], false) }
             let parts = raw[range].dropFirst().dropLast().split(separator: ":", maxSplits: 1)
             guard parts.count == 2, let time = parseTimestamp(minutesPart: parts[0], secondsPart: parts[1])
-            else { return [] }
+            else { return ([], false) }
             if let previous {
-                guard time >= previous.time else { return [] }
+                guard time >= previous.time else { return ([], false) }
                 let syllable = String(raw[previous.end..<range.lowerBound])
                 if !syllable.isEmpty {
-                    guard time > previous.time else { return [] }
-                    words.append(.init(text: syllable, start: previous.time, end: time))
+                    if time > previous.time {
+                        words.append(.init(text: syllable, start: previous.time, end: time))
+                    } else if isJoinableGlue(syllable), !words.isEmpty {
+                        let last = words[words.count - 1]
+                        words[words.count - 1] = .init(text: last.text + syllable, start: last.start, end: last.end)
+                    } else {
+                        return ([], false)
+                    }
                 }
             }
             previous = (range.upperBound, time)
         }
-        return words.map(\.text).joined() == text ? words : []
+
+        if let previous, previous.end < raw.endIndex {
+            let trailing = String(raw[previous.end..<raw.endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trailing.isEmpty {
+                let rawTrailing = String(raw[previous.end..<raw.endIndex])
+                let trimmedEnd = rawTrailing.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+                let estEnd = previous.time + estimatedWordDuration(trimmedEnd)
+                words.append(.init(text: trimmedEnd, start: previous.time, end: estEnd))
+                hasOpenFinalWord = true
+            }
+        }
+
+        // Trim leading/trailing whitespace on boundary words if stripInlineWordTags trimmed them.
+        if !words.isEmpty {
+            let first = words[0]
+            let trimmedStart = first.text.replacingOccurrences(of: #"^[ \t]+"#, with: "", options: .regularExpression)
+            if trimmedStart != first.text {
+                if trimmedStart.isEmpty {
+                    words.removeFirst()
+                } else {
+                    words[0] = .init(text: trimmedStart, start: first.start, end: first.end)
+                }
+            }
+        }
+        if !words.isEmpty {
+            let last = words[words.count - 1]
+            let trimmedEnd = last.text.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+            if trimmedEnd != last.text {
+                if trimmedEnd.isEmpty {
+                    words.removeLast()
+                } else {
+                    words[words.count - 1] = .init(text: trimmedEnd, start: last.start, end: last.end)
+                }
+            }
+        }
+
+        return words.map(\.text).joined() == text ? (words, hasOpenFinalWord) : ([], false)
+    }
+
+    private static func relaxedMatchKey(_ text: String) -> String {
+        text.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation && !$0.isSymbol }
+    }
+
+    private static func parseAndRepairYRCSpans(
+        body: Substring,
+        lineStart: Int,
+        lineDuration: Int
+    ) -> [(start: Int, end: Int, text: String)]? {
+        let rawBody = String(body)
+        let tagPattern = /\(([0-9]+),([0-9]+),[0-9]+\)/
+        let matches = rawBody.matches(of: tagPattern)
+        guard !matches.isEmpty else { return nil }
+        // Reject stray non-whitespace text before the first word timestamp tag.
+        let prefixBeforeFirst = rawBody[rawBody.startIndex..<matches[0].range.lowerBound]
+        guard prefixBeforeFirst.allSatisfy(\.isWhitespace) else { return nil }
+
+        struct RawSpan {
+            var start: Int
+            var end: Int
+            var text: String
+        }
+
+        var rawSpans: [RawSpan] = []
+        rawSpans.reserveCapacity(matches.count)
+        var trailingBoundary: Int?
+
+        for index in matches.indices {
+            let match = matches[index]
+            guard let start = Int(match.output.1),
+                  let duration = Int(match.output.2),
+                  start < 60_000_000,
+                  duration >= 0,
+                  duration < 60_000_000 - start else { return nil }
+            let textStart = match.range.upperBound
+            let textEnd = index + 1 < matches.count ? matches[index + 1].range.lowerBound : rawBody.endIndex
+            let chunk = String(rawBody[textStart..<textEnd])
+            if chunk.isEmpty {
+                trailingBoundary = start
+                continue
+            }
+            trailingBoundary = nil
+            rawSpans.append(RawSpan(start: start, end: start + duration, text: chunk))
+        }
+        guard !rawSpans.isEmpty else { return nil }
+
+        let lineEnd = lineStart + max(0, lineDuration)
+        var repaired: [(start: Int, end: Int, text: String)] = []
+        repaired.reserveCapacity(rawSpans.count)
+
+        for index in rawSpans.indices {
+            var start = rawSpans[index].start
+            var end = rawSpans[index].end
+            let text = rawSpans[index].text
+
+            if let previous = repaired.last {
+                // Reject grossly inverted timestamps, but absorb tiny backward jitter (<= 50ms).
+                if start < previous.start - 50 { return nil }
+                if start < previous.start { start = previous.start }
+            }
+
+            if end <= start {
+                if isJoinableGlue(text), !repaired.isEmpty {
+                    let last = repaired[repaired.count - 1]
+                    repaired[repaired.count - 1] = (last.start, last.end, last.text + text)
+                    continue
+                }
+                let nextStart: Int? = index + 1 < rawSpans.count ? rawSpans[index + 1].start : trailingBoundary
+                let estimated = Int((estimatedWordDuration(text) * 1000).rounded())
+                if let nextStart, nextStart > start {
+                    end = min(nextStart, start + max(80, estimated))
+                } else if lineEnd > start {
+                    end = lineEnd
+                } else {
+                    end = start + max(80, estimated)
+                }
+            }
+
+            if let previous = repaired.last, previous.end > start {
+                if start > previous.start {
+                    repaired[repaired.count - 1].end = start
+                } else {
+                    let combinedEnd = max(previous.end, end)
+                    if combinedEnd >= previous.start + 2 {
+                        let split = previous.start + max(1, (combinedEnd - previous.start) / 2)
+                        repaired[repaired.count - 1].end = split
+                        start = split
+                        end = max(split + 1, combinedEnd)
+                    } else {
+                        repaired[repaired.count - 1] = (previous.start, max(previous.start + 1, combinedEnd), previous.text + text)
+                        continue
+                    }
+                }
+            }
+
+            guard end > start else { continue }
+            repaired.append((start, end, text))
+        }
+
+        return repaired.isEmpty ? nil : repaired
     }
 
     // Keep the LRC line clock for translation matching. Encode timed spans in
@@ -598,56 +792,102 @@ extension LyricsDocument {
         func tag(_ ms: Int) -> String {
             String(format: "%02d:%02d.%03d", ms / 60000, ms / 1000 % 60, ms % 1000)
         }
-        // The two streams sometimes differ only in spacing. Reapply the
-        // original spaces without changing the text used for display.
+        // The two streams sometimes differ only in spacing or punctuation. Reapply
+        // the original characters without changing the text used for display.
         func key(_ text: String) -> String { text.filter { !$0.isWhitespace } }
         typealias Span = (start: Int, end: Int, text: String)
-        var candidates: [String: [(ms: Int, spans: [Span])]] = [:]
+        typealias Candidate = (ms: Int, spans: [Span])
+
+        var exactCandidates: [String: [Candidate]] = [:]
+        var relaxedCandidates: [String: [Candidate]] = [:]
         var fallback: [String] = []
-        for row in yrc.split(whereSeparator: \.isNewline) {
-            guard let header = row.prefixMatch(of: /^\[([0-9]+),[0-9]+\]/),
-                  let ms = Int(header.1), ms < 60_000_000 else { continue }
-            var rest = row[header.range.upperBound...]
-            var spans: [Span] = []
-            var previousEnd = 0
-            while let word = rest.prefixMatch(of: /^\(([0-9]+),([0-9]+),[0-9]+\)(.+?)(?=\([0-9]+,[0-9]+,[0-9]+\)|$)/),
-                  let start = Int(word.1), let duration = Int(word.2),
-                  start >= previousEnd, start < 60_000_000, duration > 0, duration < 60_000_000 - start {
-                previousEnd = start + duration
-                spans.append((start, previousEnd, String(word.3)))
-                rest = rest[word.range.upperBound...]
-            }
+
+        for rawRow in yrc.split(whereSeparator: \.isNewline) {
+            let row = trimWhitespace(rawRow)
+            guard let header = row.prefixMatch(of: /^\[([0-9]+),([0-9]+)\]/),
+                  let ms = Int(header.1), let lineDuration = Int(header.2),
+                  ms < 60_000_000 else { continue }
+            let rest = row[header.range.upperBound...]
+            guard let spans = parseAndRepairYRCSpans(body: rest, lineStart: ms, lineDuration: lineDuration) else { continue }
             let text = spans.map(\.text).joined()
-            guard rest.isEmpty, !key(text).isEmpty else { continue }
-            candidates[key(text), default: []].append((ms, spans))
+            let exact = key(text)
+            guard !exact.isEmpty else { continue }
+            exactCandidates[exact, default: []].append((ms, spans))
+            let relaxed = relaxedMatchKey(text)
+            if !relaxed.isEmpty {
+                relaxedCandidates[relaxed, default: []].append((ms, spans))
+            }
             fallback.append("[\(tag(ms))]" + spans.map {
                 "<\(tag($0.start))>\($0.text)<\(tag($0.end))>"
             }.joined())
         }
+
         if original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return fallback.joined(separator: "\n")
         }
+
+        func formatAligned(
+            originalText: String,
+            spans: [Span],
+            prefix: String,
+            relaxed: Bool
+        ) -> String? {
+            let isSignificant: (Character) -> Bool = relaxed
+                ? { !$0.isWhitespace && !$0.isPunctuation && !$0.isSymbol }
+                : { !$0.isWhitespace }
+            var remainder = originalText[...]
+            var mapped: [(start: Int, end: Int, text: String)] = []
+            mapped.reserveCapacity(spans.count)
+
+            for word in spans {
+                var count = word.text.reduce(into: 0) { if isSignificant($1) { $0 += 1 } }
+                if count == 0 {
+                    // Attach punctuation/space-only spans without consuming significant characters.
+                    continue
+                }
+                let start = remainder.startIndex
+                while count > 0, let char = remainder.popFirst() {
+                    if isSignificant(char) { count -= 1 }
+                }
+                guard count == 0 else { return nil }
+                let slice = String(originalText[start..<remainder.startIndex])
+                mapped.append((word.start, word.end, slice))
+            }
+            if !remainder.isEmpty {
+                guard remainder.allSatisfy({ !isSignificant($0) }), !mapped.isEmpty else { return nil }
+                mapped[mapped.count - 1].text += String(remainder)
+            }
+            guard !mapped.isEmpty else { return nil }
+            let rebuilt = mapped.map(\.text).joined()
+            guard rebuilt == originalText else { return nil }
+            return prefix + mapped.map { "<\(tag($0.start))>\($0.text)<\(tag($0.end))>" }.joined()
+        }
+
+        let maxMatchToleranceMS = 1000.0
         return original.components(separatedBy: "\n").map { row in
             let token = parseLineTokens(row[...])
             guard token.times.count == 1, let time = token.times.first,
-                  let matches = candidates[key(token.remainder)],
-                  let match = matches.min(by: { abs(Double($0.ms) - time * 1000) < abs(Double($1.ms) - time * 1000) }),
-                  abs(Double(match.ms) - time * 1000) <= 500,
                   let end = row.firstIndex(of: "]") else { return row }
             let prefix = String(row[...end])
-            var remainder = token.remainder[...]
-            var result = prefix
-            for word in match.spans {
-                var count = key(word.text).count
-                guard count > 0 else { continue }
-                let start = remainder.startIndex
-                while count > 0, let char = remainder.popFirst() {
-                    if !char.isWhitespace { count -= 1 }
-                }
-                let text = token.remainder[start..<remainder.startIndex]
-                result += "<\(tag(word.start))>\(text)<\(tag(word.end))>"
+            let targetMS = time * 1000
+
+            if let matches = exactCandidates[key(token.remainder)],
+               let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
+               abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
+               let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: false) {
+                return formatted
             }
-            return remainder.isEmpty ? result : row
+
+            let relaxed = relaxedMatchKey(token.remainder)
+            if !relaxed.isEmpty,
+               let matches = relaxedCandidates[relaxed],
+               let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
+               abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
+               let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: true) {
+                return formatted
+            }
+
+            return row
         }.joined(separator: "\n")
     }
 }
