@@ -115,7 +115,7 @@ struct AccountPage: View {
                 } header: {
                     Text("关于与支持")
                 } footer: {
-                    Text("诊断日志仅导出最近 15 分钟的脱敏运行记录，不包含登录凭证、手机号或歌名等隐私信息。")
+                    Text("诊断日志仅含最近 15 分钟的脱敏运行记录。")
                 }
 
                 #if DEBUG
@@ -188,9 +188,9 @@ struct AccountPage: View {
 
     private var immersiveModeDescription: String {
         if horizontalSizeClass == .regular {
-            return "开启沉浸模式后，全屏播放器与锁屏将展示沉浸式封面（iPad 专辑与播放列表保持宽屏分栏布局）。"
+            return "全屏播放器与锁屏展示沉浸式封面。"
         }
-        return "开启沉浸模式后，专辑、播放列表、播放器与锁屏将展示沉浸式全屏封面。"
+        return "专辑、歌单、播放器与锁屏展示全屏封面。"
     }
 
     private var displayedTabCount: Int {

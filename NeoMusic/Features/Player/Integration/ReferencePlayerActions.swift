@@ -2,10 +2,10 @@ import Foundation
 import FrontAMPlayer
 
 extension PlayerAudioQuality {
-    static func localFile(_ url: URL, detail: String? = nil) -> Self? {
+    static func localFile(_ url: URL, detail: String? = nil, allowsSettings: Bool = false) -> Self? {
         let ext = url.pathExtension.lowercased()
         guard ["mp3", "wav", "flac", "aac", "alac", "aiff", "aif", "m4a"].contains(ext) else { return nil }
-        return Self(title: ext == "aif" ? "AIFF" : ext.uppercased(), detail: detail, kind: .localFile)
+        return Self(title: ext == "aif" ? "AIFF" : ext.uppercased(), detail: detail, kind: .localFile, allowsSettings: allowsSettings)
     }
 }
 

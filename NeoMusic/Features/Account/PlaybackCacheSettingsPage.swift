@@ -50,7 +50,7 @@ struct PlaybackCacheSettingsPage: View {
                 } header: {
                     Text("云音乐已下载")
                 } footer: {
-                    Text("仅统计通过网易云音乐下载的歌曲与歌词，不包含手动放入「音乐」文件夹的本地音频；已下载内容独立于在线播放缓存，不会随清理缓存而删除，如需管理请前往资料库「已下载」。")
+                    Text("仅统计云音乐下载内容，独立于在线缓存；可在资料库「已下载」管理。")
                 }
             }
         }
@@ -68,15 +68,15 @@ struct PlaybackCacheSettingsPage: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅移除在线试听产生的临时缓存文件，不会影响已下载的歌曲。")
+            Text("仅移除在线播放的临时缓存，不影响已下载歌曲。")
         }
     }
 
     private var cacheFooterDescription: String {
         if !cache.limit.isEnabled {
-            return "已关闭自动缓存。播放在线歌曲时不会在本地保留临时缓存副本，不影响已下载的歌曲。"
+            return "已关闭自动缓存，不影响已下载歌曲。"
         }
-        return "播放在线歌曲时自动在本地保留临时缓存，以加快拖动进度与再次播放，超出上限后会自动清理最久未播放的缓存。关闭「蜂窝网络提前预缓存」时，移动网络下不会提前预缓存整首歌曲，但完整听完的歌曲仍会在不消耗额外流量的前提下保留本地缓存。"
+        return "超出上限后自动清理最久未播放的缓存。"
     }
 
     private var formattedCacheUsage: String {
@@ -138,7 +138,7 @@ private struct CacheLimitSelectionPage: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("关闭自动缓存后，将同时清除当前已保存的在线播放临时缓存，不会影响已下载的歌曲。")
+            Text("关闭后将清除现有在线缓存，不影响已下载歌曲。")
         }
     }
 

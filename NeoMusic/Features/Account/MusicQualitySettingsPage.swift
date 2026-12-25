@@ -75,14 +75,13 @@ struct MusicQualitySettingsPage: View {
 
     static func transitionFooter(for model: NowPlayingModel) -> String {
         guard model.isSongTransitionEnabled else {
-            return "开启后可在「AutoMix 智能衔接」与「交叉淡化」之间二选一；播放器中的过渡按钮将直接开关当前所选方式。"
+            return "开启后可在 AutoMix 与交叉淡化之间切换。"
         }
         switch model.songTransitionStyle {
         case .autoMix:
-            return model.autoMixStatus ?? "根据节拍自动对拍衔接，适用于本地、已下载和在线歌曲。在线歌曲需要提前补取音频，可能使用蜂窝流量。宽松档会尝试更多组合，节拍不清晰时可能出现错拍。播放器中的过渡按钮当前控制 AutoMix。"
+            return model.autoMixStatus ?? "根据节拍自动衔接下一首歌曲。"
         case .crossfade:
-            let seconds = Int(model.crossfadeDuration.rounded())
-            return "在歌曲结尾最后 \(seconds) 秒平滑淡出并淡入下一首，不变速、不跳过前奏，同专辑连播自动保持原样无缝。播放器中的过渡按钮当前控制交叉淡化。"
+            return "在曲目结尾平滑淡出并淡入下一首，同专辑连播保持原样。"
         }
     }
 

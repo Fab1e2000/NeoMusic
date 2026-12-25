@@ -1602,6 +1602,19 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(badge.kind, .localFile)
         XCTAssertEqual(badge.title, "WAV")
         XCTAssertEqual(badge.detail, "已下载 · 无损")
+        XCTAssertTrue(badge.allowsSettings)
+
+        container.player.play([pureLocalSong], from: "本地歌曲", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let pureLocalTrack = PlayerTrack(id: pureLocalSong.id, title: pureLocalSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
+        let localBadge = try XCTUnwrap(actions.audioQuality(for: pureLocalTrack))
+        XCTAssertEqual(localBadge.kind, .localFile)
+        XCTAssertFalse(localBadge.allowsSettings)
+
+        container.player.play([onlineSong], from: "云端歌单", shuffled: false)
+        for _ in 0..<100 where !container.player.isPlayingDownloadedResource {
+            try await Task.sleep(for: .milliseconds(20))
+        }
 
         XCTAssertTrue(container.player.displaysDownloadedQuality())
         XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（无损）")

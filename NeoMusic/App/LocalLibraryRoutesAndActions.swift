@@ -75,13 +75,14 @@ extension AppContainer {
                     }
                     let qualityTitle = self.player.actualQuality.flatMap { NeteaseMusicQuality(rawValue: $0)?.title }
                     let detail = isDownloaded ? (qualityTitle.map { "已下载 · \($0)" } ?? "已下载") : nil
-                    if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail) {
+                    if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail, allowsSettings: isDownloaded) {
                         return localQuality
                     }
                     if isDownloaded {
                         return PlayerAudioQuality(title: qualityTitle ?? "已下载",
                                                   detail: qualityTitle != nil ? "已下载" : nil,
-                                                  kind: .localFile)
+                                                  kind: .localFile,
+                                                  allowsSettings: true)
                     }
                     return nil
                 }
