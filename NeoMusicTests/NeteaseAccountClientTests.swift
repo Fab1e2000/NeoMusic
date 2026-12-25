@@ -1762,6 +1762,28 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(songFileArtwork))
         XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(.playlist))
 
+        // 3b. 资料库转场把已缓存的正方形雷达封面替换为内存图片后，仍可通过原始封面文件识别为雷达歌单；普通封面依然保留原样
+        let radarFileURL = RadarPlaylistArtworkStore.targetCardFileURL(for: .treasureRadar)
+        let radarInMemoryPreview = LibraryNavigationPreview(
+            route: .playlist("account:1:playlist:9001"),
+            ownerID: "1",
+            title: "宝藏雷达",
+            subtitle: "NeoMusic 私人雷达",
+            artwork: .image(Image(systemName: "diamond")),
+            originalArtwork: .file(radarFileURL)
+        )
+        XCTAssertTrue(RadarPlaylistArtworkStore.isRadarArtwork(radarInMemoryPreview))
+
+        let nonRadarInMemoryPreview = LibraryNavigationPreview(
+            route: .playlist("account:1:playlist:9002"),
+            ownerID: "1",
+            title: "宝藏雷达",
+            subtitle: "普通创建者",
+            artwork: .image(Image(systemName: "photo")),
+            originalArtwork: songFileArtwork
+        )
+        XCTAssertFalse(RadarPlaylistArtworkStore.isRadarArtwork(nonRadarInMemoryPreview))
+
         // 4. 非雷达栏目即使已有详情缓存且详情原名为雷达，首页卡片也不改为自绘封面
         let cachedDetail = NeteasePlaylistDetail(
             playlist: NeteaseMusicPlaylist(

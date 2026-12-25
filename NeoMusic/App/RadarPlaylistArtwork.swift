@@ -286,6 +286,14 @@ enum RadarPlaylistArtworkStore {
         }
     }
 
+    static func isRadarArtwork(_ preview: LibraryNavigationPreview) -> Bool {
+        if isRadarArtwork(preview.artwork) { return true }
+        if let backdropFile = preview.backdropFile, isRadarArtwork(.file(backdropFile)) {
+            return true
+        }
+        return false
+    }
+
     static func targetCardFileURL(for theme: RadarPlaylistTheme) -> URL {
         cacheDirectory.appendingPathComponent("\(theme.rawValue)-card.png")
     }
@@ -468,7 +476,7 @@ struct RadarPlaylistDetailScope<Content: View>: View {
             matchesRoute = false
         }
         guard matchesRoute else { return false }
-        return !RadarPlaylistArtworkStore.isRadarArtwork(preview.artwork)
+        return !RadarPlaylistArtworkStore.isRadarArtwork(preview)
     }
 
     var body: some View {
