@@ -99,14 +99,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
---- echoghi/v5 — native spectrum adaptation ---
-Source: https://github.com/echoghi/v5/blob/0e27bc7c41f652dc2de34c05b42e41ecd2bdacbb/src/hooks/useAudioSpectrum.ts
-Frequency band boundaries and bin selection adapted in AudioSpectrumAnalyzer.m.
-Amplitude mapping now follows NeoMusic SpectrumCompareLab C.
+--- kmgcc/apple-like-waves — native spectrum & spring dynamics adaptation ---
+Source: https://github.com/kmgcc/apple-like-waves
+Band layout, calibration, transient attack boost, soft deadband gate, and
+damped harmonic oscillator spring solver adapted in AudioSpectrumAnalyzer.m.
+The 6 calibrated bands are mapped onto NeoMusic's 5-bar indicator by merging
+the two lowest bass bands (20-81 Hz and 81-170 Hz).
 
 MIT License
 
-Copyright (c) 2024 Trevor Lee
+Copyright (c) 2026 apple-like-waves contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
