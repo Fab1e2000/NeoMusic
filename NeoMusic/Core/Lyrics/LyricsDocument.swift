@@ -48,7 +48,18 @@ struct LyricsDocument: Equatable, Sendable {
         var hasOpenFinalWord: Bool = false
     }
 
+    enum AugmentedClock: Equatable, Sendable {
+        case originalLRC
+        case standaloneYRC
+    }
+
+    struct AugmentedLyrics: Equatable, Sendable {
+        let text: String
+        let clock: AugmentedClock
+    }
+
     private static let translationMatchToleranceMS = 50
+    private static let crossClockTranslationToleranceMS = 1000
     private typealias TimedText = (index: Int, ms: Int, text: String)
 
     static func parse(_ text: String) -> Self {
@@ -76,7 +87,12 @@ struct LyricsDocument: Equatable, Sendable {
         }
         let base = parse(original)
         guard !base.lines.isEmpty else { return base }
-        let lines = attachTranslations(base.lines, from: translated.lines)
+        let fallbackTolerance = base.hasWordTimings ? crossClockTranslationToleranceMS : nil
+        let lines = attachTranslations(
+            base.lines,
+            from: translated.lines,
+            fallbackToleranceMS: fallbackTolerance
+        )
         return Self(lines: lines, plainText: lines.map(\.text).joined(separator: "\n"), source: source)
     }
 
@@ -298,12 +314,12 @@ struct LyricsDocument: Equatable, Sendable {
         pattern: #"<[ \t]*\d{1,3}:\d{2}(?:[:.]\d{1,3}){0,2}[ \t]*>"#
     )
 
-    private enum NeteaseJSONLine {
+    private enum StructuredCreditJSONLine {
         case metadata
         case text(String)
     }
 
-    private static func parseNeteaseJSONLine(_ text: Substring) -> NeteaseJSONLine? {
+    private static func parseStructuredCreditJSONLine(_ text: Substring) -> StructuredCreditJSONLine? {
         guard text.first == "{", text.last == "}" else { return nil }
         guard let data = String(text).data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -344,8 +360,8 @@ struct LyricsDocument: Equatable, Sendable {
 
     private static func parseLineTokens(_ raw: Substring) -> ParsedLineTokens {
         var remainder = trimWhitespace(raw)
-        if let netease = parseNeteaseJSONLine(remainder) {
-            switch netease {
+        if let structured = parseStructuredCreditJSONLine(remainder) {
+            switch structured {
             case .metadata:
                 return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: nil)
             case .text(let text):
@@ -373,8 +389,8 @@ struct LyricsDocument: Equatable, Sendable {
             } else { break }
             remainder = trimWhitespace(remainder[remainder.index(after: end)...])
         }
-        if let netease = parseNeteaseJSONLine(remainder) {
-            switch netease {
+        if let structured = parseStructuredCreditJSONLine(remainder) {
+            switch structured {
             case .metadata:
                 return ParsedLineTokens(times: [], remainder: "", metadataOnly: true, offsetSeconds: offsetSeconds)
             case .text(let text):
@@ -489,7 +505,8 @@ struct LyricsDocument: Equatable, Sendable {
     static func attachTranslations(
         _ baseLines: [LyricsLine],
         from translatedLines: [LyricsLine],
-        toleranceMS: Int = translationMatchToleranceMS
+        toleranceMS: Int = translationMatchToleranceMS,
+        fallbackToleranceMS: Int? = nil
     ) -> [LyricsLine] {
         let nonEmptyTranslated = timedText(translatedLines)
         let eligibleBase = timedText(baseLines)
@@ -503,35 +520,47 @@ struct LyricsDocument: Equatable, Sendable {
                 let text: String
             }
 
-            var candidates: [CandidatePair] = []
-            candidates.reserveCapacity(nonEmptyTranslated.count * 2)
-            for (transPos, item) in nonEmptyTranslated.enumerated() {
-                for candidate in nearbyText(in: eligibleBase, at: item.ms, toleranceMS: toleranceMS) where candidate.text != item.text {
-                    let distance = abs(candidate.ms - item.ms)
-                    if distance <= toleranceMS {
-                        candidates.append(CandidatePair(
-                            baseIndex: candidate.index,
-                            transPosition: transPos,
-                            distance: distance,
-                            text: item.text
-                        ))
+            var usedBase = Set<Int>()
+            var usedTrans = Set<Int>()
+
+            func matchPass(windowMS: Int) {
+                var candidates: [CandidatePair] = []
+                candidates.reserveCapacity(nonEmptyTranslated.count * 2)
+                for (transPos, item) in nonEmptyTranslated.enumerated() where !usedTrans.contains(transPos) {
+                    for candidate in nearbyText(in: eligibleBase, at: item.ms, toleranceMS: windowMS)
+                    where !usedBase.contains(candidate.index) && candidate.text != item.text {
+                        let distance = abs(candidate.ms - item.ms)
+                        if distance <= windowMS {
+                            candidates.append(CandidatePair(
+                                baseIndex: candidate.index,
+                                transPosition: transPos,
+                                distance: distance,
+                                text: item.text
+                            ))
+                        }
                     }
+                }
+
+                candidates.sort { lhs, rhs in
+                    if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
+                    if lhs.baseIndex != rhs.baseIndex { return lhs.baseIndex < rhs.baseIndex }
+                    return lhs.transPosition < rhs.transPosition
+                }
+
+                for pair in candidates {
+                    guard !usedBase.contains(pair.baseIndex), !usedTrans.contains(pair.transPosition) else { continue }
+                    usedBase.insert(pair.baseIndex)
+                    usedTrans.insert(pair.transPosition)
+                    matchedByBaseIndex[pair.baseIndex] = pair.text
                 }
             }
 
-            candidates.sort { lhs, rhs in
-                if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
-                if lhs.baseIndex != rhs.baseIndex { return lhs.baseIndex < rhs.baseIndex }
-                return lhs.transPosition < rhs.transPosition
-            }
-
-            var usedBase = Set<Int>()
-            var usedTrans = Set<Int>()
-            for pair in candidates {
-                guard !usedBase.contains(pair.baseIndex), !usedTrans.contains(pair.transPosition) else { continue }
-                usedBase.insert(pair.baseIndex)
-                usedTrans.insert(pair.transPosition)
-                matchedByBaseIndex[pair.baseIndex] = pair.text
+            matchPass(windowMS: toleranceMS)
+            if let fallbackToleranceMS,
+               fallbackToleranceMS > toleranceMS,
+               usedTrans.count < nonEmptyTranslated.count,
+               usedBase.count < eligibleBase.count {
+                matchPass(windowMS: fallbackToleranceMS)
             }
         }
 
@@ -798,7 +827,11 @@ extension LyricsDocument {
     // Keep the LRC line clock for translation matching. Encode timed spans in
     // enhanced LRC so embedded downloads and online playback share one parser.
     static func augment(_ original: String, yrc: String) -> String {
-        guard !yrc.isEmpty else { return original }
+        augmentWithClock(original, yrc: yrc).text
+    }
+
+    static func augmentWithClock(_ original: String, yrc: String) -> AugmentedLyrics {
+        guard !yrc.isEmpty else { return .init(text: original, clock: .originalLRC) }
         func tag(_ ms: Int) -> String {
             String(format: "%02d:%02d.%03d", ms / 60000, ms / 1000 % 60, ms % 1000)
         }
@@ -846,7 +879,10 @@ extension LyricsDocument {
         }
 
         if original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return fallback.joined(separator: "\n")
+            return .init(
+                text: fallback.joined(separator: "\n"),
+                clock: fallback.isEmpty ? .originalLRC : .standaloneYRC
+            )
         }
 
         func formatAligned(
@@ -919,8 +955,8 @@ extension LyricsDocument {
         // When LRC uses compressed multi-timestamp rows or merges multiple YRC phrases into one line,
         // 1-to-1 LRC matching drops most/all official YRC timings. Fall back to the complete YRC stream.
         if !fallback.isEmpty && (matchedLines == 0 || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)) {
-            return fallback.joined(separator: "\n")
+            return .init(text: fallback.joined(separator: "\n"), clock: .standaloneYRC)
         }
-        return augmented
+        return .init(text: augmented, clock: .originalLRC)
     }
 }

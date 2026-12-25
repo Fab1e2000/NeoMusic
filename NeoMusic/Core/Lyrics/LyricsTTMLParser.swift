@@ -5,13 +5,19 @@ extension LyricsDocument {
     /// Preserves word-level timings, inter-span spaces, inline or header translations,
     /// and skips background-vocal / romanization spans so main sung lines stay clean.
     static func parseTTML(_ data: Data, source: String = "AMLL 逐词库") -> Self {
-        guard !data.isEmpty else { return Self(source: source) }
+        parseTTMLResult(data, source: source).document
+    }
+
+    static func parseTTMLResult(_ data: Data, source: String = "AMLL 逐词库") -> (document: Self, isValidTTML: Bool) {
+        guard !data.isEmpty else { return (Self(source: source), false) }
         let delegate = TTMLParserDelegate()
         let parser = XMLParser(data: data)
         parser.shouldProcessNamespaces = false
+        parser.shouldResolveExternalEntities = false
+        parser.externalEntityResolvingPolicy = .never
         parser.delegate = delegate
-        guard parser.parse() else { return Self(source: source) }
-        return delegate.buildDocument(source: source)
+        guard parser.parse(), delegate.sawTTMLRoot else { return (Self(source: source), false) }
+        return (delegate.buildDocument(source: source), true)
     }
 
     static func parseTTML(_ text: String, source: String = "AMLL 逐词库") -> Self {
@@ -60,6 +66,7 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
     private var headTranslations: [String: [(lang: String, text: String)]] = [:]
     private var activeHeadTranslation: (key: String, lang: String, text: String)?
     private var headTranslationLang = ""
+    private(set) var sawTTMLRoot = false
 
     private static func localName(_ elementName: String) -> String {
         if let colon = elementName.lastIndex(of: ":") {
@@ -119,6 +126,9 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         let name = Self.localName(elementName)
+        if stack.isEmpty, name == "tt" {
+            sawTTMLRoot = true
+        }
         if ignoredDepth > 0 {
             ignoredDepth += 1
             stack.append(.ignored)
@@ -391,8 +401,8 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
             if !words.isEmpty {
                 text = words.map(\.text).joined()
             } else {
-                text = raw.plainFragments.joined()
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallbackText = raw.plainFragments.joined() + raw.words.map(\.text).joined()
+                text = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             guard !text.isEmpty else { continue }
 

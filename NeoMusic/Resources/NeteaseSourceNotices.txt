@@ -77,3 +77,11 @@ MeloX/Core/Networking/NeteaseAPI.swift
 MeloX/Core/Playback/Session/PlaybackHistoryRecorder.swift
 NeoMusic wires confirmed-start and completion/skip duration hooks through its own
 NowPlayingModel and account-scoped NeteaseMusicStore queue.
+
+Optional community word-timed lyrics fallback (disabled by default; enabled by
+the user in Account Settings) fetches TTML lyric files by NetEase song ID from
+the open-source AMLL TTML DataBase:
+https://github.com/amll-dev/amll-ttml-db
+NeoMusic parses TTML documents locally with its own Foundation XMLParser
+implementation (LyricsTTMLParser.swift) and sends no requests for local-only
+audio files.

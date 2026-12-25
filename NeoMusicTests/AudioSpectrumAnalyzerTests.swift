@@ -131,4 +131,64 @@ final class AudioSpectrumAnalyzerTests: XCTestCase {
 
         analyzer.removeConsumer()
     }
+
+    func testBoundaryCrossoverBinsAndOutOfBandRejection() {
+        // Exact first FFT bins above each band edge at 48 kHz (binWidth = 23.4375 Hz).
+        // Use a moderate amplitude (0.06) so adjacent Hann-window side bins do not both clip at 1.0.
+        let boundaryCases: [(frequency: Double, expectedBar: Int)] = [
+            (93.75, 0),
+            (187.5, 1),
+            (539.0625, 2),
+            (1523.4375, 3),
+            (4523.4375, 4),
+        ]
+        for item in boundaryCases {
+            let values = levels(for: item.frequency, amplitude: 0.06)
+            let peakBar = values.enumerated().max(by: { $0.element < $1.element })?.offset
+            XCTAssertEqual(peakBar, item.expectedBar, "freq=\(item.frequency) values=\(values)")
+            XCTAssertGreaterThan(values[item.expectedBar], 0.15, "Boundary bin attenuated at \(item.frequency) Hz: \(values)")
+        }
+
+        // Sub-20 Hz / DC offset rejection (at 16 kHz, Hann DC main lobe k=0 is 0 Hz and k=1 is 7.8125 Hz < 20 Hz).
+        let dcSamples = [Float](repeating: 0.5, count: windowSize)
+        let dcData = dcSamples.withUnsafeBytes { Data($0) }
+        let dcLevels = AudioSpectrumAnalyzer.levels(forPCM: dcData, sampleRate: 16_000).map(\.doubleValue)
+        for value in dcLevels {
+            XCTAssertLessThan(value, 0.01, "DC leaked into spectrum: \(dcLevels)")
+        }
+
+        // Ultrasonic content (> 10 kHz) must not leak into the top bar.
+        let ultra48 = AudioSpectrumAnalyzer.levels(
+            forPCM: sineData(frequency: 16_000, amplitude: 0.5, sampleRate: 48_000, count: windowSize),
+            sampleRate: 48_000
+        ).map(\.doubleValue)
+        let ultra192 = AudioSpectrumAnalyzer.levels(
+            forPCM: sineData(frequency: 24_000, amplitude: 0.5, sampleRate: 192_000, count: windowSize),
+            sampleRate: 192_000
+        ).map(\.doubleValue)
+        for value in ultra48 + ultra192 {
+            XCTAssertLessThan(value, 0.02)
+        }
+    }
+
+    func testHighResolutionSampleRatesPreserveBassAndBandMapping() {
+        for hiResRate in [96_000.0, 192_000.0] {
+            let cases: [(frequency: Double, expectedPeakIndex: Int)] = [
+                (60, 0),
+                (120, 0),
+                (300, 1),
+                (900, 2),
+                (2500, 3),
+                (7000, 4),
+            ]
+            for entry in cases {
+                let pcm = sineData(frequency: entry.frequency, amplitude: 0.4, sampleRate: hiResRate, count: windowSize)
+                let values = AudioSpectrumAnalyzer.levels(forPCM: pcm, sampleRate: hiResRate).map(\.doubleValue)
+                XCTAssertEqual(values.count, 5)
+                let peakIndex = values.enumerated().max(by: { $0.element < $1.element })?.offset
+                XCTAssertEqual(peakIndex, entry.expectedPeakIndex, "rate=\(hiResRate) freq=\(entry.frequency) values=\(values)")
+                XCTAssertGreaterThan(values[entry.expectedPeakIndex], 0.2, "rate=\(hiResRate) freq=\(entry.frequency) bass/band dead: \(values)")
+            }
+        }
+    }
 }

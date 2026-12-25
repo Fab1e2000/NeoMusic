@@ -204,21 +204,14 @@ static void analyze(Analysis *s, BOOL publishTargetsOnly) {
 
     double row[INTERNAL_BANDS] = {0};
     int band = 0;
-    for (int k = 0; k < HALF_N; k++) {
+    for (int k = 1; k < HALF_N; k++) {
         double f = (double)k * binWidth;
-        double m = (double)s->mags[k] * magScale;
-        double lo = kBaseEdges[band];
-        double hi = kBaseEdges[band + 1];
-        if (f < lo || f > hi) {
-            if (band + 1 < INTERNAL_BANDS && f >= hi) {
-                while (band + 1 < INTERNAL_BANDS && f >= kBaseEdges[band + 1]) {
-                    band++;
-                }
-            }
-            row[band] += m / (hi - lo);
-        } else {
-            row[band] += m;
+        if (f < kBaseEdges[0]) continue;
+        if (f > kBaseEdges[INTERNAL_BANDS]) break;
+        while (band + 1 < INTERNAL_BANDS && f >= kBaseEdges[band + 1]) {
+            band++;
         }
+        row[band] += (double)s->mags[k] * magScale;
     }
 
     double stepDt = fmax(0.001, fmin(0.2, s->dt));

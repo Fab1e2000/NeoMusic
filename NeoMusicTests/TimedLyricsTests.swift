@@ -406,18 +406,259 @@ final class TimedLyricsTests: XCTestCase {
         )
         XCTAssertEqual(lineOnlyFallback, ordinaryNetease)
     }
+
+    @MainActor func testServiceResponsePreservesTranslationsAcrossLRCAndYRCClocks() async throws {
+        // Case 1: 1:1 augmented LRC keeps LRC line clock ([00:03.20]) even when YRC starts 800ms later ([4000,900]);
+        // tlyric ([00:03.20]) must be preferred over ytlrc ([00:04.000]) so translations never drop.
+        // Case 2: 1:1 augmented LRC where tlyric is absent and only ytlrc ([00:04.000], 800ms drift) exists;
+        // cross-clock fallback tolerance preserves the translation both online and via storedText/decodeStored.
+        // Case 3: Compressed LRC falls back to standalone YRC clock; ytlrc is preferred over tlyric.
+        // Case 4: Compressed LRC falls back to standalone YRC clock where ytlrc is absent and only tlyric (+450ms drift) exists.
+        let replies = [
+            #"""
+            {"code":200,
+             "lrc":{"lyric":"[00:01.00]Hello\n[00:03.20]I'm fine!"},
+             "yrc":{"lyric":"[1000,600](1000,600,0)Hello\n[4000,900](4000,400,0)I'm (4400,500,0)fine!"},
+             "tlyric":{"lyric":"[00:01.00]你好\n[00:03.20]我很好"},
+             "ytlrc":{"lyric":"[00:01.000]你好(Y)\n[00:04.000]我很好(Y)"}}
+            """#,
+            #"""
+            {"code":200,
+             "lrc":{"lyric":"[00:01.00]Hello\n[00:03.20]I'm fine!"},
+             "yrc":{"lyric":"[1000,600](1000,600,0)Hello\n[4000,900](4000,400,0)I'm (4400,500,0)fine!"},
+             "ytlrc":{"lyric":"[00:01.000]你好\n[00:04.000]我很好"}}
+            """#,
+            #"""
+            {"code":200,
+             "lrc":{"lyric":"[01:53.21][00:17.23]First phrase Second phrase\n[02:01.16][00:25.12]Third phrase Fourth phrase"},
+             "yrc":{"lyric":"[17210,1500](17210,700,0)First (17910,800,0)phrase\n[20710,1500](20710,700,0)Second (21410,800,0)phrase\n[25210,1500](25210,700,0)Third (25910,800,0)phrase\n[28210,1500](28210,700,0)Fourth (28910,800,0)phrase"},
+             "tlyric":{"lyric":"[00:17.23]第一句与第二句"},
+             "ytlrc":{"lyric":"[00:17.210]第一句\n[00:20.710]第二句\n[00:25.210]第三句\n[00:28.210]第四句"}}
+            """#,
+            #"""
+            {"code":200,
+             "lrc":{"lyric":"[01:53.21][00:17.65]First phrase Second phrase"},
+             "yrc":{"lyric":"[17210,1500](17210,700,0)First (17910,800,0)phrase\n[20710,1500](20710,700,0)Second (21410,800,0)phrase\n[25210,1500](25210,700,0)Third (25910,800,0)phrase\n[28210,1500](28210,700,0)Fourth (28910,800,0)phrase"},
+             "tlyric":{"lyric":"[00:17.65]第一句译文\n[00:25.60]第三句译文"}}
+            """#,
+        ]
+        let session = NeteaseReplySequenceProtocol.session(replies)
+        defer { session.invalidateAndCancel() }
+        let client = NeteaseMusicClient(transport: NeteaseAccountClient(session: session))
+        let cred = try NeteaseCredential(musicU: "test")
+
+        let r1 = try await client.lyrics(id: 1, credential: cred)
+        let d1 = try await LyricsDocument.onlineLyrics(original: r1.original, translation: r1.translation)
+        XCTAssertTrue(d1.hasWordTimings)
+        XCTAssertEqual(d1.lines.map(\.translation), ["你好", "我很好"])
+
+        let r2 = try await client.lyrics(id: 2, credential: cred)
+        let d2 = LyricsDocument.decodeStored(LyricsDocument.storedText(original: r2.original, translation: r2.translation))
+        XCTAssertTrue(d2.hasWordTimings)
+        XCTAssertEqual(d2.lines.map(\.translation), ["你好", "我很好"])
+
+        let r3 = try await client.lyrics(id: 3, credential: cred)
+        let d3 = try await LyricsDocument.onlineLyrics(original: r3.original, translation: r3.translation)
+        XCTAssertTrue(d3.hasWordTimings)
+        XCTAssertEqual(d3.lines.map(\.translation), ["第一句", "第二句", "第三句", "第四句"])
+
+        let r4 = try await client.lyrics(id: 4, credential: cred)
+        let d4 = LyricsDocument.decodeStored(LyricsDocument.storedText(original: r4.original, translation: r4.translation))
+        XCTAssertTrue(d4.hasWordTimings)
+        XCTAssertEqual(d4.lines.map(\.translation), ["第一句译文", "", "第三句译文", ""])
+    }
+
+    func testTTMLParserDegradesInvertedWordLineToLineTimedWithoutDroppingText() {
+        let ttml = #"""
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">
+          <body>
+            <div>
+              <p begin="00:01.000" end="00:02.000">
+                <span begin="00:01.000" end="00:01.500">春</span><span begin="00:01.500" end="00:02.000">风</span>
+                <span ttm:role="x-translation" xml:lang="zh-CN">第一句</span>
+              </p>
+              <p begin="00:03.000" end="00:04.500">
+                <span begin="00:03.800" end="00:04.100">吹</span><span begin="00:03.100" end="00:04.500">又生</span>
+                <span ttm:role="x-translation" xml:lang="zh-CN">倒挂行仍保留</span>
+              </p>
+            </div>
+          </body>
+        </tt>
+        """#
+        let doc = LyricsDocument.parseTTML(ttml)
+        XCTAssertTrue(doc.hasWordTimings)
+        XCTAssertEqual(doc.lines.count, 2)
+        XCTAssertEqual(doc.lines[0].text, "春风")
+        XCTAssertEqual(doc.lines[0].words.count, 2)
+        XCTAssertEqual(doc.lines[1].text, "吹又生")
+        XCTAssertEqual(doc.lines[1].translation, "倒挂行仍保留")
+        XCTAssertEqual(doc.lines[1].time, 3.0, accuracy: 0.001)
+        XCTAssertEqual(doc.lines[1].words, [])
+    }
+
+    @MainActor func testAMLLTransientCooldownCancellationAndOfflineReset() async throws {
+        XCTAssertEqual(AMLLLyricsClient.defaultRequestTimeout, 2.0)
+
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "amll-cooldown-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sampleTTML = #"""
+        <tt xmlns="http://www.w3.org/ns/ttml" itunes:timing="Word" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+          <body><div>
+            <p begin="1.000" end="2.000"><span begin="1.000" end="1.500">夜</span><span begin="1.500" end="2.000">曲</span></p>
+          </div></body>
+        </tt>
+        """#
+
+        final class ClockAndMockState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _now = Date(timeIntervalSince1970: 1_700_000_000)
+            private var _requests: [String] = []
+            private var _stoppedURLs: [String] = []
+            var startedHangingRequest: (() -> Void)?
+
+            var now: Date {
+                lock.lock(); defer { lock.unlock() }
+                return _now
+            }
+            func advance(_ seconds: TimeInterval) {
+                lock.lock(); defer { lock.unlock() }
+                _now = _now.addingTimeInterval(seconds)
+            }
+            func recordRequest(_ url: String) {
+                lock.lock(); defer { lock.unlock() }
+                _requests.append(url)
+            }
+            var requests: [String] {
+                lock.lock(); defer { lock.unlock() }
+                return _requests
+            }
+            func recordStop(_ url: String) {
+                lock.lock(); defer { lock.unlock() }
+                _stoppedURLs.append(url)
+            }
+            var stoppedURLs: [String] {
+                lock.lock(); defer { lock.unlock() }
+                return _stoppedURLs
+            }
+        }
+
+        let state = ClockAndMockState()
+        let hangStarted = expectation(description: "Hanging request started")
+        state.startedHangingRequest = { hangStarted.fulfill() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AMLLMockURLProtocol.self]
+        AMLLMockURLProtocol.shouldHang = { request in
+            let path = request.url?.absoluteString ?? ""
+            if path.contains("/999.ttml") {
+                state.recordRequest(path)
+                state.startedHangingRequest?()
+                return true
+            }
+            return false
+        }
+        AMLLMockURLProtocol.onStopLoading = { request in
+            if let path = request.url?.absoluteString {
+                state.recordStop(path)
+            }
+        }
+        AMLLMockURLProtocol.handler = { request in
+            let path = request.url!.absoluteString
+            state.recordRequest(path)
+            if path.contains("/500.ttml") || path.contains("/501.ttml") {
+                return (503, Data())
+            }
+            if path.contains("primary.test/600.ttml") {
+                // Captive portal HTML 200 must fall back to secondary mirror instead of negative-caching.
+                return (200, Data("<html><body>Login Required</body></html>".utf8))
+            }
+            if path.contains("fallback.test/600.ttml") {
+                return (200, Data(sampleTTML.utf8))
+            }
+            return (200, Data(sampleTTML.utf8))
+        }
+        defer {
+            AMLLMockURLProtocol.handler = nil
+            AMLLMockURLProtocol.shouldHang = nil
+            AMLLMockURLProtocol.onStopLoading = nil
+        }
+
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let client = AMLLLyricsClient(
+            session: session,
+            cacheDirectory: tempDir,
+            endpoints: [
+                { URL(string: "https://primary.test/\($0).ttml") },
+                { URL(string: "https://fallback.test/\($0).ttml") },
+            ],
+            transientCooldownTTL: 180,
+            now: { state.now }
+        )
+
+        // 1. Cancelling the waiting caller cancels the underlying URLSession task and does NOT trip transient cooldown.
+        let hangingTask = Task { await client.wordTimedLyrics(songID: 999) }
+        await fulfillment(of: [hangStarted], timeout: 2.0)
+        hangingTask.cancel()
+        let cancelledResult = await hangingTask.value
+        XCTAssertNil(cancelledResult)
+        for _ in 0..<20 where state.stoppedURLs.isEmpty {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertFalse(state.stoppedURLs.isEmpty)
+
+        // 2. Captive portal 200 HTML on primary mirror falls back to secondary mirror and succeeds.
+        let portalRecovered = await client.wordTimedLyrics(songID: 600)
+        XCTAssertEqual(portalRecovered?.lines.first?.text, "夜曲")
+
+        // 3. Dual-mirror transient failure (503 + 503) trips 180s cooldown so next uncached song fails fast with 0 requests.
+        let countBeforeFail = state.requests.count
+        let failed = await client.wordTimedLyrics(songID: 500)
+        XCTAssertNil(failed)
+        XCTAssertEqual(state.requests.count, countBeforeFail + 2)
+
+        state.advance(60)
+        let fastSkipped = await client.wordTimedLyrics(songID: 700)
+        XCTAssertNil(fastSkipped)
+        XCTAssertEqual(state.requests.count, countBeforeFail + 2)
+
+        // 4. Offline read followed by returning online resets transient cooldown immediately.
+        let offlineMiss = await client.wordTimedLyrics(songID: 700, cachedOnly: true)
+        XCTAssertNil(offlineMiss)
+        let recoveredAfterOffline = await client.wordTimedLyrics(songID: 700, cachedOnly: false)
+        XCTAssertEqual(recoveredAfterOffline?.lines.first?.text, "夜曲")
+
+        // 5. Cooldown also expires naturally after 180s.
+        _ = await client.wordTimedLyrics(songID: 501)
+        let countDuringSecondCooldown = state.requests.count
+        let skippedDuringSecondCooldown = await client.wordTimedLyrics(songID: 701)
+        XCTAssertNil(skippedDuringSecondCooldown)
+        XCTAssertEqual(state.requests.count, countDuringSecondCooldown)
+        state.advance(181)
+        let recoveredAfterExpiry = await client.wordTimedLyrics(songID: 701)
+        XCTAssertEqual(recoveredAfterExpiry?.lines.first?.text, "夜曲")
+    }
 }
 
 private final class AMLLMockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+    nonisolated(unsafe) static var shouldHang: ((URLRequest) -> Bool)?
+    nonisolated(unsafe) static var onStopLoading: ((URLRequest) -> Void)?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        if Self.shouldHang?(request) == true {
+            return
+        }
         let (status, data) = Self.handler?(request) ?? (404, Data())
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
-    override func stopLoading() {}
+    override func stopLoading() {
+        Self.onStopLoading?(request)
+    }
 }

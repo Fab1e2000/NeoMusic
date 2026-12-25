@@ -15,32 +15,50 @@ actor AMLLLyricsClient {
         { URL(string: "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/ncm-lyrics/\($0).ttml") },
         { URL(string: "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/\($0).ttml") },
     ]
-    private static let requestTimeout: TimeInterval = 4.0
+    static let defaultRequestTimeout: TimeInterval = 2.0
     private static let negativeCacheTTL: TimeInterval = 24 * 60 * 60
+    static let defaultTransientCooldownTTL: TimeInterval = 180
     private static let maxMemoryCacheEntries = 64
+
+    private struct InFlightEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<LyricsDocument?, Never>]
+    }
 
     private let session: URLSession
     private let cacheDirectory: URL
     private let endpoints: [@Sendable (Int64) -> URL?]
+    private let requestTimeout: TimeInterval
     private let negativeTTL: TimeInterval
+    private let transientCooldownTTL: TimeInterval
+    private let now: @Sendable () -> Date
     private var memoryHits: [(id: Int64, document: LyricsDocument)] = []
     private var memoryMisses: [Int64: Date] = [:]
-    private var inFlight: [Int64: Task<LyricsDocument?, Never>] = [:]
+    private var inFlight: [Int64: InFlightEntry] = [:]
+    private var transientCooldownUntil: Date?
+    private var sawOfflineRead = false
+    private var lastObservedToggleState: Bool
     private var didPrepareDirectory = false
     private var didLoadMissIndex = false
+    nonisolated(unsafe) private var defaultsObserver: (any NSObjectProtocol)?
 
     init(
         session: URLSession? = nil,
         cacheDirectory: URL = AppStoragePaths.amllLyricsCache,
         endpoints: [@Sendable (Int64) -> URL?]? = nil,
-        negativeTTL: TimeInterval = AMLLLyricsClient.negativeCacheTTL
+        requestTimeout: TimeInterval = AMLLLyricsClient.defaultRequestTimeout,
+        negativeTTL: TimeInterval = AMLLLyricsClient.negativeCacheTTL,
+        transientCooldownTTL: TimeInterval = AMLLLyricsClient.defaultTransientCooldownTTL,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
+        self.requestTimeout = requestTimeout
         if let session {
             self.session = session
         } else {
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = Self.requestTimeout
-            config.timeoutIntervalForResource = Self.requestTimeout * 2
+            config.timeoutIntervalForRequest = requestTimeout
+            config.timeoutIntervalForResource = requestTimeout * 2
             config.waitsForConnectivity = false
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             self.session = URLSession(configuration: config)
@@ -48,6 +66,34 @@ actor AMLLLyricsClient {
         self.cacheDirectory = cacheDirectory
         self.endpoints = endpoints ?? Self.mirrorTemplates
         self.negativeTTL = negativeTTL
+        self.transientCooldownTTL = transientCooldownTTL
+        self.now = now
+        self.lastObservedToggleState = UserDefaults.standard.bool(forKey: AppDefaultsKey.amllLyricsEnabled)
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let enabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.amllLyricsEnabled)
+            Task { await self.handleToggleObservation(enabled: enabled) }
+        }
+    }
+
+    deinit {
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
+    }
+
+    func resetTransientCooldown() {
+        transientCooldownUntil = nil
+    }
+
+    private func handleToggleObservation(enabled: Bool) {
+        guard enabled != lastObservedToggleState else { return }
+        lastObservedToggleState = enabled
+        transientCooldownUntil = nil
     }
 
     /// Returns a word-timed `LyricsDocument` from AMLL if available, or `nil` when not found / unavailable.
@@ -58,25 +104,95 @@ actor AMLLLyricsClient {
             rememberHit(fromDisk, for: songID)
             return fromDisk
         }
-        guard !cachedOnly else { return nil }
-        loadMissIndexIfNeeded()
-        if let missedAt = memoryMisses[songID], Date().timeIntervalSince(missedAt) < negativeTTL {
+        if cachedOnly {
+            sawOfflineRead = true
             return nil
         }
-
-        if let existing = inFlight[songID] {
-            return await existing.value
+        if sawOfflineRead {
+            sawOfflineRead = false
+            transientCooldownUntil = nil
         }
-
-        let task = Task<LyricsDocument?, Never> {
-            await self.fetchAndStore(songID: songID)
+        let currentTime = now()
+        loadMissIndexIfNeeded(now: currentTime)
+        if let missedAt = memoryMisses[songID], currentTime.timeIntervalSince(missedAt) < negativeTTL {
+            return nil
         }
-        inFlight[songID] = task
-        let result = await task.value
-        if inFlight[songID] == task {
+        if let cooldownUntil = transientCooldownUntil {
+            if currentTime < cooldownUntil {
+                return nil
+            }
+            transientCooldownUntil = nil
+        }
+        guard !Task.isCancelled else { return nil }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                enqueueWaiter(
+                    songID: songID,
+                    waiterID: waiterID,
+                    isCancelled: Task.isCancelled,
+                    continuation: continuation
+                )
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(songID: songID, waiterID: waiterID) }
+        }
+    }
+
+    private func enqueueWaiter(
+        songID: Int64,
+        waiterID: UUID,
+        isCancelled: Bool,
+        continuation: CheckedContinuation<LyricsDocument?, Never>
+    ) {
+        guard !isCancelled else {
+            continuation.resume(returning: nil)
+            return
+        }
+        if var entry = inFlight[songID] {
+            entry.waiters[waiterID] = continuation
+            inFlight[songID] = entry
+            return
+        }
+        let entryID = UUID()
+        let task = Task<Void, Never> {
+            await self.runFetch(songID: songID, entryID: entryID)
+        }
+        inFlight[songID] = InFlightEntry(
+            id: entryID,
+            task: task,
+            waiters: [waiterID: continuation]
+        )
+    }
+
+    private func cancelWaiter(songID: Int64, waiterID: UUID) {
+        guard var entry = inFlight[songID],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        continuation.resume(returning: nil)
+        if entry.waiters.isEmpty {
             inFlight.removeValue(forKey: songID)
+            entry.task.cancel()
+        } else {
+            inFlight[songID] = entry
         }
-        return result
+    }
+
+    private func runFetch(songID: Int64, entryID: UUID) async {
+        let outcome = await Self.downloadWordTimedTTML(
+            songID: songID,
+            endpoints: endpoints,
+            session: session,
+            requestTimeout: requestTimeout
+        )
+        let result = recordResult(outcome, for: songID)
+        guard let entry = inFlight[songID], entry.id == entryID else { return }
+        inFlight.removeValue(forKey: songID)
+        for continuation in entry.waiters.values {
+            continuation.resume(returning: result)
+        }
     }
 
     private func cachedInMemory(_ songID: Int64) -> LyricsDocument? {
@@ -100,6 +216,7 @@ actor AMLLLyricsClient {
     private func recordResult(_ outcome: FetchOutcome, for songID: Int64) -> LyricsDocument? {
         switch outcome {
         case .hit(let data, let document):
+            transientCooldownUntil = nil
             saveDiskHit(data, songID: songID)
             rememberHit(document, for: songID)
             if memoryMisses.removeValue(forKey: songID) != nil {
@@ -107,10 +224,16 @@ actor AMLLLyricsClient {
             }
             return document
         case .notFound:
-            memoryMisses[songID] = Date()
+            transientCooldownUntil = nil
+            memoryMisses[songID] = now()
             pruneAndPersistMissIndex()
             return nil
         case .transientFailure:
+            if transientCooldownTTL > 0 {
+                transientCooldownUntil = now().addingTimeInterval(transientCooldownTTL)
+            }
+            return nil
+        case .cancelled:
             return nil
         }
     }
@@ -119,33 +242,35 @@ actor AMLLLyricsClient {
         case hit(Data, LyricsDocument)
         case notFound
         case transientFailure
-    }
-
-    private func fetchAndStore(songID: Int64) async -> LyricsDocument? {
-        let outcome = await Self.downloadWordTimedTTML(songID: songID, endpoints: endpoints, session: session)
-        return recordResult(outcome, for: songID)
+        case cancelled
     }
 
     private static func downloadWordTimedTTML(
         songID: Int64,
         endpoints: [@Sendable (Int64) -> URL?],
-        session: URLSession
+        session: URLSession,
+        requestTimeout: TimeInterval
     ) async -> FetchOutcome {
         var sawNotFound = false
         for makeURL in endpoints {
-            if Task.isCancelled { return .transientFailure }
+            if Task.isCancelled { return .cancelled }
             guard let url = makeURL(songID) else { continue }
             var request = URLRequest(url: url)
-            request.timeoutInterval = Self.requestTimeout
+            request.timeoutInterval = requestTimeout
             request.setValue("application/ttml+xml, application/xml, text/xml;q=0.9, */*;q=0.1", forHTTPHeaderField: "Accept")
             do {
                 let (data, response) = try await session.data(for: request)
+                if Task.isCancelled { return .cancelled }
                 guard let http = response as? HTTPURLResponse else { continue }
                 switch http.statusCode {
                 case 200:
-                    let document = LyricsDocument.parseTTML(data, source: "AMLL 逐词库")
-                    if document.hasWordTimings {
-                        return .hit(data, document)
+                    let parsed = LyricsDocument.parseTTMLResult(data, source: "AMLL 逐词库")
+                    if parsed.document.hasWordTimings {
+                        return .hit(data, parsed.document)
+                    }
+                    guard parsed.isValidTTML else {
+                        // Non-TTML 200 payload (e.g. captive portal HTML): fall back to secondary mirror.
+                        continue
                     }
                     // File exists in AMLL DB but has no word-level timings: treat as miss.
                     return .notFound
@@ -155,11 +280,16 @@ actor AMLLLyricsClient {
                 default:
                     continue
                 }
+            } catch is CancellationError {
+                return .cancelled
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return .cancelled
             } catch {
-                if Task.isCancelled { return .transientFailure }
+                if Task.isCancelled { return .cancelled }
                 continue
             }
         }
+        if Task.isCancelled { return .cancelled }
         return sawNotFound ? .notFound : .transientFailure
     }
 
@@ -190,26 +320,25 @@ actor AMLLLyricsClient {
         try? data.write(to: hitFileURL(for: songID), options: .atomic)
     }
 
-    private func loadMissIndexIfNeeded() {
+    private func loadMissIndexIfNeeded(now currentTime: Date) {
         guard !didLoadMissIndex else { return }
         didLoadMissIndex = true
         guard let data = try? Data(contentsOf: missIndexURL),
               let raw = try? JSONDecoder().decode([String: TimeInterval].self, from: data) else {
             return
         }
-        let now = Date()
         for (key, timestamp) in raw {
             guard let id = Int64(key) else { continue }
             let date = Date(timeIntervalSince1970: timestamp)
-            if now.timeIntervalSince(date) < negativeTTL {
+            if currentTime.timeIntervalSince(date) < negativeTTL {
                 memoryMisses[id] = date
             }
         }
     }
 
     private func pruneAndPersistMissIndex() {
-        let now = Date()
-        memoryMisses = memoryMisses.filter { now.timeIntervalSince($0.value) < negativeTTL }
+        let currentTime = now()
+        memoryMisses = memoryMisses.filter { currentTime.timeIntervalSince($0.value) < negativeTTL }
         if memoryMisses.count > 2048 {
             let kept = memoryMisses.sorted { $0.value > $1.value }.prefix(1024)
             memoryMisses = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })

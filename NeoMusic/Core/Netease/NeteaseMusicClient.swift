@@ -414,13 +414,20 @@ final class NeteaseMusicClient: Sendable {
         do {
             let response: Response = try await read("/api/song/lyric/v1",
                 ["id": id, "lv": -1, "tv": -1, "yv": -1, "rv": -1, "kv": -1], credential)
-            let original = LyricsDocument.augment(response.lrc?.lyric ?? "", yrc: response.yrc?.lyric ?? "")
-            let yrcTranslation = response.ytlrc?.lyric?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let translation = (!yrcTranslation.isEmpty && original.contains("<"))
-                ? (response.ytlrc?.lyric ?? "")
-                : (response.tlyric?.lyric ?? "")
+            let augmented = LyricsDocument.augmentWithClock(response.lrc?.lyric ?? "", yrc: response.yrc?.lyric ?? "")
+            let lrcTranslation = response.tlyric?.lyric ?? ""
+            let yrcTranslation = response.ytlrc?.lyric ?? ""
+            let hasLRCTranslation = !lrcTranslation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasYRCTranslation = !yrcTranslation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let translation: String
+            switch augmented.clock {
+            case .originalLRC:
+                translation = hasLRCTranslation ? lrcTranslation : yrcTranslation
+            case .standaloneYRC:
+                translation = hasYRCTranslation ? yrcTranslation : lrcTranslation
+            }
             return .init(
-                original: original,
+                original: augmented.text,
                 translation: translation,
                 timingChecked: true,
                 timingVersion: NeteaseMusicLyrics.currentTimingVersion
