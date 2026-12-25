@@ -90,6 +90,7 @@ struct NeteaseMusicStream: Sendable {
 struct NeteaseMusicLyrics: Codable, Sendable {
     let original: String
     let translation: String
+    var timingChecked: Bool? = nil
 }
 enum NeteaseMusicError: LocalizedError {
     case unavailable

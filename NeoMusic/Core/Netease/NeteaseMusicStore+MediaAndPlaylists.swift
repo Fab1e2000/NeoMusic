@@ -92,14 +92,23 @@ extension NeteaseMusicStore {
         try Task.checkCancellation()
         guard let userID else { throw NeteaseAccountError.authenticationRequired }
         if let cached = lyricCache[songID] { return cached }
+        let offline = isOffline
         let scope = String(userID), key = "lyrics:\(songID)"
         let (lyrics, needsSave) = try await run { [pages, client] credential in
-            if let cached = try? await pages.load(NeteaseMusicLyrics.self, scope: scope, key: key) {
+            let cached = try? await pages.load(NeteaseMusicLyrics.self, scope: scope, key: key)
+            try Task.checkCancellation()
+            if let cached, offline || cached.timingChecked == true { return (cached, false) }
+            do {
+                let fresh = try await client.lyrics(id: songID, credential: credential)
+                if fresh.original.isEmpty, let cached { return (cached, false) }
+                return (fresh, true)
+            } catch NeteaseAccountError.authenticationRequired {
+                throw NeteaseAccountError.authenticationRequired
+            } catch {
                 try Task.checkCancellation()
+                guard let cached else { throw error }
                 return (cached, false)
             }
-            try Task.checkCancellation()
-            return (try await client.lyrics(id: songID, credential: credential), true)
         }
         lyricCache[songID] = lyrics
         if needsSave { save(lyrics, key: key) }

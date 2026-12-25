@@ -139,10 +139,19 @@ extension LyricsDocument {
     }
 }
 
+// FrontAM 0.4.8 has line timing only. The concrete method on newer
+// PlayerLyricLine takes precedence. Remove this fallback once the pin advances.
+private protocol LineTimingOnly {}
+extension PlayerLyricLine: LineTimingOnly {}
+private extension LineTimingOnly {
+    func addingWordTimings(_ timings: [(text: String, start: TimeInterval, end: TimeInterval)]) -> Self { self }
+}
+
 extension LyricsDocument {
     var playerLyrics: PlayerLyrics {
         PlayerLyrics(lines: lines.map {
             PlayerLyricLine(id: $0.id, time: $0.time, text: $0.text, translation: $0.translation)
+                .addingWordTimings($0.words.map { ($0.text, $0.start, $0.end) })
         }, plainText: plainText, source: source)
     }
 }
