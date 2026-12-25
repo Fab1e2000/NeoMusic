@@ -410,12 +410,21 @@ final class NeteaseMusicClient: Sendable {
     }
     @concurrent func lyrics(id: Int64, credential: NeteaseCredential) async throws -> NeteaseMusicLyrics {
         struct Text: Decodable { let lyric: String? }
-        struct Response: Decodable { let lrc: Text?; let tlyric: Text?; let yrc: Text? }
+        struct Response: Decodable { let lrc: Text?; let tlyric: Text?; let yrc: Text?; let ytlrc: Text? }
         do {
             let response: Response = try await read("/api/song/lyric/v1",
                 ["id": id, "lv": -1, "tv": -1, "yv": -1, "rv": -1, "kv": -1], credential)
             let original = LyricsDocument.augment(response.lrc?.lyric ?? "", yrc: response.yrc?.lyric ?? "")
-            return .init(original: original, translation: response.tlyric?.lyric ?? "", timingChecked: true)
+            let yrcTranslation = response.ytlrc?.lyric?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let translation = (!yrcTranslation.isEmpty && original.contains("<"))
+                ? (response.ytlrc?.lyric ?? "")
+                : (response.tlyric?.lyric ?? "")
+            return .init(
+                original: original,
+                translation: translation,
+                timingChecked: true,
+                timingVersion: NeteaseMusicLyrics.currentTimingVersion
+            )
         } catch NeteaseAccountError.authenticationRequired {
             throw NeteaseAccountError.authenticationRequired
         } catch {

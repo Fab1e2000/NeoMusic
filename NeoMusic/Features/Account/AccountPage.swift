@@ -15,7 +15,9 @@ struct AccountPage: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(PlaylistLibrary.self) private var playlistLibrary: PlaylistLibrary?
+    @Environment(PlayerLyricsController.self) private var lyricsController: PlayerLyricsController?
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
+    @AppStorage(AppDefaultsKey.amllLyricsEnabled) private var amllLyricsEnabled = false
     @AppStorage(AppTabOrder.storageKey) private var storedTabOrder = AppTabOrder.defaultRaw
     @AppStorage(AppTabOrder.hiddenKey) private var storedTabHidden: String?
     @State private var path: [AccountRoute]
@@ -68,6 +70,20 @@ struct AccountPage: View {
                         }
                         .accessibilityIdentifier("account.cache")
                     }
+                }
+
+                Section {
+                    Toggle(isOn: $amllLyricsEnabled) {
+                        SettingsRowLabel(
+                            title: "AMLL 逐词歌词库",
+                            systemImage: "quote.bubble"
+                        )
+                    }
+                    .accessibilityIdentifier("account.amllLyrics")
+                } header: {
+                    Text("歌词")
+                } footer: {
+                    Text("开启后优先使用网易云官方逐词歌词；未提供时自动从开源 AMLL 词库匹配逐词歌词，未命中则回退普通歌词。")
                 }
 
                 Section {
@@ -183,6 +199,9 @@ struct AccountPage: View {
         }
         .onChange(of: account.profile?.userID) { previous, current in
             if previous != nil, current == nil, path.last != .login { path.removeAll() }
+        }
+        .onChange(of: amllLyricsEnabled) { _, _ in
+            Task { await lyricsController?.invalidateRemoteLyrics() }
         }
     }
 

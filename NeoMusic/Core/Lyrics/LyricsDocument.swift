@@ -25,6 +25,12 @@ struct LyricsDocument: Equatable, Sendable {
                 && $0.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
+    var hasWordTimings: Bool {
+        lines.contains { !$0.words.isEmpty }
+    }
+    var hasTranslation: Bool {
+        lines.contains { !$0.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
 
     private struct ParsedEntry {
         let words: [LyricsWord]
@@ -460,10 +466,10 @@ struct LyricsDocument: Equatable, Sendable {
         }
     }
 
-    private static func nearbyText(in lines: [TimedText], at ms: Int) -> ArraySlice<TimedText> {
+    private static func nearbyText(in lines: [TimedText], at ms: Int, toleranceMS: Int = translationMatchToleranceMS) -> ArraySlice<TimedText> {
         var lower = 0
         var upper = lines.count
-        let earliest = ms - translationMatchToleranceMS
+        let earliest = ms - toleranceMS
         while lower < upper {
             let middle = lower + (upper - lower) / 2
             if lines[middle].ms < earliest {
@@ -472,7 +478,7 @@ struct LyricsDocument: Equatable, Sendable {
                 upper = middle
             }
         }
-        return lines[lower...].prefix { $0.ms - ms <= translationMatchToleranceMS }
+        return lines[lower...].prefix { $0.ms - ms <= toleranceMS }
     }
 
     private static func deduplicated(_ values: [String]) -> [String] {
@@ -480,7 +486,11 @@ struct LyricsDocument: Equatable, Sendable {
         return values.filter { seen.insert($0).inserted }
     }
 
-    private static func attachTranslations(_ baseLines: [LyricsLine], from translatedLines: [LyricsLine]) -> [LyricsLine] {
+    static func attachTranslations(
+        _ baseLines: [LyricsLine],
+        from translatedLines: [LyricsLine],
+        toleranceMS: Int = translationMatchToleranceMS
+    ) -> [LyricsLine] {
         let nonEmptyTranslated = timedText(translatedLines)
         let eligibleBase = timedText(baseLines)
         var matchedByBaseIndex: [String] = Array(repeating: "", count: baseLines.count)
@@ -496,9 +506,9 @@ struct LyricsDocument: Equatable, Sendable {
             var candidates: [CandidatePair] = []
             candidates.reserveCapacity(nonEmptyTranslated.count * 2)
             for (transPos, item) in nonEmptyTranslated.enumerated() {
-                for candidate in nearbyText(in: eligibleBase, at: item.ms) where candidate.text != item.text {
+                for candidate in nearbyText(in: eligibleBase, at: item.ms, toleranceMS: toleranceMS) where candidate.text != item.text {
                     let distance = abs(candidate.ms - item.ms)
-                    if distance <= translationMatchToleranceMS {
+                    if distance <= toleranceMS {
                         candidates.append(CandidatePair(
                             baseIndex: candidate.index,
                             transPosition: transPos,
@@ -800,7 +810,7 @@ extension LyricsDocument {
 
         var exactCandidates: [String: [Candidate]] = [:]
         var relaxedCandidates: [String: [Candidate]] = [:]
-        var fallback: [String] = []
+        var fallbackEntries: [(startMS: Int, endMS: Int, spans: [Span])] = []
 
         for rawRow in yrc.split(whereSeparator: \.isNewline) {
             let row = trimWhitespace(rawRow)
@@ -817,9 +827,22 @@ extension LyricsDocument {
             if !relaxed.isEmpty {
                 relaxedCandidates[relaxed, default: []].append((ms, spans))
             }
-            fallback.append("[\(tag(ms))]" + spans.map {
+            let endMS = max(ms + lineDuration, spans.last?.end ?? ms)
+            fallbackEntries.append((ms, endMS, spans))
+        }
+
+        fallbackEntries.sort { $0.startMS < $1.startMS }
+        var fallback: [String] = []
+        fallback.reserveCapacity(fallbackEntries.count)
+        var previousEndMS: Int?
+        for entry in fallbackEntries {
+            if let prev = previousEndMS, entry.startMS - prev > 4000 {
+                fallback.append("[\(tag(prev))]")
+            }
+            fallback.append("[\(tag(entry.startMS))]" + entry.spans.map {
                 "<\(tag($0.start))>\($0.text)<\(tag($0.end))>"
             }.joined())
+            previousEndMS = max(previousEndMS ?? entry.endMS, entry.endMS)
         }
 
         if original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -864,7 +887,8 @@ extension LyricsDocument {
         }
 
         let maxMatchToleranceMS = 1000.0
-        return original.components(separatedBy: "\n").map { row in
+        var matchedLines = 0
+        let augmented = original.components(separatedBy: "\n").map { row in
             let token = parseLineTokens(row[...])
             guard token.times.count == 1, let time = token.times.first,
                   let end = row.firstIndex(of: "]") else { return row }
@@ -875,6 +899,7 @@ extension LyricsDocument {
                let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
                abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: false) {
+                matchedLines += 1
                 return formatted
             }
 
@@ -884,10 +909,18 @@ extension LyricsDocument {
                let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
                abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: true) {
+                matchedLines += 1
                 return formatted
             }
 
             return row
         }.joined(separator: "\n")
+
+        // When LRC uses compressed multi-timestamp rows or merges multiple YRC phrases into one line,
+        // 1-to-1 LRC matching drops most/all official YRC timings. Fall back to the complete YRC stream.
+        if !fallback.isEmpty && (matchedLines == 0 || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)) {
+            return fallback.joined(separator: "\n")
+        }
+        return augmented
     }
 }

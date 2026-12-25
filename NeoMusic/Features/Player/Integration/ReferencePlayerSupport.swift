@@ -17,6 +17,11 @@ import Observation
         cachedSource = source
         return source
     }
+
+    func invalidateRemoteLyrics() async {
+        await reader.invalidateCache()
+        contentRevision &+= 1
+    }
 }
 
 typealias ReferenceLibrary = PlayerLyricsController
@@ -33,6 +38,11 @@ actor PlayerLyricsStoreAdapter {
     func configureRemoteLyrics(_ load: @escaping @MainActor @Sendable (String) async throws -> LyricsDocument) {
         configurationRevision &+= 1
         remoteLyrics = load
+        cache.removeAll()
+    }
+
+    func invalidateCache() {
+        configurationRevision &+= 1
         cache.removeAll()
     }
     private let resolve: @MainActor @Sendable (String) -> URL?

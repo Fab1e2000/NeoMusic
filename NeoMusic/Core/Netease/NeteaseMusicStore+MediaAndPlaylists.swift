@@ -97,7 +97,9 @@ extension NeteaseMusicStore {
         let (lyrics, needsSave) = try await run { [pages, client] credential in
             let cached = try? await pages.load(NeteaseMusicLyrics.self, scope: scope, key: key)
             try Task.checkCancellation()
-            if let cached, offline || cached.timingChecked == true { return (cached, false) }
+            let hasCurrentTiming = cached?.timingVersion == NeteaseMusicLyrics.currentTimingVersion
+                || (cached?.timingChecked == true && cached?.original.contains("<") == true)
+            if let cached, offline || hasCurrentTiming { return (cached, false) }
             do {
                 let fresh = try await client.lyrics(id: songID, credential: credential)
                 if fresh.original.isEmpty, let cached { return (cached, false) }

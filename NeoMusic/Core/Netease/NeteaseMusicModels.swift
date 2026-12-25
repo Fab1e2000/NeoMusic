@@ -88,9 +88,11 @@ struct NeteaseMusicStream: Sendable {
     }
 }
 struct NeteaseMusicLyrics: Codable, Sendable {
+    static let currentTimingVersion = 2
     let original: String
     let translation: String
     var timingChecked: Bool? = nil
+    var timingVersion: Int? = nil
 }
 enum NeteaseMusicError: LocalizedError {
     case unavailable

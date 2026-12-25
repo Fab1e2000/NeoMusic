@@ -75,6 +75,27 @@ final class TimedLyricsTests: XCTestCase {
         XCTAssertEqual(line3.words, [])
     }
 
+    func testYRCFallsBackToStandaloneStreamWhenLRCIsCompressedOrSplitDifferently() throws {
+        // Modeled on NetEase classic songs like 《一眼万年》 where LRC uses compressed [t1][t2]
+        // repeat rows and merges multiple phrases into one line while official YRC splits them cleanly.
+        let original = """
+        [01:53.21][00:17.23]泪 有点咸 有点甜 你的胸膛吻着我的侧脸
+        [02:01.16][00:25.12]回头看踏过的雪 慢慢融化成草原
+        """
+        let yrc = """
+        [17210,2897](17210,130,0)泪(17340,635,0)有(17975,245,0)点(18220,375,0)咸(18595,380,0)有(18975,255,0)点(19230,877,0)甜
+        [20710,1010](20710,250,0)你(20960,125,0)的(21085,380,0)胸(21465,255,0)膛
+        [21720,2765](21720,260,0)吻(21980,130,0)着(22240,490,0)我(22730,255,0)的(22985,630,0)侧(23615,870,0)脸
+        [25210,3270](25210,500,0)回(25710,260,0)头(25970,260,0)看(26230,500,0)踏(26730,255,0)过(26985,500,0)的(27485,995,0)雪
+        """
+        let tagged = LyricsDocument.augment(original, yrc: yrc)
+        let doc = LyricsDocument.parse(tagged)
+        XCTAssertTrue(doc.hasWordTimings)
+        XCTAssertEqual(doc.lines.map(\.text), ["泪有点咸有点甜", "你的胸膛", "吻着我的侧脸", "回头看踏过的雪"])
+        XCTAssertEqual(doc.lines.first?.words.first, .init(text: "泪", start: 17.21, end: 17.34))
+        XCTAssertEqual(doc.lines.last?.words.last, .init(text: "雪", start: 27.485, end: 28.48))
+    }
+
     func testEnhancedLRCSupportsImplicitOpeningAndOpenFinalWord() throws {
         let doc = LyricsDocument.parse("""
         [00:01.00]春<00:01.50>风<00:02.00>
@@ -218,4 +239,185 @@ final class TimedLyricsTests: XCTestCase {
         賭博的音響
         """)
     }
+
+    func testTTMLParserHandlesWordTimingsSpacesTranslationsAndSkipsBackgroundVocals() throws {
+        let ttml = #"""
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word">
+          <body dur="0:30.000">
+            <div begin="1.000" end="25.000">
+              <p begin="00:01.000" end="00:02.500" itunes:key="L1">
+                <span begin="00:01.000" end="00:01.500">Come</span> <span begin="00:01.500" end="00:02.500">on</span><span ttm:role="x-bg" begin="00:01.600" end="00:02.400"><span begin="00:01.600" end="00:02.400">(yeah)</span></span><span ttm:role="x-roman">kam on</span><span ttm:role="x-translation" xml:lang="en">Let's go</span><span ttm:role="x-translation" xml:lang="zh-CN">来吧</span>
+              </p>
+              <p begin="8.500" end="10.200" itunes:key="L2">
+                <span begin="8.500" end="9.100">春</span><span begin="9.050" end="10.200">风</span>
+              </p>
+              <p begin="11.000" end="12.500" itunes:key="L3" xmlns:tts="http://www.w3.org/ns/ttml#styling">
+                <span begin="11.000" end="12.500"><span tts:ruby="base">桜</span><span tts:ruby="text">さくら</span></span>
+              </p>
+              <p begin="12.000" end="13.000" ttm:role="x-bg"><span begin="12.000" end="13.000">(bg)</span></p>
+            </div>
+          </body>
+        </tt>
+        """#
+        let doc = LyricsDocument.parseTTML(ttml)
+        XCTAssertTrue(doc.hasWordTimings)
+        XCTAssertEqual(doc.source, "AMLL 逐词库")
+        // Line 0: "Come on", Line 1: interlude cue (gap 6.0s > 4.0s), Line 2: "春风", Line 3: "桜" (ruby text & x-bg skipped)
+        XCTAssertEqual(doc.lines.count, 4)
+        XCTAssertEqual(doc.lines[0].text, "Come on")
+        XCTAssertEqual(doc.lines[0].translation, "来吧")
+        XCTAssertEqual(doc.lines[0].words, [
+            .init(text: "Come", start: 1.0, end: 1.5),
+            .init(text: " on", start: 1.5, end: 2.5),
+        ])
+        XCTAssertEqual(doc.lines[1].text, "")
+        XCTAssertEqual(doc.lines[1].time, 2.5, accuracy: 0.001)
+        XCTAssertEqual(doc.lines[2].text, "春风")
+        XCTAssertEqual(doc.lines[2].words.count, 2)
+        // Slight 50ms overlap (9.100 vs 9.050) is repaired cleanly.
+        XCTAssertEqual(doc.lines[2].words[0], .init(text: "春", start: 8.5, end: 9.05))
+        XCTAssertEqual(doc.lines[2].words[1], .init(text: "风", start: 9.05, end: 10.2))
+        XCTAssertEqual(doc.lines[3].text, "桜")
+        XCTAssertEqual(doc.lines[3].words, [.init(text: "桜", start: 11.0, end: 12.5)])
+    }
+
+    @MainActor func testAMLLFallbackRespectsPriorityOrderAndMirrorDiskCache() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "amll-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sampleTTML = #"""
+        <tt xmlns="http://www.w3.org/ns/ttml" itunes:timing="Word" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+          <body><div>
+            <p begin="1.000" end="2.000"><span begin="1.000" end="1.400">春</span><span begin="1.400" end="2.000">风</span></p>
+          </div></body>
+        </tt>
+        """#
+        let lineOnlyTTML = #"""
+        <tt xmlns="http://www.w3.org/ns/ttml">
+          <body><div><p begin="1.000" end="2.000">只有逐行</p></div></body>
+        </tt>
+        """#
+
+        final class MockState: @unchecked Sendable {
+            var requests: [URL] = []
+        }
+        let state = MockState()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AMLLMockURLProtocol.self]
+        AMLLMockURLProtocol.handler = { request in
+            let url = request.url!
+            state.requests.append(url)
+            let path = url.absoluteString
+            if path.contains("primary.test/101.ttml") {
+                return (503, Data())
+            }
+            if path.contains("fallback.test/101.ttml") {
+                return (200, Data(sampleTTML.utf8))
+            }
+            if path.contains("primary.test/404.ttml") {
+                return (404, Data())
+            }
+            if path.contains("primary.test/202.ttml") {
+                return (200, Data(lineOnlyTTML.utf8))
+            }
+            return (404, Data())
+        }
+        defer { AMLLMockURLProtocol.handler = nil }
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let client = AMLLLyricsClient(
+            session: session,
+            cacheDirectory: tempDir,
+            endpoints: [
+                { URL(string: "https://primary.test/\($0).ttml") },
+                { URL(string: "https://fallback.test/\($0).ttml") },
+            ]
+        )
+
+        // Priority 1: Official NetEase word-timed lyrics always win without querying AMLL.
+        let officialWordTimed = LyricsDocument.parse("[00:01.00]<00:01.00>官<00:01.50>方<00:02.00>")
+        let p1 = await OnlineMusicIntegration.resolveAMLLFallbackIfNeeded(
+            songID: 101,
+            baseDocument: officialWordTimed,
+            enabled: true,
+            client: client
+        )
+        XCTAssertEqual(p1, officialWordTimed)
+        XCTAssertTrue(state.requests.isEmpty)
+
+        // Disabled toggle: ordinary lyrics stay untouched without querying AMLL.
+        let ordinaryNetease = LyricsDocument.merge(original: "[00:01.00]春风", translation: "[00:01.10]Spring Breeze", source: "网易云音乐")
+        let disabled = await OnlineMusicIntegration.resolveAMLLFallbackIfNeeded(
+            songID: 101,
+            baseDocument: ordinaryNetease,
+            neteaseTranslation: "[00:01.10]Spring Breeze",
+            enabled: false,
+            client: client
+        )
+        XCTAssertEqual(disabled, ordinaryNetease)
+        XCTAssertTrue(state.requests.isEmpty)
+
+        // Priority 2: AMLL enabled + NetEase line-only -> primary 503 falls back to mirror 200 & inherits NetEase translation.
+        let p2 = await OnlineMusicIntegration.resolveAMLLFallbackIfNeeded(
+            songID: 101,
+            baseDocument: ordinaryNetease,
+            neteaseTranslation: "[00:01.10]Spring Breeze",
+            enabled: true,
+            client: client
+        )
+        XCTAssertEqual(p2.source, "AMLL 逐词库")
+        XCTAssertTrue(p2.hasWordTimings)
+        XCTAssertEqual(p2.lines.first?.words.map(\.text), ["春", "风"])
+        XCTAssertEqual(p2.lines.first?.translation, "Spring Breeze")
+        XCTAssertEqual(state.requests.count, 2)
+
+        // Disk cache: a fresh client reading the same cache directory resolves offline without network requests.
+        let offlineClient = AMLLLyricsClient(session: session, cacheDirectory: tempDir, endpoints: [])
+        let cached = await offlineClient.wordTimedLyrics(songID: 101, cachedOnly: true)
+        XCTAssertEqual(cached?.lines.first?.words.map(\.text), ["春", "风"])
+
+        // Priority 3 (404 miss): stops at primary 404 (does not hit fallback mirror) and caches negative result.
+        let beforeMiss = state.requests.count
+        let miss1 = await OnlineMusicIntegration.resolveAMLLFallbackIfNeeded(
+            songID: 404,
+            baseDocument: ordinaryNetease,
+            enabled: true,
+            client: client
+        )
+        XCTAssertEqual(miss1, ordinaryNetease)
+        XCTAssertEqual(state.requests.count, beforeMiss + 1)
+
+        let miss2 = await OnlineMusicIntegration.resolveAMLLFallbackIfNeeded(
+            songID: 404,
+            baseDocument: ordinaryNetease,
+            enabled: true,
+            client: client
+        )
+        XCTAssertEqual(miss2, ordinaryNetease)
+        XCTAssertEqual(state.requests.count, beforeMiss + 1)
+
+        // Priority 3 (AMLL file without word timings): rejects line-only AMLL and keeps ordinary NetEase lyrics.
+        let lineOnlyFallback = await OnlineMusicIntegration.resolveAMLLFallbackIfNeeded(
+            songID: 202,
+            baseDocument: ordinaryNetease,
+            enabled: true,
+            client: client
+        )
+        XCTAssertEqual(lineOnlyFallback, ordinaryNetease)
+    }
+}
+
+private final class AMLLMockURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let (status, data) = Self.handler?(request) ?? (404, Data())
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }
