@@ -107,6 +107,7 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var backendReadyTask: Task<Void, Never>?
     @ObservationIgnored private var notifications: [NSObjectProtocol] = []
     @ObservationIgnored private let activateSession: @Sendable () async throws -> Bool
+    @ObservationIgnored private let usesDefaultSessionActivation: Bool
     @ObservationIgnored private(set) var activation: Task<Void, Never>?
     @ObservationIgnored private var playRequested = false
     @ObservationIgnored private(set) var isPlaybackConfirmed = false
@@ -149,8 +150,9 @@ struct PlaybackResource: Sendable {
         }
     }
 
-    init(backend: PlaybackAudioBackend = PlaybackAudioBackend(), activateSession: @escaping @Sendable () async throws -> Bool = LocalPlaybackEngine.activateAudioSession) {
-        self.activateSession = activateSession
+    init(backend: PlaybackAudioBackend = PlaybackAudioBackend(), activateSession: (@Sendable () async throws -> Bool)? = nil) {
+        self.usesDefaultSessionActivation = activateSession == nil
+        self.activateSession = activateSession ?? LocalPlaybackEngine.activateAudioSession
         self.backend = backend
         Self.registerEngine(self)
         self.backendReadyTask = Task { @PlaybackAudioActor [weak self, backend] in
@@ -190,6 +192,7 @@ struct PlaybackResource: Sendable {
         notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self, weak backend] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            PlaybackAudioSessionCoordinator.invalidatePlaybackSession()
             backend?.suppressPlaybackForUnavailableRoute()
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -594,6 +597,17 @@ struct PlaybackResource: Sendable {
             onStateChange?()
             return
         }
+        if usesDefaultSessionActivation, PlaybackAudioSessionCoordinator.canFastResumePlayback() {
+            cancelActivation()
+            isPlaying = true
+            let gen = generation
+            let seq = nextTransportSequence()
+            enqueueBackend { backend in
+                backend.play(generation: gen, sequence: seq)
+            }
+            onStateChange?()
+            return
+        }
         guard !isActivating else { return }
         let token = generation
         let activate = activateSession
@@ -633,6 +647,7 @@ struct PlaybackResource: Sendable {
     }
 
     private func activationDidFail() {
+        PlaybackAudioSessionCoordinator.invalidatePlaybackSession()
         if reportsActivationFailure { error = "暂时无法播放，请稍后再试" }
         pause()
     }
@@ -649,6 +664,7 @@ struct PlaybackResource: Sendable {
     }
 
     func handleMediaServicesWereReset() {
+        PlaybackAudioSessionCoordinator.invalidatePlaybackSession()
         AppLogger.playback.notice("engine.session.media_services_reset")
         let shouldResume = playRequested || isPlaying || isActivating
         let hadItem = hasLoadedItem
@@ -705,6 +721,7 @@ struct PlaybackResource: Sendable {
 
     func handleInterruption(began: Bool, shouldResume: Bool = false) {
         if began {
+            PlaybackAudioSessionCoordinator.invalidatePlaybackSession()
             autoMixHandoff = nil
             if !interrupted { resumeAfterInterruption = playRequested }
             interrupted = true
@@ -717,7 +734,7 @@ struct PlaybackResource: Sendable {
             let gen = generation
             let seq = nextTransportSequence()
             enqueueBackend { backend in
-                backend.pause(generation: gen, sequence: seq)
+                backend.pause(generation: gen, sequence: seq, immediate: true)
             }
             onStateChange?()
         } else {
@@ -782,6 +799,23 @@ private enum PlaybackAudioSessionCoordinator {
     private static var pendingOperation: Task<Void, Never>?
     private static var activePlaybackActivations = 0
     private static var hasConfiguredPlaybackCategory = false
+    private nonisolated static let fastResumeLock = NSLock()
+    private nonisolated(unsafe) static var playbackSessionActive = false
+
+    nonisolated static func canFastResumePlayback() -> Bool {
+        let active = fastResumeLock.withLock { playbackSessionActive }
+        guard active else { return false }
+        let session = AVAudioSession.sharedInstance()
+        return session.category == .playback && !session.isOtherAudioPlaying
+    }
+
+    nonisolated static func invalidatePlaybackSession() {
+        fastResumeLock.withLock { playbackSessionActive = false }
+    }
+
+    private nonisolated static func markPlaybackSessionActive(_ active: Bool) {
+        fastResumeLock.withLock { playbackSessionActive = active }
+    }
 
     static func prepareVolumeSessionIfNeeded(
         isProtected: @escaping @Sendable () async -> Bool
@@ -812,10 +846,16 @@ private enum PlaybackAudioSessionCoordinator {
         defer { activePlaybackActivations = max(0, activePlaybackActivations - 1) }
         return try await runSerialized {
             try Task.checkCancellation()
+            if canFastResumePlayback() {
+                hasConfiguredPlaybackCategory = true
+                return true
+            }
             let activated = try await performPlaybackActivation()
-            if AVAudioSession.sharedInstance().category == .playback {
+            let isPlayback = AVAudioSession.sharedInstance().category == .playback
+            if isPlayback {
                 hasConfiguredPlaybackCategory = true
             }
+            markPlaybackSessionActive(activated && isPlayback)
             return activated
         }
     }

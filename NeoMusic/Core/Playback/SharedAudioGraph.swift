@@ -292,6 +292,11 @@
         engine.detach(node)
     }
 
+    var masterVolume: Float {
+        get { engine.mainMixerNode.outputVolume }
+        set { engine.mainMixerNode.outputVolume = min(max(newValue, 0), 1) }
+    }
+
     func startIfNeeded() throws {
         if !engine.isRunning {
             try startEngine(engine)
