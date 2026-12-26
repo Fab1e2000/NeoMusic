@@ -1313,7 +1313,7 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testRoamingStationsSkipRepeatAllAndNormalizeRepeatMode() async {
-        let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 0, isPlaying: false)
+        let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
         defer { model.shutdownPlayback() }
 
         let roamingKinds: [PlaybackQueueContinuation.Kind?] = [nil, .similarArtistRoaming, .similarSongRoaming]
@@ -1361,8 +1361,8 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(model.repeatMode, .all)
     }
 
-    func testHeartModeDisabledInRoamingAndQueueHeaderReflectsHeartMode() async {
-        let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false)
+    func testAutoplayDisabledInRoamingAndPreservesQueueSource() async {
+        let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
         defer { model.shutdownPlayback() }
         let source = NeoMusicPlaybackSource(model: model)
         model.recommendationOwner = { _ in "42" }
@@ -1386,7 +1386,9 @@ final class PlaybackTests: XCTestCase {
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertTrue(model.isAutomaticContinuationEnabled)
-        XCTAssertEqual(source.automaticContinuationDescription, "来自心动模式")
+        XCTAssertEqual(source.automaticContinuationDescription, "来自我的歌单")
+        XCTAssertEqual(source.automaticContinuationStartID, model.entryIDs.last)
+        XCTAssertEqual(source.upcomingQueueEntries.map { $0.song.id }, ["original", "rec-1"])
 
         model.toggleAutomaticContinuation()
         XCTAssertFalse(model.isAutomaticContinuationEnabled)
@@ -1495,7 +1497,7 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testDownloadedHeartModeCanOnlyBeTurnedOffOffline() async {
-        let model = NowPlayingModel(queue: [song("Music/download.flac"), song("original")], currentIndex: 0)
+        let model = NowPlayingModel(queue: [song("Music/download.flac"), song("original")], currentIndex: 0, defaults: autoplayTestDefaults())
         defer { model.shutdownPlayback() }
         model.sourceTitle = "我的歌单"
         model.isPlayingDownloadedResource = true

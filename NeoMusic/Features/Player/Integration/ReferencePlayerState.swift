@@ -25,9 +25,12 @@ import FrontAMPlayer
     var issue: String? { model.errorMessage }
     var isCrossfadeEnabled: Bool { model.isCrossfadeEnabled }
     var canAutomaticallyContinue: Bool { model.canAutomaticallyContinue }
-    var isAutomaticContinuationEnabled: Bool { model.isAutomaticContinuationEnabled }
+    var isAutomaticContinuationEnabled: Bool { model.autoplaySelected }
+    var autoplaySubtitle: String {
+        (model.continuation?.autoplayMode ?? .heart).queueSubtitle
+    }
     var automaticContinuationDescription: String {
-        let source = model.isAutomaticContinuationEnabled ? "心动模式" : model.playbackSourceTitle
+        let source = model.playbackSourceTitle
         return source.flatMap { $0.isEmpty ? nil : "来自\($0)" } ?? "接下来播放的歌曲"
     }
     var currentQueueIndex: Int { model.currentIndex }
@@ -120,6 +123,12 @@ import FrontAMPlayer
                              queueContinues: model.queueContinues, excludedIndex: handoffExcludedIndex)
     }
 
+    var automaticContinuationStartID: UUID? {
+        guard model.isAutomaticContinuationEnabled else { return nil }
+        let boundary = model.autoplayStartIndex
+        return upcomingQueueEntries.first { $0.queueIndex >= boundary }?.id
+    }
+
     var upcomingQueueEntries: [PlayerQueueEntry] {
         let version = upcomingQueueVersion
         let artRev = model.artworkRevision
@@ -132,7 +141,9 @@ import FrontAMPlayer
         }
         let interval = PerformanceDiagnostics.begin("QueueProjection")
         defer { PerformanceDiagnostics.end("QueueProjection", interval) }
-        let entries = upcomingIndices(limit: 20).compactMap { index -> PlayerQueueEntry? in
+        // Keep the original queue contiguous through the autoplay boundary, even for long albums.
+        let limit: Int? = model.continuation?.kind == .recommendations ? nil : 20
+        let entries = upcomingIndices(limit: limit).compactMap { index -> PlayerQueueEntry? in
             guard model.occurrences.indices.contains(index) else { return nil }
             let entry = model.occurrences[index]
             let song = entry.song

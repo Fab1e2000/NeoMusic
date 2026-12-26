@@ -4,6 +4,14 @@ import XCTest
 @testable import NeoMusic
 @testable import FrontAMPlayer
 
+extension XCTestCase {
+    func autoplayTestDefaults() -> UserDefaults {
+        let name = UUID().uuidString
+        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+        return UserDefaults(suiteName: name)!
+    }
+}
+
 @MainActor enum PlayerTestFixtures {
     @discardableResult nonisolated static func silentAudio(
         at url: URL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav"),

@@ -385,8 +385,10 @@ extension NeteaseHomeStore {
         return value
     }
 
+    var canRequestAutoplay: Bool { userID != nil && credential != nil }
+
     var canRequestHeartRecommendations: Bool {
-        userID != nil && credential != nil && (heroHeartPlaylistID ?? 0) > 0
+        canRequestAutoplay && (heroHeartPlaylistID ?? 0) > 0
     }
 
     func heartRecommendations(seedID: Int64) async throws -> [NeteaseMusicSong] {
@@ -835,6 +837,20 @@ extension NeteaseHomeStore {
         let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
         guard sessionScope.isCurrent(revision) else { throw CancellationError() }
         return try result.get()
+    }
+
+    func autoplaySimilarSongs(sourceType: NeteaseSimilarRoamingSourceType, sourceIDs: [Int64],
+                              excluding: Set<Int64>) async throws -> [NeteaseMusicSong] {
+        guard let credential else { throw NeteaseAccountError.authenticationRequired }
+        var seen = Set<Int64>()
+        let ids = Array(sourceIDs.filter { $0 > 0 && seen.insert($0).inserted }.prefix(3))
+        guard !ids.isEmpty else { return [] }
+        let songs = try await nextSimilarRoamingSongs(sourceType: sourceType, sourceIDs: ids, excluding: excluding)
+        guard songs.isEmpty else { return songs }
+        let radio = try await continuationBatch { [client] in
+            try await client.similarRoamingFM(sourceType: sourceType, sourceIDs: ids, credential: credential)
+        }
+        return radio.filter { !excluding.contains($0.id) }
     }
 
     func nextSimilarRoamingSongs(

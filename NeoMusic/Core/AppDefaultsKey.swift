@@ -1,4 +1,6 @@
 enum AppDefaultsKey {
+    static let autoplayEnabled = "playback.autoplayEnabled"
+    static let autoplayMode = "playback.autoplayMode"
     static let autoMixThreshold = "playback.autoMixThreshold"
     static let autoMixEnabled = "playback.autoMixEnabled"
     static let songTransitionEnabled = "playback.songTransitionEnabled"

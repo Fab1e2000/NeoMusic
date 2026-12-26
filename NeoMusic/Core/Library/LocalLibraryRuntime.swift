@@ -155,7 +155,6 @@ final class LocalLibraryRuntime {
     func completePureLocalPlaybackRestorationIfPossible(songs catalog: @autoclosure () -> [LibrarySongItem]) -> Bool {
         guard hasRestoredPlayback || player.hasCurrent, !isInitialPlaybackReady else { return false }
         let hasOnlineQueueItems = player.occurrences.contains { $0.song.isOnline }
-            || player.suspended.contains { $0.song.isOnline }
         guard !hasOnlineQueueItems else { return false }
         let songs = catalog()
         let scanFailures = failedIDs
@@ -463,7 +462,6 @@ final class LocalLibraryRuntime {
         append(from: songLibrary.externalSongs)
         append(from: playlistLibrary.pendingAddition?.songs ?? [])
         append(from: player.queue)
-        append(from: player.suspended.map(\.song))
         append(from: player.playbackHistory.map(\.song))
         for songs in playlistLibrary.contents.values { append(from: songs) }
         for songs in playlistLibrary.downloadedContents.values { append(from: songs) }

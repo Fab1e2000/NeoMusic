@@ -50,8 +50,6 @@ extension NowPlayingModel {
             return QueueOccurrence(replacement, id: entry.id)
         }
         let updated = occurrences.map(remapped)
-        let parked = suspended.map(remapped)
-        if parked != suspended { suspended = parked; saveQueue() }
         if var pending = pendingPlay {
             let songs = pending.songs.map { replacements[$0.id] ?? $0 }
             if songs != pending.songs {
@@ -124,25 +122,11 @@ extension NowPlayingModel {
             updated[index].song = snapshot.song
             if updated[index].song.unavailabilityReason == nil { unavailableIDs.remove(item.id) }
         }
-        for index in suspended.indices {
-            let song = suspended[index].song
-            if let offline = offlineSong?(song.id) {
-                suspended[index].song = mergingFavorite(into: offline, from: pendingRestoredSongs[song.id]?.song ?? song)
-                unavailableIDs.remove(song.id)
-                offlineSongIDs.insert(song.id)
-            } else if let owner = song.onlineOwnerID, owner == ownerID, let snapshot = pendingRestoredSongs[song.id] {
-                suspended[index].song = snapshot.song
-                if suspended[index].song.unavailabilityReason == nil {
-                    unavailableIDs.remove(song.id)
-                }
-            } else if let owner = song.onlineOwnerID, owner == ownerID, song.unavailabilityReason == nil {
-                unavailableIDs.remove(song.id)
-            }
-        }
         pendingRestoredSongs = [:]
         if updated != occurrences { occurrences = updated }
         updateNowPlaying()
         saveQueue()
+        resumePreferredAutoplay()
     }
 
     func invalidateOnlinePlayback(ownerID: String?, persist: Bool = true) {
@@ -488,6 +472,7 @@ extension NowPlayingModel {
         syncTransport()
         if resolveResource == nil { prepareNext() }
         saveQueue()
+        updateAutoplayForCurrentTrack()
         if let continuation { replenish(continuation, false, false) }
     }
 
@@ -608,7 +593,6 @@ extension NowPlayingModel {
             )
             if recommendedEntries.contains(loadedEntry) {
                 recommendedEntries.remove(loadedEntry)
-                consumeMatchingOriginal(for: current.id)
                 saveQueue()
             }
         } else {

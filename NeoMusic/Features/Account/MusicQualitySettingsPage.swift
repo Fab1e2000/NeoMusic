@@ -57,6 +57,19 @@ struct MusicQualitySettingsPage: View {
                 } footer: {
                     Text(Self.transitionFooter(for: model))
                 }
+                Section {
+                    Picker("推荐方式", selection: $model.autoplayMode) {
+                        ForEach(AutoplayMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.navigationLink)
+                    .accessibilityIdentifier("playback.autoplayMode")
+                } header: {
+                    Text("自动连播")
+                } footer: {
+                    Text(model.autoplayMode.explanation)
+                }
             }
             if let downloads { DownloadQualitySection(downloads: downloads) }
             Section {

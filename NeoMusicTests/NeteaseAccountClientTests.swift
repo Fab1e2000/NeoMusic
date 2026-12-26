@@ -2888,6 +2888,33 @@ final class NeteaseHomeDynamicFeedTests: XCTestCase {
         }
     }
 
+    func testAutoplayFallsBackToSimilarRadioOnlyAfterExcludingQueuedTracks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+            let song = #"{"id":101,"name":"Seed","duration":180000,"artists":[{"id":1,"name":"Artist"}],"album":{"id":10,"name":"Album"}}"#
+            if request.url?.path == "/eapi/v1/discovery/simiSong" {
+                return #"{"code":200,"songs":[\#(song)]}"#
+            }
+            if request.url?.path == "/eapi/v1/radio/get" {
+                let other = song.replacingOccurrences(of: "101", with: "201")
+                return #"{"code":200,"data":[\#(song),\#(other)]}"#
+            }
+            return #"{"code":500}"#
+        }
+        defer { urlSession.invalidateAndCancel() }
+        let client = NeteaseMusicClient(transport: NeteaseAccountClient(session: urlSession,
+            deviceID: "FIXEDDEVICE12345678901234567890123456"))
+        let store = NeteaseHomeStore(client: client, directory: directory, artworkSession: offlineArtworkSession())
+        let session = NeteaseSavedSession(profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+                                          credential: try NeteaseCredential(musicU: "fixture-session"))
+        await store.activate(session, refresh: false)
+        let songs = try await store.autoplaySimilarSongs(sourceType: .song, sourceIDs: [101, 101], excluding: [101])
+        XCTAssertEqual(songs.map(\.id), [201])
+        let requests = NeteaseCapturedHandlerProtocol.state.withLock(\.requests)
+        XCTAssertEqual(requests.compactMap { $0.url?.path }, ["/eapi/v1/discovery/simiSong", "/eapi/v1/radio/get"])
+    }
+
     func testNextSimilarRoamingSongsForSongExpandsViaSimiSongOnRelaySeedsWithoutRadioGet() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

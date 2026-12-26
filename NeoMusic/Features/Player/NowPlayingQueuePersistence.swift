@@ -22,7 +22,7 @@ extension NowPlayingModel {
         guard !applyingState, !queueRestorationFailed else { return }
         if cachedQueueContent?.revision != queueRevision {
             var seen = Set<String>()
-            let allEntries = occurrences + suspended
+            let allEntries = occurrences
             let metadata = allEntries.compactMap { entry -> PlaybackSongSnapshot? in
                 let song = entry.song
                 guard seen.insert(song.id).inserted else { return nil }
@@ -36,7 +36,7 @@ extension NowPlayingModel {
             repeatMode: repeatMode, shuffled: isShuffled, source: savedSourceTitle, sourceOwnerID: sourceOwnerID,
             sourceIsLocal: savedSourceTitle != nil && sourceOwnerID == nil ? true : nil,
             entryIDs: content.entries, originalOrder: originalOrder, userQueuedIDs: userQueuedIDs,
-            suspendedCount: suspended.count, hasRecommendationBatch: hasRecommendationBatch,
+            suspendedCount: 0, hasRecommendationBatch: hasRecommendationBatch,
             recommendedEntries: recommendedEntries, crossfadeEnabled: false,
             songs: content.songs, continuation: continuation
         )
@@ -141,7 +141,6 @@ extension NowPlayingModel {
             }
             let count = min(max(0, state.suspendedCount ?? 0), max(0, restored.count - 1))
             occurrences = Array(restored.dropLast(count))
-            suspended = Array(restored.suffix(count))
             hasRecommendationBatch = state.hasRecommendationBatch ?? false
             originalOrder = state.originalOrder ?? entryIDs
             userQueuedIDs = state.userQueuedIDs ?? []
@@ -151,6 +150,13 @@ extension NowPlayingModel {
             isShuffled = state.shuffled
             savedSourceTitle = state.source
             recommendedEntries = state.recommendedEntries ?? []
+            // Older queues kept the original tracks at the end of the saved payload.
+            if count > 0 || !recommendedEntries.isEmpty {
+                let future = occurrences.dropFirst(currentIndex + 1)
+                let ordinary = future.filter { !recommendedEntries.contains($0.id) }
+                let autoplay = future.filter { recommendedEntries.contains($0.id) }
+                occurrences = Array(occurrences.prefix(currentIndex + 1)) + ordinary + restored.suffix(count) + autoplay
+            }
             sourceOwnerID = state.sourceOwnerID
             if state.source != nil, sourceOwnerID == nil, state.sourceIsLocal != true {
                 sourceOwnerID = state.continuation.flatMap { $0.kind == nil ? $0.ownerID : nil } ?? restored.lazy
@@ -161,6 +167,19 @@ extension NowPlayingModel {
             if hasResolvedOnlineIdentity { discardSourceTitle(unlessOwnedBy: resolvedOnlineOwnerID) }
             continuation = state.continuation
             var strippedContinuation = false
+            // Global intent wins over a delayed queue save. Migrate only explicit ∞ queues,
+            // never the independent Home heart station.
+            let savedPreference = defaults.object(forKey: AppDefaultsKey.autoplayEnabled) as? Bool
+            let wasAutoplay = state.continuation?.autoplayMode != nil
+            if let savedPreference {
+                if autoplayPreferred != savedPreference { autoplayPreferred = savedPreference }
+            } else if wasAutoplay {
+                autoplayPreferred = true
+            }
+            if wasAutoplay && !autoplayPreferred {
+                stopAutomaticContinuation()
+                strippedContinuation = true
+            }
             if hasResolvedOnlineIdentity, continuation?.ownerID != resolvedOnlineOwnerID {
                 if isAutomaticContinuationEnabled {
                     stopAutomaticContinuation()
@@ -175,13 +194,14 @@ extension NowPlayingModel {
             isPlaying = false
             elapsed = state.elapsed.isFinite ? max(0, state.elapsed) : 0
             noteReportingTrackLoad(position: elapsed)
-            unavailableIDs = Set((occurrences + suspended).lazy.map(\.song).filter { $0.unavailabilityReason != nil }.map(\.id))
+            unavailableIDs = Set(occurrences.lazy.map(\.song).filter { $0.unavailabilityReason != nil }.map(\.id))
             errorMessage = nil
             updateNowPlaying()
             loadedEntry = nil
             preparedEntry = nil
             applyingState = false
             if strippedContinuation { saveQueue() }
+            autoplayAvailabilityChanged()
             PerformanceDiagnostics.restoration("queue.restore.success count=\(occurrences.count) snapshots=\(snapshots.count) current=\(hasCurrent) resume=\(elapsed > 0)")
             return true
         } catch {

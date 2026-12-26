@@ -19,6 +19,8 @@ struct PlaybackQueueContinuation: Codable, Equatable, Sendable {
     }
     let kind: Kind?
     let sourceIDs: [Int64]?
+    // Home heart stations and pre-picker queues use the original heart service.
+    let autoplayMode: AutoplayMode?
 
     var isRoaming: Bool {
         switch kind {
@@ -27,7 +29,9 @@ struct PlaybackQueueContinuation: Codable, Equatable, Sendable {
         }
     }
 
-    init(ownerID: String, id: UUID = UUID(), kind: Kind? = nil, sourceIDs: [Int64]? = nil) {
+    init(ownerID: String, id: UUID = UUID(), kind: Kind? = nil, sourceIDs: [Int64]? = nil,
+         autoplayMode: AutoplayMode? = nil) {
+        self.autoplayMode = autoplayMode
         self.kind = kind
         self.id = id
         self.ownerID = ownerID
