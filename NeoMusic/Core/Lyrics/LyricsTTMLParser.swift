@@ -32,7 +32,7 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
         var begin: TimeInterval
         var end: TimeInterval?
         var words: [LyricsWord] = []
-        var plainFragments: [String] = []
+        var plainText = ""
         var translations: [(lang: String, text: String)] = []
     }
 
@@ -212,8 +212,8 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
                 .replacingOccurrences(of: "\r", with: " ")
             if currentLine?.words.isEmpty == false || !pendingInterSpanWhitespace.isEmpty {
                 pendingInterSpanWhitespace += normalized
-            } else if !normalized.trimmingCharacters(in: .whitespaces).isEmpty {
-                currentLine?.plainFragments.append(normalized)
+            } else if currentLine?.plainText.isEmpty == false || !normalized.trimmingCharacters(in: .whitespaces).isEmpty {
+                currentLine?.plainText.append(normalized)
             }
         }
     }
@@ -245,7 +245,7 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
             }
             currentTranslation = nil
         case .wordSpan:
-            if var word = currentWord, currentLine != nil {
+            if let word = currentWord, currentLine != nil {
                 var text = word.text
                 if !pendingInterSpanWhitespace.isEmpty {
                     let glue = collapseSpaces(pendingInterSpanWhitespace)
@@ -257,7 +257,10 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
                 if !text.isEmpty {
                     let start = max(0, word.begin)
                     let end = max(start, word.end)
-                    word.text = text
+                    if let prefix = currentLine?.plainText, !prefix.isEmpty {
+                        text = prefix + text
+                        currentLine?.plainText.removeAll()
+                    }
                     currentLine?.words.append(LyricsWord(text: text, start: start, end: end))
                 }
             }
@@ -401,7 +404,7 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
             if !words.isEmpty {
                 text = words.map(\.text).joined()
             } else {
-                let fallbackText = raw.plainFragments.joined() + raw.words.map(\.text).joined()
+                let fallbackText = raw.plainText + raw.words.map(\.text).joined()
                 text = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             guard !text.isEmpty else { continue }

@@ -240,6 +240,19 @@ final class TimedLyricsTests: XCTestCase {
         """)
     }
 
+    func testTTMLPreservesUntimedPrefixInFirstTimedWord() throws {
+        let document = LyricsDocument.parseTTML("""
+        <tt><body><p begin="1s">ABC<span> </span><span begin="1s" end="2s">DEF</span> <span begin="2s" end="3s">GHI</span></p></body></tt>
+        """)
+        let line = try XCTUnwrap(document.lines.first)
+        XCTAssertEqual(document.plainText, "ABC DEF GHI")
+        XCTAssertEqual(line.text, document.plainText)
+        XCTAssertEqual(line.words, [
+            .init(text: "ABC DEF", start: 1, end: 2),
+            .init(text: " GHI", start: 2, end: 3)
+        ])
+    }
+
     func testTTMLParserHandlesWordTimingsSpacesTranslationsAndSkipsBackgroundVocals() throws {
         let ttml = #"""
         <tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word">

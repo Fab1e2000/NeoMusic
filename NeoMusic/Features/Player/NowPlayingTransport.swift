@@ -674,6 +674,7 @@ extension NowPlayingModel {
             let limit = destination.timing.incomingTimeline.duration
             let target = limit > 0 ? min(limit, max(0, position)) : max(0, position)
             select(destination.index, at: target)
+            if bufferingPublishTask != nil { updateNowPlaying(allowBufferingGrace: false) }
             return
         }
         lastAutoMixHandoff = nil

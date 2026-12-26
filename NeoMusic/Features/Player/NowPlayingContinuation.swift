@@ -90,6 +90,7 @@ extension NowPlayingModel {
         if pendingRecommendation != nil {
             pendingRecommendation = nil
             resumePreferredAutoplay()
+            if recommendationTask == nil { finishUnavailableRecommendation() }
         } else if token.autoplayMode != autoplayMode {
             requestRecommendations(replacingWith: autoplayMode)
         } else if advanceAfterRecommendations != nil {
@@ -154,15 +155,16 @@ extension NowPlayingModel {
         requestRecommendations(replacingWith: retrySwitch ? autoplayMode : nil)
     }
 
-    private func finishOfflineRecommendation() {
+    private func finishUnavailableRecommendation() {
         recommendationTask = nil
-        let hadPending = pendingRecommendation != nil
-        if hadPending { stopAutomaticContinuation() }
-        let wasPlaying = isPlaying
-        if endedWaitingForRecommendations { isPlaying = false }
+        if pendingRecommendation != nil { stopAutomaticContinuation(); return }
+        let ended = endedWaitingForRecommendations && advanceAfterRecommendations == currentEntryID
         advanceAfterRecommendations = nil
         endedWaitingForRecommendations = false
-        if !hadPending && wasPlaying != isPlaying { saveQueue() }
+        if ended {
+            isPlaying = false
+            saveQueue()
+        }
     }
 
     private func requestRecommendations(replacingWith replacement: AutoplayMode? = nil) {
@@ -174,7 +176,7 @@ extension NowPlayingModel {
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             guard self?.recommendationsOffline() == false else {
-                self?.finishOfflineRecommendation()
+                self?.finishUnavailableRecommendation()
                 if replacement != nil { self?.onRecommendationUnavailable?() }
                 return
             }
@@ -204,9 +206,7 @@ extension NowPlayingModel {
             let additions = (batch ?? []).filter { $0.unavailabilityReason == nil && known.insert($0.id).inserted }
             if additions.isEmpty, replacement != nil || (batch == nil && hasRecommendationBatch) {
                 let shouldNotify = (replacement != nil || advanceAfterRecommendations != nil) && !wasCancelled
-                if endedWaitingForRecommendations { isPlaying = false }
-                advanceAfterRecommendations = nil
-                endedWaitingForRecommendations = false
+                finishUnavailableRecommendation()
                 if shouldNotify { onRecommendationUnavailable?() }
                 return
             }

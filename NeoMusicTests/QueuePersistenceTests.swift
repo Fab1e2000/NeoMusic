@@ -98,6 +98,29 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(model.upcoming.map(\.id), ["rec"])
     }
 
+    func testUnavailableAutoplaySwitchClearsWaitOnlyStoppingAnEndedTrack() throws {
+        for ended in [false, true] {
+            let model = NowPlayingModel(queue: [song("seed")], currentIndex: 0, isPlaying: true,
+                                        defaults: autoplayTestDefaults())
+            model.recommendationOwner = { _ in "42" }
+            model.canRequestHeartRecommendations = { false }
+            model.fetchRecommendations = { _ in [] }
+            model.toggleAutomaticContinuation()
+            let pending = try XCTUnwrap(model.pendingRecommendation)
+            model.replenish(pending, true, ended)
+            XCTAssertEqual(model.advanceAfterRecommendations, model.currentEntryID)
+
+            model.autoplayMode = .heart
+
+            XCTAssertEqual(model.isPlaying, !ended)
+            XCTAssertNil(model.recommendationTask)
+            XCTAssertNil(model.pendingRecommendation)
+            XCTAssertNil(model.advanceAfterRecommendations)
+            XCTAssertFalse(model.endedWaitingForRecommendations)
+            XCTAssertTrue(model.autoplayPreferred)
+        }
+    }
+
     func testAutoplayRetriesNetworkFailureWithoutLosingSelection() async {
         let model = NowPlayingModel(queue: [song("seed")], currentIndex: 0, isPlaying: false,
                                     defaults: autoplayTestDefaults())
