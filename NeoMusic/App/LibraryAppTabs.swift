@@ -38,12 +38,16 @@ struct LibraryAppTabs<Library: View>: View {
     private struct SidebarArtworkTaskKey: Equatable {
         let playlists: [AppTabPlaylist]
         let favoritesArtwork: Artwork
+        let isOffline: Bool
     }
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     var body: some View {
         let _ = (horizontalSizeClass, songPlaybackIndicatorsActive, isPad ? sidebarArtworks.revision : 0)
+        let artworkTask = isPad ? SidebarArtworkTaskKey(
+            playlists: playlistTabs, favoritesArtwork: favoritesArtwork, isOffline: account.music?.isOffline == true
+        ) : nil
         let order = storesOrder
             ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
             : tabOrder
@@ -87,9 +91,10 @@ struct LibraryAppTabs<Library: View>: View {
             return items(for: allTabIDs, playlistTitles: playlistTitles,
                          playlistArtworks: playlistArtworks, folderTitles: folderTitles, environment: environment)
         }
-        .task(id: isPad ? SidebarArtworkTaskKey(playlists: playlistTabs, favoritesArtwork: favoritesArtwork) : nil) {
-            guard isPad else { return }
-            await sidebarArtworks.loadMissing(for: playlistTabs, loadArtwork: loadArtwork, displayScale: displayScale)
+        .task(id: artworkTask) {
+            guard let artworkTask else { return }
+            await sidebarArtworks.loadMissing(for: artworkTask.playlists, loadArtwork: loadArtwork,
+                                              displayScale: displayScale, isOffline: artworkTask.isOffline)
         }
     }
 
@@ -272,11 +277,10 @@ struct LibraryAppTabs<Library: View>: View {
 
 @MainActor
 @Observable
-private final class SidebarPlaylistArtworkStore {
+final class SidebarPlaylistArtworkStore {
     private(set) var revision = 0
     @ObservationIgnored private var badgesByURL: [URL: UIImage] = [:]
     @ObservationIgnored private var customBadgesByID: [String: (artwork: Artwork, badge: UIImage)] = [:]
-    @ObservationIgnored private var failedKeys: Set<String> = []
 
     func icon(for id: String, artwork: Artwork,
               provider: any FrontAMArtworkProvider, displayScale: CGFloat) -> UIImage {
@@ -327,22 +331,16 @@ private final class SidebarPlaylistArtworkStore {
     private enum PendingSource: Hashable {
         case file(URL)
         case deferred(String)
-
-        var key: String {
-            switch self {
-            case .file(let url): url.absoluteString
-            case .deferred(let id): id
-            }
-        }
     }
 
-    func loadMissing(for playlists: [AppTabPlaylist], loadArtwork: ArtworkLoadAction, displayScale: CGFloat) async {
+    func loadMissing(for playlists: [AppTabPlaylist], loadArtwork: ArtworkLoadAction, displayScale: CGFloat,
+                     isOffline: Bool, retryDelay: Duration = .seconds(3)) async {
         let provider = loadArtwork.provider
         let liveIDs = Set(playlists.map(\.id)).union(["favorites"])
         customBadgesByID = customBadgesByID.filter { liveIDs.contains($0.key) }
 
         var pending: [PendingSource] = []
-        var seen = Set<String>()
+        var seen = Set<PendingSource>()
         for item in playlists {
             let source: PendingSource
             switch item.artwork {
@@ -355,12 +353,21 @@ private final class SidebarPlaylistArtworkStore {
             default:
                 continue
             }
-            if !failedKeys.contains(source.key), seen.insert(source.key).inserted {
+            if seen.insert(source).inserted {
                 pending.append(source)
             }
         }
-        guard !pending.isEmpty else { return }
+        guard !pending.isEmpty, !Task.isCancelled else { return }
+        let failed = await load(pending, loadArtwork: loadArtwork, displayScale: displayScale)
+        // Offline loads can still hit disk. Reconnection starts a fresh task.
+        guard !isOffline, !failed.isEmpty, !Task.isCancelled else { return }
+        do { try await Task.sleep(for: retryDelay) } catch { return }
+        _ = await load(failed, loadArtwork: loadArtwork, displayScale: displayScale)
+    }
 
+    private func load(_ pending: [PendingSource], loadArtwork: ArtworkLoadAction,
+                      displayScale: CGFloat) async -> [PendingSource] {
+        var failed: [PendingSource] = []
         let scale = max(displayScale, 2)
         let pixels = LocalArtworkImages.pixelSize(SidebarBadgeImages.size.width)
         let requestDeferred = loadArtwork.handler
@@ -383,7 +390,7 @@ private final class SidebarPlaylistArtworkStore {
                     badgesByURL[url] = badge
                     revision &+= 1
                 } else {
-                    failedKeys.insert(source.key)
+                    failed.append(source)
                 }
                 if nextIndex < pending.count {
                     let source = pending[nextIndex]
@@ -396,6 +403,7 @@ private final class SidebarPlaylistArtworkStore {
                 }
             }
         }
+        return failed
     }
 
     private static func loadSingleBadge(_ source: PendingSource,
