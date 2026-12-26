@@ -15,7 +15,11 @@ struct OnlineBridge {
 
 @MainActor
 final class AppContainer {
+    #if DEBUG && targetEnvironment(simulator)
+    static let shared = DebugLaunchRouter.playbackTestContainer() ?? AppContainer()
+    #else
     static let shared = AppContainer()
+    #endif
 
     let catalog = LibraryCatalog()
     let songLibrary = SongLibrary(songs: [])

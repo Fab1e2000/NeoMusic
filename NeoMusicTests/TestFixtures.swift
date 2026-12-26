@@ -1,3 +1,5 @@
+import Network
+import Synchronization
 import AVFoundation
 import UIKit
 import XCTest
@@ -102,4 +104,112 @@ final class OfflineTestURLProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
     }
     override func stopLoading() {}
+}
+
+@MainActor extension XCTestCase {
+    func serveAudio(_ file: URL, statusOverride: String? = nil, beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
+        async throws -> (NWListener, URL) {
+        let audio = try Data(contentsOf: file)
+        let queue = DispatchQueue(label: "test.delayed-audio")
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let server = try NWListener(using: parameters)
+        let ready = expectation(description: "Loopback audio server is listening")
+        server.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        server.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let headers = String(decoding: data ?? Data(), as: UTF8.self).lowercased()
+                let rangeHeader = headers.components(separatedBy: "\r\n").first { $0.hasPrefix("range: bytes=") }
+                let bounds = rangeHeader?.dropFirst("range: bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+                let start = bounds?.first.flatMap { Int($0) } ?? 0
+                let requestedEnd = bounds.flatMap { $0.count == 2 ? Int($0[1]) : nil }
+                let end = min(requestedEnd ?? audio.count - 1, audio.count - 1)
+                let partial = rangeHeader != nil && start >= 0 && start <= end
+                let probe = partial && start == 0 && end == 1
+                let body = partial ? Data(audio[start...end]) : audio
+                let status = statusOverride ?? (partial ? "206 Partial Content" : "200 OK")
+                let range = partial ? "Content-Range: bytes \(start)-\(end)/\(audio.count)\r\n" : ""
+                let header = "HTTP/1.1 \(status)\r\n\(range)Content-Type: audio/wav\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                let send: @Sendable () -> Void = {
+                    if !probe, headers.hasPrefix("get /slow.wav ") {
+                        let prefix = body.count / 8
+                        connection.send(content: Data(header.utf8) + body.prefix(prefix), completion: .contentProcessed { _ in
+                            queue.asyncAfter(deadline: .now() + 2) {
+                                connection.send(content: Data(body.dropFirst(prefix)), completion: .contentProcessed { _ in connection.cancel() })
+                            }
+                        })
+                        return
+                    }
+                    connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                }
+                if !probe, let beforeAudio { beforeAudio(send) }
+                else { queue.asyncAfter(deadline: .now() + (probe ? 0 : 0.25), execute: send) }
+            }
+        }
+        server.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 3)
+        let port = try XCTUnwrap(server.port)
+        return (server, try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)")))
+    }
+}
+
+final class NeteaseAccountURLProtocol: URLProtocol, @unchecked Sendable {
+    struct State: Sendable {
+        var body = Data()
+        var status = 200
+        var error: URLError?
+        var headers: [String: String] = [:]
+        var sentCookies: [String] = []
+        var pending: NeteaseAccountURLProtocol?
+        var wait = false
+        var started: XCTestExpectation?
+        var stopped: XCTestExpectation?
+    }
+    static let state = Mutex(State())
+    private let stopExpectation = Mutex<XCTestExpectation?>(nil)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let state = Self.state.withLock { state in
+            state.sentCookies.append(request.value(forHTTPHeaderField: "Cookie") ?? "")
+            if state.wait { state.pending = self }
+            return state
+        }
+        stopExpectation.withLock { $0 = state.stopped }
+        state.started?.fulfill()
+        guard !state.wait else { return }
+        finish(state)
+    }
+
+    static func finishPending() {
+        let snapshot = state.withLock { state in
+            let snapshot = state
+            state.pending = nil
+            return snapshot
+        }
+        snapshot.pending?.finish(snapshot)
+    }
+
+    private func finish(_ state: State) {
+        if let error = state.error {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: state.status, httpVersion: nil, headerFields: state.headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: state.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {
+        Self.state.withLock { if $0.pending === self { $0.pending = nil } }
+        let expectation = stopExpectation.withLock { pending in
+            defer { pending = nil }
+            return pending
+        }
+        expectation?.fulfill()
+    }
 }

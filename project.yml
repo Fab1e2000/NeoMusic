@@ -123,6 +123,18 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1,2"
+  NeoMusicUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: NeoMusicUITests
+    dependencies:
+      - target: NeoMusic
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: NeoMusic
+        TARGETED_DEVICE_FAMILY: "1,2"
 
 schemes:
   NeoMusic:
@@ -133,6 +145,7 @@ schemes:
       language: zh-Hans
       targets:
         - NeoMusicTests
+        - NeoMusicUITests
     run:
       config: Debug
     archive:

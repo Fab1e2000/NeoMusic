@@ -52,6 +52,17 @@
                ReferencedContainer = "container:NeoMusic.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "8FC5B6292AC771CC0C95CE02"
+               BuildableName = "NeoMusicUITests.xctest"
+               BlueprintName = "NeoMusicUITests"
+               ReferencedContainer = "container:NeoMusic.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

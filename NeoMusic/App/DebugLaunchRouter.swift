@@ -1,5 +1,6 @@
 #if DEBUG
 import SwiftUI
+import AVFoundation
 
 @MainActor
 enum DebugLaunchRouter {
@@ -8,6 +9,30 @@ enum DebugLaunchRouter {
         guard let index = arguments.firstIndex(of: key) else { return nil }
         return arguments.dropFirst(index + 1).first
     }
+
+    #if targetEnvironment(simulator)
+    static func playbackTestContainer() -> AppContainer? {
+        guard ProcessInfo.processInfo.arguments.contains("-uiTestLocalPlayback") else { return nil }
+        let root = URL.temporaryDirectory.appending(path: "NeoMusicPlaybackUITest")
+        let documents = root.appending(path: "Documents")
+        let music = AppStoragePaths.musicDirectory(in: documents)
+        do {
+            if FileManager.default.fileExists(atPath: root.path) {
+                try FileManager.default.removeItem(at: root)
+            }
+            try FileManager.default.createDirectory(at: music, withIntermediateDirectories: true)
+            let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000)!
+            buffer.frameLength = buffer.frameCapacity
+            buffer.floatChannelData![0].initialize(repeating: 0, count: Int(buffer.frameLength))
+            let file = try AVAudioFile(forWriting: music.appending(path: "PlaybackProbe.wav"), settings: format.settings)
+            for _ in 0..<60 { try file.write(from: buffer) }
+        } catch {
+            fatalError("Cannot prepare playback UI test: \(error)")
+        }
+        return AppContainer(documents: documents, store: root.appending(path: "Library"))
+    }
+    #endif
 
     static var isPreviewLaunch: Bool {
         onlinePreviewPage != nil

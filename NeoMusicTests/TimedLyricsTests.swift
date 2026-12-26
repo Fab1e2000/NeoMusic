@@ -145,11 +145,13 @@ final class TimedLyricsTests: XCTestCase {
 
     @MainActor func testFocusDoesNotLightUnsungTail() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = try XCTUnwrap(scene.keyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        defer { window.isHidden = true }
         let host = UIView(frame: CGRect(x: 0, y: 120, width: 320, height: 76))
         host.backgroundColor = .black
         window.addSubview(host)
-        defer { host.removeFromSuperview() }
         let line = try XCTUnwrap(LyricsDocument.parse("[00:01]<00:01>田<00:02>田田田田田<00:06>")
             .playerLyrics.lines.first)
         let plain = PlayerLyricLine(id: line.id, time: line.time, text: line.text)
@@ -163,18 +165,18 @@ final class TimedLyricsTests: XCTestCase {
         let content = try XCTUnwrap(cell.contentConfiguration?.makeContentView())
         content.frame = host.bounds
         host.addSubview(content)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: host.bounds.size, format: format)
         try await Task.sleep(for: .milliseconds(150))
         appearance.animated = true
         appearance.focused = true
         appearance.distanceBlurRadius = 0
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let renderer = UIGraphicsImageRenderer(size: host.bounds.size, format: format)
         var peaks: [UInt8] = []
         for _ in 0..<24 {
             try await Task.sleep(for: .milliseconds(12))
             let image = renderer.image { _ in
-                host.drawHierarchy(in: host.bounds, afterScreenUpdates: false)
+                XCTAssertTrue(host.drawHierarchy(in: host.bounds, afterScreenUpdates: true))
             }
             let tail = try XCTUnwrap(image.cgImage?.cropping(to: CGRect(x: 110, y: 0, width: 75, height: 76)))
             var pixels = [UInt8](repeating: 0, count: 75 * 76)

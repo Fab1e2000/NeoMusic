@@ -147,6 +147,22 @@ DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID
 
 ## 本机验证
 
+在仓库根目录运行 `bash scripts/verify.sh` 完成常规联调验证。需要 Xcode、Python 3、iOS 27 或更高版本的 iPhone 模拟器，以及位于 `../FrontAM` 的本地仓库。iPad 专项单独选择 iOS 27 或更高版本的 iPad 模拟器。优先使用已启动的对应机型，也可设置 `SIMULATOR_UDID` 指定同类模拟器。界面测试会启动应用并操作中文界面，建议使用专用测试模拟器。
+
+| 命令 | 验证范围 |
+|---|---|
+| `bash scripts/verify.sh` | 模块边界和许可、FFmpegAudio、FrontAM 全包、NeoMusic 单元与 iPhone 界面测试 |
+| `bash scripts/verify.sh app` | 开发工作区的 NeoMusicTests |
+| `bash scripts/verify.sh ui` | iPhone 资料库与搜索切换、设置多级导航和重复打开、本地歌曲播放与播放器展开收起 |
+| `bash scripts/verify.sh ipad` | iPad 侧边栏头像打开设置、横竖屏切换、子页面交互、返回与重新打开 |
+| `bash scripts/verify.sh front` | 相邻 FrontAM 包的 XCTest 和 Swift Testing |
+| `bash scripts/verify.sh audio` | 本地 FFmpegAudio 包的 macOS 测试 |
+| `bash scripts/verify.sh locked` | 独立工程的单元与 iPhone 界面测试，只使用工程锁定版本，不要求相邻仓库 |
+
+涉及导航、设置、侧边栏或跨设备布局时，以及发版前，另跑 iPad 专项。常规命令不会自动运行 iPad。播放用例只在 Debug 模拟器通过 `-uiTestLocalPlayback` 创建临时资料库和静音 WAV，走正常的歌曲扫描和播放路径。它检查曲目及播放控件状态，音频输出仍需真机验收。
+
+每次运行将日志和 iOS 测试结果包写到独立的 `build/verify/` 子目录。命令失败时返回非零状态，修复后可单跑失败范围。脚本不提交、不上传、不安装到真机。正式发版另按[发版检查清单](docs/release-checklist.md)复验锁定版本和发布产物。
+
 <details>
 <summary>界面检查、定向测试与依赖检查</summary>
 
