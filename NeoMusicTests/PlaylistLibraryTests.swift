@@ -1,3 +1,4 @@
+import FrontAMCore
 import Observation
 import Synchronization
 import XCTest
@@ -6,6 +7,40 @@ import XCTest
 
 @MainActor
 final class PlaylistLibraryTests: XCTestCase {
+    func testSidebarArtworkRecoversAfterOfflineMissAndReusesBadge() async throws {
+        let store = SidebarPlaylistArtworkStore()
+        let id = UUID().uuidString
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".png")
+        try XCTUnwrap(PlayerTestFixtures.artwork().pngData()).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let playlist = AppTabPlaylist(id: "one", title: "One", artwork: .deferred(id: id, placeholder: .playlist))
+        var attempts = 0
+        let action = ArtworkLoadAction(resolve: { _ in
+            attempts += 1
+            return attempts == 1 ? nil : file
+        })
+        await store.loadMissing(for: [playlist], loadArtwork: action, displayScale: 2, isOffline: true, retryDelay: .zero)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(store.revision, 0)
+
+        for _ in 0..<2 {
+            await store.loadMissing(for: [playlist], loadArtwork: action, displayScale: 2, isOffline: false, retryDelay: .zero)
+        }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(store.revision, 1)
+    }
+
+    func testSidebarArtworkRetriesSharedFailureOnlyOncePerLoad() async {
+        let store = SidebarPlaylistArtworkStore()
+        let artwork = Artwork.deferred(id: UUID().uuidString, placeholder: .playlist)
+        let playlists = ["one", "two"].map { AppTabPlaylist(id: $0, title: $0, artwork: artwork) }
+        var attempts = 0
+        let action = ArtworkLoadAction(resolve: { _ in attempts += 1; return nil })
+        await store.loadMissing(for: playlists, loadArtwork: action, displayScale: 2, isOffline: false, retryDelay: .zero)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(store.revision, 0)
+    }
+
     private func library() -> PlaylistLibrary {
         PlaylistLibrary(playlists: [
             LibraryPlaylistItem(id: "one", title: "one", artwork: .playlist),

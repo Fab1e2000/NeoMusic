@@ -148,13 +148,32 @@ struct AccountAvatar: View {
     }
 }
 
+struct OpenAccountPageAction {
+    var handler: (() -> Void)?
+
+    func callAsFunction() -> Bool {
+        guard let handler else { return false }
+        handler()
+        return true
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var openAccountPage = OpenAccountPageAction()
+}
+
 struct AccountButton: View {
     @Environment(NeteaseAccount.self) private var account
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openAccountPage) private var openAccountPage
     @State private var isPresented = false
 
     var body: some View {
-        Button { isPresented = true } label: {
+        Button {
+            if !openAccountPage() {
+                isPresented = true
+            }
+        } label: {
             AccountAvatar(account: account, size: 36)
         }
         .buttonStyle(.plain)
@@ -171,10 +190,15 @@ struct AccountButton: View {
 struct SidebarAccountFooter: View {
     @Environment(NeteaseAccount.self) private var account
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openAccountPage) private var openAccountPage
     @State private var isPresented = false
 
     var body: some View {
-        Button { isPresented = true } label: {
+        Button {
+            if !openAccountPage() {
+                isPresented = true
+            }
+        } label: {
             HStack(spacing: 10) {
                 AccountAvatar(account: account, size: 30)
                 Text(account.profile?.nickname ?? "登录云音乐")

@@ -26,6 +26,7 @@ struct AppShell<Library: View>: View {
     @State var libraryPath: [LibraryRoute] = []
     @State var isPlayerPresented = false
     var playlistEditorSongs: @MainActor () -> [LibrarySongItem] = { [] }
+    @State private var showsAccount = false
     @State private var showsAudioQualitySettings = false
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var isSidebarVisible = false
@@ -39,11 +40,23 @@ struct AppShell<Library: View>: View {
     @Environment(NeteaseAccount.self) private var account
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
     private var detailNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .library) }
-    private var playlistTabItems: [AppTabPlaylist] {
-        playlistLibrary.playlists.compactMap { item in
-            guard !item.isSystem, !item.isDownloadedSnapshot, !item.id.isEmpty, !item.id.contains(",") else { return nil }
-            return AppTabPlaylist(id: item.id, title: item.title)
+    private var playlistFolderTabItems: [AppTabFolder] {
+        playlistLibrary.folders.compactMap { folder in
+            guard !folder.id.isEmpty, !folder.id.contains(",") else { return nil }
+            return AppTabFolder(id: folder.id, title: folder.name, parentID: folder.parentID, addedOrder: folder.addedOrder)
         }
+    }
+    private var playlistTabItems: [AppTabPlaylist] {
+        let validFolders = Set(playlistFolderTabItems.map(\.id))
+        return playlistLibrary.playlists.compactMap { item in
+            guard !item.isSystem, !item.isDownloadedSnapshot, !item.id.isEmpty, !item.id.contains(",") else { return nil }
+            let folderID = playlistLibrary.placement[item.id].flatMap { validFolders.contains($0) ? $0 : nil }
+            return AppTabPlaylist(id: item.id, title: item.title, folderID: folderID,
+                                  artwork: playlistLibrary.displayArtwork(of: item))
+        }
+    }
+    private var favoritesTabArtwork: Artwork {
+        playlistLibrary.playlist("favorites")?.artwork ?? .favorites
     }
     private var artworkSessions: Set<UUID> {
         Set([account.music?.sessionRevision, account.home?.sessionRevision,
@@ -75,13 +88,25 @@ struct AppShell<Library: View>: View {
                 ),
                 homeDestination: { AnyView((artists?.destination($0) ?? home?.destination(for: $0) ?? detailDestination($0)).libraryToasts(toasts)) },
                 searchContent: effectiveSearchContent, searchDestination: searchDestination ?? searchDetail,
-                sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems,
+                sectionNavigation: tabNavigations.navigation(for:),
+                playlistTabs: playlistTabItems,
+                playlistFolders: playlistFolderTabItems,
+                favoritesArtwork: favoritesTabArtwork,
                 onSidebarVisibilityChange: { isSidebarVisible = $0 })
             .environment(\.frontAMSidebarVisible, isSidebarVisible)
+            .environment(\.openAccountPage, OpenAccountPageAction { showsAccount = true })
             .onChange(of: playlistTabItems.map(\.id)) { _, ids in
-                tabNavigations.prunePlaylists(keeping: Set(ids))
+                tabNavigations.prunePlaylists(keeping: Set(ids), keepingFolders: Set(playlistFolderTabItems.map(\.id)))
+            }
+            .onChange(of: playlistFolderTabItems.map(\.id)) { _, folderIDs in
+                tabNavigations.prunePlaylists(keeping: Set(playlistTabItems.map(\.id)), keepingFolders: Set(folderIDs))
             }
             .ignoresSafeArea()
+            .sheet(isPresented: $showsAccount) {
+                AccountPage(account: account)
+                    .preferredColorScheme(presentationColorScheme)
+                    .presentationSizing(.page)
+            }
             .sheet(isPresented: loginPresentation) {
                 AccountPage(account: account, initialRoute: .login, onLoginCompleted: finishSuccessfulLogin)
                     .preferredColorScheme(presentationColorScheme)
