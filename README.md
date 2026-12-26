@@ -152,7 +152,7 @@ DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID
 
 在开发工作区构建受影响的 target。若问题仅出现在独立工程中，用 `NeoMusic.xcodeproj` 复验并记录锁定的 FrontAM 版本。仅修改文档时，核对内容和链接即可。
 
-**界面检查**　按 Apple Music 参照复现相同的起始状态和手势，对比操作过程与结果，注明实测效果和待确认项。对照帧选取方法见[底栏配色记录](docs/Uneed2no.md)。
+**界面检查**　按 Apple Music 参照复现相同的起始状态和手势，对比操作过程与结果，注明实测效果和待确认项。对照帧选取方法见[底栏配色记录](docs/tab-bar-contrast-check.md)。
 
 **单元测试**　在 Xcode Test Navigator 中运行对应的 `NeoMusicTests` 测试类，或设置模拟器标识 `SIMULATOR_UDID`，按需替换示例中的测试类。
 
