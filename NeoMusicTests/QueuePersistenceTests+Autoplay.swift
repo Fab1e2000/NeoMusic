@@ -138,6 +138,30 @@ extension QueuePersistenceTests {
         XCTAssertFalse(model.autoplayPreferred)
     }
 
+    func testAutoplayRetryUsesLatestTrackAtQueueEnd() async throws {
+        let model = NowPlayingModel(queue: [song("first"), song("last")], currentIndex: 0,
+                                    isPlaying: false, defaults: autoplayTestDefaults())
+        model.recommendationOwner = { _ in "42" }
+        let failed = expectation(description: "Initial recommendation timed out")
+        var requested: [String] = []
+        model.fetchRecommendations = { request in
+            requested.append(request.current.id)
+            if requested.count == 1 {
+                failed.fulfill()
+                throw URLError(.timedOut)
+            }
+            return [self.song("recovered")]
+        }
+        model.toggleAutomaticContinuation()
+        await fulfillment(of: [failed], timeout: 3)
+        model.select(1)
+        await model.recommendationTask?.value
+        XCTAssertEqual(requested, ["first", "last"])
+        XCTAssertTrue(model.autoplaySelected)
+        XCTAssertNotNil(model.tailContinuation)
+        XCTAssertEqual(model.upcoming.map(\.id), ["recovered"])
+    }
+
     func testAutoplayUsesTailThenRecentTracksAndPersistsSelection() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

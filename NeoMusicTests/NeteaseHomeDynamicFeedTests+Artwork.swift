@@ -27,6 +27,43 @@ extension NeteaseHomeDynamicFeedTests {
         XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock(\.paths).count, 1)
     }
 
+    func testDailyQuickActionSharesForegroundRefresh() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [NeteaseAccountURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            NeteaseAccountURLProtocol.state.withLock { $0 = .init() }
+        }
+        let client = NeteaseMusicClient(transport: NeteaseAccountClient(session: session, deviceID: "daily-test"))
+        let home = NeteaseHomeStore(client: client, directory: root, artworkSession: offlineArtworkSession())
+        let saved = NeteaseSavedSession(profile: .init(userID: 9, nickname: "Test", avatarURL: nil),
+                                        credential: try NeteaseCredential(musicU: "fixture-session"))
+        await home.activate(saved, refresh: false)
+        let started = expectation(description: "Foreground request started")
+        let body = Data(#"{"code":200,"data":{"dailySongs":[{"id":42,"name":"Today"}]}}"#.utf8)
+        NeteaseAccountURLProtocol.state.withLock { $0 = .init(body: body, wait: true, started: started) }
+        let foreground = Task { await home.refreshMissingDailyOnForeground() }
+        await fulfillment(of: [started], timeout: 3)
+        NeteaseAccountURLProtocol.state.withLock { $0.wait = false; $0.started = nil }
+        let opened = expectation(description: "Daily action started")
+        home.onChange = { [weak home] in
+            guard home?.quickActionStates[.dailySongs] == .loading else { return }
+            home?.onChange = nil
+            opened.fulfill()
+        }
+        let action = Task { try await home.performQuickAction(.dailySongs) }
+        await fulfillment(of: [opened], timeout: 3)
+        NeteaseAccountURLProtocol.finishPending()
+        await foreground.value
+        guard case .daily(let snapshot) = try await action.value else { return XCTFail("Expected daily songs") }
+        XCTAssertEqual(snapshot.songs.map(\.id), [42])
+        XCTAssertEqual(snapshot.id, home.currentDailySnapshotID)
+        XCTAssertEqual(NeteaseAccountURLProtocol.state.withLock { $0.sentCookies.count }, 1)
+    }
+
     private func dailyRibbonFixture() async throws -> (NeteaseHomeStore, HomeMusicIntegration) {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }

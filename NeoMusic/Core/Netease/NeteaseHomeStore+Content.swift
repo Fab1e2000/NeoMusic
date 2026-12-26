@@ -68,10 +68,26 @@ extension NeteaseHomeStore {
         }
     }
     func refreshDaily(credential: NeteaseCredential?, revision: UUID) async {
-        guard let credential else { return }
+        guard let credential, sessionScope.isCurrent(revision) else { return }
+        let date = Self.day(now())
+        if let pending = dailyRefresh, pending.day == date {
+            await pending.task.value
+            return
+        }
+        dailyRefresh?.task.cancel()
+        let task = sessionScope.task { [self] in
+            defer {
+                if generation == revision, !Task.isCancelled { dailyRefresh = nil }
+            }
+            await loadDaily(credential: credential, revision: revision, date: date)
+        }
+        dailyRefresh = (date, task)
+        await task.value
+    }
+
+    private func loadDaily(credential: NeteaseCredential, revision: UUID, date: String) async {
         do {
             try Task.checkCancellation()
-            let date = Self.day(now())
             let songs = try await client.dailyRecommendations(credential: credential)
             try Task.checkCancellation()
             guard generation == revision else { return }

@@ -228,6 +228,7 @@ import Observation
     @ObservationIgnored let sessionScope = NeteaseSessionScope()
     var generation: UUID { sessionScope.revision }
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored var dailyRefresh: (day: String, task: Task<Void, Never>)?
     @ObservationIgnored private var refreshID: UUID?
     @ObservationIgnored private var refreshIsForced = false
     @ObservationIgnored private var sourceTasks: [RetrySource: Task<Void, Never>] = [:]
@@ -381,6 +382,7 @@ import Observation
             var pending = SessionTaskBag()
             artworkLoader.takePending(into: &pending)
             cacheWriter.takePending(into: &pending)
+            dailyRefresh = nil
             refreshTask = nil; refreshID = nil; sourceTasks = [:]; sourceTaskIDs = [:]; refreshingSources = []
             quickActionTasks = [:]; similarArtistTasks = [:]; roamingTask = nil; roamingCache = nil
             quickActionStates = [:]; similarArtistStates = [:]; likedPlaylistID = nil; likedSongIDs = []; likedSeedID = nil; likedSongs = [:]; actionSongs = []; referencedSongs = [:]

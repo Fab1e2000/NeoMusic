@@ -167,12 +167,16 @@ extension NowPlayingModel {
         }
     }
 
-    private func requestRecommendations(replacingWith replacement: AutoplayMode? = nil) {
-        guard hasCurrent, let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
+    private func autoplayRequest(for token: PlaybackQueueContinuation, replacement: AutoplayMode?) -> AutoplayRequest {
         let mode = replacement ?? token.autoplayMode ?? .heart
         let seeds = mode == .similarSongs || mode == .similarArtists
             ? autoplaySeeds(owner: token.ownerID, useQueueTail: pendingRecommendation != nil || replacement != nil) : []
-        let request = AutoplayRequest(mode: mode, current: current, seeds: seeds, replacing: replacement != nil)
+        return AutoplayRequest(mode: mode, current: current, seeds: seeds, replacing: replacement != nil)
+    }
+
+    private func requestRecommendations(replacingWith replacement: AutoplayMode? = nil) {
+        guard hasCurrent, let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
+        let request = autoplayRequest(for: token, replacement: replacement)
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             guard self?.recommendationsOffline() == false else {
@@ -188,9 +192,10 @@ extension NowPlayingModel {
                 } catch let error as URLError where error.code != .cancelled && token.autoplayMode != nil {
                     // One delayed retry per request. Queue replacement, repeat and manual off cancel this task.
                     try await Task.sleep(for: .seconds(3))
-                    guard let self, !self.recommendationsOffline(), self.current.id == request.current.id,
+                    guard let self, self.hasCurrent, !self.recommendationsOffline(),
+                          (self.pendingRecommendation ?? self.continuation) == token,
                           self.recommendationOwner?(self.current) == token.ownerID else { throw CancellationError() }
-                    batch = try await fetchRecommendations(request)
+                    batch = try await fetchRecommendations(self.autoplayRequest(for: token, replacement: replacement))
                 }
                 wasCancelled = false
             } catch {
