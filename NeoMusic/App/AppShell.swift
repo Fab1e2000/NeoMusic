@@ -26,6 +26,7 @@ struct AppShell<Library: View>: View {
     @State var libraryPath: [LibraryRoute] = []
     @State var isPlayerPresented = false
     var playlistEditorSongs: @MainActor () -> [LibrarySongItem] = { [] }
+    @State private var showsAccount = false
     @State private var showsAudioQualitySettings = false
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var isSidebarVisible = false
@@ -78,10 +79,16 @@ struct AppShell<Library: View>: View {
                 sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems,
                 onSidebarVisibilityChange: { isSidebarVisible = $0 })
             .environment(\.frontAMSidebarVisible, isSidebarVisible)
+            .environment(\.openAccountPage, OpenAccountPageAction { showsAccount = true })
             .onChange(of: playlistTabItems.map(\.id)) { _, ids in
                 tabNavigations.prunePlaylists(keeping: Set(ids))
             }
             .ignoresSafeArea()
+            .sheet(isPresented: $showsAccount) {
+                AccountPage(account: account)
+                    .preferredColorScheme(presentationColorScheme)
+                    .presentationSizing(.page)
+            }
             .sheet(isPresented: loginPresentation) {
                 AccountPage(account: account, initialRoute: .login, onLoginCompleted: finishSuccessfulLogin)
                     .preferredColorScheme(presentationColorScheme)

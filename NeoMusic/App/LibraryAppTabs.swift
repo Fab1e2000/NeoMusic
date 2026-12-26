@@ -53,6 +53,7 @@ struct LibraryAppTabs<Library: View>: View {
                             SidebarAccountFooter()
                                 .environment(environment[NeteaseAccount.self] ?? account)
                                 .environment(environment[PlaylistLibrary.self])
+                                .environment(\.openAccountPage, environment.openAccountPage)
                                 .environment(\.songRowPlayback, environment.songRowPlayback)
                                 .environment(\.libraryToastCenter, environment.libraryToastCenter)
                                 .environment(\.libraryDownloads, environment.libraryDownloads)
