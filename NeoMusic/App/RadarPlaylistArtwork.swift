@@ -5,7 +5,6 @@ import Synchronization
 import UIKit
 
 enum RadarPlaylistTheme: String, CaseIterable, Sendable {
-    // 核心雷达（9）
     case privateRadar = "private_radar"
     case newSongRadar = "new_song_radar"
     case timeRadar = "time_radar"
@@ -15,18 +14,15 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     case hotRadar = "hot_radar"
     case nostalgiaRadar = "nostalgia_radar"
     case vipRadar = "vip_radar"
-    // 语种私人雷达（4）
     case mandopopRadar = "mandopop_radar"
     case westernRadar = "western_radar"
     case jpopRadar = "jpop_radar"
     case kpopRadar = "kpop_radar"
-    // 同源衍生个性歌单（5）
     case youthEcho = "youth_echo"
     case hotComments = "hot_comments"
     case hotFavorites = "hot_favorites"
     case pastFavorites = "past_favorites"
     case weeklyPicks = "weekly_picks"
-    // 通用雷达兜底（1）
     case genericRadar = "generic_radar"
 
     /// 网易云官方雷达/同源衍生个性歌单在不带“雷达”字样且尚未拿到创建者信息时的独立标题别名。
@@ -66,7 +62,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         let isRadarCategory = category == .radarPlaylists
         guard isRadarCategory || display.contains("雷达") else { return nil }
 
-        // 1. 语种私人雷达（优先于“私人雷达”通用词）
         if display.contains("雷达") {
             if display.contains("华语") || display.contains("粤语") { return .mandopopRadar }
             if display.contains("欧美") { return .westernRadar }
@@ -74,7 +69,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             if display.contains("韩系") || display.contains("韩语") { return .kpopRadar }
         }
 
-        // 2. 核心雷达
         if display.contains("新歌雷达") { return .newSongRadar }
         if display.contains("时光雷达") { return .timeRadar }
         if display.contains("宝藏雷达") { return .treasureRadar }
@@ -89,7 +83,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             return .privateRadar
         }
 
-        // 3. 雷达栏目内的同源衍生/宣传语标题（仅限明确来自雷达栏目，避免误伤非雷达栏目的官方歌单）
         if isRadarCategory {
             if display.contains("怀旧") || display.contains("许久未听") || display.contains("重温") {
                 return .nostalgiaRadar
@@ -104,7 +97,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
             if display.contains("本周为你精选") || display.contains("每周精选") { return .weeklyPicks }
         }
 
-        // 4. 通用雷达兜底（仅限明确来自雷达栏目）
         if isRadarCategory {
             return .genericRadar
         }
@@ -147,7 +139,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         var perceivedLuminance: Double { 0.2126 * r + 0.7152 * g + 0.0722 * b }
     }
 
-    /// 参照 Apple Music 电台封面的明亮纯色，按色环排布以拉开相邻主题；黑胶雷达保留深灰会员色。
     var paperRGB: RGB {
         switch self {
         case .privateRadar:   RGB(hex: 0xF7532D)
@@ -172,7 +163,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         }
     }
 
-    /// 线条与图形：底色向白色混合一半，色相不变（橙底配奶油色线）；黑胶雷达保留金色。
     var strokeRGB: RGB {
         if self == .vipRadar { return RGB(hex: 0xEDE0BC) }
         let paper = paperRGB
@@ -183,7 +173,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
         self == .vipRadar ? RGB(hex: 0xF5E9C8) : RGB(hex: 0xFFFFFF)
     }
 
-    /// 详情页正文与其他歌单、专辑同一规则：从封面取色（深浅文字也随之自动决定）。
     var detailBackdrop: AlbumArtworkBackdrop {
         RadarPlaylistBackdrops.backdrop(for: self)
     }
@@ -241,7 +230,6 @@ enum RadarPlaylistTheme: String, CaseIterable, Sendable {
     }
 }
 
-/// 封面是本地绘制的，取色结果按主题缓存一次即可。
 enum RadarPlaylistBackdrops {
     private static let cache = Mutex<[RadarPlaylistTheme: AlbumArtworkBackdrop]>([:])
 

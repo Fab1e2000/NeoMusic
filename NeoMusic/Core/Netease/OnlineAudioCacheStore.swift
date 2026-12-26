@@ -290,8 +290,6 @@ final class OnlineAudioCacheStore {
         }
     }
 
-    // MARK: - Private
-
     private static func notifyInvalidatedFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         NotificationCenter.default.post(name: .neomusicLocalAudioFilesInvalidated, object: urls)

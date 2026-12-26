@@ -172,8 +172,6 @@ final class NowPlayingWidgetCoordinator {
         }
     }
 
-    // MARK: - Snapshot Assembly & Artwork Export
-
     private func startPublishTask() {
         publishTask?.cancel()
         generation &+= 1

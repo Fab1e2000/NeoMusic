@@ -367,7 +367,6 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
             repaired.append(LyricsWord(text: text, start: start, end: end))
         }
 
-        // Trim boundary whitespace so words.map(\.text).joined() stays clean.
         if !repaired.isEmpty {
             let first = repaired[0]
             let trimmed = first.text.replacingOccurrences(of: #"^[ \t]+"#, with: "", options: .regularExpression)
@@ -410,7 +409,6 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
             guard !text.isEmpty else { continue }
 
             let lineStart = words.first?.start ?? raw.begin
-            // Emit an instrumental cue when TTML leaves a >4s interlude between sung lines.
             if let previousEnd, lineStart - previousEnd > 4.0 {
                 lines.append(LyricsLine(id: lines.count, time: previousEnd, text: ""))
             }

@@ -45,8 +45,6 @@ struct NowPlayingWidgetEntryView: View {
     }
 }
 
-// MARK: - Artwork-Extracted Atmospheric Gradient
-
 private struct WidgetBackdropGradient: View {
     let backdrop: NowPlayingWidgetBackdrop?
 
@@ -112,8 +110,6 @@ private struct WidgetBackdropGradient: View {
         )
     }
 }
-
-// MARK: - Placeholder Artwork
 
 private struct VinylPlaceholderArtwork: View {
     let backdrop: NowPlayingWidgetBackdrop?

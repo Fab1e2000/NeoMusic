@@ -440,20 +440,17 @@ struct LyricsDocument: Equatable, Sendable {
                   !p1.isEmpty, p1.allSatisfy({ $0.isASCII && $0.isNumber }),
                   let secondNum = Int(p1), secondNum >= 0, secondNum < 60,
                   !p2.isEmpty else { return nil }
-            // Explicit hour timestamp with fractional seconds: [hh:mm:ss.xx] or [hh:mm:ss,xx]
             if p2.contains(".") || p2.contains(",") {
                 guard let seconds = parseDecimalSeconds(p2) else { return nil }
                 let time = Double(firstNum) * 3600 + Double(secondNum) * 60 + seconds
                 return milliseconds(time) == nil ? nil : time
             }
-            // Traditional 3-part colon LRC timestamp without decimal point: [mm:ss:xx]
             guard p2.count <= 3, p2.allSatisfy({ $0.isASCII && $0.isNumber }),
                   let seconds = Double("\(p1).\(p2)"), seconds >= 0, seconds < 60 else { return nil }
             let time = Double(firstNum) * 60 + seconds
             return milliseconds(time) == nil ? nil : time
         }
         if subparts.count == 3 {
-            // [hh:mm:ss:xx]
             let p1 = trimWhitespace(subparts[0])
             let p2 = trimWhitespace(subparts[1])
             let p3 = trimWhitespace(subparts[2])
@@ -695,7 +692,6 @@ extension LyricsDocument {
             }
         }
 
-        // Trim leading/trailing whitespace on boundary words if stripInlineWordTags trimmed them.
         if !words.isEmpty {
             let first = words[0]
             let trimmedStart = first.text.replacingOccurrences(of: #"^[ \t]+"#, with: "", options: .regularExpression)
@@ -735,7 +731,6 @@ extension LyricsDocument {
         let tagPattern = /\(([0-9]+),([0-9]+),[0-9]+\)/
         let matches = rawBody.matches(of: tagPattern)
         guard !matches.isEmpty else { return nil }
-        // Reject stray non-whitespace text before the first word timestamp tag.
         let prefixBeforeFirst = rawBody[rawBody.startIndex..<matches[0].range.lowerBound]
         guard prefixBeforeFirst.allSatisfy(\.isWhitespace) else { return nil }
 
@@ -778,7 +773,6 @@ extension LyricsDocument {
             let text = rawSpans[index].text
 
             if let previous = repaired.last {
-                // Reject grossly inverted timestamps, but absorb tiny backward jitter (<= 50ms).
                 if start < previous.start - 50 { return nil }
                 if start < previous.start { start = previous.start }
             }
@@ -901,7 +895,6 @@ extension LyricsDocument {
             for word in spans {
                 var count = word.text.reduce(into: 0) { if isSignificant($1) { $0 += 1 } }
                 if count == 0 {
-                    // Attach punctuation/space-only spans without consuming significant characters.
                     continue
                 }
                 let start = remainder.startIndex

@@ -96,7 +96,6 @@ actor AMLLLyricsClient {
         transientCooldownUntil = nil
     }
 
-    /// Returns a word-timed `LyricsDocument` from AMLL if available, or `nil` when not found / unavailable.
     func wordTimedLyrics(songID: Int64, cachedOnly: Bool = false) async -> LyricsDocument? {
         guard songID > 0 else { return nil }
         if let cached = cachedInMemory(songID) { return cached }
@@ -269,10 +268,8 @@ actor AMLLLyricsClient {
                         return .hit(data, parsed.document)
                     }
                     guard parsed.isValidTTML else {
-                        // Non-TTML 200 payload (e.g. captive portal HTML): fall back to secondary mirror.
                         continue
                     }
-                    // File exists in AMLL DB but has no word-level timings: treat as miss.
                     return .notFound
                 case 404:
                     sawNotFound = true
