@@ -5,6 +5,92 @@ import XCTest
 @testable import NeoMusic
 
 extension NeteaseHomeDynamicFeedTests {
+    func testForegroundRestoresExpiredDailyCoverOnlyOnce() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = NeteaseReplySequenceProtocol.session([
+            #"{"code":200,"data":{"dailySongs":[{"id":42,"name":"Today","al":{"id":3,"picUrl":"https://example.org/today.jpg"}}]}}"#
+        ])
+        defer { session.invalidateAndCancel() }
+        let client = NeteaseMusicClient(transport: NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456"))
+        let home = NeteaseHomeStore(client: client, directory: root, artworkSession: offlineArtworkSession())
+        let saved = NeteaseSavedSession(profile: .init(userID: 9, nickname: "Test", avatarURL: nil),
+                                        credential: try NeteaseCredential(musicU: "fixture-session"))
+        await home.activate(saved, refresh: false)
+        home.daily = .init(date: NeteaseHomeStore.day(Date().addingTimeInterval(-86400)), songs: [makeSong(1, title: "Yesterday")])
+        XCTAssertNil(home.quickActionArtwork(.dailySongs))
+        for _ in 0..<2 {
+            await home.activate(saved, refresh: false)
+            await home.refreshMissingDailyOnForeground()
+        }
+        XCTAssertEqual(home.quickActionArtwork(.dailySongs)?.lastPathComponent, "today.jpg")
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock(\.paths).count, 1)
+    }
+
+    private func dailyRibbonFixture() async throws -> (NeteaseHomeStore, HomeMusicIntegration) {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [NeteaseAccountURLProtocol.self]
+        let session = URLSession(configuration: config)
+        addTeardownBlock {
+            session.invalidateAndCancel()
+            NeteaseAccountURLProtocol.state.withLock { $0 = .init() }
+        }
+        let home = NeteaseHomeStore(directory: root, artworkSession: session)
+        let profile = NeteaseProfile(userID: 9, nickname: "Test", avatarURL: nil)
+        let saved = NeteaseSavedSession(profile: profile, credential: try NeteaseCredential(musicU: "fixture-session"))
+        let account = NeteaseAccount(readSession: { saved }, saveSession: { _ in }, deleteSession: {},
+                                     validateCredential: { _ in profile }, cachedAvatar: { _ in nil },
+                                     loadAvatar: { _ in Data() }, clearAvatarCache: {}, home: home)
+        await account.restoreCachedContent()
+        await account.restoreHomeCachedContent()
+        let integration = HomeMusicIntegration(account: account, container: AppContainer())
+        integration.connect()
+
+        let cover = try XCTUnwrap(URL(string: "https://example.org/\(UUID()).png"))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).pngData { context in
+            UIColor.systemRed.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        NeteaseAccountURLProtocol.state.withLock { $0 = .init(body: image, error: URLError(.timedOut)) }
+        home.artworkLoader.onFailure = { url in
+            XCTAssertEqual(url, cover)
+            NeteaseAccountURLProtocol.state.withLock { $0.error = nil }
+        }
+        let song = NeteaseMusicSong(id: 42, title: "Test", artist: "Artist", album: "Album", artworkURL: cover, duration: 60)
+        home.daily = NeteaseDailySnapshot(date: NeteaseHomeStore.day(), songs: [song])
+        return (home, integration)
+    }
+
+    func testDailyRibbonRecoversAfterCoverFailureWithoutOpeningDetail() async throws {
+        let (_, integration) = try await dailyRibbonFixture()
+        integration.publishQuickActions()
+        XCTAssertEqual(integration.ribbonPaletteState.daily, .graphiteSilver)
+        await integration.ribbonPaletteTasks[.dailySongs]?.task.value
+        XCTAssertEqual(NeteaseAccountURLProtocol.state.withLock { $0.sentCookies.count }, 2)
+        XCTAssertNotEqual(integration.ribbonPaletteState.daily, .graphiteSilver)
+        guard case .quickAction(let card) = integration.heroDeckModel.items.first else {
+            return XCTFail("Missing daily recommendation")
+        }
+        XCTAssertEqual(card.action, .dailySongs)
+        XCTAssertEqual(card.ribbonPalette, integration.ribbonPaletteState.daily)
+    }
+
+    func testDailyRibbonDoesNotRetryRemovedCover() async throws {
+        let (home, integration) = try await dailyRibbonFixture()
+        home.artworkLoader.onFailure = { [weak home, weak integration] _ in
+            home?.daily = nil
+            integration?.publishQuickActions()
+        }
+        integration.publishQuickActions()
+        await integration.ribbonPaletteTasks[.dailySongs]?.task.value
+        XCTAssertNil(home.daily)
+        XCTAssertEqual(NeteaseAccountURLProtocol.state.withLock { $0.sentCookies.count }, 1)
+        XCTAssertNil(integration.ribbonPaletteTasks[.dailySongs])
+        XCTAssertEqual(integration.ribbonPaletteState.daily, .graphiteSilver)
+    }
+
     func testSimilarArtistCardPalettePreservesHueCapsBrightYellowAndHandlesNeutral() throws {
         func makeSolidImage(r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {
             let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))

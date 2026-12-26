@@ -194,7 +194,7 @@ import SwiftUI
     @ObservationIgnored var heroPlaylistCovers = HomeFeedPlaylistCovers(session: nil)
     @ObservationIgnored var heroArtwork: [URL: [ArtworkResourceState<Artwork>]] = [:]
     @ObservationIgnored private var retainedArtworkIDs: Set<String> = []
-    @ObservationIgnored var ribbonPaletteTasks: [HomeQuickAction: (remote: URL, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored var ribbonPaletteTasks: [HomeQuickAction: (session: UUID, remote: URL, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var retainedArtworkSession: UUID?
     @ObservationIgnored private var cachedSongsPublishTask: Task<Void, Never>?
     @ObservationIgnored private var cachedSongsGeneration = 0

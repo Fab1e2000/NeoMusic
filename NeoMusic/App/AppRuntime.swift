@@ -218,6 +218,9 @@ final class AppRuntime {
                 guard !Task.isCancelled else { return }
                 await self.onlineLibrary.restoreReferencedMetadata()
                 self.retryCurrentPlaybackArtwork()
+                if self.home.authenticatedOwnerID != nil {
+                    await self.account.home?.refreshMissingDailyOnForeground()
+                }
             }
         }
     }

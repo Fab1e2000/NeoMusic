@@ -436,6 +436,13 @@ import Observation
         }
         if refresh { await self.refresh(force: false) }
     }
+
+    func refreshMissingDailyOnForeground() async {
+        guard restored, let credential, currentDailySnapshot?.songs.isEmpty != false,
+              refreshTask == nil, quickActionTasks[.dailySongs] == nil else { return }
+        await refreshDaily(credential: credential, revision: generation)
+    }
+
     func refresh(force: Bool = true) async {
         let interval = PerformanceDiagnostics.begin("HomeRefresh")
         defer { PerformanceDiagnostics.end("HomeRefresh", interval) }

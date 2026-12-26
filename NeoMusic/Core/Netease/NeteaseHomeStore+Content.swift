@@ -486,6 +486,22 @@ extension NeteaseHomeStore {
     func resolveArtworkFile(_ remote: URL, cachedOnly: Bool = false) async -> URL? {
         await artworkLoader.resolveFile(remote, cachedOnly: cachedOnly)
     }
+
+    func ribbonArtworkFile(_ remote: URL) async -> URL? {
+        if let file = cachedArtworkURL(remote: remote) { return file }
+        let revision = generation
+        requestArtwork([remote], notifyCached: false)
+        guard let pending = artworkLoader.task(for: remote) else { return nil }
+        await pending.value
+        guard sessionScope.isCurrent(revision) else { return nil }
+        if let file = cachedArtworkURL(remote: remote) { return file }
+
+        // Animated cards have no image view to retry a failed cover load.
+        do { try await Task.sleep(for: .seconds(1)) } catch { return nil }
+        guard sessionScope.isCurrent(revision) else { return nil }
+        return await resolveArtworkFile(remote)
+    }
+
     func requestDisplayedArtwork() {
         let heroURLs = heroCards.compactMap(\.artworkURL)
             + heroCards.flatMap { ($0.artists ?? []).compactMap(\.artworkURL) }

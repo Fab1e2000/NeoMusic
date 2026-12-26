@@ -592,27 +592,25 @@ extension HomeMusicIntegration {
             ribbonPaletteTasks.removeValue(forKey: action)
             return cached
         }
-        if let fileURL = home.cachedArtworkURL(remote: remoteURL) {
-            if ribbonPaletteTasks[action]?.remote != remoteURL {
-                ribbonPaletteTasks[action]?.task.cancel()
-                let session = home.sessionRevision
-                let ownerID = home.userID
-                let task = Task { @MainActor [weak self] in
-                    let resolved = await HomeRibbonPaletteCache.resolve(remoteURL: remoteURL, fileURL: fileURL)
-                    guard let self, !Task.isCancelled,
-                          let currentHome = self.account.home,
-                          currentHome.sessionRevision == session,
-                          currentHome.userID == ownerID else { return }
-                    self.ribbonPaletteTasks.removeValue(forKey: action)
-                    if resolved != nil {
-                        self.publishQuickActions()
-                    }
-                }
-                ribbonPaletteTasks[action] = (remoteURL, task)
-            }
-        } else {
-            home.requestArtwork([remoteURL])
+        let session = home.sessionRevision
+        if let pending = ribbonPaletteTasks[action] {
+            if pending.session == session, pending.remote == remoteURL { return .graphiteSilver }
+            pending.task.cancel()
         }
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if !Task.isCancelled { self?.ribbonPaletteTasks[action] = nil }
+            }
+            guard !Task.isCancelled, home.sessionRevision == session,
+                  let file = await home.ribbonArtworkFile(remoteURL),
+                  !Task.isCancelled, home.sessionRevision == session else { return }
+            let palette = await HomeRibbonPaletteCache.resolve(remoteURL: remoteURL, fileURL: file)
+            guard palette != nil, !Task.isCancelled, let self, self.account.home === home,
+                  home.sessionRevision == session, home.userID == self.effectiveOwnerID,
+                  home.quickActionArtwork(action.neteaseAction) == remoteURL else { return }
+            self.publishQuickActions()
+        }
+        ribbonPaletteTasks[action] = (session, remoteURL, task)
         return .graphiteSilver
     }
 
