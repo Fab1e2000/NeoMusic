@@ -1,9 +1,11 @@
+import FrontAMCore
 import FrontAMNavigation
 import SwiftUI
 
 enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
     case home, library, favorites, playlists, albums, artists, songs, downloaded, search
     case playlist(String)
+    case playlistFolder(String)
 
     var id: String { rawValue }
     var rawValue: String {
@@ -18,6 +20,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .downloaded: "downloaded"
         case .search: "search"
         case .playlist(let id): "playlist:\(id)"
+        case .playlistFolder(let id): "playlist-folder:\(id)"
         }
     }
     init?(rawValue: String) {
@@ -32,6 +35,12 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case "downloaded": self = .downloaded
         case "search": self = .search
         default:
+            if rawValue.hasPrefix("playlist-folder:") {
+                let id = String(rawValue.dropFirst("playlist-folder:".count))
+                guard !id.isEmpty, !id.contains(",") else { return nil }
+                self = .playlistFolder(id)
+                return
+            }
             guard rawValue.hasPrefix("playlist:") else { return nil }
             let id = String(rawValue.dropFirst("playlist:".count))
             guard !id.isEmpty, !id.contains(",") else { return nil }
@@ -50,6 +59,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .downloaded: "已下载"
         case .search: "搜索"
         case .playlist: "播放列表"
+        case .playlistFolder: "文件夹"
         }
     }
     var systemImage: String {
@@ -58,6 +68,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .library: "music.note.square.stack.fill"
         case .favorites: "star.fill"
         case .playlists, .playlist: "music.note.list"
+        case .playlistFolder: "folder"
         case .albums: "square.stack"
         case .artists: "music.microphone"
         case .songs: "music.note"
@@ -74,6 +85,7 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
         case .songs: .category(.songs)
         case .downloaded: .category(.downloaded)
         case .playlist(let id): .playlist(id)
+        case .playlistFolder(let id): .playlistFolder(id)
         case .home, .library, .search: nil
         }
     }
@@ -97,6 +109,8 @@ enum AppTab: Hashable, Identifiable, RawRepresentable, Sendable {
             } else {
                 "playlist.local"
             }
+        case .playlistFolder:
+            "playlistFolder"
         }
     }
 }
@@ -119,10 +133,13 @@ final class AppTabNavigationRegistry {
     func navigation(for tab: AppTab) -> LibraryDetailNavigation { registry.navigation(for: tab) }
     func bridge(for id: String) -> LibraryDetailNavigation { navigation(for: .playlist(id)) }
     func colorScheme(for tab: AppTab) -> ColorScheme? { registry.colorScheme(for: tab) }
-    func prunePlaylists(keeping liveIDs: Set<String>) {
+    func prunePlaylists(keeping liveIDs: Set<String>, keepingFolders liveFolderIDs: Set<String> = []) {
         registry.removeTabs {
-            guard case .playlist(let id) = $0 else { return false }
-            return !liveIDs.contains(id)
+            switch $0 {
+            case .playlist(let id): !liveIDs.contains(id)
+            case .playlistFolder(let id): !liveFolderIDs.contains(id)
+            default: false
+            }
         }
     }
 }
@@ -130,6 +147,15 @@ final class AppTabNavigationRegistry {
 struct AppTabPlaylist: Equatable, Identifiable {
     let id: String
     var title: String
+    var folderID: String? = nil
+    var artwork: Artwork = .playlist
+}
+
+struct AppTabFolder: Equatable, Identifiable {
+    let id: String
+    var title: String
+    var parentID: String? = nil
+    var addedOrder: Int = 0
 }
 
 enum AppTabOrder {
