@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Fab1e2000/FrontAM.git",
       "state" : {
-        "revision" : "9ae4d58e3407235e2dd20b8ac164b67ea8066590",
-        "version" : "0.4.9"
+        "revision" : "967500f61747bb9fd3527be5b793ec68f91830a2",
+        "version" : "0.4.10"
       }
     },
     {
