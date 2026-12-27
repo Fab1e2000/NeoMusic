@@ -5,6 +5,7 @@ final class NavigationTests: XCTestCase {
     private func launch(_ extra: [String] = []) throws -> XCUIApplication {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
         continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchArguments = [
             "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
@@ -44,8 +45,21 @@ final class NavigationTests: XCTestCase {
         let playPause = app.buttons["mini.playPause"]
         XCTAssertTrue(playPause.wait(for: \.label, toEqual: "暂停", timeout: 10))
         let mini = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "PlaybackProbe", "迷你播放器")).firstMatch
-        for _ in 0..<2 {
+        for attempt in 0..<2 {
             mini.tapWhenReady()
+            if attempt == 0 {
+                let queue = app.buttons["继续播放"].firstMatch
+                queue.assertReady()
+                let originalFrame = queue.frame
+                queue.tapWhenReady()
+                XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+                let empty = app.staticTexts["后面没有要播放的曲目了"].firstMatch
+                XCTAssertTrue(empty.waitForExistence(timeout: 8))
+                XCTAssertTrue(queue.wait(for: \.frame, toEqual: originalFrame, timeout: 5))
+                queue.tapWhenReady()
+                XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: false, timeout: 5))
+                XCTAssertTrue(queue.wait(for: \.frame, toEqual: originalFrame, timeout: 5))
+            }
             app.buttons["player.dismiss"].tapWhenReady()
             mini.assertReady()
         }
@@ -53,6 +67,101 @@ final class NavigationTests: XCTestCase {
         XCTAssertTrue(playPause.wait(for: \.label, toEqual: "播放", timeout: 5))
         app.navigationBars["歌曲"].buttons["BackButton"].tapWhenReady()
         app.buttons["歌曲"].assertReady()
+    }
+
+    func testLandscapeQueueAlignmentAndReturn() throws {
+        let app = try launch(["-uiTestLocalPlayback"])
+        app.tabBars.buttons["资料库"].tapWhenReady()
+        app.buttons["歌曲"].tapWhenReady()
+        app.buttons["library.track.PlaybackProbe.wav"].tapWhenReady()
+        let mini = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "迷你播放器")).firstMatch
+        mini.tapWhenReady()
+        app.buttons["player.dismiss"].assertReady()
+        let device = XCUIDevice.shared
+        defer { device.orientation = .portrait }
+        device.orientation = .landscapeLeft
+        let queue = app.buttons["继续播放"].firstMatch
+        queue.assertReady()
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        let entry = queue.frame
+        queue.tapWhenReady()
+        let mix = app.buttons["AutoMix 智能衔接"].firstMatch
+        mix.assertReady()
+        let right = mix.frame
+        let modes = app.buttons.matching(NSPredicate(format: "identifier IN %@ OR label == %@",
+            ["shuffle", "repeat", "repeat.1", "infinity"], "AutoMix 智能衔接"))
+            .allElementsBoundByIndex.map(\.frame)
+            .filter { abs($0.midY - right.midY) < 1 }.sorted { $0.minX < $1.minX }
+        XCTAssertEqual(modes.count, 4)
+        for (left, next) in zip(modes, modes.dropFirst()) {
+            XCTAssertEqual(left.width, next.width, accuracy: 0.5)
+            XCTAssertEqual(next.minX - left.maxX, 13, accuracy: 0.5)
+        }
+        XCTAssertEqual(right.maxX, entry.maxX, accuracy: 0.5)
+        XCTAssertEqual(queue.frame, entry)
+        queue.tapWhenReady()
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: false, timeout: 5))
+        device.orientation = .portrait
+        app.buttons["player.dismiss"].tapWhenReady()
+        mini.assertReady()
+    }
+
+    func testPhoneRotationPreservesLyricsAndQueueState() throws {
+        let device = XCUIDevice.shared
+        defer { device.orientation = .portrait }
+        let app = try launch(["-uiTestLocalPlayback"])
+        app.tabBars.buttons["资料库"].tapWhenReady()
+        app.buttons["歌曲"].tapWhenReady()
+        app.buttons["library.track.PlaybackProbe.wav"].tapWhenReady()
+        let mini = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "迷你播放器")).firstMatch
+        mini.tapWhenReady()
+        app.buttons["player.dismiss"].assertReady()
+
+        let lyrics = app.buttons["歌词"].firstMatch
+        let queue = app.buttons["继续播放"].firstMatch
+        let playPause = app.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@", ["暂停", "播放"], "mini.playPause")).firstMatch
+        // Pause first so lyrics controls do not auto-hide while verifying rotation state.
+        playPause.tapWhenReady()
+        XCTAssertTrue(playPause.wait(for: \.label, toEqual: "播放", timeout: 5))
+
+        lyrics.tapWhenReady()
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        device.orientation = .landscapeLeft
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: false, timeout: 5))
+
+        device.orientation = .portrait
+        XCTAssertGreaterThan(app.frame.height, app.frame.width)
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        queue.tapWhenReady()
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        device.orientation = .landscapeLeft
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: false, timeout: 5))
+
+        device.orientation = .portrait
+        XCTAssertGreaterThan(app.frame.height, app.frame.width)
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // Return to artwork page and verify bidirectional rotation there too.
+        queue.tapWhenReady()
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: false, timeout: 5))
+        device.orientation = .landscapeLeft
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        device.orientation = .portrait
+        XCTAssertGreaterThan(app.frame.height, app.frame.width)
+        XCTAssertTrue(playPause.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        app.buttons["player.dismiss"].tapWhenReady()
+        mini.assertReady()
     }
 
     func testSearchOpensAndReturnsToLibrary() throws {
