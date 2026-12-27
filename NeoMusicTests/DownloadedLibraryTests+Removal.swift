@@ -307,6 +307,21 @@ extension DownloadedLibraryTests {
         }
     }
 
+    func testUnchangedCacheWriteStillExcludesPurgedSong() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = root.appending(path: "tracks.sqlite")
+        let track = LocalTrack(id: "replaced.flac", title: "Old", artist: "Artist", album: "Album",
+                               albumArtist: "Artist", trackNumber: 1, duration: 1, artworkData: nil, addedDate: Date())
+        let cache = LocalLibraryTrackCache()
+        try await cache.write([track], to: index)
+        let retained = try await cache.write([track], to: index) { [track.id] }
+        XCTAssertTrue(retained.isEmpty)
+        let saved = try await LocalLibraryTrackCache().read(from: index)
+        XCTAssertEqual(saved, [])
+    }
+
     func testImmediateReimportAtPurgedPathNeverPublishesOldMetadata() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -337,16 +352,16 @@ extension DownloadedLibraryTests {
         runtime.purgeRemovedFiles([path])
         published.removeAll()
         try replacement.write(to: file)
-        await runtime.importFile(path)
+        var titleAtCompletion: String?
+        runtime.enqueueImport(path) { titleAtCompletion = app.songLibrary.localSong(id: path)?.title }
+        XCTAssertNil(titleAtCompletion)
         await gate.release()
         await stale.value
+        XCTAssertEqual(titleAtCompletion, "测试曲目")
         let index = root.appending(path: "tracks.sqlite")
         let immediate = try await LocalLibraryTrackCache().read(from: index)
         XCTAssertFalse(immediate?.contains { $0.title == old.title } == true)
-        for _ in 0..<250 {
-            if !runtime.isScanning, app.songLibrary.localSong(id: path) != nil { break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        XCTAssertFalse(runtime.isScanning)
         XCTAssertNil(runtime.status)
         XCTAssertFalse(published.contains(old.title))
         XCTAssertEqual(app.songLibrary.localSong(id: path)?.title, "测试曲目")

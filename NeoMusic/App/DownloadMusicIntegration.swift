@@ -67,8 +67,7 @@ final class DownloadMusicIntegration {
                 self.publishedLocalSourceIDs[path] = songID
             }
             self.importingPaths.insert(path)
-            Task { @MainActor [weak self] in
-                await runtime.importFile(path)
+            runtime.enqueueImport(path) { [weak self] in
                 guard let self else { return }
                 self.importingPaths.remove(path)
                 self.scheduleMetadataPublication(revalidateFiles: true)
