@@ -123,7 +123,7 @@ final class NeteaseMusicStore {
         artworkLoader.onChange = { [weak self] in self?.onArtworkChange?($0) }
     }
 
-    isolated deinit {
+    deinit {
         pendingNetworkTypeTask?.cancel()
         monitor.cancel()
         nonCellularMonitor?.cancel()

@@ -174,7 +174,12 @@ final class ScopedArtworkLoader {
     private var pendingRevision: UUID?
     private var readinessWatcher: Task<Void, Never>?
     private var readinessWatcherID: UUID?
-    private var observer: (any NSObjectProtocol)?
+    private final class EvictionObservation {
+        let token: any NSObjectProtocol
+        init(_ token: any NSObjectProtocol) { self.token = token }
+        deinit { NotificationCenter.default.removeObserver(token) }
+    }
+    private var observer: EvictionObservation?
     var scope: (() -> String?)?
     var isReady: (() -> Bool)?
     var onChange: ((Set<URL>) -> Void)?
@@ -183,19 +188,18 @@ final class ScopedArtworkLoader {
     init(cache: NeteaseArtworkCache, session: NeteaseSessionScope) {
         self.cache = cache
         self.session = session
-        observer = NotificationCenter.default.addObserver(forName: NeteaseArtworkCache.didEvictArtwork,
+        observer = EvictionObservation(NotificationCenter.default.addObserver(forName: NeteaseArtworkCache.didEvictArtwork,
             object: cache, queue: .main) { [weak self] notification in
                 guard let event = NeteaseArtworkCache.eviction(in: notification), !event.urls.isEmpty else { return }
                 MainActor.assumeIsolated {
                     guard let self, self.isReady?() == true, event.scope == self.scope?() else { return }
                     self.onChange?(event.urls)
                 }
-            }
+            })
     }
 
-    isolated deinit {
+    deinit {
         readinessWatcher?.cancel()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
     func cachedURL(_ remote: URL) -> URL? {
