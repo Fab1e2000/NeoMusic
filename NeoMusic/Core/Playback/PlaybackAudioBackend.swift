@@ -328,12 +328,8 @@ final class PlaybackAudioBackend {
         }
         graph.stop()
 
-        if graph.currentAutoMixSampleRate == nil {
-            graph.engine = AVAudioEngine()
-        } else {
-            let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: savedAutoMixEnabled)
-            replaceGraph(rebuiltGraph)
-        }
+        let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: savedAutoMixEnabled)
+        replaceGraph(rebuiltGraph)
 
         self.player = StreamingPlaybackDeck(graph: graph)
         self.incoming = StreamingPlaybackDeck(graph: graph)
@@ -419,7 +415,7 @@ final class PlaybackAudioBackend {
         cancelGapless()
         player.pause()
         incoming.pause()
-        graph.pause()
+        graph.pause(drainTail: true)
         stopMonitor()
     }
 
@@ -687,6 +683,7 @@ final class PlaybackAudioBackend {
         discardAutoMix()
         requestedStartPosition = max(0, seconds)
         player.seek(to: requestedStartPosition)
+        graph.flushOutput()
         prepareAutoMix()
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -788,10 +785,11 @@ final class PlaybackAudioBackend {
         cancelFade()
         cancelGapless()
         discardAutoMix()
-        let initialNative = player.currentPlaybackTime
-        let initialPosition = max(0, (!isPlaying && initialNative.map { abs($0 - fallbackElapsed) < 0.05 } == true)
-            ? fallbackElapsed : (initialNative ?? fallbackElapsed))
         let shouldCrossfade = fadesTransition && isPlaying && graph.engine.isRunning
+        let initialNative = shouldCrossfade ? player.enginePlaybackTime : player.currentPlaybackTime
+        let initialFallback = shouldCrossfade ? (fallbackElapsed + graph.bufferedLeadSeconds) : fallbackElapsed
+        let initialPosition = max(0, (!isPlaying && initialNative.map { abs($0 - fallbackElapsed) < 0.05 } == true)
+            ? fallbackElapsed : (initialNative ?? initialFallback))
         if case .fourChannelSingAlong(let initialLevel) = resource.channelMix {
             currentVocalLevel = initialLevel.isFinite ? min(max(initialLevel, 0), 1) : currentVocalLevel
         }
@@ -807,8 +805,9 @@ final class PlaybackAudioBackend {
             guard expectedGeneration == self.generation, !Task.isCancelled else {
                 candidate.clear(); prepareAutoMix(); throw CancellationError()
             }
-            if isPlaying, candidate.localNode == nil, let live = outgoing.currentPlaybackTime,
-               live - (candidate.currentPlaybackTime ?? initialPosition) > 0.06 {
+            if isPlaying, candidate.localNode == nil,
+               let live = shouldCrossfade ? outgoing.enginePlaybackTime : outgoing.currentPlaybackTime,
+               live - ((shouldCrossfade ? candidate.enginePlaybackTime : candidate.currentPlaybackTime) ?? initialPosition) > 0.06 {
                 let dur = candidate.playbackDuration ?? outgoing.playbackDuration ?? 0
                 candidate.seek(to: dur > 0 ? min(max(0, dur - 0.02), live + 0.03) : live + 0.03)
                 try await candidate.waitUntilReady()
@@ -824,9 +823,9 @@ final class PlaybackAudioBackend {
         }
 
         if shouldCrossfade && isPlaying && graph.engine.isRunning {
-            let livePosition = max(0, outgoing.currentPlaybackTime ?? fallbackElapsed)
+            let livePosition = max(0, outgoing.enginePlaybackTime ?? (fallbackElapsed + graph.bufferedLeadSeconds))
             let handoffPosition: Double
-            if let ready = candidate.currentPlaybackTime,
+            if let ready = candidate.enginePlaybackTime,
                ready >= initialPosition - 0.02, abs(ready - livePosition) <= 0.08 {
                 handoffPosition = ready
             } else {
@@ -837,7 +836,7 @@ final class PlaybackAudioBackend {
                     candidate.clear(); prepareAutoMix()
                     throw CancellationError()
                 }
-                handoffPosition = candidate.currentPlaybackTime ?? livePosition
+                handoffPosition = candidate.enginePlaybackTime ?? livePosition
             }
 
             cancelOutputFadeAndStandby(restoreVolume: true)
@@ -891,7 +890,7 @@ final class PlaybackAudioBackend {
             player = candidate
             player.volume = 1
             currentResource = resource
-            let settledPosition = candidate.currentPlaybackTime ?? handoffPosition
+            let settledPosition = candidate.currentPlaybackTime ?? max(0, handoffPosition - graph.bufferedLeadSeconds)
             requestedStartPosition = max(0, settledPosition)
             bindPlayer()
             outgoing.clear()
@@ -1126,7 +1125,7 @@ final class PlaybackAudioBackend {
                 graph.stopForReconfiguration()
                 if playerNeeds { player.attachAutoMixWhileStopped() }
                 if incomingNeeds { incoming.attachAutoMixWhileStopped() }
-                graph.engine.prepare()
+                graph.withEngineLock { graph.engine.prepare() }
                 if incoming.itemID != nil { incoming.resumeAfterGraphReconfiguration() }
                 if player.itemID != nil { player.resumeAfterGraphReconfiguration() }
                 if !isPlaying && !graph.engine.isRunning {

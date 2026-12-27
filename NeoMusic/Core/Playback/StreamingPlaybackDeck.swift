@@ -36,6 +36,7 @@ import Foundation
     private var pendingVocalLevel: Float?
     private var streamCacheConfig: StreamCacheConfiguration?
     private var initialPosition: Double?
+    private var currentSeekAnchor: Double = 0
     private var wantsPlayback = false
     private var finishedPosition: Double?
     private var readiness: [UUID: CheckedContinuation<Void, Error>] = [:]
@@ -58,10 +59,22 @@ import Foundation
         return audio?.state == .playing ? 1 : 0
     }
 
+    var enginePlaybackTime: Double? {
+        if let localNode { return localNode.engineTime }
+        guard !isLoading else { return nil }
+        return finishedPosition ?? audio?.progress
+    }
+
     var currentPlaybackTime: Double? {
         if let localNode { return localNode.currentTime }
         guard !isLoading else { return nil }
-        return finishedPosition ?? audio?.progress
+        if let finishedPosition { return finishedPosition }
+        guard let raw = audio?.progress else { return nil }
+        if rate > 0 {
+            let lead = min(graph.bufferedLeadSeconds, max(0, raw - currentSeekAnchor))
+            return raw - lead
+        }
+        return raw
     }
 
     var playbackDuration: Double? {
@@ -170,6 +183,7 @@ import Foundation
         }
         itemID = UUID()
         initialPosition = max(0, position)
+        currentSeekAnchor = max(0, position)
         isLoading = true
         operation = "load"
         operationStarted = ProcessInfo.processInfo.systemUptime
@@ -229,7 +243,7 @@ import Foundation
                 standardFormatWithSampleRate: renderFormat.sampleRate,
                 channels: renderFormat.channelCount
             ) ?? renderFormat
-            let gate = StreamRenderGate(player: player, sourceFormat: renderFormat)
+            let gate = StreamRenderGate(player: player, sourceFormat: renderFormat, graph: self.graph)
             let node = Self.makeSourceNode(gate: gate, format: renderFormat)
             node.volume = self.volume
             do {
@@ -411,7 +425,7 @@ import Foundation
         suspendForGraphReconfiguration()
         graph.stopForReconfiguration()
         attachAutoMixWhileStopped()
-        graph.engine.prepare()
+        graph.withEngineLock { graph.engine.prepare() }
         resumeAfterGraphReconfiguration()
     }
 
@@ -460,8 +474,13 @@ import Foundation
             onChange?()
             return
         }
-        guard let audio else { initialPosition = seconds; return }
+        guard let audio else {
+            initialPosition = seconds
+            currentSeekAnchor = max(0, seconds)
+            return
+        }
         finishedPosition = nil
+        currentSeekAnchor = max(0, seconds)
         isLoading = true
         if (audio.state == .stopped || audio.state == .error), let source {
             if wantsPlayback {
@@ -579,6 +598,7 @@ import Foundation
         pendingVocalLevel = nil
         streamCacheConfig = nil
         initialPosition = nil
+        currentSeekAnchor = 0
         finishedPosition = nil
         wantsPlayback = false
         isLoading = false
@@ -679,13 +699,15 @@ private final class StandbyBufferNotification: @unchecked Sendable {
 final class StreamRenderGate: @unchecked Sendable {
     private let gate = FFAtomicRenderGate()
     private let player: FFmpegStreamPlayer
+    private let graph: SharedAudioGraph?
     private let sampleRate: Double
     private let bytesPerFrame: Int
     private let hostTicksPerSecond: Double
     private let secondsPerHostTick: Double
 
-    init(player: FFmpegStreamPlayer, sourceFormat: AVAudioFormat) {
+    init(player: FFmpegStreamPlayer, sourceFormat: AVAudioFormat, graph: SharedAudioGraph? = nil) {
         self.player = player
+        self.graph = graph
         self.sampleRate = max(1, sourceFormat.sampleRate)
         self.bytesPerFrame = max(1, Int(sourceFormat.streamDescription.pointee.mBytesPerFrame))
         var timebase = mach_timebase_info_data_t()
@@ -731,8 +753,22 @@ final class StreamRenderGate: @unchecked Sendable {
             Self.zeroBuffers(outputData)
             return noErr
         }
-        let hasValidHostTime = timestamp.pointee.mFlags.contains(.hostTimeValid)
-        let sliceStart = hasValidHostTime ? timestamp.pointee.mHostTime : 0
+        let hasValidHostTime: Bool
+        let sliceStart: UInt64
+        if timestamp.pointee.mFlags.contains(.hostTimeValid) {
+            hasValidHostTime = true
+            sliceStart = timestamp.pointee.mHostTime
+        } else if timestamp.pointee.mFlags.contains(.sampleTimeValid),
+                  let mapped = graph?.hostTime(
+                      forNodeSampleTime: AVAudioFramePosition(timestamp.pointee.mSampleTime.rounded()),
+                      sampleRate: sampleRate
+                  ) {
+            hasValidHostTime = true
+            sliceStart = mapped
+        } else {
+            hasValidHostTime = false
+            sliceStart = 0
+        }
         var skipFrames: AVAudioFrameCount = 0
         if targetHostTime > 0 {
             if hasValidHostTime {
@@ -746,6 +782,9 @@ final class StreamRenderGate: @unchecked Sendable {
                     let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
                     skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
                 }
+            } else if graph != nil, timestamp.pointee.mFlags.contains(.sampleTimeValid) {
+                Self.zeroBuffers(outputData)
+                return noErr
             } else {
                 gate.clearStartHostTime(matching: targetHostTime)
             }

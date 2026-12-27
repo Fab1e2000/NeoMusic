@@ -1,0 +1,683 @@
+#import "SpatialAudioOutputRenderer.h"
+
+#import <Accelerate/Accelerate.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreMedia/CoreMedia.h>
+#import <mach/mach_time.h>
+#import <math.h>
+#import <stdatomic.h>
+#import <stdlib.h>
+#import <string.h>
+
+static const double kMaxQueuedLeadSeconds = 0.55;
+static const int kPrimeChunkCount = 50;
+static const uint64_t kPumpIntervalNanos = 8ULL * NSEC_PER_MSEC;
+static const uint64_t kPumpLeewayNanos = 2ULL * NSEC_PER_MSEC;
+static const AVAudioFrameCount kFadeInFramesAfterReset = 864; // ~18ms at 48kHz for start/seek
+static const AVAudioFrameCount kFadeInFramesAfterSpatialReset = 9600; // 200ms at 48kHz for spatial mode switch/rebuild
+static const void * const kPumpQueueKey = &kPumpQueueKey;
+
+@implementation SpatialAudioOutputRenderer {
+    double _sampleRate;
+    int32_t _timescale;
+    AVAudioFrameCount _maxFrames;
+    SpatialAudioRenderPullBlock _pullBlock;
+
+    dispatch_queue_t _pumpQueue;
+    dispatch_source_t _pumpTimer;
+
+    AVSampleBufferRenderSynchronizer *_synchronizer;
+    AVSampleBufferAudioRenderer *_renderer;
+    CMAudioFormatDescriptionRef _formatDescription;
+    id<NSObject> _autoFlushObserver;
+
+    float *_leftScratch;
+    float *_rightScratch;
+
+    int64_t _enqueuedFrames;
+    AVAudioFrameCount _fadeInTotalFrames;
+    AVAudioFrameCount _fadeInAppliedFrames;
+    BOOL _running;
+    BOOL _drainingTail;
+    BOOL _requestingMediaData;
+    uint64_t _stateEpoch;
+
+    double _secondsPerHostTick;
+    double _hostTicksPerSecond;
+
+    _Atomic(uint64_t) _anchorSeq;
+    _Atomic(int64_t) _anchorSampleTime;
+    _Atomic(uint64_t) _anchorHostTime;
+    _Atomic(uint8_t) _anchorValid;
+
+    _Atomic(int64_t) _atomicEnqueuedFrames;
+    _Atomic(uint8_t) _atomicRunning;
+    _Atomic(uint8_t) _atomicDrainingTail;
+}
+
+- (instancetype)initWithSampleRate:(double)sampleRate
+             maximumFramesPerSlice:(AVAudioFrameCount)maxFrames
+                         pullBlock:(SpatialAudioRenderPullBlock)pullBlock {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+
+    _sampleRate = (isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+    _timescale = (int32_t)llround(_sampleRate);
+    _maxFrames = maxFrames > 0 ? maxFrames : 512;
+    _pullBlock = [pullBlock copy];
+
+    mach_timebase_info_data_t timebase = {0, 0};
+    mach_timebase_info(&timebase);
+    double numer = (double)(timebase.numer > 0 ? timebase.numer : 1);
+    double denom = (double)(timebase.denom > 0 ? timebase.denom : 1);
+    _secondsPerHostTick = (numer / denom) * 1e-9;
+    _hostTicksPerSecond = (denom / numer) * 1e9;
+
+    atomic_init(&_anchorSeq, 0);
+    atomic_init(&_anchorSampleTime, 0);
+    atomic_init(&_anchorHostTime, 0);
+    atomic_init(&_anchorValid, 0);
+    atomic_init(&_atomicEnqueuedFrames, 0);
+    atomic_init(&_atomicRunning, 0);
+    atomic_init(&_atomicDrainingTail, 0);
+
+    _leftScratch = (float *)calloc(_maxFrames, sizeof(float));
+    _rightScratch = (float *)calloc(_maxFrames, sizeof(float));
+
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL,
+        QOS_CLASS_USER_INTERACTIVE,
+        0
+    );
+    _pumpQueue = dispatch_queue_create("com.elsterlee.neomusic.spatial-output-pump", attr);
+    dispatch_queue_set_specific(_pumpQueue, kPumpQueueKey, (void *)kPumpQueueKey, NULL);
+
+    [self buildFormatDescription];
+
+    _synchronizer = [[AVSampleBufferRenderSynchronizer alloc] init];
+    _synchronizer.delaysRateChangeUntilHasSufficientMediaData = NO;
+    [self installFreshRendererLocked];
+
+    return self;
+}
+
+- (void)dealloc {
+    if (_autoFlushObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_autoFlushObserver];
+        _autoFlushObserver = nil;
+    }
+    if (_pumpTimer) {
+        dispatch_source_cancel(_pumpTimer);
+        _pumpTimer = nil;
+    }
+    if (_renderer) {
+        [_renderer stopRequestingMediaData];
+        [_renderer flush];
+    }
+    if (_formatDescription) {
+        CFRelease(_formatDescription);
+        _formatDescription = NULL;
+    }
+    free(_leftScratch);
+    _leftScratch = NULL;
+    free(_rightScratch);
+    _rightScratch = NULL;
+}
+
+- (void)buildFormatDescription {
+    AudioStreamBasicDescription asbd = {0};
+    asbd.mSampleRate = _sampleRate;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    asbd.mBytesPerPacket = sizeof(float) * 2;
+    asbd.mFramesPerPacket = 1;
+    asbd.mBytesPerFrame = sizeof(float) * 2;
+    asbd.mChannelsPerFrame = 2;
+    asbd.mBitsPerChannel = 32;
+
+    AudioChannelLayout layout = {0};
+    layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+
+    CMAudioFormatDescriptionRef desc = NULL;
+    OSStatus status = CMAudioFormatDescriptionCreate(
+        kCFAllocatorDefault,
+        &asbd,
+        sizeof(layout),
+        &layout,
+        0,
+        NULL,
+        NULL,
+        &desc
+    );
+    if (status == noErr && desc != NULL) {
+        _formatDescription = desc;
+    }
+}
+
+- (void)installFreshRendererLocked {
+    if (_autoFlushObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_autoFlushObserver];
+        _autoFlushObserver = nil;
+    }
+    if (_renderer) {
+        [_renderer stopRequestingMediaData];
+        _requestingMediaData = NO;
+        [_synchronizer removeRenderer:_renderer atTime:kCMTimeInvalid completionHandler:nil];
+    }
+
+    AVSampleBufferAudioRenderer *renderer = [[AVSampleBufferAudioRenderer alloc] init];
+    renderer.allowedAudioSpatializationFormats = AVAudioSpatializationFormatMonoStereoAndMultichannel;
+    [_synchronizer addRenderer:renderer];
+    _renderer = renderer;
+
+    __weak typeof(self) weakSelf = self;
+    _autoFlushObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification
+                    object:renderer
+                     queue:nil
+                usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        dispatch_async(strongSelf->_pumpQueue, ^{
+            if (strongSelf->_running && !strongSelf->_drainingTail) {
+                [strongSelf resetTimelineAndResumeLocked];
+            }
+        });
+    }];
+}
+
+- (void)runOnPumpQueueSync:(dispatch_block_t)block {
+    if (dispatch_get_specific(kPumpQueueKey) == kPumpQueueKey) {
+        block();
+    } else {
+        dispatch_sync(_pumpQueue, block);
+    }
+}
+
+- (double)sampleRate {
+    return _sampleRate;
+}
+
+- (AVAudioFrameCount)maximumFramesPerSlice {
+    return _maxFrames;
+}
+
+- (BOOL)isRunning {
+    return atomic_load_explicit(&_atomicRunning, memory_order_acquire) != 0;
+}
+
+- (AVAudioSpatializationFormats)allowedAudioSpatializationFormats {
+    __block AVAudioSpatializationFormats formats = AVAudioSpatializationFormatMonoStereoAndMultichannel;
+    [self runOnPumpQueueSync:^{
+        formats = self->_renderer.allowedAudioSpatializationFormats;
+    }];
+    return formats;
+}
+
+- (BOOL)delaysRateChangeUntilHasSufficientMediaData {
+    return _synchronizer.delaysRateChangeUntilHasSufficientMediaData;
+}
+
+- (double)currentAudibleSeconds {
+    double audible = CMTimeGetSeconds([_synchronizer currentTime]);
+    if (!isfinite(audible) || audible < 0.0) {
+        return 0.0;
+    }
+    return audible;
+}
+
+- (double)bufferedLeadSeconds {
+    uint8_t active = atomic_load_explicit(&_atomicRunning, memory_order_acquire);
+    uint8_t draining = atomic_load_explicit(&_atomicDrainingTail, memory_order_acquire);
+    if (!active && !draining) {
+        return 0.0;
+    }
+    int64_t enqueued = atomic_load_explicit(&_atomicEnqueuedFrames, memory_order_acquire);
+    double lead = ((double)enqueued / _sampleRate) - [self currentAudibleSeconds];
+    if (!isfinite(lead) || lead < 0.0) {
+        return 0.0;
+    }
+    return lead;
+}
+
+- (uint64_t)hostTicksFromSeconds:(double)seconds {
+    if (!isfinite(seconds) || seconds <= 0.0) {
+        return 0;
+    }
+    double ticks = seconds * _hostTicksPerSecond;
+    if (!isfinite(ticks) || ticks <= 0.0) {
+        return 0;
+    }
+    return (uint64_t)llround(ticks);
+}
+
+- (double)secondsFromHostTicks:(uint64_t)ticks {
+    return (double)ticks * _secondsPerHostTick;
+}
+
+- (void)clearAnchor {
+    uint64_t seq = atomic_load_explicit(&_anchorSeq, memory_order_relaxed);
+    atomic_store_explicit(&_anchorSeq, seq + 1, memory_order_release);
+    atomic_store_explicit(&_anchorValid, 0, memory_order_relaxed);
+    atomic_store_explicit(&_anchorSampleTime, 0, memory_order_relaxed);
+    atomic_store_explicit(&_anchorHostTime, 0, memory_order_relaxed);
+    atomic_store_explicit(&_anchorSeq, seq + 2, memory_order_release);
+}
+
+- (void)updateAnchorWithEngineSampleTime:(AVAudioFramePosition)sampleTime hostTime:(uint64_t)hostTime {
+    uint64_t seq = atomic_load_explicit(&_anchorSeq, memory_order_relaxed);
+    atomic_store_explicit(&_anchorSeq, seq + 1, memory_order_release);
+    atomic_store_explicit(&_anchorSampleTime, (int64_t)sampleTime, memory_order_relaxed);
+    atomic_store_explicit(&_anchorHostTime, hostTime, memory_order_relaxed);
+    atomic_store_explicit(&_anchorValid, 1, memory_order_relaxed);
+    atomic_store_explicit(&_anchorSeq, seq + 2, memory_order_release);
+}
+
+- (BOOL)readAnchorSampleTime:(AVAudioFramePosition *)outSampleTime hostTime:(uint64_t *)outHostTime {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint64_t seq1 = atomic_load_explicit(&_anchorSeq, memory_order_acquire);
+        if ((seq1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        uint8_t valid = atomic_load_explicit(&_anchorValid, memory_order_relaxed);
+        int64_t sample = atomic_load_explicit(&_anchorSampleTime, memory_order_relaxed);
+        uint64_t host = atomic_load_explicit(&_anchorHostTime, memory_order_relaxed);
+        uint64_t seq2 = atomic_load_explicit(&_anchorSeq, memory_order_acquire);
+        if (seq1 == seq2) {
+            if (!valid || host == 0) {
+                return NO;
+            }
+            if (outSampleTime) {
+                *outSampleTime = (AVAudioFramePosition)sample;
+            }
+            if (outHostTime) {
+                *outHostTime = host;
+            }
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (uint64_t)audibleHostTimeForEngineSampleTime:(AVAudioFramePosition)engineSampleTime {
+    AVAudioFramePosition anchorSample = 0;
+    uint64_t anchorHost = 0;
+    if (![self readAnchorSampleTime:&anchorSample hostTime:&anchorHost]) {
+        return 0;
+    }
+    if (engineSampleTime >= anchorSample) {
+        double dt = (double)(engineSampleTime - anchorSample) / _sampleRate;
+        return anchorHost + [self hostTicksFromSeconds:dt];
+    }
+    double dt = (double)(anchorSample - engineSampleTime) / _sampleRate;
+    uint64_t deltaTicks = [self hostTicksFromSeconds:dt];
+    return anchorHost > deltaTicks ? (anchorHost - deltaTicks) : 0;
+}
+
+- (AVAudioFramePosition)engineSampleTimeForHostTime:(uint64_t)targetHostTime {
+    if (targetHostTime == 0) {
+        return -1;
+    }
+    AVAudioFramePosition anchorSample = 0;
+    uint64_t anchorHost = 0;
+    if (![self readAnchorSampleTime:&anchorSample hostTime:&anchorHost]) {
+        return -1;
+    }
+    if (targetHostTime >= anchorHost) {
+        double dt = [self secondsFromHostTicks:(targetHostTime - anchorHost)];
+        return anchorSample + (AVAudioFramePosition)llround(dt * _sampleRate);
+    }
+    double dt = [self secondsFromHostTicks:(anchorHost - targetHostTime)];
+    AVAudioFramePosition delta = (AVAudioFramePosition)llround(dt * _sampleRate);
+    return anchorSample > delta ? (anchorSample - delta) : 0;
+}
+
+- (void)setEnqueuedFramesLocked:(int64_t)frames {
+    _enqueuedFrames = frames;
+    atomic_store_explicit(&_atomicEnqueuedFrames, frames, memory_order_release);
+}
+
+- (void)setRunningFlagLocked:(BOOL)running {
+    _running = running;
+    atomic_store_explicit(&_atomicRunning, running ? 1 : 0, memory_order_release);
+}
+
+- (void)setDrainingFlagLocked:(BOOL)draining {
+    _drainingTail = draining;
+    atomic_store_explicit(&_atomicDrainingTail, draining ? 1 : 0, memory_order_release);
+}
+
+- (void)stopPumpLocked {
+    if (_pumpTimer) {
+        dispatch_source_cancel(_pumpTimer);
+        _pumpTimer = nil;
+    }
+    if (_requestingMediaData && _renderer) {
+        [_renderer stopRequestingMediaData];
+        _requestingMediaData = NO;
+    }
+}
+
+- (void)startPumpLocked {
+    // Do NOT register requestMediaDataWhenReadyOnQueue: alongside a lead cap:
+    // returning while isReadyForMoreMediaData == YES triggers a 100% CPU busy-spin loop.
+    // The periodic dispatch timer wakes every 8ms, fills up to kMaxQueuedLeadSeconds, and sleeps.
+    if (!_pumpTimer) {
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pumpQueue);
+        dispatch_source_set_timer(
+            timer,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)kPumpIntervalNanos),
+            kPumpIntervalNanos,
+            kPumpLeewayNanos
+        );
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(timer, ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            [strongSelf pumpLocked];
+        });
+        _pumpTimer = timer;
+        dispatch_resume(timer);
+    }
+}
+
+- (BOOL)enqueueNextSliceLocked:(double)leadSecondsBeforeEnqueue {
+    if (!_renderer || !_formatDescription || !_pullBlock || !_leftScratch || !_rightScratch) {
+        return NO;
+    }
+
+    size_t bufferListSize = sizeof(AudioBufferList) + sizeof(AudioBuffer);
+    uint8_t storage[bufferListSize];
+    AudioBufferList *abl = (AudioBufferList *)storage;
+    abl->mNumberBuffers = 2;
+    abl->mBuffers[0].mNumberChannels = 1;
+    abl->mBuffers[0].mDataByteSize = _maxFrames * (UInt32)sizeof(float);
+    abl->mBuffers[0].mData = _leftScratch;
+    abl->mBuffers[1].mNumberChannels = 1;
+    abl->mBuffers[1].mDataByteSize = _maxFrames * (UInt32)sizeof(float);
+    abl->mBuffers[1].mData = _rightScratch;
+
+    AVAudioFramePosition engineSampleTime = 0;
+    AVAudioFrameCount produced = _pullBlock(_maxFrames, abl, &engineSampleTime);
+    if (produced == 0) {
+        return NO;
+    }
+    if (produced > _maxFrames) {
+        produced = _maxFrames;
+    }
+
+    size_t byteCount = (size_t)produced * sizeof(float) * 2;
+    CMBlockBufferRef blockBuffer = NULL;
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        NULL,
+        byteCount,
+        kCFAllocatorDefault,
+        NULL,
+        0,
+        byteCount,
+        kCMBlockBufferAssureMemoryNowFlag,
+        &blockBuffer
+    );
+    if (status != noErr || !blockBuffer) {
+        return NO;
+    }
+
+    size_t lengthAtOffset = 0;
+    size_t totalLength = 0;
+    char *dataPtr = NULL;
+    status = CMBlockBufferGetDataPointer(blockBuffer, 0, &lengthAtOffset, &totalLength, &dataPtr);
+    if (status != noErr || !dataPtr || totalLength < byteCount) {
+        CFRelease(blockBuffer);
+        return NO;
+    }
+
+    DSPSplitComplex split = { _leftScratch, _rightScratch };
+    vDSP_ztoc(&split, 1, (DSPComplex *)dataPtr, 2, (vDSP_Length)produced);
+    if (_fadeInAppliedFrames < _fadeInTotalFrames) {
+        float *interleaved = (float *)dataPtr;
+        float denom = (float)MAX((AVAudioFrameCount)1, _fadeInTotalFrames);
+        for (AVAudioFrameCount i = 0; i < produced; i++) {
+            AVAudioFrameCount pos = _fadeInAppliedFrames + i;
+            if (pos >= _fadeInTotalFrames) {
+                break;
+            }
+            float t = (float)pos / denom;
+            float gain = 0.5f * (1.0f - cosf((float)M_PI * t));
+            interleaved[i * 2] *= gain;
+            interleaved[i * 2 + 1] *= gain;
+        }
+        _fadeInAppliedFrames = MIN(_fadeInTotalFrames, _fadeInAppliedFrames + produced);
+    }
+
+    CMTime pts = CMTimeMake(_enqueuedFrames, _timescale);
+    CMSampleBufferRef sampleBuffer = NULL;
+    status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+        kCFAllocatorDefault,
+        blockBuffer,
+        _formatDescription,
+        (CMItemCount)produced,
+        pts,
+        NULL,
+        &sampleBuffer
+    );
+    CFRelease(blockBuffer);
+
+    if (status != noErr || !sampleBuffer) {
+        return NO;
+    }
+
+    [_renderer enqueueSampleBuffer:sampleBuffer];
+    CFRelease(sampleBuffer);
+
+    [self setEnqueuedFramesLocked:_enqueuedFrames + (int64_t)produced];
+
+    uint64_t nowHost = mach_absolute_time();
+    uint64_t leadTicks = [self hostTicksFromSeconds:MAX(0.0, leadSecondsBeforeEnqueue)];
+    [self updateAnchorWithEngineSampleTime:engineSampleTime hostTime:nowHost + leadTicks];
+    return YES;
+}
+
+- (void)armFadeInWithFramesLocked:(AVAudioFrameCount)frames {
+    _fadeInTotalFrames = frames;
+    _fadeInAppliedFrames = 0;
+}
+
+- (void)resetTimelineAndResumeLocked {
+    [self stopPumpLocked];
+    [_synchronizer setRate:0.0f time:kCMTimeZero];
+    [_renderer flush];
+    [self setEnqueuedFramesLocked:0];
+    [self clearAnchor];
+    [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
+    [self primeAndStartSynchronizerIfNeededLocked];
+    [self startPumpLocked];
+}
+
+- (void)rebuildRendererLocked {
+    [self installFreshRendererLocked];
+    [_synchronizer setRate:0.0f time:kCMTimeZero];
+    [self setEnqueuedFramesLocked:0];
+    [self clearAnchor];
+    if (_running && !_drainingTail) {
+        [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
+        [self primeAndStartSynchronizerIfNeededLocked];
+        [self startPumpLocked];
+    }
+}
+
+- (void)primeAndStartSynchronizerIfNeededLocked {
+    if (!_running || _drainingTail || !_renderer) {
+        return;
+    }
+    int enqueuedChunks = 0;
+    for (int i = 0; i < kPrimeChunkCount; i++) {
+        if (![_renderer isReadyForMoreMediaData]) {
+            break;
+        }
+        double audible = [self currentAudibleSeconds];
+        double lead = ((double)_enqueuedFrames / _sampleRate) - audible;
+        if (lead >= kMaxQueuedLeadSeconds) {
+            break;
+        }
+        if (![self enqueueNextSliceLocked:lead]) {
+            break;
+        }
+        enqueuedChunks++;
+    }
+    if (enqueuedChunks > 0 && _synchronizer.rate == 0.0f) {
+        [_synchronizer setRate:1.0f time:kCMTimeZero];
+    }
+}
+
+- (void)pumpLocked {
+    if (!_running || _drainingTail) {
+        return;
+    }
+    if (_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [self rebuildRendererLocked];
+        return;
+    }
+
+    int iterations = 0;
+    const int maxIterations = (_synchronizer.rate == 0.0f) ? kPrimeChunkCount : 16;
+    while (iterations < maxIterations && _running && !_drainingTail && [_renderer isReadyForMoreMediaData]) {
+        double audible = [self currentAudibleSeconds];
+        double lead = ((double)_enqueuedFrames / _sampleRate) - audible;
+        if (lead >= kMaxQueuedLeadSeconds) {
+            break;
+        }
+        if (![self enqueueNextSliceLocked:lead]) {
+            break;
+        }
+        iterations++;
+    }
+
+    if (_running && !_drainingTail && _synchronizer.rate == 0.0f && _enqueuedFrames > 0) {
+        [_synchronizer setRate:1.0f time:kCMTimeZero];
+    }
+}
+
+- (BOOL)startAndReturnError:(NSError * _Nullable * _Nullable)outError {
+    __block BOOL ok = YES;
+    __block NSError *startError = nil;
+    [self runOnPumpQueueSync:^{
+        if (!self->_formatDescription) {
+            ok = NO;
+            startError = [NSError errorWithDomain:@"SpatialAudioOutputRenderer"
+                                             code:-1
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Failed to create stereo audio format description"}];
+            return;
+        }
+        if (self->_running && !self->_drainingTail) {
+            [self startPumpLocked];
+            [self pumpLocked];
+            return;
+        }
+        self->_stateEpoch++;
+        BOOL wasDraining = self->_drainingTail;
+        [self setDrainingFlagLocked:NO];
+        if (wasDraining) {
+            [self->_synchronizer setRate:0.0f time:kCMTimeZero];
+            [self->_renderer flush];
+            [self setEnqueuedFramesLocked:0];
+            [self clearAnchor];
+        }
+        if (self->_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            [self installFreshRendererLocked];
+            [self setEnqueuedFramesLocked:0];
+            [self clearAnchor];
+        }
+        [self setRunningFlagLocked:YES];
+        if (self->_enqueuedFrames == 0) {
+            [self->_synchronizer setRate:0.0f time:kCMTimeZero];
+            [self armFadeInWithFramesLocked:kFadeInFramesAfterReset];
+        }
+        [self primeAndStartSynchronizerIfNeededLocked];
+        [self startPumpLocked];
+    }];
+    if (!ok && outError) {
+        *outError = startError;
+    }
+    return ok;
+}
+
+- (void)pauseWithTailDrain:(BOOL)drainTail {
+    [self runOnPumpQueueSync:^{
+        self->_stateEpoch++;
+        uint64_t epoch = self->_stateEpoch;
+        [self stopPumpLocked];
+
+        if (!drainTail) {
+            [self setRunningFlagLocked:NO];
+            [self setDrainingFlagLocked:NO];
+            [self->_synchronizer setRate:0.0f time:[self->_synchronizer currentTime]];
+            [self->_renderer flush];
+            [self setEnqueuedFramesLocked:0];
+            [self clearAnchor];
+            return;
+        }
+
+        double audible = [self currentAudibleSeconds];
+        double lead = MAX(0.0, ((double)self->_enqueuedFrames / self->_sampleRate) - audible);
+        if (lead <= 0.001) {
+            [self setRunningFlagLocked:NO];
+            [self setDrainingFlagLocked:NO];
+            [self->_synchronizer setRate:0.0f time:[self->_synchronizer currentTime]];
+            [self->_renderer flush];
+            [self setEnqueuedFramesLocked:0];
+            [self clearAnchor];
+            return;
+        }
+
+        [self setRunningFlagLocked:NO];
+        [self setDrainingFlagLocked:YES];
+        double delay = MIN(0.65, lead + 0.015);
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)llround(delay * (double)NSEC_PER_SEC)),
+            self->_pumpQueue,
+            ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf || strongSelf->_stateEpoch != epoch) {
+                    return;
+                }
+                [strongSelf setDrainingFlagLocked:NO];
+                [strongSelf->_synchronizer setRate:0.0f time:[strongSelf->_synchronizer currentTime]];
+                [strongSelf->_renderer flush];
+                [strongSelf setEnqueuedFramesLocked:0];
+                [strongSelf clearAnchor];
+            }
+        );
+    }];
+}
+
+- (void)flush {
+    [self runOnPumpQueueSync:^{
+        self->_stateEpoch++;
+        [self stopPumpLocked];
+        [self setDrainingFlagLocked:NO];
+        [self->_synchronizer setRate:0.0f time:kCMTimeZero];
+        [self->_renderer flush];
+        [self setEnqueuedFramesLocked:0];
+        [self clearAnchor];
+        if (self->_running) {
+            [self armFadeInWithFramesLocked:kFadeInFramesAfterReset];
+            [self primeAndStartSynchronizerIfNeededLocked];
+            [self startPumpLocked];
+        }
+    }];
+}
+
+- (void)stop {
+    [self pauseWithTailDrain:NO];
+}
+
+@end

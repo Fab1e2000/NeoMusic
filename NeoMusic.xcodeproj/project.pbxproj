@@ -87,6 +87,7 @@
 		3D64803782D9C6181A3C8E84 /* NowPlayingWidgetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91D81A834EA7ED3461A26A81 /* NowPlayingWidgetViews.swift */; };
 		3DD0F6B7AB929523A6815B76 /* FeatureModules.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57A38C53ADD221C1CACF3188 /* FeatureModules.swift */; };
 		3F8593ECFA3B4B0C4AAA4ABB /* NeteaseSearchStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5B6679515F9EFAF2C024AC8 /* NeteaseSearchStore.swift */; };
+		3FB7670486B6B064E7E3485F /* SpatialAudioOutputRenderer.m in Sources */ = {isa = PBXBuildFile; fileRef = 63D9928CE1A0644878F5531E /* SpatialAudioOutputRenderer.m */; };
 		4186BB94E9D519373283F3E9 /* AccountAssets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DE9EF71BC74AB260D406E2DC /* AccountAssets.xcassets */; };
 		450053980E7359BE8F5260D6 /* NeteaseMusicModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C461799B9C134DD088E8174 /* NeteaseMusicModels.swift */; };
 		467BFD07D62D13CBDC8613B4 /* FrontendFormsPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B2B7E56DC7933AFC299DE0 /* FrontendFormsPreview.swift */; };
@@ -149,6 +150,7 @@
 		945518AEE680EF421B1AD60B /* NeteaseRecommendPageParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F1CF370CA68E73DB39B8912 /* NeteaseRecommendPageParser.swift */; };
 		96ED29989BAF8EF2893A2F19 /* AuditAppPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C54565B6B0747B677781235 /* AuditAppPlayerTests.swift */; };
 		9786E23657BA9F14DC4800E9 /* LocalLibraryComposition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A043CBE6319677308B07B6CF /* LocalLibraryComposition.swift */; };
+		9860A6AD0D6EEEB52B22AAFB /* SpatialAudioOutputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A57F13AE8AA64AC3D631538 /* SpatialAudioOutputTests.swift */; };
 		988E9ECA5ED566DA61E8DEDD /* NavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6977AF11D18886A32701A93 /* NavigationTests.swift */; };
 		99C6EB291F4B1329E89FBECC /* PlaylistLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 732223954BD88588687B5112 /* PlaylistLibrary.swift */; };
 		99C7ECA574C4E1F5A380B5D7 /* OnlineLibraryActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FC0C9A29A810A3DC683F314 /* OnlineLibraryActions.swift */; };
@@ -318,6 +320,7 @@
 		18A937F4E9334739784498DF /* NeoMusic-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "NeoMusic-Bridging-Header.h"; sourceTree = "<group>"; };
 		18EAB19D600DE235467CA7AB /* NeteaseRecommendPageParser+Blocks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NeteaseRecommendPageParser+Blocks.swift"; sourceTree = "<group>"; };
 		19CFC2DBA679101615C7DDAD /* NeteaseAvatarClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseAvatarClient.swift; sourceTree = "<group>"; };
+		1A57F13AE8AA64AC3D631538 /* SpatialAudioOutputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialAudioOutputTests.swift; sourceTree = "<group>"; };
 		1A80FF07F2968B0760F640EA /* QueuePersistenceTests+Autoplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "QueuePersistenceTests+Autoplay.swift"; sourceTree = "<group>"; };
 		1BD83D3BFFE6E6FF3EB5DAE9 /* PlaylistPersistenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistPersistenceTests.swift; sourceTree = "<group>"; };
 		1C52B6AB8C2FE87B7B1CDB4E /* LyricsReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsReader.swift; sourceTree = "<group>"; };
@@ -384,6 +387,7 @@
 		5FF84C381EA4FD4A9A42BF89 /* NeteaseAccount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseAccount.swift; sourceTree = "<group>"; };
 		61C08696934B9A673962321E /* NeteaseArtworkCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseArtworkCache.swift; sourceTree = "<group>"; };
 		632EEE1FBEBA4A9D66567133 /* HomePlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomePlaybackTests.swift; sourceTree = "<group>"; };
+		63D9928CE1A0644878F5531E /* SpatialAudioOutputRenderer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SpatialAudioOutputRenderer.m; sourceTree = "<group>"; };
 		64875BE0B4C5864FE5C65414 /* LocalAudioMetadataReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAudioMetadataReader.swift; sourceTree = "<group>"; };
 		6508E430869D8D6F0715BA5E /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
 		650E5EF26207348DF6EF3E78 /* QueuePersistenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuePersistenceTests.swift; sourceTree = "<group>"; };
@@ -529,6 +533,7 @@
 		F7120CE317F07A2957FA70AB /* DeveloperMessagePage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeveloperMessagePage.swift; sourceTree = "<group>"; };
 		F7F2A2B2DD80C810A66E5107 /* LyricsTTMLParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsTTMLParser.swift; sourceTree = "<group>"; };
 		F8FC7E001EE9720C7529C9F4 /* NeteaseAccountClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeteaseAccountClientTests.swift; sourceTree = "<group>"; };
+		FB29221F2296245C7CAC3252 /* SpatialAudioOutputRenderer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SpatialAudioOutputRenderer.h; sourceTree = "<group>"; };
 		FD229DB68BF788EE0755A9AE /* AutoMixTempoEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoMixTempoEnvelope.swift; sourceTree = "<group>"; };
 		FD9F00DE2F596DA5711CC86D /* LibraryDetailNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryDetailNavigation.swift; sourceTree = "<group>"; };
 		FEB136E915B05B3C554E58AD /* BeatNetFeatureExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeatNetFeatureExtractor.swift; sourceTree = "<group>"; };
@@ -670,6 +675,8 @@
 				CAA3CB13131E853FF55C29F8 /* PlaybackMediaSession.swift */,
 				B034715BBE10A113D361DF97 /* PlaybackTimelineAnchor.swift */,
 				C74ED1555C3ACA5421FD53A0 /* SharedAudioGraph.swift */,
+				FB29221F2296245C7CAC3252 /* SpatialAudioOutputRenderer.h */,
+				63D9928CE1A0644878F5531E /* SpatialAudioOutputRenderer.m */,
 				51E10D9453B31CA86BED57D2 /* StreamingPlaybackDeck.swift */,
 				1611C0380FF301A3EE90E34C /* AutoMix */,
 			);
@@ -833,6 +840,7 @@
 				1A80FF07F2968B0760F640EA /* QueuePersistenceTests+Autoplay.swift */,
 				23BE559F61755B93ACFF7170 /* SearchStoreTests.swift */,
 				747AFCFF1092716C905DA90C /* SingAlongPlaybackTests.swift */,
+				1A57F13AE8AA64AC3D631538 /* SpatialAudioOutputTests.swift */,
 				AC3B997400F310399E770044 /* TestFixtures.swift */,
 				35BBB0C578C59C075F22C5A3 /* TimedLyricsTests.swift */,
 				EAAF87C5CA9687743244A780 /* Fixtures */,
@@ -1242,6 +1250,7 @@
 				9D056F99F22E07A51BB645B2 /* QueuePersistenceTests.swift in Sources */,
 				EFE1AB4C39ABC3BB8177C8DF /* SearchStoreTests.swift in Sources */,
 				36B440EB0C3190AD1DB498CE /* SingAlongPlaybackTests.swift in Sources */,
+				9860A6AD0D6EEEB52B22AAFB /* SpatialAudioOutputTests.swift in Sources */,
 				0B4410FA02418F5F3FF105F8 /* TestFixtures.swift in Sources */,
 				139B7967088A67570AD60519 /* TimedLyricsTests.swift in Sources */,
 			);
@@ -1411,6 +1420,7 @@
 				2D8A521DDE8C770142728963 /* SearchMusicIntegration.swift in Sources */,
 				5D502DF6B4676088C5EB0A4F /* SharedAudioGraph.swift in Sources */,
 				D26E83B3F17C5891C9461F34 /* SimilarArtistCardPalette.swift in Sources */,
+				3FB7670486B6B064E7E3485F /* SpatialAudioOutputRenderer.m in Sources */,
 				29AFD94E3E6F9CAAB5AD1D9E /* StreamingPlaybackDeck.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

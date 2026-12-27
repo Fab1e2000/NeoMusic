@@ -1,12 +1,129 @@
 @preconcurrency import AVFoundation
 
 @PlaybackAudioActor final class SharedAudioGraph {
-    lazy var engine = AVAudioEngine()
+    nonisolated static let manualRenderSampleRate: Double = 48_000
+    nonisolated static let manualRenderMaxFrames: AVAudioFrameCount = 4096
+    nonisolated static let manualRenderSliceFrames: AVAudioFrameCount = 512
+
+    private final class RenderPumpState: @unchecked Sendable {
+        let lock = NSLock()
+        let analyzer: ThreadSafeSpectrumAnalyzer
+        let renderBuffer: AVAudioPCMBuffer?
+        weak var engine: AVAudioEngine?
+
+        init(analyzer: ThreadSafeSpectrumAnalyzer, format: AVAudioFormat?) {
+            self.analyzer = analyzer
+            self.renderBuffer = format.flatMap {
+                AVAudioPCMBuffer(pcmFormat: $0, frameCapacity: SharedAudioGraph.manualRenderSliceFrames)
+            }
+        }
+
+        func pull(
+            frameCount: AVAudioFrameCount,
+            outBuffers: UnsafeMutablePointer<AudioBufferList>,
+            outEngineSampleTime: UnsafeMutablePointer<AVAudioFramePosition>?
+        ) -> AVAudioFrameCount {
+            guard let renderBuffer else { return 0 }
+            let framesToRender = min(frameCount, renderBuffer.frameCapacity)
+            guard framesToRender > 0 else { return 0 }
+
+            var produced: AVAudioFrameCount = 0
+            lock.lock()
+            if let engine = self.engine, engine.isRunning, engine.isInManualRenderingMode {
+                let sampleTime = engine.manualRenderingSampleTime
+                do {
+                    let status = try engine.renderOffline(framesToRender, to: renderBuffer)
+                    if status == .success, renderBuffer.frameLength > 0,
+                       let floatData = renderBuffer.floatChannelData {
+                        let actualFrames = min(renderBuffer.frameLength, framesToRender)
+                        let byteCount = Int(actualFrames) * MemoryLayout<Float>.size
+                        let channelCount = Int(renderBuffer.format.channelCount)
+                        let buffers = UnsafeMutableAudioBufferListPointer(outBuffers)
+                        if buffers.count >= 2, channelCount >= 1,
+                           let dstL = buffers[0].mData, let dstR = buffers[1].mData,
+                           Int(buffers[0].mDataByteSize) >= byteCount,
+                           Int(buffers[1].mDataByteSize) >= byteCount {
+                            memcpy(dstL, floatData[0], byteCount)
+                            memcpy(dstR, channelCount >= 2 ? floatData[1] : floatData[0], byteCount)
+                            buffers[0].mDataByteSize = UInt32(byteCount)
+                            buffers[1].mDataByteSize = UInt32(byteCount)
+                            outEngineSampleTime?.pointee = sampleTime
+                            produced = actualFrames
+                        }
+                    }
+                } catch {
+                    produced = 0
+                }
+            }
+            lock.unlock()
+
+            if produced > 0 {
+                analyzer.consume(renderBuffer)
+            }
+            return produced
+        }
+    }
+
+    private var configuredEngine: AVAudioEngine?
+    var engine: AVAudioEngine {
+        if let configuredEngine { return configuredEngine }
+        let created = Self.makeConfiguredEngine()
+        configuredEngine = created
+        renderState.lock.withLock {
+            renderState.engine = created
+        }
+        return created
+    }
     nonisolated let analyzer: ThreadSafeSpectrumAnalyzer
+    private nonisolated let renderState: RenderPumpState
+    nonisolated let spatialOutput: SpatialAudioOutputRenderer
     private var tapInstalled = false
     private let connectPlaybackNode: @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void
     private let startEngine: @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void
     private let hardwareSampleRateOverride: (@PlaybackAudioActor @Sendable (AVAudioEngine) -> Double)?
+
+    private static func makeConfiguredEngine() -> AVAudioEngine {
+        let engine = AVAudioEngine()
+        if let format = AVAudioFormat(standardFormatWithSampleRate: manualRenderSampleRate, channels: 2) {
+            do {
+                try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: manualRenderMaxFrames)
+                // Materialize mainMixerNode -> outputNode so renderOffline never hits a null IO graph.
+                _ = engine.mainMixerNode
+            } catch {
+                AppLogger.failure(AppLogger.playback, "spatial.manual_render.enable", error: error)
+            }
+        }
+        return engine
+    }
+
+    nonisolated func withEngineLock<T>(_ body: () throws -> T) rethrows -> T {
+        try renderState.lock.withLock(body)
+    }
+
+    var bufferedLeadSeconds: Double {
+        spatialOutput.bufferedLeadSeconds
+    }
+
+    nonisolated func hostTime(forEngineSampleTime sampleTime: AVAudioFramePosition) -> UInt64? {
+        let host = spatialOutput.audibleHostTime(forEngineSampleTime: sampleTime)
+        return host > 0 ? host : nil
+    }
+
+    nonisolated func hostTime(forNodeSampleTime sampleTime: AVAudioFramePosition, sampleRate: Double) -> UInt64? {
+        let engineRate = Self.manualRenderSampleRate
+        let engineSample: AVAudioFramePosition
+        if sampleRate.isFinite, sampleRate > 0, sampleRate != engineRate {
+            engineSample = AVAudioFramePosition((Double(sampleTime) * (engineRate / sampleRate)).rounded())
+        } else {
+            engineSample = sampleTime
+        }
+        return hostTime(forEngineSampleTime: engineSample)
+    }
+
+    nonisolated func engineSampleTime(forHostTime hostTime: UInt64) -> AVAudioFramePosition? {
+        let sample = spatialOutput.engineSampleTime(forHostTime: hostTime)
+        return sample >= 0 ? sample : nil
+    }
 
     var autoMixEnabled = false {
         didSet {
@@ -29,53 +146,59 @@
         if let override = hardwareSampleRateOverride?(engine), override > 0 {
             return override
         }
+        if engine.isInManualRenderingMode {
+            let manualRate = engine.manualRenderingFormat.sampleRate
+            if manualRate > 0 { return manualRate }
+        }
         let outputInputRate = engine.outputNode.inputFormat(forBus: 0).sampleRate
         if outputInputRate > 0 { return outputInputRate }
         let mainMixerRate = engine.mainMixerNode.outputFormat(forBus: 0).sampleRate
         if mainMixerRate > 0 { return mainMixerRate }
         let sessionRate = AVAudioSession.sharedInstance().sampleRate
         if sessionRate > 0 { return sessionRate }
-        return 48_000
+        return Self.manualRenderSampleRate
     }
 
     private func teardownAutoMixChain() {
-        for slot in slots {
-            slot.effects.teardown(from: engine)
-            if slot.inlet.engine === engine {
-                engine.disconnectNodeOutput(slot.inlet)
-                engine.detach(slot.inlet)
+        withEngineLock {
+            for slot in slots {
+                slot.effects.teardown(from: engine)
+                if slot.inlet.engine === engine {
+                    engine.disconnectNodeOutput(slot.inlet)
+                    engine.detach(slot.inlet)
+                }
             }
+            slots.removeAll()
+            if let mixBus, mixBus.engine === engine {
+                engine.disconnectNodeOutput(mixBus)
+                engine.detach(mixBus)
+            }
+            mixBus = nil
+            if let limiterNode, limiterNode.engine === engine {
+                engine.disconnectNodeOutput(limiterNode)
+                engine.detach(limiterNode)
+            }
+            limiterNode = nil
+            currentAutoMixSampleRate = nil
         }
-        slots.removeAll()
-        if let mixBus, mixBus.engine === engine {
-            engine.disconnectNodeOutput(mixBus)
-            engine.detach(mixBus)
-        }
-        mixBus = nil
-        if let limiterNode, limiterNode.engine === engine {
-            engine.disconnectNodeOutput(limiterNode)
-            engine.detach(limiterNode)
-        }
-        limiterNode = nil
-        currentAutoMixSampleRate = nil
     }
 
     private func withDynamicGraphMutation<T>(_ body: () throws -> T) throws -> T {
         do {
-            return try body()
+            return try withEngineLock { try body() }
         } catch {
             guard engine.isRunning else { throw error }
-            engine.pause()
+            withEngineLock { engine.pause() }
             let result: T
             do {
-                result = try body()
+                result = try withEngineLock { try body() }
             } catch {
                 // A failed retry must not leave unrelated playback paused.
-                do { try startEngine(engine) }
+                do { try withEngineLock { try startEngine(engine) } }
                 catch { AppLogger.failure(AppLogger.playback, "automix.graph_resume", error: error) }
                 throw error
             }
-            try startEngine(engine)
+            try withEngineLock { try startEngine(engine) }
             return result
         }
     }
@@ -116,9 +239,14 @@
             return (node, format, slot.effects.deckVolume)
         }
         let wasRunning = engine.isRunning
-        if wasRunning { engine.pause() }
-        for item in activePlayers {
-            engine.disconnectNodeOutput(item.node)
+        if wasRunning {
+            spatialOutput.pause(withTailDrain: false)
+            withEngineLock { engine.pause() }
+        }
+        withEngineLock {
+            for item in activePlayers {
+                engine.disconnectNodeOutput(item.node)
+            }
         }
         teardownAutoMixChain()
         do {
@@ -128,11 +256,13 @@
             }
         } catch {
             AppLogger.failure(AppLogger.playback, "automix.rate_rebuild", error: error)
-            for item in activePlayers {
-                try? connectPlaybackNode(engine, item.node, engine.mainMixerNode, item.format)
+            withEngineLock {
+                for item in activePlayers {
+                    try? connectPlaybackNode(engine, item.node, engine.mainMixerNode, item.format)
+                }
             }
         }
-        if wasRunning { try? startEngine(engine) }
+        if wasRunning { try? startIfNeeded() }
     }
 
     func currentEffects(for node: AVAudioNode) -> AutoMixEffects? {
@@ -194,11 +324,13 @@
         guard let slot = slots.first(where: { $0.player != nil && $0.effects === effects }) else {
             throw AutoMixAnalysisError.graphUnavailable
         }
-        engine.attach(player)
-        do { try Self.connectNode(player, to: slot.inlet, format: format, on: engine) }
-        catch {
-            engine.detach(player)
-            throw error
+        try withEngineLock {
+            engine.attach(player)
+            do { try Self.connectNode(player, to: slot.inlet, format: format, on: engine) }
+            catch {
+                engine.detach(player)
+                throw error
+            }
         }
     }
 
@@ -254,6 +386,19 @@
         self.startEngine = startEngine
         self.connectPlaybackNode = connectPlaybackNode
         self.hardwareSampleRateOverride = hardwareSampleRate
+        let renderFormat = AVAudioFormat(standardFormatWithSampleRate: Self.manualRenderSampleRate, channels: 2)
+        let state = RenderPumpState(analyzer: analyzer, format: renderFormat)
+        self.renderState = state
+        self.spatialOutput = SpatialAudioOutputRenderer(
+            sampleRate: Self.manualRenderSampleRate,
+            maximumFramesPerSlice: Self.manualRenderSliceFrames
+        ) { frameCount, outBuffers, outEngineSampleTime in
+            state.pull(frameCount: frameCount, outBuffers: outBuffers, outEngineSampleTime: outEngineSampleTime)
+        }
+    }
+
+    deinit {
+        spatialOutput.stop()
     }
 
     func makeRebuiltGraph(autoMixEnabled: Bool) -> SharedAudioGraph {
@@ -268,7 +413,7 @@
     }
 
     func attachPlaybackNode(_ node: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects? {
-        engine.attach(node)
+        withEngineLock { engine.attach(node) }
         if autoMixEnabled {
             do {
                 return try connectAutoMix(node, format: format, volume: volume)
@@ -277,8 +422,10 @@
             }
         }
         do {
-            try connectPlaybackNode(engine, node, engine.mainMixerNode, format)
-            if !engine.isRunning { engine.prepare() }
+            try withEngineLock {
+                try connectPlaybackNode(engine, node, engine.mainMixerNode, format)
+                if !engine.isRunning { engine.prepare() }
+            }
             return nil
         } catch {
             detach(node)
@@ -287,47 +434,83 @@
     }
 
     func detach(_ node: AVAudioNode) {
-        guard node.engine === engine else { return }
-        engine.disconnectNodeOutput(node)
-        engine.detach(node)
+        withEngineLock {
+            guard node.engine === engine else { return }
+            engine.disconnectNodeOutput(node)
+            engine.detach(node)
+        }
     }
 
     var masterVolume: Float {
         get { engine.mainMixerNode.outputVolume }
-        set { engine.mainMixerNode.outputVolume = min(max(newValue, 0), 1) }
+        set {
+            let clamped = min(max(newValue, 0), 1)
+            engine.mainMixerNode.outputVolume = clamped
+        }
     }
 
     func startIfNeeded() throws {
+        var didStartEngine = false
         if !engine.isRunning {
-            try startEngine(engine)
+            try withEngineLock { try startEngine(engine) }
+            didStartEngine = true
         }
         installTapIfNeeded()
+        if engine.isInManualRenderingMode {
+            do {
+                try spatialOutput.start()
+            } catch {
+                if didStartEngine {
+                    withEngineLock {
+                        if engine.isRunning { engine.pause() }
+                    }
+                }
+                throw error
+            }
+        }
     }
 
-    func pause() {
-        if engine.isRunning {
-            engine.pause()
+    func pause(drainTail: Bool = false) {
+        spatialOutput.pause(withTailDrain: drainTail)
+        withEngineLock {
+            if engine.isRunning {
+                engine.pause()
+            }
         }
+    }
+
+    func flushOutput() {
+        spatialOutput.flush()
     }
 
     func stopForReconfiguration() {
-        if engine.isRunning {
-            engine.stop()
+        spatialOutput.stop()
+        withEngineLock {
+            if engine.isRunning {
+                engine.stop()
+            }
         }
         invalidateOutputTap()
     }
 
     func stop() {
-        if engine.isRunning {
-            engine.stop()
+        spatialOutput.stop()
+        withEngineLock {
+            if engine.isRunning {
+                engine.stop()
+            }
         }
         invalidateOutputTap()
-        engine.reset()
+        withEngineLock {
+            engine.reset()
+        }
     }
 
     func invalidateOutputTap() {
         if tapInstalled {
-            engine.mainMixerNode.removeTap(onBus: 0)
+            withEngineLock {
+                engine.mainMixerNode.removeTap(onBus: 0)
+            }
             tapInstalled = false
         }
     }
@@ -337,7 +520,12 @@
     }
 
     var lastRenderHostTime: UInt64? {
-        guard engine.isRunning, let renderTime = engine.mainMixerNode.lastRenderTime,
+        guard engine.isRunning else { return nil }
+        if engine.isInManualRenderingMode {
+            let sampleTime = withEngineLock { engine.manualRenderingSampleTime }
+            return hostTime(forEngineSampleTime: sampleTime) ?? mach_absolute_time()
+        }
+        guard let renderTime = engine.mainMixerNode.lastRenderTime,
               renderTime.isHostTimeValid else { return nil }
         return renderTime.hostTime
     }
@@ -363,7 +551,7 @@
     }
 
     private func installTapIfNeeded() {
-        guard !tapInstalled else { return }
+        guard !tapInstalled, !engine.isInManualRenderingMode else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { return }
         let bufferSize: AVAudioFrameCount = 1024
@@ -423,3 +611,5 @@ final class ThreadSafeSpectrumAnalyzer: @unchecked Sendable {
 extension ThreadSafeSpectrumAnalyzer: FrontAMSpectrumSource {
     func subscribeSpectrum() -> AnyObject { subscribe() }
 }
+
+extension SpatialAudioOutputRenderer: @unchecked Sendable {}

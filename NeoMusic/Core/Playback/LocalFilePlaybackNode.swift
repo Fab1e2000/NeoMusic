@@ -40,6 +40,21 @@
         return Double(totalFrames) / sampleRate
     }
 
+    var engineTime: Double? {
+        guard sampleRate > 0 else { return nil }
+        if finished { return duration }
+        if let pausedTime { return pausedTime }
+        if isPlayingState, graph.engine.isRunning,
+           let nodeTime = playerNode.lastRenderTime,
+           nodeTime.isSampleTimeValid,
+           let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
+           playerTime.sampleTime >= 0
+        {
+            lastRenderedFrame = anchoredFrame + min(totalFrames - anchoredFrame, playerTime.sampleTime)
+        }
+        return Double(lastRenderedFrame) / sampleRate
+    }
+
     var currentTime: Double? {
         guard sampleRate > 0 else { return nil }
         if finished { return duration }
@@ -51,7 +66,9 @@
            playerTime.sampleTime >= 0
         {
             lastRenderedFrame = anchoredFrame + min(totalFrames - anchoredFrame, playerTime.sampleTime)
-            return Double(lastRenderedFrame) / sampleRate
+            let rawSeconds = Double(lastRenderedFrame) / sampleRate
+            let minAnchorSeconds = Double(anchoredFrame) / sampleRate
+            return max(minAnchorSeconds, rawSeconds - graph.bufferedLeadSeconds)
         }
         return Double(lastRenderedFrame) / sampleRate
     }
@@ -101,20 +118,28 @@
         guard isPlayingState, sampleRate > 0,
               let nodeTime = playerNode.lastRenderTime,
               nodeTime.isSampleTimeValid,
-              nodeTime.isHostTimeValid,
               let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
               playerTime.sampleTime >= 0
         else { return nil }
+        let anchorHostTime: UInt64?
+        if nodeTime.isHostTimeValid {
+            anchorHostTime = nodeTime.hostTime
+        } else {
+            anchorHostTime = graph.hostTime(forNodeSampleTime: nodeTime.sampleTime, sampleRate: nodeTime.sampleRate)
+        }
+        guard let anchorHostTime else { return nil }
         let playedFrames = anchoredFrame + playerTime.sampleTime
         let remainingFrames = max(0, totalFrames - playedFrames)
         let remainingSeconds = Double(remainingFrames) / sampleRate
-        return nodeTime.hostTime + AVAudioTime.hostTime(forSeconds: remainingSeconds)
+        return anchorHostTime + AVAudioTime.hostTime(forSeconds: remainingSeconds)
     }
 
     func pause() {
         wantsPlayback = false
         let current = currentTime
-        playerNode.pause()
+        graph.withEngineLock {
+            playerNode.pause()
+        }
         isPlayingState = false
         if let current { pausedTime = current }
     }
@@ -141,7 +166,9 @@
     func suspendForGraphReconfiguration() {
         let position = currentTime ?? 0
         if isPlayingState {
-            playerNode.pause()
+            graph.withEngineLock {
+                playerNode.pause()
+            }
             isPlayingState = false
         }
         needsReschedule = true
@@ -172,7 +199,7 @@
         suspendForGraphReconfiguration()
         graph.stopForReconfiguration()
         attachAutoMixWhileStopped()
-        graph.engine.prepare()
+        graph.withEngineLock { graph.engine.prepare() }
         resumeAfterGraphReconfiguration()
     }
 
@@ -188,7 +215,9 @@
         wantsPlayback = false
         isPlayingState = false
         if ownsEffects { effects?.silence() }
-        playerNode.stop()
+        graph.withEngineLock {
+            playerNode.stop()
+        }
         graph.detach(playerNode)
         if ownsEffects { graph.releaseAutoMix(playerNode) }
         effects = nil
@@ -198,7 +227,11 @@
         scheduleGeneration &+= 1
         let generation = scheduleGeneration
         // The initial schedule has no previous segments to flush.
-        if generation != 1 { playerNode.stop() }
+        if generation != 1 {
+            graph.withEngineLock {
+                playerNode.stop()
+            }
+        }
         anchoredFrame = min(max(0, frame), totalFrames)
         lastRenderedFrame = anchoredFrame
         finished = false
@@ -216,15 +249,20 @@
             return
         }
 
-        Self.forEachSegment(from: anchoredFrame, to: totalFrames) { start, count, isLast in
-            playerNode.scheduleSegment(
-                file,
-                startingFrame: start,
-                frameCount: count,
-                at: nil,
-                completionCallbackType: .dataPlayedBack,
-                completionHandler: isLast ? Self.makeCompletionHandler(node: self, generation: generation) : nil
-            )
+        let callbackType: AVAudioPlayerNodeCompletionCallbackType = graph.engine.isInManualRenderingMode
+            ? .dataRendered
+            : .dataPlayedBack
+        graph.withEngineLock {
+            Self.forEachSegment(from: anchoredFrame, to: totalFrames) { start, count, isLast in
+                playerNode.scheduleSegment(
+                    file,
+                    startingFrame: start,
+                    frameCount: count,
+                    at: nil,
+                    completionCallbackType: callbackType,
+                    completionHandler: isLast ? Self.makeCompletionHandler(node: self, generation: generation) : nil
+                )
+            }
         }
 
         if startPlaying {
@@ -249,11 +287,13 @@
     private func startEngineAndNodeIfNeeded(atHostTime hostTime: UInt64? = nil) {
         do {
             try graph.startIfNeeded()
-            let startTime = hostTime.map { AVAudioTime(hostTime: $0) }
-            if #available(iOS 27.0, *) {
-                try playerNode.playAudio(at: startTime)
-            } else {
-                playerNode.play(at: startTime)
+            try graph.withEngineLock {
+                let startTime = resolveStartTime(forHostTime: hostTime)
+                if #available(iOS 27.0, *) {
+                    try playerNode.playAudio(at: startTime)
+                } else {
+                    playerNode.play(at: startTime)
+                }
             }
             isPlayingState = true
         } catch {
@@ -265,14 +305,38 @@
         }
     }
 
+    private func resolveStartTime(forHostTime hostTime: UInt64?) -> AVAudioTime? {
+        guard let hostTime else { return nil }
+        guard graph.engine.isInManualRenderingMode else {
+            return AVAudioTime(hostTime: hostTime)
+        }
+        guard let targetEngineSample = graph.engineSampleTime(forHostTime: hostTime) else {
+            return nil
+        }
+        let engineRate = max(1, graph.engine.manualRenderingFormat.sampleRate)
+        let currentEngineSample = graph.engine.manualRenderingSampleTime
+        let deltaEngineFrames = targetEngineSample - currentEngineSample
+        guard deltaEngineFrames > 0 else { return nil }
+        if let nodeTime = playerNode.lastRenderTime, nodeTime.isSampleTimeValid {
+            let nodeRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : max(1, playerNode.outputFormat(forBus: 0).sampleRate)
+            let deltaNodeFrames = AVAudioFramePosition((Double(deltaEngineFrames) * (nodeRate / engineRate)).rounded())
+            return AVAudioTime(sampleTime: nodeTime.sampleTime + deltaNodeFrames, atRate: nodeRate)
+        }
+        let nodeRate = max(1, playerNode.outputFormat(forBus: 0).sampleRate)
+        let mappedSample = AVAudioFramePosition((Double(targetEngineSample) * (nodeRate / engineRate)).rounded())
+        return AVAudioTime(sampleTime: mappedSample, atRate: nodeRate)
+    }
+
     private func handleSegmentCompleted(generation: Int) {
         guard generation == scheduleGeneration else { return }
+        // With .dataRendered in manual rendering mode, stopping the engine (e.g. configuration
+        // change) can deliver completion for the active generation; do not mark the track finished.
         let wasActivelyPlaying = isPlayingState && graph.engine.isRunning
+        guard wasActivelyPlaying else { return }
         isPlayingState = false
         finished = true
         lastRenderedFrame = totalFrames
         pausedTime = duration
-        guard wasActivelyPlaying else { return }
         wantsPlayback = false
         onEnded?()
     }
