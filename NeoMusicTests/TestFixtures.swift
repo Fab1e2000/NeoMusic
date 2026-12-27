@@ -157,7 +157,7 @@ final class OfflineTestURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class NeteaseAccountURLProtocol: URLProtocol, @unchecked Sendable {
-    struct State: Sendable {
+    struct State: @unchecked Sendable {
         var body = Data()
         var status = 200
         var error: URLError?

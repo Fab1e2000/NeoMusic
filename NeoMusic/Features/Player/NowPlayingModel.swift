@@ -91,7 +91,15 @@ final class NowPlayingModel {
     var playbackToken: PlaybackToken {
         PlaybackToken(queue: queueGeneration, playback: playbackGeneration, intent: playbackIntent)
     }
-    var currentIndex: Int { didSet { updateRemoteCommandAvailability(); if !applyingState { onWidgetStateChange?() } } }
+    var currentIndex: Int {
+        didSet {
+            updateRemoteCommandAvailability()
+            if !applyingState {
+                onWidgetStateChange?()
+                probeCurrentTrackSingAlongAvailabilityIfNeeded()
+            }
+        }
+    }
     var originalOrder: [UUID] = []
     var applyingState = false
     var isPlaying: Bool { didSet { if !applyingState, oldValue != isPlaying { onWidgetStateChange?() } } }
@@ -941,10 +949,96 @@ final class NowPlayingModel {
         return ext == "aif" ? "AIFF" : ext.uppercased()
     }
     @ObservationIgnored var preparedEntry: UUID? { didSet { preparedResourceMetadata = nil } }
-    @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool)?
+    @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool, isSingAlong: Bool)?
     @ObservationIgnored var configuringAudio = false
     @ObservationIgnored var lastSavedPlaybackTime = Date.distantPast
     @ObservationIgnored var resolveResource: (@MainActor (String) async throws -> PlaybackResource)?
+
+    private(set) var isSingAlongEnabled = false
+    private(set) var singAlongVocalLevel: Double = PlayerSingAlong.defaultVocalLevel
+    private(set) var isLoadingSingAlong = false
+    private(set) var singAlongAvailableTrackIDs: Set<String> = []
+    private(set) var singAlongUnavailableTrackIDs: Set<String> = []
+
+    @ObservationIgnored var probeSingAlongAvailability: (@MainActor (String) async -> Bool?)? {
+        didSet { probeCurrentTrackSingAlongAvailabilityIfNeeded() }
+    }
+    @ObservationIgnored var resolveSingAlongResource: (@MainActor (String, Float) async throws -> PlaybackResource?)?
+    @ObservationIgnored var onSingAlongUISync: ((Bool, Double) -> Void)?
+    @ObservationIgnored var onSingAlongAvailabilityChanged: (() -> Void)?
+    @ObservationIgnored var onSingAlongFailureToast: ((String) -> Void)?
+    @ObservationIgnored private var singAlongProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var singAlongProbingTrackID: String?
+
+    func isSingAlongAvailable(for trackID: String) -> Bool {
+        singAlongAvailableTrackIDs.contains(trackID)
+    }
+
+    func markSingAlongAvailability(trackID: String, available: Bool) {
+        let changed: Bool
+        if available {
+            let removed = singAlongUnavailableTrackIDs.remove(trackID) != nil
+            let inserted = singAlongAvailableTrackIDs.insert(trackID).inserted
+            changed = removed || inserted
+        } else {
+            let removed = singAlongAvailableTrackIDs.remove(trackID) != nil
+            let inserted = singAlongUnavailableTrackIDs.insert(trackID).inserted
+            changed = removed || inserted
+        }
+        if changed, hasCurrent, current.id == trackID {
+            onSingAlongAvailabilityChanged?()
+        }
+    }
+
+    func setSingAlongEnabledState(_ enabled: Bool) {
+        isSingAlongEnabled = enabled
+    }
+
+    func setSingAlongVocalLevelState(_ level: Double) {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : PlayerSingAlong.defaultVocalLevel
+        singAlongVocalLevel = clamped
+    }
+
+    func setLoadingSingAlong(_ loading: Bool) {
+        isLoadingSingAlong = loading
+    }
+
+    func clearSingAlongStateOnAccountChange() {
+        singAlongProbeTask?.cancel()
+        singAlongProbeTask = nil
+        singAlongProbingTrackID = nil
+        singAlongAvailableTrackIDs.removeAll()
+        singAlongUnavailableTrackIDs.removeAll()
+        isLoadingSingAlong = false
+        if isSingAlongEnabled {
+            isSingAlongEnabled = false
+            onSingAlongUISync?(false, singAlongVocalLevel)
+        }
+        onSingAlongAvailabilityChanged?()
+    }
+
+    func probeCurrentTrackSingAlongAvailabilityIfNeeded() {
+        guard hasCurrent, let probe = probeSingAlongAvailability else { return }
+        let trackID = current.id
+        if singAlongAvailableTrackIDs.contains(trackID) || singAlongUnavailableTrackIDs.contains(trackID) {
+            return
+        }
+        if singAlongProbingTrackID == trackID, singAlongProbeTask != nil {
+            return
+        }
+        singAlongProbeTask?.cancel()
+        singAlongProbingTrackID = trackID
+        let owner = resolvedOnlineOwnerID
+        singAlongProbeTask = Task { @MainActor [weak self] in
+            let result = await probe(trackID)
+            guard !Task.isCancelled, let self, self.singAlongProbingTrackID == trackID else { return }
+            self.singAlongProbeTask = nil
+            self.singAlongProbingTrackID = nil
+            guard self.resolvedOnlineOwnerID == owner else { return }
+            guard let result else { return }
+            self.markSingAlongAvailability(trackID: trackID, available: result)
+        }
+    }
     @ObservationIgnored var shouldRetainSavedFavorite: ((LibrarySongItem) -> Bool)?
     @ObservationIgnored var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
     @ObservationIgnored var downloadedHistorySong: (@MainActor (String, URL) -> LibrarySongItem?)?

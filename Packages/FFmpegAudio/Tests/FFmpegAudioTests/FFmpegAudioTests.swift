@@ -548,6 +548,111 @@ final class FFmpegAudioTests: XCTestCase {
             XCTAssertEqual(source.seek(offset: 0, whence: SEEK_END), Int64(payload.count), "totalLength must not be truncated")
         }
     }
+
+    func testFourChannelSingAlongMixesAccompanimentAndVocalChannels() throws {
+        let sampleRate: UInt32 = 44_100
+        let channels: UInt16 = 4
+        let frames = Int(sampleRate) * 2
+        let wavURL = URL.temporaryDirectory.appendingPathComponent("SingAlong4Ch-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var wav = Data()
+        let byteRate = sampleRate * UInt32(channels) * 4
+        let blockAlign = channels * 4
+        let dataBytes = UInt32(frames * Int(blockAlign))
+        wav.append(Data("RIFF".utf8))
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        wav.append(Data(bytes: &chunkSize, count: 4))
+        wav.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        wav.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(3).littleEndian // IEEE float
+        wav.append(Data(bytes: &audioFormat, count: 2))
+        var ch = channels.littleEndian
+        wav.append(Data(bytes: &ch, count: 2))
+        var sr = sampleRate.littleEndian
+        wav.append(Data(bytes: &sr, count: 4))
+        var br = byteRate.littleEndian
+        wav.append(Data(bytes: &br, count: 4))
+        var ba = blockAlign.littleEndian
+        wav.append(Data(bytes: &ba, count: 2))
+        var bps = UInt16(32).littleEndian
+        wav.append(Data(bytes: &bps, count: 2))
+        wav.append(Data("data".utf8))
+        var ds = dataBytes.littleEndian
+        wav.append(Data(bytes: &ds, count: 4))
+
+        var samples = [Float]()
+        samples.reserveCapacity(frames * 4)
+        for _ in 0..<frames {
+            samples.append(0.5)   // accL
+            samples.append(0.5)   // accR
+            samples.append(0.25)  // vocL
+            samples.append(0.25)  // vocR
+        }
+        samples.withUnsafeBufferPointer { ptr in
+            wav.append(UnsafeBufferPointer(
+                start: UnsafeRawPointer(ptr.baseAddress!).assumingMemoryBound(to: UInt8.self),
+                count: ptr.count * MemoryLayout<Float>.size
+            ))
+        }
+        try wav.write(to: wavURL)
+
+        let player = FFmpegStreamPlayer(
+            bufferSizeInSeconds: 4,
+            startupBufferSeconds: 0.1,
+            channelMixMode: .fourChannelSingAlong(initialVocalLevel: 0.0)
+        )
+        defer { player.stop() }
+        XCTAssertEqual(player.renderAudioFormat.channelCount, 2)
+
+        player.play(url: wavURL, initialPosition: 0, startPlaying: true)
+        let waitForBuffer: (Double) -> Void = { minSeconds in
+            let deadline = Date().addingTimeInterval(3.0)
+            while (player.isSeeking || player.bufferedDuration < minSeconds) && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        waitForBuffer(0.25)
+        XCTAssertGreaterThan(player.duration, 1.5)
+        XCTAssertGreaterThanOrEqual(player.bufferedDuration, 0.25)
+
+        func renderTailPair(frames: AVAudioFrameCount) -> (Float, Float) {
+            let pcm = AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: frames)!
+            pcm.frameLength = frames
+            let status = player.renderExternal(inNumberFrames: frames, ioData: pcm.mutableAudioBufferList)
+            XCTAssertEqual(status, noErr)
+            let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+            let last = (Int(frames) - 1) * 2
+            return (ptr[last], ptr[last + 1])
+        }
+
+        // Initial 0.0 vocal level -> accompaniment only (0.5, 0.5)
+        let (l0, r0) = renderTailPair(frames: 4096)
+        XCTAssertEqual(l0, 0.5, accuracy: 0.001)
+        XCTAssertEqual(r0, 0.5, accuracy: 0.001)
+
+        // 0.4 vocal level -> 0.5 + 0.4 * 0.25 = 0.6
+        player.vocalVolume = 0.4
+        let (l4, r4) = renderTailPair(frames: 4096)
+        XCTAssertEqual(l4, 0.6, accuracy: 0.001)
+        XCTAssertEqual(r4, 0.6, accuracy: 0.001)
+
+        // 1.0 vocal level -> 0.5 + 1.0 * 0.25 = 0.75
+        player.vocalVolume = 1.0
+        let (l1, r1) = renderTailPair(frames: 4096)
+        XCTAssertEqual(l1, 0.75, accuracy: 0.001)
+        XCTAssertEqual(r1, 0.75, accuracy: 0.001)
+
+        // Seek stability on local file:// 4ch source
+        player.seek(to: 0.5, resumeAfterSeek: true)
+        waitForBuffer(0.15)
+        XCTAssertFalse(player.isSeeking)
+        let (ls, rs) = renderTailPair(frames: 4096)
+        XCTAssertEqual(ls, 0.75, accuracy: 0.001)
+        XCTAssertEqual(rs, 0.75, accuracy: 0.001)
+        XCTAssertEqual(player.progress, 0.5, accuracy: 0.2)
+    }
 }
 
 private final class SendableHeapToken: Sendable {}

@@ -170,11 +170,24 @@ final class OnlineAudioCacheStore {
 
     func cachedFileURL(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> URL? {
         guard limit.isEnabled, let ext = Self.fileExtension(for: stream) else { return nil }
-        let key = Self.cacheKey(songID: songID, quality: stream.quality, version: stream.contentVersion)
-        let file = audioDirectory(owner).appendingPathComponent(key).appendingPathExtension(ext)
+        let file = destinationFileURL(owner: owner, songID: songID, stream: stream, ext: ext)
         guard Self.isUsableFile(file, expectedBytes: stream.byteCount) else { return nil }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
         return file
+    }
+
+    func cachedAccompanimentURL(owner: Int64, songID: Int64) -> URL? {
+        guard limit.isEnabled else { return nil }
+        let dir = audioDirectory(owner)
+        let baseName = Self.accompanimentFileBaseName(songID: songID)
+        for ext in ["m4a", "flac", "mp3", "aac", "wav"] {
+            let file = dir.appendingPathComponent(baseName).appendingPathExtension(ext)
+            if Self.isUsableFile(file, expectedBytes: nil) {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+                return file
+            }
+        }
+        return nil
     }
 
     /// Creates a single-channel streaming cache configuration shared directly by `FFmpegStreamPlayer`.
@@ -205,13 +218,12 @@ final class OnlineAudioCacheStore {
         }
 
         let prefetch = !isCellular || allowsCellular
-        let key = Self.cacheKey(songID: songID, quality: stream.quality, version: stream.contentVersion)
         let partialDir = accountDirectory(owner).appendingPathComponent("Partial", isDirectory: true)
         let makePartialURL: @Sendable () -> URL = {
             partialDir.appendingPathComponent(UUID().uuidString + ".part")
         }
         let audioDir = audioDirectory(owner)
-        let destination = audioDir.appendingPathComponent(key).appendingPathExtension(ext)
+        let destination = destinationFileURL(owner: owner, songID: songID, stream: stream, ext: ext)
         let expectedBytes = stream.byteCount
         let expectedChecksum = stream.checksum
         let byteLimit = limit.byteLimit
@@ -345,8 +357,23 @@ final class OnlineAudioCacheStore {
         Self.canonicalFileURL(accountDirectory(owner).appendingPathComponent("Audio", isDirectory: true))
     }
 
-    nonisolated static func cacheKey(songID: Int64, quality: NeteaseMusicQuality, version: String?) -> String {
-        let raw = "\(songID):\(version ?? quality.rawValue)"
+    private func destinationFileURL(owner: Int64, songID: Int64, stream: NeteaseMusicStream, ext: String) -> URL {
+        let dir = audioDirectory(owner)
+        if stream.isAccompaniment {
+            return dir.appendingPathComponent(Self.accompanimentFileBaseName(songID: songID)).appendingPathExtension(ext)
+        }
+        let key = Self.cacheKey(songID: songID, quality: stream.quality, version: stream.contentVersion, isAccompaniment: false)
+        return dir.appendingPathComponent(key).appendingPathExtension(ext)
+    }
+
+    nonisolated static func accompanimentFileBaseName(songID: Int64) -> String {
+        "\(songID)_accompany"
+    }
+
+    nonisolated static func cacheKey(songID: Int64, quality: NeteaseMusicQuality, version: String?, isAccompaniment: Bool = false) -> String {
+        let raw = isAccompaniment
+            ? "\(songID):accompany:\(version ?? quality.rawValue)"
+            : "\(songID):\(version ?? quality.rawValue)"
         return SHA256.hash(data: Data(raw.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 

@@ -44,6 +44,7 @@ final class PlaybackAudioBackend {
     private nonisolated let routeLossLock = NSLock()
     private nonisolated(unsafe) var routeLossSuppressed = false
     private var requestedStartPosition: Double = 0
+    private var currentVocalLevel: Float = 0.4
     private(set) var player: StreamingPlaybackDeck!
     var incoming: StreamingPlaybackDeck!
     var preparedResource: PlaybackResource?
@@ -339,7 +340,10 @@ final class PlaybackAudioBackend {
         if let savedResource {
             currentResource = savedResource
             requestedStartPosition = savedPosition
-            player.load(url: savedResource.url, position: savedPosition, streamCache: savedResource.streamCache)
+            player.load(url: savedResource.url, position: savedPosition, channelMix: savedResource.channelMix, streamCache: savedResource.streamCache)
+            if savedResource.isSingAlong {
+                player.setVocalLevel(currentVocalLevel)
+            }
             prepareNextInternal(savedPrepared)
         } else {
             currentResource = nil
@@ -457,7 +461,13 @@ final class PlaybackAudioBackend {
         setRouteLossSuppressed(false)
         currentResource = resource
         requestedStartPosition = max(0, position)
-        player.load(url: resource.url, position: requestedStartPosition, streamCache: resource.streamCache)
+        if case .fourChannelSingAlong(let initialLevel) = resource.channelMix {
+            currentVocalLevel = initialLevel.isFinite ? min(max(initialLevel, 0), 1) : currentVocalLevel
+        }
+        player.load(url: resource.url, position: requestedStartPosition, channelMix: resource.channelMix, streamCache: resource.streamCache)
+        if resource.isSingAlong {
+            player.setVocalLevel(currentVocalLevel)
+        }
         prepareNextInternal(next)
         emitSnapshot(force: true)
     }
@@ -497,7 +507,11 @@ final class PlaybackAudioBackend {
                 self.emitSnapshot(force: true)
             }
             // load clears the previous deck before starting preparation.
-            incoming.load(url: url, streamCache: resource?.streamCache)
+            let mix = resource?.channelMix ?? .standard
+            incoming.load(url: url, channelMix: mix, streamCache: resource?.streamCache)
+            if resource?.isSingAlong == true {
+                incoming.setVocalLevel(currentVocalLevel)
+            }
         } else {
             incoming.clear()
         }
@@ -533,6 +547,17 @@ final class PlaybackAudioBackend {
         crossfadeDuration = LocalPlaybackEngine.clampedCrossfadeDuration(duration)
         updateMonitorSchedule()
         emitSnapshot(force: true)
+    }
+
+    func setSingAlongVocalLevel(_ level: Float) {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
+        currentVocalLevel = clamped
+        player?.setVocalLevel(clamped)
+        incoming?.setVocalLevel(clamped)
+    }
+
+    func restoreFullVocalOnActiveStream() {
+        player?.setVocalLevel(1.0)
     }
 
     func play(generation: Int, sequence: UInt64) {
@@ -762,8 +787,14 @@ final class PlaybackAudioBackend {
         let initialNative = player.currentPlaybackTime
         let initialPosition = max(0, (!isPlaying && initialNative.map { abs($0 - fallbackElapsed) < 0.05 } == true)
             ? fallbackElapsed : (initialNative ?? fallbackElapsed))
+        if case .fourChannelSingAlong(let initialLevel) = resource.channelMix {
+            currentVocalLevel = initialLevel.isFinite ? min(max(initialLevel, 0), 1) : currentVocalLevel
+        }
         let candidate = StreamingPlaybackDeck(graph: graph)
-        candidate.load(url: resource.url, position: initialPosition, streamCache: resource.streamCache)
+        candidate.load(url: resource.url, position: initialPosition, channelMix: resource.channelMix, streamCache: resource.streamCache)
+        if resource.isSingAlong {
+            candidate.setVocalLevel(currentVocalLevel)
+        }
         do {
             try await candidate.waitUntilReady()
             guard expectedGeneration == self.generation, !Task.isCancelled else {

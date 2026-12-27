@@ -45,7 +45,68 @@ enum DebugLaunchRouter {
         } catch {
             fatalError("Cannot prepare playback UI test: \(error)")
         }
-        return AppContainer(documents: documents, store: root.appending(path: "Library"))
+        let container = AppContainer(documents: documents, store: root.appending(path: "Library"))
+        if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong") {
+            let probe4ChURL = root.appending(path: "PlaybackProbe4Ch.wav")
+            try? writeFourChannelProbeWAV(to: probe4ChURL, durationSeconds: 60)
+            container.player.probeSingAlongAvailability = { id in
+                id == "PlaybackProbe.wav" ? true : false
+            }
+            container.player.resolveSingAlongResource = { id, initialVocalLevel in
+                guard id == "PlaybackProbe.wav",
+                      FileManager.default.fileExists(atPath: probe4ChURL.path) else {
+                    return nil
+                }
+                return PlaybackResource(
+                    url: probe4ChURL,
+                    songID: id,
+                    disablesAutoMix: true,
+                    channelMix: .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
+                )
+            }
+        }
+        return container
+    }
+
+    private static func writeFourChannelProbeWAV(to url: URL, durationSeconds: Int) throws {
+        let sampleRate: UInt32 = 16_000
+        let channels: UInt16 = 4
+        let frames = Int(sampleRate) * durationSeconds
+        let byteRate = sampleRate * UInt32(channels) * 2
+        let blockAlign = channels * 2
+        let dataBytes = UInt32(frames * Int(blockAlign))
+        var header = Data(capacity: 44)
+        header.append(Data("RIFF".utf8))
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        header.append(Data(bytes: &chunkSize, count: 4))
+        header.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        header.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(1).littleEndian // PCM Int16
+        header.append(Data(bytes: &audioFormat, count: 2))
+        var ch = channels.littleEndian
+        header.append(Data(bytes: &ch, count: 2))
+        var sr = sampleRate.littleEndian
+        header.append(Data(bytes: &sr, count: 4))
+        var br = byteRate.littleEndian
+        header.append(Data(bytes: &br, count: 4))
+        var ba = blockAlign.littleEndian
+        header.append(Data(bytes: &ba, count: 2))
+        var bps = UInt16(16).littleEndian
+        header.append(Data(bytes: &bps, count: 2))
+        header.append(Data("data".utf8))
+        var ds = dataBytes.littleEndian
+        header.append(Data(bytes: &ds, count: 4))
+
+        FileManager.default.createFile(atPath: url.path, contents: header)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        // Write 1-second silent chunks (zero-filled 4-channel PCM Int16) to keep memory tiny and fast.
+        let oneSecondChunk = Data(count: Int(byteRate))
+        for _ in 0..<durationSeconds {
+            try handle.write(contentsOf: oneSecondChunk)
+        }
     }
     #endif
 

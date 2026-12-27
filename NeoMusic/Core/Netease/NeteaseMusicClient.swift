@@ -408,6 +408,71 @@ final class NeteaseMusicClient: Sendable {
         }
         throw NeteaseMusicError.unavailable
     }
+    @concurrent func accompanimentStream(id: Int64, quality: NeteaseMusicQuality, credential: NeteaseCredential) async throws -> NeteaseMusicStream? {
+        struct Trial: Decodable {}
+        struct Item: Decodable {
+            let id: Int64
+            let url: String?
+            let expi: Double?
+            let freeTrialInfo: Trial?
+            let level: String?
+            let type: String?
+            let size: Int64?
+            let md5: String?
+            let accompany: Bool
+
+            enum CodingKeys: String, CodingKey {
+                case id, url, expi, freeTrialInfo, level, type, size, md5, accompany
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                id = try container.decode(Int64.self, forKey: .id)
+                url = try container.decodeIfPresent(String.self, forKey: .url)
+                expi = try container.decodeIfPresent(Double.self, forKey: .expi)
+                freeTrialInfo = try container.decodeIfPresent(Trial.self, forKey: .freeTrialInfo)
+                level = try container.decodeIfPresent(String.self, forKey: .level)
+                type = try container.decodeIfPresent(String.self, forKey: .type)
+                size = try container.decodeIfPresent(Int64.self, forKey: .size)
+                md5 = try container.decodeIfPresent(String.self, forKey: .md5)
+                if let boolValue = try? container.decodeIfPresent(Bool.self, forKey: .accompany) {
+                    accompany = boolValue
+                } else if let intValue = try? container.decodeIfPresent(Int.self, forKey: .accompany) {
+                    accompany = intValue == 1
+                } else {
+                    accompany = false
+                }
+            }
+        }
+        struct Response: Decodable { let data: [Item] }
+        let response: Response = try await transport.decoded(
+            path: "/api/song/enhance/player/url/v1",
+            fields: ["ids": "[\(id)]", "level": quality.rawValue, "encodeType": "flac", "accompany": "1"],
+            credential: credential,
+            profile: .playback
+        )
+        guard let item = response.data.first(where: { $0.id == id }),
+              item.accompany,
+              item.freeTrialInfo == nil,
+              let value = item.url,
+              let url = Self.url(value) else {
+            return nil
+        }
+        let checksum = item.md5?.lowercased()
+        let validChecksum = checksum.flatMap { value in
+            value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                ? value : nil
+        }
+        return .init(
+            url: url,
+            expiresAt: Date().addingTimeInterval(max(0, (item.expi ?? 300) - 30)),
+            quality: NeteaseMusicQuality(rawValue: item.level ?? "") ?? quality,
+            fileExtension: item.type,
+            byteCount: item.size.flatMap { $0 > 0 ? $0 : nil },
+            checksum: validChecksum,
+            isAccompaniment: true
+        )
+    }
     @concurrent func lyrics(id: Int64, credential: NeteaseCredential) async throws -> NeteaseMusicLyrics {
         struct Text: Decodable { let lyric: String? }
         struct Response: Decodable { let lrc: Text?; let tlyric: Text?; let yrc: Text?; let ytlrc: Text? }

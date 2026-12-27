@@ -144,6 +144,12 @@ bool ff_render_control_test_and_set_flag(FFStreamRenderControl *ctrl, uint32_t b
 float ff_render_control_get_volume(const FFStreamRenderControl *ctrl);
 void ff_render_control_set_volume(FFStreamRenderControl *ctrl, float volume);
 
+float ff_render_control_get_vocal_volume(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_vocal_volume(FFStreamRenderControl *ctrl, float volume);
+float ff_render_control_get_smoothed_vocal_volume(const FFStreamRenderControl *ctrl);
+void ff_render_control_set_smoothed_vocal_volume(FFStreamRenderControl *ctrl, float volume);
+void ff_render_control_reset_smoothed_vocal_volume(FFStreamRenderControl *ctrl, float volume);
+
 double ff_render_control_get_progress(const FFStreamRenderControl *ctrl);
 void ff_render_control_set_progress(FFStreamRenderControl *ctrl, double seconds);
 

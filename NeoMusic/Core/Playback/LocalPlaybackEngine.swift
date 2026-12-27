@@ -5,6 +5,11 @@ extension Notification.Name {
     static let neomusicLocalAudioFilesInvalidated = Notification.Name("NeoMusic.localAudioFilesInvalidated")
 }
 
+enum PlaybackChannelMix: Equatable, Sendable {
+    case standard
+    case fourChannelSingAlong(initialVocalLevel: Float)
+}
+
 struct PlaybackResource: Sendable {
     let url: URL
     var expiresAt: Date? = nil
@@ -16,6 +21,12 @@ struct PlaybackResource: Sendable {
     var prefersGaplessTransition: Bool = false
     var disablesAutoMix: Bool = false
     var isDownloaded: Bool = false
+    var channelMix: PlaybackChannelMix = .standard
+
+    var isSingAlong: Bool {
+        if case .fourChannelSingAlong = channelMix { return true }
+        return false
+    }
 
     var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
 }
@@ -86,6 +97,23 @@ struct PlaybackResource: Sendable {
             enqueueBackend { backend in
                 backend.setCrossfadeDuration(clamped, sequence: seq)
             }
+        }
+    }
+
+    /// 实时调节跟唱人声音量（0...1），不递增打断型序号、不清空待执行 Seek。
+    func setSingAlongVocalLevel(_ level: Float) {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
+        let backend = self.backend
+        Task { @PlaybackAudioActor in
+            backend.setSingAlongVocalLevel(clamped)
+        }
+    }
+
+    /// 关闭跟唱时立刻在当前 4 声道流恢复 100% 原唱人声，不覆盖后续跟唱默认/记忆值。
+    func restoreFullVocalOnActiveStream() {
+        let backend = self.backend
+        Task { @PlaybackAudioActor in
+            backend.restoreFullVocalOnActiveStream()
         }
     }
 

@@ -81,8 +81,13 @@ struct NeteaseMusicStream: Sendable {
     var fileExtension: String? = nil
     var byteCount: Int64? = nil
     var checksum: String? = nil
+    var isAccompaniment: Bool = false
 
     var contentVersion: String? {
+        if isAccompaniment {
+            guard let checksum else { return "accompany:\(quality.rawValue)" }
+            return "accompany:\(quality.rawValue):\(checksum)"
+        }
         guard let checksum else { return nil }
         return quality.rawValue + ":" + checksum
     }

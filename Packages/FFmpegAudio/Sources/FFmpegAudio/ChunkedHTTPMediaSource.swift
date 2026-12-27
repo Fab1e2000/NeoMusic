@@ -32,9 +32,133 @@ public struct StreamCacheConfiguration: Sendable {
     }
 }
 
+protocol FFmpegMediaSource: AnyObject, Sendable {
+    func read(into buffer: UnsafeMutablePointer<UInt8>, maxBytes: Int) -> Int32
+    func seek(offset: Int64, whence: Int32) -> Int64
+    func interrupt(forEpoch epoch: UInt64)
+    func clearInterrupt(epoch: UInt64)
+    func close()
+}
+
+/// Lightweight POSIX media source for local `file://` URLs (such as cached 4-channel sing-along files).
+final class LocalFileMediaSource: FFmpegMediaSource, @unchecked Sendable {
+    private let url: URL
+    private let lock = NSLock()
+    private var fd: Int32 = -1
+    private var cursor: Int64 = 0
+    private var fileSize: Int64 = -1
+    private var isClosed = false
+    private var isInterrupted = false
+    private var interruptEpoch: UInt64 = 0
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    deinit {
+        close()
+    }
+
+    private func ensureOpenLocked() -> Bool {
+        if isClosed { return false }
+        if fd >= 0 { return true }
+        let descriptor = url.path.withCString { Darwin.open($0, O_RDONLY) }
+        guard descriptor >= 0 else { return false }
+        var info = stat()
+        if fstat(descriptor, &info) == 0, info.st_size >= 0 {
+            fileSize = Int64(info.st_size)
+        } else {
+            fileSize = -1
+        }
+        fd = descriptor
+        return true
+    }
+
+    func interrupt(forEpoch epoch: UInt64) {
+        lock.withLock {
+            guard !isClosed else { return }
+            if epoch >= interruptEpoch {
+                interruptEpoch = epoch
+                isInterrupted = true
+            }
+        }
+    }
+
+    func clearInterrupt(epoch: UInt64) {
+        lock.withLock {
+            guard epoch >= interruptEpoch else { return }
+            interruptEpoch = epoch
+            isInterrupted = false
+        }
+    }
+
+    func close() {
+        let descriptor = lock.withLock { () -> Int32 in
+            isClosed = true
+            isInterrupted = true
+            let current = fd
+            fd = -1
+            return current
+        }
+        if descriptor >= 0 {
+            Darwin.close(descriptor)
+        }
+    }
+
+    func read(into buffer: UnsafeMutablePointer<UInt8>, maxBytes: Int) -> Int32 {
+        guard maxBytes > 0 else { return 0 }
+        return lock.withLock {
+            if isClosed || isInterrupted { return -1 }
+            guard ensureOpenLocked() else { return -1 }
+            while true {
+                let n = Darwin.pread(fd, buffer, maxBytes, off_t(cursor))
+                if n > 0 {
+                    cursor += Int64(n)
+                    return Int32(n)
+                }
+                if n == 0 {
+                    return 0
+                }
+                if errno == EINTR {
+                    if isClosed || isInterrupted { return -1 }
+                    continue
+                }
+                return -1
+            }
+        }
+    }
+
+    func seek(offset: Int64, whence: Int32) -> Int64 {
+        return lock.withLock {
+            if isClosed { return -1 }
+            guard ensureOpenLocked() else { return -1 }
+            if whence == FF_SEEK_SIZE {
+                return fileSize >= 0 ? fileSize : -1
+            }
+            let base: Int64
+            switch whence {
+            case FF_SEEK_SET:
+                base = 0
+            case FF_SEEK_CUR:
+                base = cursor
+            case FF_SEEK_END:
+                guard fileSize >= 0 else { return -1 }
+                base = fileSize
+            default:
+                return -1
+            }
+            let (target, overflow) = base.addingReportingOverflow(offset)
+            guard !overflow, target >= 0 else { return -1 }
+            let clamped = fileSize >= 0 ? min(target, fileSize) : target
+            cursor = clamped
+            return clamped
+        }
+    }
+}
+
 /// Single-channel HTTP Range media source with sparse disk (or bounded memory) chunk caching
 /// designed for FFmpeg's custom `AVIOContext`.
-final class ChunkedHTTPMediaSource: NSObject, @unchecked Sendable {
+final class ChunkedHTTPMediaSource: NSObject, FFmpegMediaSource, @unchecked Sendable {
     static let defaultReadWaitTimeout: TimeInterval = 35
     private static let cellularChunkBytes: Int64 = 1536 * 1024       // 1.5 MB per bounded Range request
     private static let cellularPrefetchLowWater: Int64 = 1024 * 1024 // Trigger next chunk with >= 1 MB ahead

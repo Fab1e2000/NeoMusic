@@ -168,6 +168,27 @@ final class NavigationTests: XCTestCase {
         mini.assertReady()
     }
 
+    func testLyricsSingAlongHiddenForRegularLocalTrack() throws {
+        let app = try launch(["-uiTestLocalPlayback"])
+        app.tabBars.buttons["资料库"].tapWhenReady()
+        app.buttons["歌曲"].tapWhenReady()
+        app.buttons["library.track.PlaybackProbe.wav"].tapWhenReady()
+        let mini = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "迷你播放器")).firstMatch
+        mini.tapWhenReady()
+        app.buttons["player.dismiss"].assertReady()
+        let playPause = app.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@", ["暂停", "播放"], "mini.playPause")).firstMatch
+        playPause.tapWhenReady()
+        XCTAssertTrue(playPause.wait(for: \.label, toEqual: "播放", timeout: 5))
+
+        let lyrics = app.buttons["歌词"].firstMatch
+        lyrics.tapWhenReady()
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        let sing = app.descendants(matching: .any)["player.lyrics.singAlong"]
+        XCTAssertFalse(sing.exists)
+        app.buttons["player.dismiss"].tapWhenReady()
+        mini.assertReady()
+    }
+
     func testPhoneRotationPreservesLyricsAndQueueState() throws {
         let device = XCUIDevice.shared
         defer { device.orientation = .portrait }

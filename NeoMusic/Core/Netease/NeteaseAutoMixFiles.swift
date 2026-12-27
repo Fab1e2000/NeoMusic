@@ -231,7 +231,8 @@ final class NeteaseAutoMixFiles {
     }
 
     static func supports(_ stream: NeteaseMusicStream) -> Bool {
-        (try? fileExtension(for: stream)) != nil
+        guard !stream.isAccompaniment else { return false }
+        return (try? fileExtension(for: stream)) != nil
     }
 
     private static func fileExtension(for stream: NeteaseMusicStream) throws -> String {

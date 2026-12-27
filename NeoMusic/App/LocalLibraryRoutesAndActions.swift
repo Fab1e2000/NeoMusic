@@ -102,15 +102,30 @@ extension AppContainer {
                 guard let song = self.playerSimilarSong(id: track.id) else { return false }
                 return self.supportsSimilarSongs?(song) == true
             })
-        // 跟唱目前只有界面：网易云曲目显示入口，伴奏音轨待接入。
         actions.singAlong.isAvailable = { track in
-            #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong") { return true }
-            #endif
-            if OnlineSongIdentity.hasReservedPrefix(track.id) { return true }
-            guard let song = self.playerSimilarSong(id: track.id) else { return false }
-            return song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(track.id) != nil
+            self.player.isSingAlongAvailable(for: track.id)
         }
+        actions.singAlong.onChange = { track, state in
+            self.player.applySingAlongInteraction(
+                trackID: track.id,
+                isEnabled: state.isEnabled,
+                vocalLevel: state.vocalLevel
+            )
+        }
+        self.player.onSingAlongUISync = { [weak singAlong = actions.singAlong] enabled, level in
+            singAlong?.syncState(isEnabled: enabled, vocalLevel: level)
+        }
+        self.player.onSingAlongAvailabilityChanged = { [weak singAlong = actions.singAlong] in
+            singAlong?.notifyAvailabilityChanged()
+        }
+        self.player.onSingAlongFailureToast = { [weak toasts = self.toasts] message in
+            toasts?.show(.error(message))
+        }
+        actions.singAlong.syncState(
+            isEnabled: self.player.isSingAlongEnabled,
+            vocalLevel: self.player.singAlongVocalLevel
+        )
+        self.player.probeCurrentTrackSingAlongAvailabilityIfNeeded()
         return actions
     }
 

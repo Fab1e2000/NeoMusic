@@ -32,6 +32,8 @@ import Foundation
     var effects: AutoMixEffects? { localNode?.effects ?? streamEffects }
     private(set) var localNode: LocalFilePlaybackNode?
     private(set) var source: URL?
+    private var channelMix: PlaybackChannelMix = .standard
+    private var pendingVocalLevel: Float?
     private var streamCacheConfig: StreamCacheConfiguration?
     private var initialPosition: Double?
     private var wantsPlayback = false
@@ -144,9 +146,19 @@ import Foundation
         renderGate?.updateStartHostTime(hostTime)
     }
 
-    func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
+    func setVocalLevel(_ level: Float) {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
+        pendingVocalLevel = clamped
+        audio?.vocalVolume = clamped
+    }
+
+    func load(url: URL, position: Double = 0, channelMix: PlaybackChannelMix = .standard, streamCache: OnlineStreamCachePlan? = nil) {
         clear()
         source = url
+        self.channelMix = channelMix
+        if case .fourChannelSingAlong(let initialLevel) = channelMix {
+            pendingVocalLevel = initialLevel.isFinite ? min(max(initialLevel, 0), 1) : 1.0
+        }
         streamCacheConfig = streamCache.map { plan in
             StreamCacheConfiguration(
                 partialFileURL: plan.makePartialFileURL == nil ? plan.partialFileURL : nil,
@@ -164,7 +176,7 @@ import Foundation
         AppLogger.playback.notice("stream.load.request")
         let identity = itemID
 
-        if url.isFileURL {
+        if url.isFileURL && channelMix == .standard {
             preparation = Task { [weak self] in
                 await Task.yield()
                 guard !Task.isCancelled, let self, self.itemID == identity else { return }
@@ -198,10 +210,20 @@ import Foundation
         preparation = Task { [weak self] in
             guard !Task.isCancelled, let self, self.itemID == identity else { return }
             self.preparation = nil
+            let mixMode: FFmpegChannelMixMode = switch self.channelMix {
+            case .standard:
+                .stereo
+            case .fourChannelSingAlong(let initialLevel):
+                .fourChannelSingAlong(initialVocalLevel: self.pendingVocalLevel ?? initialLevel)
+            }
             let player = FFmpegStreamPlayer(
                 bufferSizeInSeconds: 8,
-                startupBufferSeconds: Self.startupBuffer
+                startupBufferSeconds: Self.startupBuffer,
+                channelMixMode: mixMode
             )
+            if let pendingVocal = self.pendingVocalLevel, self.channelMix != .standard {
+                player.vocalVolume = pendingVocal
+            }
             let renderFormat = player.renderAudioFormat
             let nodeFormat = AVAudioFormat(
                 standardFormatWithSampleRate: renderFormat.sampleRate,
@@ -553,6 +575,8 @@ import Foundation
         itemID = nil
         seekCount = 0
         source = nil
+        channelMix = .standard
+        pendingVocalLevel = nil
         streamCacheConfig = nil
         initialPosition = nil
         finishedPosition = nil

@@ -1,0 +1,314 @@
+import Foundation
+import Synchronization
+import XCTest
+@testable import NeoMusic
+
+@MainActor
+final class SingAlongPlaybackTests: XCTestCase {
+    nonisolated private static let mockResponse = Mutex<Data>(Data())
+
+    private final class MockURLProtocol: URLProtocol {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let data = SingAlongPlaybackTests.mockResponse.withLock { $0 }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    private func makeClient(json: String) -> NeteaseMusicClient {
+        Self.mockResponse.withLock { $0 = Data(json.utf8) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        return NeteaseMusicClient(transport: NeteaseAccountClient(session: session, deviceID: "test-device"))
+    }
+
+    private func makeSong(_ id: String, title: String = "Song", isOnline: Bool = false) -> LibrarySongItem {
+        LibrarySongItem(
+            id: id,
+            title: title,
+            artist: "Artist",
+            album: "Album",
+            albumArtist: "Artist",
+            trackNumber: 1,
+            artwork: .missing
+        )
+    }
+
+    private func makeWAVFile(in dir: URL, name: String, channels: UInt16 = 2) throws -> URL {
+        let url = dir.appendingPathComponent(name)
+        let sampleRate: UInt32 = 16_000
+        let frames = 16_000
+        let byteRate = sampleRate * UInt32(channels) * 2
+        let blockAlign = channels * 2
+        let dataBytes = UInt32(frames * Int(blockAlign))
+        var data = Data(capacity: 44 + Int(dataBytes))
+        data.append(Data("RIFF".utf8))
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        data.append(Data(bytes: &chunkSize, count: 4))
+        data.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        data.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(1).littleEndian
+        data.append(Data(bytes: &audioFormat, count: 2))
+        var ch = channels.littleEndian
+        data.append(Data(bytes: &ch, count: 2))
+        var sr = sampleRate.littleEndian
+        data.append(Data(bytes: &sr, count: 4))
+        var br = byteRate.littleEndian
+        data.append(Data(bytes: &br, count: 4))
+        var ba = blockAlign.littleEndian
+        data.append(Data(bytes: &ba, count: 2))
+        var bps = UInt16(16).littleEndian
+        data.append(Data(bytes: &bps, count: 2))
+        data.append(Data("data".utf8))
+        var ds = dataBytes.littleEndian
+        data.append(Data(bytes: &ds, count: 4))
+        data.append(Data(count: Int(dataBytes)))
+        try data.write(to: url)
+        return url
+    }
+
+    private func makeTempDir() throws -> URL {
+        let dir = URL.temporaryDirectory.appendingPathComponent("SingAlongTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makePlayer(songs: [LibrarySongItem], persistenceURL: URL) -> NowPlayingModel {
+        let suite = "SingAlongPlaybackTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return NowPlayingModel(queue: songs, currentIndex: 0, isPlaying: false, elapsed: 0, defaults: defaults)
+    }
+
+    func testButtonHiddenWhenAccompanyFlagIsFalseOrMissing() async throws {
+        let credential = try NeteaseCredential(musicU: "test-token", csrf: "test-csrf")
+
+        let falseClient = makeClient(json: """
+        {"code":200,"data":[{"id":123,"url":"https://music.example.com/a.m4a","expi":1200,"level":"exhigh","type":"m4a","accompany":false}]}
+        """)
+        let falseStream = try await falseClient.accompanimentStream(id: 123, quality: .lossless, credential: credential)
+        XCTAssertNil(falseStream)
+
+        let missingClient = makeClient(json: """
+        {"code":200,"data":[{"id":123,"url":"https://music.example.com/a.flac","expi":1200,"level":"lossless","type":"flac"}]}
+        """)
+        let missingStream = try await missingClient.accompanimentStream(id: 123, quality: .lossless, credential: credential)
+        XCTAssertNil(missingStream)
+
+        let trialClient = makeClient(json: """
+        {"code":200,"data":[{"id":123,"url":"https://music.example.com/a.m4a","expi":1200,"level":"exhigh","type":"m4a","accompany":true,"freeTrialInfo":{}}]}
+        """)
+        let trialStream = try await trialClient.accompanimentStream(id: 123, quality: .lossless, credential: credential)
+        XCTAssertNil(trialStream)
+    }
+
+    func testButtonShownOnlyAfterAccompanyTrueProbeSucceeds() async throws {
+        let credential = try NeteaseCredential(musicU: "test-token", csrf: "test-csrf")
+        let client = makeClient(json: """
+        {"code":200,"data":[{"id":456,"url":"https://music.example.com/acc.m4a","expi":1200,"level":"exhigh","type":"m4a","size":2048,"accompany":1}]}
+        """)
+        let stream = try await client.accompanimentStream(id: 456, quality: .lossless, credential: credential)
+        XCTAssertNotNil(stream)
+        XCTAssertTrue(stream?.isAccompaniment == true)
+        XCTAssertEqual(stream?.contentVersion, "accompany:exhigh")
+        XCTAssertFalse(NeteaseAutoMixFiles.supports(try XCTUnwrap(stream)))
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let player = makePlayer(songs: [makeSong("netease:1:456")], persistenceURL: dir.appendingPathComponent("playback.json"))
+        let availabilityChanged = expectation(description: "availability changed")
+        player.onSingAlongAvailabilityChanged = { availabilityChanged.fulfill() }
+
+        XCTAssertFalse(player.isSingAlongAvailable(for: "netease:1:456"))
+        player.probeSingAlongAvailability = { _ in true }
+        await fulfillment(of: [availabilityChanged], timeout: 2.0)
+        XCTAssertTrue(player.isSingAlongAvailable(for: "netease:1:456"))
+    }
+
+    func testTransientProbeErrorDoesNotPermanentlyMarkUnavailable() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let player = makePlayer(songs: [makeSong("netease:1:999")], persistenceURL: dir.appendingPathComponent("playback.json"))
+
+        var attempts = 0
+        player.probeSingAlongAvailability = { _ in
+            attempts += 1
+            return attempts == 1 ? nil : true
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(player.isSingAlongAvailable(for: "netease:1:999"))
+        XCTAssertFalse(player.singAlongUnavailableTrackIDs.contains("netease:1:999"))
+
+        player.probeCurrentTrackSingAlongAvailabilityIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(player.isSingAlongAvailable(for: "netease:1:999"))
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testAccompanimentCacheDoesNotOverwriteLosslessOriginalCache() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "SingAlongCacheTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OnlineAudioCacheStore(directory: dir, defaults: defaults)
+        store.open(owner: 42)
+        let original = NeteaseMusicStream(
+            url: URL(string: "https://example.com/orig.flac")!,
+            expiresAt: .distantFuture,
+            quality: .lossless,
+            fileExtension: "flac",
+            checksum: "0123456789abcdef0123456789abcdef",
+            isAccompaniment: false
+        )
+        let accompaniment = NeteaseMusicStream(
+            url: URL(string: "https://example.com/acc.m4a")!,
+            expiresAt: .distantFuture,
+            quality: .high,
+            fileExtension: "m4a",
+            checksum: "fedcba9876543210fedcba9876543210",
+            isAccompaniment: true
+        )
+
+        let origKey = OnlineAudioCacheStore.cacheKey(songID: 777, quality: .lossless, version: original.contentVersion, isAccompaniment: false)
+        let accKey = OnlineAudioCacheStore.cacheKey(songID: 777, quality: .lossless, version: original.contentVersion, isAccompaniment: true)
+        XCTAssertNotEqual(origKey, accKey)
+
+        let audioDir = dir.appendingPathComponent("42/Audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        let origFile = audioDir.appendingPathComponent(origKey).appendingPathExtension("flac")
+        let accFile = audioDir.appendingPathComponent("777_accompany.m4a")
+        try Data("orig-lossless".utf8).write(to: origFile)
+        try Data("acc-4ch".utf8).write(to: accFile)
+
+        XCTAssertEqual(
+            store.cachedFileURL(owner: 42, songID: 777, stream: original)?.lastPathComponent,
+            origFile.lastPathComponent
+        )
+        XCTAssertEqual(
+            store.cachedFileURL(owner: 42, songID: 777, stream: accompaniment)?.lastPathComponent,
+            accFile.lastPathComponent
+        )
+        XCTAssertEqual(
+            store.cachedAccompanimentURL(owner: 42, songID: 777)?.lastPathComponent,
+            accFile.lastPathComponent
+        )
+    }
+
+    func testSingAlongPersistsAcrossSupportedTrackAndAutoClosesOnUnsupportedTrack() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "a_orig.wav", channels: 2)
+        let accA = try makeWAVFile(in: dir, name: "a_acc.wav", channels: 4)
+        let origB = try makeWAVFile(in: dir, name: "b_orig.wav", channels: 2)
+        let accB = try makeWAVFile(in: dir, name: "b_acc.wav", channels: 4)
+        let origC = try makeWAVFile(in: dir, name: "c_orig.wav", channels: 2)
+
+        let songs = [makeSong("A"), makeSong("B"), makeSong("C")]
+        let player = makePlayer(songs: songs, persistenceURL: dir.appendingPathComponent("playback.json"))
+        defer { player.audio?.stop() }
+
+        var syncedStates: [(Bool, Double)] = []
+        player.onSingAlongUISync = { enabled, level in
+            syncedStates.append((enabled, level))
+        }
+        player.configurePlayback(resolveResource: { id in
+            switch id {
+            case "A": return PlaybackResource(url: origA, quality: "lossless", songID: id)
+            case "B": return PlaybackResource(url: origB, quality: "lossless", songID: id)
+            default: return PlaybackResource(url: origC, quality: "lossless", songID: id)
+            }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            switch id {
+            case "A":
+                return PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                                        channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+            case "B":
+                return PlaybackResource(url: accB, quality: "exhigh", songID: id, disablesAutoMix: true,
+                                        channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+            default:
+                return nil
+            }
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        XCTAssertEqual(player.actualQuality, "lossless")
+
+        // Enable sing-along on track A and adjust vocal level to 0.25.
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.4)
+        await player.waitForResourceResolution()
+        XCTAssertTrue(player.isSingAlongEnabled)
+        XCTAssertEqual(player.actualQuality, "exhigh")
+
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.25)
+        XCTAssertEqual(player.singAlongVocalLevel, 0.25, accuracy: 0.0001)
+
+        // Advance to supported track B -> stays ON with vocalLevel 0.25.
+        player.select(1)
+        await player.waitForResourceResolution()
+        XCTAssertTrue(player.isSingAlongEnabled)
+        XCTAssertEqual(player.singAlongVocalLevel, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(player.actualQuality, "exhigh")
+
+        // Advance to unsupported track C -> auto-closes UI, remembers vocalLevel 0.25, falls back to lossless original.
+        player.select(2)
+        await player.waitForResourceResolution()
+        XCTAssertFalse(player.isSingAlongEnabled)
+        XCTAssertEqual(player.singAlongVocalLevel, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(player.actualQuality, "lossless")
+        XCTAssertEqual(syncedStates.last?.0, false)
+        XCTAssertEqual(syncedStates.last?.1 ?? -1, 0.25, accuracy: 0.0001)
+    }
+
+    func testDisablingSingAlongRestoresOriginalLosslessStreamAndRemembersVocalLevel() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "a_orig.wav", channels: 2)
+        let accA = try makeWAVFile(in: dir, name: "a_acc.wav", channels: 4)
+
+        let player = makePlayer(songs: [makeSong("A")], persistenceURL: dir.appendingPathComponent("playback.json"))
+        defer { player.audio?.stop() }
+
+        player.configurePlayback(resolveResource: { id in
+            PlaybackResource(url: origA, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                             channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        XCTAssertEqual(player.actualQuality, "lossless")
+
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.2)
+        await player.waitForResourceResolution()
+        XCTAssertTrue(player.isSingAlongEnabled)
+        XCTAssertEqual(player.actualQuality, "exhigh")
+        XCTAssertEqual(player.singAlongVocalLevel, 0.2, accuracy: 0.0001)
+
+        // Manually disable -> restores lossless original AND remembers 0.2 per user preference.
+        player.applySingAlongInteraction(trackID: "A", isEnabled: false, vocalLevel: 0.2)
+        await player.waitForResourceResolution()
+        XCTAssertFalse(player.isSingAlongEnabled)
+        XCTAssertEqual(player.actualQuality, "lossless")
+        XCTAssertEqual(player.singAlongVocalLevel, 0.2, accuracy: 0.0001)
+    }
+}

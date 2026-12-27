@@ -46,6 +46,65 @@ extension NeteaseMusicStore {
         return try await run { [client] in try await client.stream(id: songID, quality: quality, credential: $0) }
     }
 
+    func cachedAccompanimentURL(owner: Int64, songID: Int64) -> URL? {
+        streamCache.cachedAccompanimentURL(owner: owner, songID: songID)
+    }
+
+    func probeAccompaniment(songID: Int64) async throws -> NeteaseMusicStream? {
+        try Task.checkCancellation()
+        if let cached = accompanimentCache[songID] {
+            switch cached {
+            case .unavailable:
+                return nil
+            case .available(let stream) where stream.expiresAt > Date():
+                return stream
+            case .available:
+                accompanimentCache.removeValue(forKey: songID)
+            }
+        }
+        if isOffline {
+            if let owner = userID, let local = cachedAccompanimentURL(owner: owner, songID: songID) {
+                return NeteaseMusicStream(
+                    url: local,
+                    expiresAt: .distantFuture,
+                    quality: playbackQuality,
+                    fileExtension: local.pathExtension,
+                    isAccompaniment: true
+                )
+            }
+            throw URLError(.notConnectedToInternet)
+        }
+        if let existing = accompanimentProbeTasks[songID] {
+            return try await existing.value
+        }
+        let revision = generation
+        let quality = playbackQuality
+        let task = Task<NeteaseMusicStream?, Error> { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.run { [client] credential in
+                try await client.accompanimentStream(id: songID, quality: quality, credential: credential)
+            }
+        }
+        accompanimentProbeTasks[songID] = task
+        do {
+            let result = try await task.value
+            if generation == revision {
+                accompanimentProbeTasks.removeValue(forKey: songID)
+                if let result {
+                    accompanimentCache[songID] = .available(result)
+                } else {
+                    accompanimentCache[songID] = .unavailable
+                }
+            }
+            return result
+        } catch {
+            if generation == revision {
+                accompanimentProbeTasks.removeValue(forKey: songID)
+            }
+            throw error
+        }
+    }
+
     func cachedStreamURL(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> URL? {
         streamCache.cachedFileURL(owner: owner, songID: songID, stream: stream)
     }

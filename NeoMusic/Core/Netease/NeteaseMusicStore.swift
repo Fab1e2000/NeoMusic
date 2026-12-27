@@ -80,7 +80,14 @@ final class NeteaseMusicStore {
     @ObservationIgnored var writingPlaylistIDs: Set<Int64> = []
     @ObservationIgnored var detailTasks: [Int64: Task<Bool, Never>] = [:]
     @ObservationIgnored var detailTaskModes: [Int64: LoadMode] = [:]
+    enum AccompanimentProbeResult: Sendable {
+        case available(NeteaseMusicStream)
+        case unavailable
+    }
+
     @ObservationIgnored var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
+    @ObservationIgnored var accompanimentCache: [Int64: AccompanimentProbeResult] = [:]
+    @ObservationIgnored var accompanimentProbeTasks: [Int64: Task<NeteaseMusicStream?, Error>] = [:]
     @ObservationIgnored var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
@@ -271,6 +278,9 @@ final class NeteaseMusicStore {
         guard generation == revision else { return revision }
         confirmedLikes = []; confirmedLikeDates = [:]; hasCompleteLikes = false; individuallyKnownLikes = []
         playlists = []; songs = [:]; playlistTracks = [:]; likedIDs = []; likedAt = [:]; lyricCache = [:]
+        accompanimentCache.removeAll()
+        accompanimentProbeTasks.values.forEach { $0.cancel() }
+        accompanimentProbeTasks.removeAll()
         details = [:]; restoredPlaylists = []; detailDates = [:]; failedLoads = [:]; refreshedAt = nil; morePlaylistIDs = []
         isLoading = false; loadingPlaylists = []; playlistErrors = [:]; error = nil; onChange?()
         return revision

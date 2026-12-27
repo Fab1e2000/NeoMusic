@@ -142,12 +142,27 @@ private final class PCMRingBuffer: @unchecked Sendable {
     }
 }
 
+public enum FFmpegChannelMixMode: Equatable, Sendable {
+    case stereo
+    case fourChannelSingAlong(initialVocalLevel: Float)
+}
+
+private final class MediaSourceBox: @unchecked Sendable {
+    let source: any FFmpegMediaSource
+    init(_ source: any FFmpegMediaSource) { self.source = source }
+}
+
 /// FFmpeg-backed streaming audio player that renders Float32 stereo PCM via `renderExternal`
 /// for integration with `AVAudioSourceNode` / `SharedAudioGraph`.
 public final class FFmpegStreamPlayer: @unchecked Sendable {
     public let renderAudioFormat: AVAudioFormat
+    public let channelMixMode: FFmpegChannelMixMode
     private let sampleRate: Double = 44_100
-    private let channels: Int = 2
+    private let outputChannels: Int = 2
+    private let decodedChannels: Int
+    private let isFourChannelSingAlong: Bool
+    private let scratchCapacityFrames: Int = 4096
+    private let scratch4Ch: UnsafeMutablePointer<Float>?
     private let startupBufferFrames: Int
     private let seekReadyFrames: Int = 1024
 
@@ -169,7 +184,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     private var _sessionID: UInt64 = 0
 
     private var decoder: OpaquePointer?
-    private var mediaSource: ChunkedHTTPMediaSource?
+    private var mediaSource: (any FFmpegMediaSource)?
     private var decodeThread: Thread?
 
     public var onStateChanged: (@Sendable (FFmpegPlayerState) -> Void)? {
@@ -221,7 +236,25 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
     }
 
-    public init(bufferSizeInSeconds: Double = 8.0, startupBufferSeconds: Double = 0.15) {
+    public init(
+        bufferSizeInSeconds: Double = 8.0,
+        startupBufferSeconds: Double = 0.15,
+        channelMixMode: FFmpegChannelMixMode = .stereo
+    ) {
+        self.channelMixMode = channelMixMode
+        let fourChannel: Bool
+        let initialVocalLevel: Float
+        switch channelMixMode {
+        case .stereo:
+            fourChannel = false
+            initialVocalLevel = 1.0
+        case .fourChannelSingAlong(let level):
+            fourChannel = true
+            initialVocalLevel = level.isFinite ? min(1, max(0, level)) : 1.0
+        }
+        self.isFourChannelSingAlong = fourChannel
+        self.decodedChannels = fourChannel ? 4 : 2
+        self.scratch4Ch = fourChannel ? UnsafeMutablePointer<Float>.allocate(capacity: 4096 * 4) : nil
         self.renderAudioFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 44_100,
@@ -230,15 +263,19 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         )!
         let capFrames = max(8192, Int(44_100 * bufferSizeInSeconds))
         self.startupBufferFrames = max(1024, Int(44_100 * startupBufferSeconds))
-        self.ringBuffer = PCMRingBuffer(capacityFrames: capFrames, channels: 2, sampleRate: 44_100)
+        self.ringBuffer = PCMRingBuffer(capacityFrames: capFrames, channels: self.decodedChannels, sampleRate: 44_100)
         guard let ctrl = ff_render_control_create() else {
+            self.scratch4Ch?.deallocate()
             fatalError("Failed to allocate FFStreamRenderControl")
         }
         self.renderControl = ctrl
+        ff_render_control_set_vocal_volume(ctrl, initialVocalLevel)
+        ff_render_control_reset_smoothed_vocal_volume(ctrl, initialVocalLevel)
     }
 
     deinit {
         stop()
+        scratch4Ch?.deallocate()
         ff_render_control_destroy(renderControl)
     }
 
@@ -296,6 +333,14 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         set { ff_render_control_set_volume(renderControl, min(1, max(0, newValue))) }
     }
 
+    public var vocalVolume: Float {
+        get { ff_render_control_get_vocal_volume(renderControl) }
+        set {
+            let clamped = newValue.isFinite ? min(1, max(0, newValue)) : 1.0
+            ff_render_control_set_vocal_volume(renderControl, clamped)
+        }
+    }
+
     public var resumeAfterSeek: Bool {
         get { (ff_render_control_get_flags(renderControl) & FF_RENDER_FLAG_WANTS_PLAYING) != 0 }
         set {
@@ -314,7 +359,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     ) {
         stop()
 
-        let source = ChunkedHTTPMediaSource(url: url, headers: headers, cacheConfig: cacheConfig)
+        let source: any FFmpegMediaSource = url.isFileURL
+            ? LocalFileMediaSource(url: url)
+            : ChunkedHTTPMediaSource(url: url, headers: headers, cacheConfig: cacheConfig)
         guard let dec = ff_audio_create() else {
             source.close()
             reportError(FFmpegAudioError.openFailed(-1))
@@ -343,6 +390,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             ff_render_control_set_duration(renderControl, 0)
             ff_render_control_set_exact_end_host_time(renderControl, 0)
             ff_render_control_set_estimated_end_host_time(renderControl, 0)
+            ff_render_control_reset_smoothed_vocal_volume(renderControl, ff_render_control_get_vocal_volume(renderControl))
             ff_render_control_set_state(renderControl, FF_RENDER_STATE_BUFFERING)
             ringBuffer.reset(ptsSeconds: startPos, sessionID: currentSessionID)
             return currentSessionID
@@ -406,7 +454,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
 
     public func seek(to seconds: Double, resumeAfterSeek: Bool = true) {
         let target = seconds.isFinite ? max(0, seconds) : 0
-        let (src, canInterrupt, epoch) = stateLock.withLock { () -> (ChunkedHTTPMediaSource?, Bool, UInt64) in
+        let (src, canInterrupt, epoch) = stateLock.withLock { () -> ((any FFmpegMediaSource)?, Bool, UInt64) in
             let flags = ff_render_control_get_flags(renderControl)
             guard (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0, let dec = decoder else { return (nil, false, 0) }
             _seekEpoch &+= 1
@@ -440,7 +488,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     }
 
     public func stop() {
-        let src = stateLock.withLock { () -> ChunkedHTTPMediaSource? in
+        let src = stateLock.withLock { () -> (any FFmpegMediaSource)? in
             _sessionID &+= 1
             let stoppedSessionID = _sessionID
             _isOpened = false
@@ -477,7 +525,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         guard let rawData = bufferList.first?.mData else { return noErr }
         let outFloats = rawData.assumingMemoryBound(to: Float.self)
         let requested = Int(inNumberFrames)
-        let totalSamples = requested * channels
+        let totalSamples = requested * outputChannels
 
         let rawState = ff_render_control_get_state(renderControl)
         let flags = ff_render_control_get_flags(renderControl)
@@ -516,21 +564,57 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             return noErr
         }
 
+        let vol = ff_render_control_get_volume(renderControl)
         var newPTS: Double = 0
         var remaining: Int32 = 0
-        let framesRead = ringBuffer.read(into: outFloats, count: requested, newPTS: &newPTS, remaining: &remaining)
+        let framesRead: Int
 
-        let vol = ff_render_control_get_volume(renderControl)
-        if vol < 0.999, framesRead > 0 {
-            let sampleCount = framesRead * channels
-            for i in 0..<sampleCount {
-                outFloats[i] *= vol
+        if isFourChannelSingAlong, let scratch = scratch4Ch {
+            let targetVocal = ff_render_control_get_vocal_volume(renderControl)
+            var smoothed = ff_render_control_get_smoothed_vocal_volume(renderControl)
+            var totalRead = 0
+            while totalRead < requested {
+                let chunkLimit = min(scratchCapacityFrames, requested - totalRead)
+                var chunkPTS: Double = 0
+                var chunkRemaining: Int32 = 0
+                let chunkRead = ringBuffer.read(into: scratch, count: chunkLimit, newPTS: &chunkPTS, remaining: &chunkRemaining)
+                if chunkRead <= 0 {
+                    remaining = chunkRemaining
+                    break
+                }
+                let dstBase = totalRead * outputChannels
+                for f in 0..<chunkRead {
+                    let srcBase = f * 4
+                    let accL = scratch[srcBase + 0]
+                    let accR = scratch[srcBase + 1]
+                    let vocL = scratch[srcBase + 2]
+                    let vocR = scratch[srcBase + 3]
+                    smoothed += (targetVocal - smoothed) * 0.003
+                    outFloats[dstBase + f * 2 + 0] = (accL + smoothed * vocL) * vol
+                    outFloats[dstBase + f * 2 + 1] = (accR + smoothed * vocR) * vol
+                }
+                totalRead += chunkRead
+                newPTS = chunkPTS
+                remaining = chunkRemaining
+                if chunkRead < chunkLimit || chunkRemaining == 0 {
+                    break
+                }
+            }
+            ff_render_control_set_smoothed_vocal_volume(renderControl, smoothed)
+            framesRead = totalRead
+        } else {
+            framesRead = ringBuffer.read(into: outFloats, count: requested, newPTS: &newPTS, remaining: &remaining)
+            if vol < 0.999, framesRead > 0 {
+                let sampleCount = framesRead * outputChannels
+                for i in 0..<sampleCount {
+                    outFloats[i] *= vol
+                }
             }
         }
 
         if framesRead < requested {
-            let zeroStart = framesRead * channels
-            let zeroCount = (requested - framesRead) * channels
+            let zeroStart = framesRead * outputChannels
+            let zeroCount = (requested - framesRead) * outputChannels
             memset(outFloats + zeroStart, 0, zeroCount * MemoryLayout<Float>.size)
         }
 
@@ -602,8 +686,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         }
     }
 
-    private func runDecodeLoop(sessionID: UInt64, decoder: OpaquePointer, source: ChunkedHTTPMediaSource, initialPosition: Double) {
-        let opaque = Unmanaged.passRetained(source).toOpaque()
+    private func runDecodeLoop(sessionID: UInt64, decoder: OpaquePointer, source: any FFmpegMediaSource, initialPosition: Double) {
+        let box = MediaSourceBox(source)
+        let opaque = Unmanaged.passRetained(box).toOpaque()
         defer {
             drainRenderEvents(sessionID: sessionID)
             stateLock.withLock {
@@ -619,7 +704,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             }
             ff_audio_destroy(decoder)
             source.close()
-            Unmanaged<ChunkedHTTPMediaSource>.fromOpaque(opaque).release()
+            Unmanaged<MediaSourceBox>.fromOpaque(opaque).release()
         }
 
         var durationSeconds: Double = 0
@@ -629,7 +714,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             ffmpegSeekCallback,
             opaque,
             Int32(sampleRate),
-            Int32(channels),
+            Int32(decodedChannels),
             &durationSeconds
         )
 
@@ -651,7 +736,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         guard stillActive else { return }
 
         let decodeChunkFrames = 4096
-        let pcmBuffer = UnsafeMutablePointer<Float>.allocate(capacity: decodeChunkFrames * channels)
+        let pcmBuffer = UnsafeMutablePointer<Float>.allocate(capacity: decodeChunkFrames * decodedChannels)
         defer { pcmBuffer.deallocate() }
 
         while isSessionActive(sessionID) {
@@ -765,7 +850,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 let total = Int(framesRead)
                 while offsetFrames < total && isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
                     let written = ringBuffer.write(
-                        frames: pcmBuffer + offsetFrames * channels,
+                        frames: pcmBuffer + offsetFrames * decodedChannels,
                         count: total - offsetFrames,
                         ptsSeconds: ptsSeconds + Double(offsetFrames) / sampleRate,
                         sessionID: sessionID
@@ -886,8 +971,8 @@ private func ffmpegReadCallback(
     bufSize: Int32
 ) -> Int32 {
     guard let opaque, let buf, bufSize > 0 else { return -1 }
-    let source = Unmanaged<ChunkedHTTPMediaSource>.fromOpaque(opaque).takeUnretainedValue()
-    return source.read(into: buf, maxBytes: Int(bufSize))
+    let box = Unmanaged<MediaSourceBox>.fromOpaque(opaque).takeUnretainedValue()
+    return box.source.read(into: buf, maxBytes: Int(bufSize))
 }
 
 private func ffmpegSeekCallback(
@@ -896,6 +981,6 @@ private func ffmpegSeekCallback(
     whence: Int32
 ) -> Int64 {
     guard let opaque else { return -1 }
-    let source = Unmanaged<ChunkedHTTPMediaSource>.fromOpaque(opaque).takeUnretainedValue()
-    return source.seek(offset: offset, whence: whence)
+    let box = Unmanaged<MediaSourceBox>.fromOpaque(opaque).takeUnretainedValue()
+    return box.source.seek(offset: offset, whence: whence)
 }
