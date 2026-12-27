@@ -8,7 +8,7 @@ extension AppContainer {
     func playerActions(navigate: @escaping (LibraryRoute, LibraryNavigationPreview?) -> Void,
                        openAudioQualitySettings: (() -> Void)?) -> PlayerActions {
         let openRoute: (LibraryRoute) -> Void = { navigate($0, nil) }
-        return PlayerActions(
+        let actions = PlayerActions(
             isFavorite: { id in self.playerNavigationSong(id: id).map(self.resolvingFavorite)?.isFavorite == true },
             toggleFavorite: { id in
                 guard let song = self.playerNavigationSong(id: id) else {
@@ -102,6 +102,16 @@ extension AppContainer {
                 guard let song = self.playerSimilarSong(id: track.id) else { return false }
                 return self.supportsSimilarSongs?(song) == true
             })
+        // 跟唱目前只有界面：网易云曲目显示入口，伴奏音轨待接入。
+        actions.singAlong.isAvailable = { track in
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong") { return true }
+            #endif
+            if OnlineSongIdentity.hasReservedPrefix(track.id) { return true }
+            guard let song = self.playerSimilarSong(id: track.id) else { return false }
+            return song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(track.id) != nil
+        }
+        return actions
     }
 
     private func playerSimilarSong(id: String) -> LibrarySongItem? {

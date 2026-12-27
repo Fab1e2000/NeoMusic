@@ -106,6 +106,68 @@ final class NavigationTests: XCTestCase {
         mini.assertReady()
     }
 
+    private func attachScreenshot(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testLyricsSingAlongTogglesAdjustsAndPersists() throws {
+        let app = try launch(["-uiTestLocalPlayback", "-uiTestSingAlong"])
+        app.tabBars.buttons["资料库"].tapWhenReady()
+        app.buttons["歌曲"].tapWhenReady()
+        app.buttons["library.track.PlaybackProbe.wav"].tapWhenReady()
+        let mini = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "迷你播放器")).firstMatch
+        mini.tapWhenReady()
+        app.buttons["player.dismiss"].assertReady()
+        let playPause = app.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@", ["暂停", "播放"], "mini.playPause")).firstMatch
+        playPause.tapWhenReady()
+        XCTAssertTrue(playPause.wait(for: \.label, toEqual: "播放", timeout: 5))
+
+        let lyrics = app.buttons["歌词"].firstMatch
+        lyrics.tapWhenReady()
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        let sing = app.descendants(matching: .any)["player.lyrics.singAlong"]
+        let badge = app.descendants(matching: .any)["player.singAlongBadge"]
+        let quality = app.descendants(matching: .any)["player.audioQuality"]
+        sing.assertReady()
+        XCTAssertTrue(sing.waitForValue("关"))
+        XCTAssertFalse(badge.exists)
+        let offFrame = sing.frame
+
+        sing.tapWhenReady()
+        XCTAssertTrue(sing.waitForValue("人声 40%"))
+        XCTAssertTrue(badge.waitForExistence(timeout: 5))
+        XCTAssertFalse(quality.exists)
+        XCTAssertTrue(sing.waitForFrame { abs($0.height - offFrame.height * 2) < 2 && abs($0.maxY - offFrame.maxY) < 2 })
+        attachScreenshot(app, "sing-on")
+
+        let center = sing.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.press(forDuration: 0.6, thenDragTo: center.withOffset(CGVector(dx: 0, dy: -60)), withVelocity: .slow, thenHoldForDuration: 1.2)
+        let raised = Int(String(describing: sing.value ?? "").filter(\.isNumber)) ?? 0
+        XCTAssertGreaterThan(raised, 55)
+        XCTAssertTrue(sing.waitForFrame { abs($0.height - offFrame.height * 2) < 2 })
+        attachScreenshot(app, "sing-raised")
+
+        lyrics.tapWhenReady()
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: false, timeout: 5))
+        XCTAssertTrue(sing.wait(for: \.isHittable, toEqual: false, timeout: 5))
+        XCTAssertTrue(badge.waitForExistence(timeout: 5))
+        lyrics.tapWhenReady()
+        XCTAssertTrue(lyrics.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        sing.assertReady()
+        XCTAssertTrue(sing.waitForValue("人声 \(raised)%"))
+
+        sing.tapWhenReady()
+        XCTAssertTrue(sing.waitForValue("关"))
+        XCTAssertTrue(badge.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(quality.waitForExistence(timeout: 5))
+        XCTAssertTrue(sing.waitForFrame { abs($0.height - offFrame.height) < 2 && abs($0.maxY - offFrame.maxY) < 2 })
+        app.buttons["player.dismiss"].tapWhenReady()
+        mini.assertReady()
+    }
+
     func testPhoneRotationPreservesLyricsAndQueueState() throws {
         let device = XCUIDevice.shared
         defer { device.orientation = .portrait }
@@ -229,6 +291,11 @@ private extension XCUIElement {
     func tapWhenReady(file: StaticString = #filePath, line: UInt = #line) {
         assertReady(file: file, line: line)
         tap()
+    }
+
+    func waitForValue(_ value: String, timeout: TimeInterval = 5) -> Bool {
+        let predicate = NSPredicate(format: "value == %@", value)
+        return XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: self)], timeout: timeout) == .completed
     }
 
     func waitForFrame(timeout: TimeInterval = 5, _ matches: (CGRect) -> Bool) -> Bool {
