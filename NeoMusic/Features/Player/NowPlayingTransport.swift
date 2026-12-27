@@ -311,7 +311,25 @@ extension NowPlayingModel {
             updateNowPlaying()
         }
         resolvingResource = true; errorMessage = nil
+        let singAlongTimeoutTask: Task<Void, Never>? = (requestedSingAlong && singAlongFallbackToOriginalOnFailure) ? Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(8))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.resourceRevision == revision, self.resolvingResource else { return }
+            self.resourceRevision = UUID()
+            self.resourceTask?.cancel()
+            self.resourceTask = nil
+            self.resolvingResource = false
+            self.setSingAlongEnabledState(false)
+            self.setLoadingSingAlong(false)
+            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+            self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
+            self.syncTransport()
+        } : nil
         resourceTask = Task { [weak self] in
+            defer { singAlongTimeoutTask?.cancel() }
             var replacementSwapped = false
             var attemptSingAlong = requestedSingAlong
             while true {
