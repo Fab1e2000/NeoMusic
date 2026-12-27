@@ -48,7 +48,7 @@ struct LibraryAppTabs<Library: View>: View {
         let artworkTask = isPad ? SidebarArtworkTaskKey(
             playlists: playlistTabs, favoritesArtwork: favoritesArtwork, isOffline: account.music?.isOffline == true
         ) : nil
-        let order = storesOrder
+        let configuredOrder = storesOrder
             ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
             : tabOrder
         let playlistTitles = Dictionary(playlistTabs.lazy.filter { !$0.id.isEmpty && !$0.id.contains(",") }
@@ -57,8 +57,11 @@ struct LibraryAppTabs<Library: View>: View {
             .map { ($0.id, $0.artwork) }, uniquingKeysWith: { first, _ in first })
         let folderTitles = Dictionary(playlistFolders.lazy.filter { !$0.id.isEmpty && !$0.id.contains(",") }
             .map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
-        let sidebarGroups = sidebarTabGroups(excluding: Set(order))
-        let allTabIDs = order + sidebarGroups.flatMap(\.children)
+        let compactPlaylists = isPad && horizontalSizeClass == .compact && !configuredOrder.contains(.playlists)
+        let sidebarGroups = sidebarTabGroups(excluding: Set(configuredOrder), compactPlaylists: compactPlaylists)
+        let allTabIDs = configuredOrder + sidebarGroups.flatMap(\.children)
+        // In a narrow iPad window UIKit presents the sidebar group as a bottom tab.
+        let order = compactPlaylists ? configuredOrder + [.playlists] : configuredOrder
         FrontAMTabs(selection: $selection, colorScheme: colorScheme,
                     customizationIdentifier: "com.neomusic.tabs",
                     order: { order },
@@ -98,7 +101,7 @@ struct LibraryAppTabs<Library: View>: View {
         }
     }
 
-    private func sidebarTabGroups(excluding topLevel: Set<AppTab>) -> [FrontAMTabGroup<AppTab>] {
+    private func sidebarTabGroups(excluding topLevel: Set<AppTab>, compactPlaylists: Bool) -> [FrontAMTabGroup<AppTab>] {
         var groups: [FrontAMTabGroup<AppTab>] = []
 
         let libraryChildren: [AppTab] = [.library, .artists, .albums, .songs, .downloaded]
@@ -168,8 +171,9 @@ struct LibraryAppTabs<Library: View>: View {
                 identifier: "sidebar.playlists",
                 title: "播放列表",
                 image: UIImage(systemName: "music.note.list"),
+                replacesTopTab: compactPlaylists ? .playlists : nil,
                 nodes: playlistsGroupNodes,
-                sidebarOnly: true
+                sidebarOnly: !compactPlaylists
             ))
         }
         return groups
