@@ -246,28 +246,30 @@ extension NowPlayingModel {
         }
 
         if !isSingAlongEnabled && isEnabled {
-            // 情形 B：开启跟唱，清空预加载并热替换为 4 声道流（沿用记忆/当前音量）。
+            // 情形 B：开启跟唱，清空预加载并热替换为 4 声道流（沿用记忆/当前音量，淡出后切换再淡入）。
             setSingAlongEnabledState(true)
             audio?.setSingAlongVocalLevel(Float(clamped))
             clearNextPreparation()
             setLoadingSingAlong(true)
-            resolveCurrent(at: elapsed, replacing: true, singAlongFallbackToOriginalOnFailure: true)
+            resolveCurrent(at: elapsed, replacing: true, fadesTransition: true, singAlongFallbackToOriginalOnFailure: true)
             return
         }
 
         if isSingAlongEnabled && !isEnabled {
-            // 情形 C：手动关闭跟唱，保留记忆的人声比例；先零延迟恢复 100% 人声，再后台切回无损原曲。
+            // 情形 C：手动关闭跟唱，保留记忆的人声比例；等原曲就绪后淡出当前 4 声道流再淡入无损原曲，避免突然跳变爆音。
             setSingAlongEnabledState(false)
             setLoadingSingAlong(false)
-            audio?.restoreFullVocalOnActiveStream()
             clearNextPreparation()
-            resolveCurrent(at: elapsed, replacing: true)
+            resolveCurrent(at: elapsed, replacing: true, fadesTransition: true) { [weak self] _ in
+                self?.audio?.restoreFullVocalOnActiveStream()
+            }
             return
         }
     }
 
     func resolveCurrent(at position: Double, replacing: Bool = false, requiringDownloadedFile: Bool = false,
                         resetRetries: Bool = true,
+                        fadesTransition: Bool = false,
                         singAlongFallbackToOriginalOnFailure: Bool = false,
                         onReplacementFailure: ((String) -> Void)? = nil) {
         guard hasCurrent, let resolveResource else { return }
@@ -392,7 +394,7 @@ extension NowPlayingModel {
                                 self.loadedResourceURL = replacementURL
                                 self.loadedAudioFileURL = replacementURL.isFileURL ? replacementURL : nil
                             }
-                        }, shouldResume: { self.isPlaying })
+                        }, fadesTransition: fadesTransition, shouldResume: { self.isPlaying })
                         guard self.resourceRevision == revision, !Task.isCancelled else { return }
                     } else {
                         self.configuringAudio = true

@@ -577,6 +577,7 @@ struct PlaybackResource: Sendable {
     }
 
     func replaceResource(_ resource: PlaybackResource, onSwapped: @escaping @MainActor @Sendable () -> Void = {},
+                         fadesTransition: Bool = false,
                          shouldResume: @escaping @MainActor () -> Bool) async throws {
         try Task.checkCancellation()
         autoMixHandoff = nil
@@ -597,6 +598,16 @@ struct PlaybackResource: Sendable {
             let wantResume = self.playRequested && shouldResume()
             self.generation = nextGen
             onSwapped()
+            if fadesTransition && wantResume {
+                self.isStreamingNetwork = !resource.url.isFileURL
+                self.isCrossfading = false
+                self.isLoading = false
+                self.isPlaying = true
+                self.isPlaybackConfirmed = true
+                self.updateAnchor(baseElapsed: position, rate: 1, duration: self.duration)
+                self.onStateChange?()
+                return true
+            }
             self.isPlaybackConfirmed = false
             self.isStreamingNetwork = !resource.url.isFileURL
             self.cancelActivation()
@@ -619,6 +630,7 @@ struct PlaybackResource: Sendable {
             nextGeneration: nextGen,
             sequence: seq,
             fallbackElapsed: fallbackElapsed,
+            fadesTransition: fadesTransition,
             onSwapped: swappedHandler
         )
 

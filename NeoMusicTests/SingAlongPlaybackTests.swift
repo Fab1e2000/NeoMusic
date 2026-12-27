@@ -311,4 +311,81 @@ final class SingAlongPlaybackTests: XCTestCase {
         XCTAssertEqual(player.actualQuality, "lossless")
         XCTAssertEqual(player.singAlongVocalLevel, 0.2, accuracy: 0.0001)
     }
+
+    func testSingAlongToggleCrossfadesContinuouslyWithoutPausingPlayback() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origURL = try makeWAVFile(in: dir, name: "fade_orig.wav", channels: 2)
+        let accURL = try makeWAVFile(in: dir, name: "fade_acc.wav", channels: 4)
+
+        let backend = PlaybackAudioBackend()
+        let recordedSnapshots = Mutex<[PlaybackBackendSnapshot]>([])
+        let result = try await Task { @PlaybackAudioActor () -> (PlaybackBackendSnapshot, PlaybackBackendSnapshot, Float, Float, Int, Int, Bool) in
+            backend.bootstrap(
+                onSnapshot: { snapshot in
+                    recordedSnapshots.withLock { $0.append(snapshot) }
+                },
+                onAdvanced: { _, _, _ in },
+                onFinished: { _, _ in }
+            )
+            defer { backend.stop(generation: 99, sequence: 99) }
+
+            let original = PlaybackResource(url: origURL, quality: "lossless", songID: "fade")
+            backend.load(resource: original, next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            try await Task.sleep(for: .milliseconds(80))
+
+            recordedSnapshots.withLock { $0.removeAll() }
+            let acc = PlaybackResource(
+                url: accURL,
+                quality: "exhigh",
+                songID: "fade",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.3)
+            )
+            let start = ProcessInfo.processInfo.systemUptime
+            let onSnapshot = try await backend.replaceResource(
+                resource: acc,
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 3,
+                fallbackElapsed: 0.1,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+            let onElapsedMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+
+            let offStart = ProcessInfo.processInfo.systemUptime
+            let offSnapshot = try await backend.replaceResource(
+                resource: original,
+                expectedGeneration: 2,
+                nextGeneration: 3,
+                sequence: 4,
+                fallbackElapsed: 0.2,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+            let offElapsedMs = Int((ProcessInfo.processInfo.systemUptime - offStart) * 1000)
+            return (
+                onSnapshot,
+                offSnapshot,
+                backend.player.volume,
+                backend.graph.masterVolume,
+                onElapsedMs,
+                offElapsedMs,
+                backend.graph.engine.isRunning
+            )
+        }.value
+
+        let snapshots = recordedSnapshots.withLock { $0 }
+        XCTAssertFalse(snapshots.contains { $0.playbackRate == 0 }, "Continuous crossfade must not pause playback rate")
+        XCTAssertEqual(result.2, 1.0, accuracy: 0.001, "active deck volume must be 1.0 after crossfade")
+        XCTAssertEqual(result.3, 1.0, accuracy: 0.001, "masterVolume must remain 1.0 during crossfade")
+        XCTAssertGreaterThanOrEqual(result.4, 180, "ON crossfade + drain should take >= 180ms")
+        XCTAssertGreaterThanOrEqual(result.5, 180, "OFF crossfade + drain should take >= 180ms")
+        XCTAssertGreaterThan(result.0.playbackRate, 0)
+        XCTAssertGreaterThan(result.1.playbackRate, 0)
+        XCTAssertTrue(result.6, "AVAudioEngine should stay running continuously")
+    }
 }
