@@ -191,4 +191,23 @@ final class AudioSpectrumAnalyzerTests: XCTestCase {
             }
         }
     }
+
+    func testLegacyTapBlockRunsOffPlaybackAudioActor() throws {
+        let analyzer = ThreadSafeSpectrumAnalyzer()
+        let subscription = analyzer.subscribe()
+        let block = SharedAudioGraph.makeLegacyTapBlock(analyzer: analyzer)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024))
+        buffer.frameLength = 1024
+        let time = AVAudioTime(sampleTime: 0, atRate: 48_000)
+
+        let finished = expectation(description: "Legacy tap block completed off PlaybackAudioActor")
+        DispatchQueue.global(qos: .userInitiated).async {
+            withExtendedLifetime(subscription) {
+                block(buffer, time)
+            }
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 5.0)
+    }
 }

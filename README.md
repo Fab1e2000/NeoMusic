@@ -147,7 +147,7 @@ DEVELOPMENT_TEAM[sdk=iphoneos*] = 你的团队 ID
 
 ## 本机验证
 
-在仓库根目录运行 `bash scripts/verify.sh` 完成常规联调验证。需要 Xcode、Python 3、iOS 27 或更高版本的 iPhone 模拟器，以及位于 `../FrontAM` 的本地仓库。iPad 专项单独选择 iOS 27 或更高版本的 iPad 模拟器。优先复用已启动的常用机型，也可设置 `SIMULATOR_UDID` 指定同类模拟器。平时只保留 1 台常用模拟器；如需为 iPad 专项或多 Agent 并行临时多开一台，须先征得用户许可，完成后立即删除以清理空间。
+在仓库根目录运行 `bash scripts/verify.sh` 完成常规联调验证。需要 Xcode、Python 3、iOS 26 或更高版本的 iPhone 模拟器，以及位于 `../FrontAM` 的本地仓库。iPad 专项单独选择 iPadOS 26 或更高版本的 iPad 模拟器。优先复用已启动的常用机型，也可设置 `SIMULATOR_UDID` 指定同类模拟器。平时只保留 1 台常用模拟器；如需为 iPad 专项或多 Agent 并行临时多开一台，须先征得用户许可，完成后立即删除以清理空间。
 
 | 命令 | 验证范围 |
 |---|---|

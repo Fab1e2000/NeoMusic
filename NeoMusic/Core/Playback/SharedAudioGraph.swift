@@ -195,7 +195,7 @@
             throw AutoMixAnalysisError.graphUnavailable
         }
         engine.attach(player)
-        do { try engine.connectNode(player, to: slot.inlet, format: format) }
+        do { try Self.connectNode(player, to: slot.inlet, format: format, on: engine) }
         catch {
             engine.detach(player)
             throw error
@@ -229,8 +229,8 @@
         engine.attach(bus)
         engine.attach(limiter)
         do {
-            try engine.connectNode(limiter, to: engine.mainMixerNode, format: format)
-            try engine.connectNode(bus, to: limiter, format: format)
+            try Self.connectNode(limiter, to: engine.mainMixerNode, format: format, on: engine)
+            try Self.connectNode(bus, to: limiter, format: format, on: engine)
         } catch {
             engine.detach(bus)
             engine.detach(limiter)
@@ -246,7 +246,7 @@
         analyzer: ThreadSafeSpectrumAnalyzer = ThreadSafeSpectrumAnalyzer(),
         startEngine: @escaping @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void = { try $0.start() },
         connectPlaybackNode: @escaping @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void = {
-            try $0.connectNode($1, to: $2, format: $3)
+            try SharedAudioGraph.connectNode($1, to: $2, format: $3, on: $0)
         },
         hardwareSampleRate: (@PlaybackAudioActor @Sendable (AVAudioEngine) -> Double)? = nil
     ) {
@@ -347,18 +347,43 @@
         return lastRenderHostTime ?? mach_absolute_time()
     }
 
+    nonisolated static func connectNode(_ source: AVAudioNode, to destination: AVAudioNode,
+                                        format: AVAudioFormat?, on engine: AVAudioEngine) throws {
+        if #available(iOS 27.0, *) {
+            try engine.connectNode(source, to: destination, format: format)
+        } else {
+            engine.connect(source, to: destination, format: format)
+        }
+    }
+
+    nonisolated static func makeLegacyTapBlock(analyzer: ThreadSafeSpectrumAnalyzer) -> AVAudioNodeTapBlock {
+        { buffer, _ in
+            analyzer.consume(buffer)
+        }
+    }
+
     private func installTapIfNeeded() {
         guard !tapInstalled else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { return }
         let bufferSize: AVAudioFrameCount = 1024
-        do {
-            try engine.mainMixerNode.installAudioTap(onBus: 0, bufferSize: bufferSize, format: format) { [analyzer] buffer, _ in
-                analyzer.consume(buffer)
+        if #available(iOS 27.0, *) {
+            do {
+                try engine.mainMixerNode.installAudioTap(onBus: 0, bufferSize: bufferSize, format: format) { [analyzer] buffer, _ in
+                    analyzer.consume(buffer)
+                }
+                tapInstalled = true
+            } catch {
+                AppLogger.failure(AppLogger.playback, "spectrum.tap.install", error: error)
             }
+        } else {
+            engine.mainMixerNode.installTap(
+                onBus: 0,
+                bufferSize: bufferSize,
+                format: format,
+                block: Self.makeLegacyTapBlock(analyzer: analyzer)
+            )
             tapInstalled = true
-        } catch {
-            AppLogger.failure(AppLogger.playback, "spectrum.tap.install", error: error)
         }
     }
 }
@@ -377,12 +402,17 @@ final class ThreadSafeSpectrumAnalyzer: @unchecked Sendable {
         deinit { raw.removeConsumer() }
     }
 
+    @available(iOS 27.0, *)
     func consume(_ buffer: AVReadOnlyAudioPCMBuffer) {
         let frameCount = AVAudioFrameCount(buffer.frameLength)
         let format = buffer.format
         buffer.withUnsafeAudioBufferList { buffers in
             raw.consume(buffers, frameCount: frameCount, format: format)
         }
+    }
+
+    func consume(_ buffer: AVAudioPCMBuffer) {
+        raw.consume(buffer)
     }
 
     func level(at index: Int) -> Float {

@@ -21,10 +21,10 @@ import AVFoundation
         let nodes: [AVAudioNode] = [pitch, eq, output]
         for node in nodes { engine.attach(node) }
         do {
-            try engine.connectNode(output, to: destination, format: format)
-            try engine.connectNode(eq, to: output, format: format)
-            try engine.connectNode(pitch, to: eq, format: format)
-            try engine.connectNode(source, to: pitch, format: format)
+            try SharedAudioGraph.connectNode(output, to: destination, format: format, on: engine)
+            try SharedAudioGraph.connectNode(eq, to: output, format: format, on: engine)
+            try SharedAudioGraph.connectNode(pitch, to: eq, format: format, on: engine)
+            try SharedAudioGraph.connectNode(source, to: pitch, format: format, on: engine)
         } catch {
             for node in nodes { engine.detach(node) }
             throw error

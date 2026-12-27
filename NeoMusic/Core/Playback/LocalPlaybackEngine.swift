@@ -176,19 +176,39 @@ struct PlaybackResource: Sendable {
         }
 
         let session = AVAudioSession.sharedInstance()
-        notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: session, queue: .main) { [weak self] note in
-            guard let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
-                  context.source == .system else { return }
-            MainActor.assumeIsolated {
-                self?.handleInterruption(began: true)
-            }
-        })
-        notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: session, queue: .main) { [weak self] note in
-            guard let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext else { return }
-            MainActor.assumeIsolated {
-                self?.handleInterruption(began: false, shouldResume: context.recommendation == .shouldResume)
-            }
-        })
+        if #available(iOS 27.0, *) {
+            notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: session, queue: .main) { [weak self] note in
+                guard let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
+                      context.source == .system else { return }
+                MainActor.assumeIsolated {
+                    self?.handleInterruption(began: true)
+                }
+            })
+            notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: session, queue: .main) { [weak self] note in
+                guard let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext else { return }
+                MainActor.assumeIsolated {
+                    self?.handleInterruption(began: false, shouldResume: context.recommendation == .shouldResume)
+                }
+            })
+        } else {
+            notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
+                guard let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                let options = AVAudioSession.InterruptionOptions(
+                    rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                )
+                MainActor.assumeIsolated {
+                    switch type {
+                    case .began:
+                        self?.handleInterruption(began: true)
+                    case .ended:
+                        self?.handleInterruption(began: false, shouldResume: options.contains(.shouldResume))
+                    @unknown default:
+                        break
+                    }
+                }
+            })
+        }
         notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self, weak backend] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
@@ -882,7 +902,12 @@ private enum PlaybackAudioSessionCoordinator {
             try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
         }
         try Task.checkCancellation()
-        return try await session.activate()
+        if #available(iOS 27.0, *) {
+            return try await session.activate()
+        } else {
+            try session.setActive(true)
+            return true
+        }
     }
 
     private static func runSerialized<T: Sendable>(

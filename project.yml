@@ -2,7 +2,7 @@ name: NeoMusic
 options:
   bundleIdPrefix: com.elsterlee
   deploymentTarget:
-    iOS: "27.0"
+    iOS: "26.0"
   xcodeVersion: "27.0"
   developmentLanguage: zh-Hans
 configFiles:

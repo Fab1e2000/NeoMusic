@@ -62,10 +62,11 @@ candidates = []
 for runtime, devices in json.load(sys.stdin)["devices"].items():
     if ".iOS-" not in runtime: continue
     version = tuple(map(int, runtime.split(".iOS-")[-1].split("-")))
+    if version < (26, 0): continue
     for d in devices:
-        if version >= (27, 0) and f"SimDeviceType.{family}-" in d["deviceTypeIdentifier"] and (not requested or requested == d["udid"]):
+        if f"SimDeviceType.{family}-" in d["deviceTypeIdentifier"] and (not requested or requested == d["udid"]):
             candidates.append((d["state"] == "Booted", version, d["udid"]))
-if not candidates: sys.exit(f"未找到可用的 iOS 27+ {family} 模拟器，请检查 SIMULATOR_UDID")
+if not candidates: sys.exit(f"未找到可用的 iOS 26+ {family} 模拟器，请检查 SIMULATOR_UDID")
 print(max(candidates)[-1])' "$family")
     echo "$family 模拟器 $sim"
 fi

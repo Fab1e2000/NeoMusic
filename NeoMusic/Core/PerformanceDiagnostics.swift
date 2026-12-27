@@ -36,9 +36,11 @@ enum PerformanceDiagnostics {
     }
 
     static func queueScroll(_ message: () -> String) {
-        guard AppLogger.queueScroll.isEnabled(type: .debug) else { return }
-        let text = message()
-        AppLogger.queueScroll.debug("\(text, privacy: .public)")
+        if #available(iOS 26.4, *) {
+            guard AppLogger.queueScroll.isEnabled(type: .debug) else { return }
+            let text = message()
+            AppLogger.queueScroll.debug("\(text, privacy: .public)")
+        }
     }
 
     static func begin(_ name: StaticString) -> OSSignpostIntervalState {
