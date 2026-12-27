@@ -1,3 +1,5 @@
+import FrontAMNavigation
+import SwiftUI
 import Network
 import XCTest
 @testable import NeoMusic
@@ -7,6 +9,63 @@ final class AuditAppPlayerTests: XCTestCase {
     private func makeSong(_ id: String) -> LibrarySongItem {
         LibrarySongItem(id: id, title: id, artist: "Artist", album: "Album",
                         albumArtist: "Artist", trackNumber: 0, artwork: .missing, duration: 180)
+    }
+
+    func testTabBarFollowsIncomingPageAndReturn() throws {
+        let incoming: ColorScheme?
+        if #available(iOS 27, *) { incoming = nil } else { incoming = .dark }
+        let tabs = AppTabNavigationRegistry(initialTabs: [.library, .home])
+        let stack = tabs.navigation(for: .library)
+        let nav = stack.makeNavigationController(root: AnyView(EmptyView()))
+        let root = try XCTUnwrap(nav.topViewController)
+        let detail = stack.makePage(AnyView(EmptyView()), route: nil)
+        detail.chrome.setColorScheme(.dark)
+        stack.navigationController(nav, willShow: detail, animated: true)
+        XCTAssertEqual(tabs.tabBarColorScheme(for: .library), incoming)
+        XCTAssertNil(tabs.tabBarColorScheme(for: .home))
+        stack.navigationController(nav, willShow: root, animated: true)
+        XCTAssertNil(tabs.tabBarColorScheme(for: .library))
+        stack.navigationController(nav, willShow: detail, animated: true)
+        XCTAssertEqual(tabs.tabBarColorScheme(for: .library), incoming)
+    }
+
+    func testTabBarRestoresSystemStyleAfterDarkDetail() async throws {
+        struct Host: View {
+            let tabs: AppTabNavigationRegistry
+            var body: some View {
+                FrontAMTabs(selection: .constant(AppTab.library),
+                            colorScheme: tabs.tabBarColorScheme(for: .library), order: { [.library] }) { _ in
+                    [FrontAMTabItem(id: .library, identifier: "library", title: "资料库", makeController: {
+                        tabs.navigation(for: .library).makeNavigationController(root: AnyView(Text("资料库")))
+                    })]
+                }
+            }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let tabs = AppTabNavigationRegistry(initialTabs: [.library])
+        let stack = tabs.navigation(for: .library)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = UIHostingController(rootView: Host(tabs: tabs))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let nav = try XCTUnwrap(stack.navigationController)
+        let bar = try XCTUnwrap(nav.tabBarController?.tabBar)
+        func checkStyle(_ style: UIUserInterfaceStyle) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while bar.traitCollection.userInterfaceStyle != style && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(bar.traitCollection.userInterfaceStyle, style)
+        }
+        try await checkStyle(.light)
+        let detail = stack.makePage(AnyView(Color.black), route: nil)
+        detail.chrome.setColorScheme(.dark)
+        nav.pushViewController(detail, animated: false)
+        try await checkStyle(.dark)
+        nav.popViewController(animated: false)
+        try await checkStyle(.light)
     }
 
     func testBridgePublishesBothProvidersTogether() {

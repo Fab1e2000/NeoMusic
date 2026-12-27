@@ -133,6 +133,12 @@ final class AppTabNavigationRegistry {
     func navigation(for tab: AppTab) -> LibraryDetailNavigation { registry.navigation(for: tab) }
     func bridge(for id: String) -> LibraryDetailNavigation { navigation(for: .playlist(id)) }
     func colorScheme(for tab: AppTab) -> ColorScheme? { registry.colorScheme(for: tab) }
+    func tabBarColorScheme(for tab: AppTab) -> ColorScheme? {
+        if #available(iOS 27, *) { return colorScheme(for: tab) }
+        // On iOS 26 the tab item cannot override its edge appearance. Follow willShow,
+        // including interactive cancellation, rather than waiting for didShow.
+        return registry.navigations[tab]?.colorScheme
+    }
     func prunePlaylists(keeping liveIDs: Set<String>, keepingFolders liveFolderIDs: Set<String> = []) {
         registry.removeTabs {
             switch $0 {

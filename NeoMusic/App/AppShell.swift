@@ -73,6 +73,7 @@ struct AppShell<Library: View>: View {
     var body: some View {
         FrontAMShell(isPlayerPresented: $isPlayerPresented, currentRoute: { currentNavigation.topRoute },
                      openInCurrentTab: openInCurrentTab) { openFromPlayer, popupClosed in
+            let tabBarScheme = tabNavigations.tabBarColorScheme(for: selection)
             LibraryAppTabs(selection: $selection,
                 library: library.libraryToasts(toasts).playlistDeletionConfirmation(playlistLibrary),
                 destination: { route in
@@ -80,7 +81,7 @@ struct AppShell<Library: View>: View {
                         (artists?.destination(route) ?? detailDestination(route)).libraryToasts(toasts)
                     })
                 },
-                initialPath: libraryPath, colorScheme: chromeColorScheme,
+                initialPath: libraryPath, colorScheme: tabBarScheme,
                 homeContent: AnyView(
                     NeoMusicHomeFeedView(model: home?.model ?? emptyHome,
                                          heroModel: home?.heroDeckModel ?? emptyHeroDeck)
@@ -151,7 +152,8 @@ struct AppShell<Library: View>: View {
             .downloadRemovalConfirmation(colorScheme: presentationColorScheme)
             .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
             .modifier(PlayerPopup(isPresented: $isPlayerPresented, isSuppressed: !isInitialContentReady,
-                                  onClose: popupClosed, barColorScheme: chromeColorScheme,
+                                  onClose: popupClosed,
+                                  barColorScheme: UIDevice.current.userInterfaceIdiom == .pad ? tabBarScheme : chromeColorScheme,
                                   toasts: toasts, openToastRoute: { openFromPlayer($0, nil) },
                                   onPresentationColorSchemeChange: { playerPresentationColorScheme = $0 }))
             .environment(referencePlayer)
