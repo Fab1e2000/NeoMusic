@@ -205,7 +205,7 @@ final class IPadNavigationTests: XCTestCase {
         let autoplay = app.buttons["playback.autoplayMode"]
         autoplay.assertReady()
         device.orientation = .portrait
-        XCTAssertTrue(app.frame.height > app.frame.width)
+        XCTAssertTrue(app.waitForFrame { $0.height > $0.width })
         autoplay.tapWhenReady()
         app.buttons["私人漫游"].assertReady()
         app.navigationBars["推荐方式"].buttons["BackButton"].tapWhenReady()
@@ -213,7 +213,7 @@ final class IPadNavigationTests: XCTestCase {
         app.buttons["account.close"].tapWhenReady()
         XCTAssertTrue(quality.waitForNonExistence(timeout: 5))
         device.orientation = .landscapeLeft
-        XCTAssertTrue(app.frame.width > app.frame.height)
+        XCTAssertTrue(app.waitForFrame { $0.width > $0.height })
         openSidebarAccount()
         quality.assertReady()
         app.buttons["account.close"].tapWhenReady()
@@ -229,5 +229,14 @@ private extension XCUIElement {
     func tapWhenReady(file: StaticString = #filePath, line: UInt = #line) {
         assertReady(file: file, line: line)
         tap()
+    }
+
+    func waitForFrame(timeout: TimeInterval = 5, _ matches: (CGRect) -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if matches(frame) { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        return false
     }
 }
