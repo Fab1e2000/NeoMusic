@@ -60,6 +60,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 
     _Atomic(int64_t) _atomicEnqueuedFrames;
     _Atomic(int64_t) _atomicResumeFrames;
+    _Atomic(int64_t) _atomicAudibleHighWaterFrames;
+    _Atomic(int64_t) _atomicRecoverCursorFrames;
+    _Atomic(uint8_t) _atomicRecoveringAwaitingAdvance;
     _Atomic(uint8_t) _atomicRunning;
     _Atomic(uint8_t) _atomicHoldingPausedBuffer;
     _Atomic(uint8_t) _atomicDrainingTail;
@@ -92,6 +95,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     atomic_init(&_anchorValid, 0);
     atomic_init(&_atomicEnqueuedFrames, 0);
     atomic_init(&_atomicResumeFrames, 0);
+    atomic_init(&_atomicAudibleHighWaterFrames, 0);
+    atomic_init(&_atomicRecoverCursorFrames, 0);
+    atomic_init(&_atomicRecoveringAwaitingAdvance, 0);
     atomic_init(&_atomicRunning, 0);
     atomic_init(&_atomicHoldingPausedBuffer, 0);
     atomic_init(&_atomicDrainingTail, 0);
@@ -204,10 +210,25 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         }
         uint64_t expectedEpoch = atomic_load_explicit(&strongSelf->_atomicStateEpoch, memory_order_acquire);
         dispatch_async(strongSelf->_pumpQueue, ^{
-            if (strongSelf->_renderer != source || strongSelf->_stateEpoch != expectedEpoch) {
+            BOOL matchesRenderer = (strongSelf->_renderer == source);
+            BOOL matchesEpoch = (strongSelf->_stateEpoch == expectedEpoch);
+            if (!matchesRenderer || !matchesEpoch) {
+                SpatialAudioDiagnosticLogBlock logger = strongSelf->_diagnosticLogHandler;
+                if (logger) {
+                    NSString *msg = [NSString stringWithFormat:@"spatial.auto_flush.ignored renderer_match=%d epoch_match=%d",
+                                     matchesRenderer ? 1 : 0, matchesEpoch ? 1 : 0];
+                    logger(msg);
+                }
                 return;
             }
             if (strongSelf->_running && !strongSelf->_drainingTail) {
+                SpatialAudioDiagnosticLogBlock logger = strongSelf->_diagnosticLogHandler;
+                if (logger) {
+                    NSString *msg = [NSString stringWithFormat:@"spatial.auto_flush.recover enqueued=%.3f history_end=%.3f",
+                                     (double)strongSelf->_enqueuedFrames / strongSelf->_sampleRate,
+                                     (double)strongSelf->_historyEnd / strongSelf->_sampleRate];
+                    logger(msg);
+                }
                 [strongSelf recoverOutputLocked:NO];
             } else if (strongSelf->_pausedHoldingBuffer) {
                 strongSelf->_pausedHoldingBuffer = NO;
@@ -286,6 +307,62 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     return audible;
 }
 
+- (void)clearRecoveryHoldIfAdvanced:(int64_t)audibleFrames {
+    if (atomic_load_explicit(&_atomicRecoveringAwaitingAdvance, memory_order_acquire) == 0) {
+        return;
+    }
+    int64_t cursor = atomic_load_explicit(&_atomicRecoverCursorFrames, memory_order_acquire);
+    int64_t threshold = cursor + (int64_t)_maxFrames;
+    if (audibleFrames > threshold) {
+        if (atomic_exchange_explicit(&_atomicRecoveringAwaitingAdvance, 0, memory_order_acq_rel) != 0) {
+            SpatialAudioDiagnosticLogBlock logger = _diagnosticLogHandler;
+            if (logger) {
+                NSString *msg = [NSString stringWithFormat:@"spatial.recover.cleared mono_audible=%.3f cursor=%.3f",
+                                 (double)audibleFrames / _sampleRate,
+                                 (double)cursor / _sampleRate];
+                logger(msg);
+            }
+        }
+    }
+}
+
+- (BOOL)isAwaitingPostRecoveryAdvance {
+    if (atomic_load_explicit(&_atomicRecoveringAwaitingAdvance, memory_order_acquire) == 0) {
+        return NO;
+    }
+    uint8_t active = atomic_load_explicit(&_atomicRunning, memory_order_acquire);
+    if (!active) {
+        return NO;
+    }
+    int64_t enqueued = atomic_load_explicit(&_atomicEnqueuedFrames, memory_order_acquire);
+    int64_t rawAudible = llround([self currentAudibleSeconds] * _sampleRate);
+    int64_t mono = [self monotonicAudibleFramesWithObserved:rawAudible enqueued:enqueued];
+    [self clearRecoveryHoldIfAdvanced:mono];
+    return atomic_load_explicit(&_atomicRecoveringAwaitingAdvance, memory_order_acquire) != 0;
+}
+
+- (int64_t)monotonicAudibleFramesWithObserved:(int64_t)observed enqueued:(int64_t)enqueued {
+    int64_t clamped = MAX(0, MIN(observed, enqueued));
+    int64_t prev = atomic_load_explicit(&_atomicAudibleHighWaterFrames, memory_order_acquire);
+    if (prev > enqueued) {
+        prev = enqueued;
+    }
+    while (clamped > prev) {
+        if (atomic_compare_exchange_weak_explicit(
+                &_atomicAudibleHighWaterFrames,
+                &prev,
+                clamped,
+                memory_order_acq_rel,
+                memory_order_acquire)) {
+            return clamped;
+        }
+        if (prev > enqueued) {
+            return enqueued;
+        }
+    }
+    return prev;
+}
+
 - (double)bufferedLeadSeconds {
     uint8_t active = atomic_load_explicit(&_atomicRunning, memory_order_acquire);
     uint8_t holding = atomic_load_explicit(&_atomicHoldingPausedBuffer, memory_order_acquire);
@@ -294,14 +371,21 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         return 0.0;
     }
     int64_t enqueued = atomic_load_explicit(&_atomicEnqueuedFrames, memory_order_acquire);
-    double audible = holding
-        ? ((double)atomic_load_explicit(&_atomicResumeFrames, memory_order_acquire) / _sampleRate)
-        : [self currentAudibleSeconds];
+    double audible;
+    if (holding) {
+        audible = (double)atomic_load_explicit(&_atomicResumeFrames, memory_order_acquire) / _sampleRate;
+    } else {
+        int64_t rawAudible = llround([self currentAudibleSeconds] * _sampleRate);
+        int64_t mono = [self monotonicAudibleFramesWithObserved:rawAudible enqueued:enqueued];
+        [self clearRecoveryHoldIfAdvanced:mono];
+        audible = (double)mono / _sampleRate;
+    }
     double lead = ((double)enqueued / _sampleRate) - audible;
     if (!isfinite(lead) || lead < 0.0) {
         return 0.0;
     }
-    return lead;
+    double maxLead = (double)_historyCapacity / _sampleRate;
+    return MIN(lead, maxLead);
 }
 
 - (uint64_t)hostTicksFromSeconds:(double)seconds {
@@ -406,6 +490,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     if (frames == 0) {
         _historyEnd = 0;
         _resumeTime = kCMTimeZero;
+        atomic_store_explicit(&_atomicAudibleHighWaterFrames, 0, memory_order_release);
+        atomic_store_explicit(&_atomicRecoverCursorFrames, 0, memory_order_release);
+        atomic_store_explicit(&_atomicRecoveringAwaitingAdvance, 0, memory_order_release);
     }
     _enqueuedFrames = frames;
     atomic_store_explicit(&_atomicEnqueuedFrames, MAX(frames, _historyEnd), memory_order_release);
@@ -580,9 +667,21 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 
 - (void)recoverOutputLocked:(BOOL)rebuild {
     [self stopPumpLocked];
-    int64_t audible = llround([self currentAudibleSeconds] * _sampleRate);
+    int64_t rawAudible = llround([self currentAudibleSeconds] * _sampleRate);
+    int64_t audible = [self monotonicAudibleFramesWithObserved:rawAudible enqueued:_historyEnd];
     int64_t first = MAX(0, _historyEnd - _historyCapacity);
     int64_t cursor = MIN(_historyEnd, MAX(first, audible));
+    SpatialAudioDiagnosticLogBlock logger = _diagnosticLogHandler;
+    if (logger) {
+        NSString *msg = [NSString stringWithFormat:@"spatial.recover rebuild=%d raw_audible=%.3f mono_audible=%.3f cursor=%.3f history_end=%.3f lead_ms=%.1f",
+                         rebuild ? 1 : 0,
+                         (double)rawAudible / _sampleRate,
+                         (double)audible / _sampleRate,
+                         (double)cursor / _sampleRate,
+                         (double)_historyEnd / _sampleRate,
+                         ((double)(_historyEnd - cursor) / _sampleRate) * 1000.0];
+        logger(msg);
+    }
     _resumeTime = CMTimeMake(cursor, _timescale);
     [_synchronizer setRate:0.0f time:_resumeTime];
     if (rebuild) {
@@ -593,10 +692,16 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     // Keep the original PTS and the unread suffix across partial primes and repeated flushes.
     _enqueuedFrames = cursor;
     atomic_store_explicit(&_atomicEnqueuedFrames, MAX(cursor, _historyEnd), memory_order_release);
+    atomic_store_explicit(&_atomicRecoverCursorFrames, cursor, memory_order_release);
+    atomic_store_explicit(&_atomicRecoveringAwaitingAdvance, 1, memory_order_release);
     [self clearAnchor];
     [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
     [self primeAndStartSynchronizerIfNeededLocked];
     [self startPumpLocked];
+    SpatialAudioRecoveryStartedBlock recoveryHandler = _recoveryStartedHandler;
+    if (recoveryHandler) {
+        recoveryHandler();
+    }
 }
 
 - (void)primeAndStartSynchronizerIfNeededLocked {
@@ -730,6 +835,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         [self setDrainingFlagLocked:NO];
         self->_pausedHoldingBuffer = YES;
         atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 1, memory_order_release);
+        atomic_store_explicit(&self->_atomicRecoveringAwaitingAdvance, 0, memory_order_release);
         [self->_synchronizer setRate:0.0f time:self->_resumeTime];
         held = YES;
     }];

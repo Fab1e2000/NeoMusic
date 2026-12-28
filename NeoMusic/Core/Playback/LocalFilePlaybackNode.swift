@@ -149,8 +149,14 @@
             effects = graph.currentEffects(for: playerNode)
             if effects == nil { playerNode.volume = volume }
         }
-        let frame = AVAudioFramePosition(((currentTime ?? 0) * sampleRate).rounded())
-        scheduleFrom(frame: frame, startPlaying: wantsPlayback)
+        // Preserve the unplayed queue continuity in manual rendering mode:
+        // reschedule from the engine render head (`engineTime`) rather than the
+        // buffer-adjusted `currentTime`, and keep `audibleStart` so the reported
+        // lyric clock neither rewinds by `bufferedLeadSeconds` nor jumps forward.
+        let preservedAudibleStart = audibleStart
+        let position = engineTime ?? 0
+        let frame = AVAudioFramePosition((position * sampleRate).rounded())
+        scheduleFrom(frame: frame, startPlaying: wantsPlayback, preservingAudibleStart: preservedAudibleStart)
     }
 
     var needsAutoMixAttachment: Bool { effects == nil && ownsEffects }
@@ -215,7 +221,12 @@
         effects = nil
     }
 
-    private func scheduleFrom(frame: AVAudioFramePosition, startPlaying: Bool, atHostTime hostTime: UInt64? = nil) {
+    private func scheduleFrom(
+        frame: AVAudioFramePosition,
+        startPlaying: Bool,
+        atHostTime hostTime: UInt64? = nil,
+        preservingAudibleStart: Double? = nil
+    ) {
         scheduleGeneration &+= 1
         let generation = scheduleGeneration
         // The initial schedule has no previous segments to flush.
@@ -225,7 +236,7 @@
             }
         }
         anchoredFrame = min(max(0, frame), totalFrames)
-        audibleStart = Double(anchoredFrame) / sampleRate
+        audibleStart = preservingAudibleStart ?? (Double(anchoredFrame) / sampleRate)
         lastRenderedFrame = anchoredFrame
         finished = false
         needsReschedule = false

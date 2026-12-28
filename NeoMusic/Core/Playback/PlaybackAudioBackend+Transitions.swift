@@ -306,6 +306,9 @@ extension PlaybackAudioBackend {
 
     func effectivePlaybackRate(at elapsed: Double?) -> Double {
         guard isPlaying, player.rate > 0, let elapsed else { return 0 }
+        // While hardware output is re-initializing after a route switch flush,
+        // hold the lyric clock steady instead of extrapolating ahead and snapping back.
+        guard !graph.spatialOutput.isAwaitingPostRecoveryAdvance else { return 0 }
         // A running decoder can still be filling the spatial queue. Wait for
         // audible movement beyond one render slice before extrapolating.
         let slice = Double(SharedAudioGraph.manualRenderSliceFrames) / SharedAudioGraph.manualRenderSampleRate

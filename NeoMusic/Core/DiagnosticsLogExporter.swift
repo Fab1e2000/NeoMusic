@@ -141,7 +141,7 @@ enum DiagnosticsLogExporter {
         pattern: #"(?<![a-zA-Z0-9_+/\-])(?:[a-zA-Z0-9_+/\-]{24,}={0,2}|[a-zA-Z0-9_+/\-]{22,23}={1,2})(?![a-zA-Z0-9_+/=-])"#
     )
     private static let preservedPublicTokens = try! NSRegularExpression(
-        pattern: #"\b(?:song|playlist|album|artist|source|track|catalog)_id=[0-9]{1,15}\b|\bpath=/api/[a-zA-Z0-9/_.-]+"#
+        pattern: #"\b(?:song|playlist|album|artist|source|track|catalog)_id=[0-9]{1,15}\b|\bpath=/api/[a-zA-Z0-9/_.-]+|\b(?:position|pos|target|elapsed_ms|diff_ms|lead_ms|buffered_ms|raw|raw_audible|mono_audible|cursor|enqueued|history_end|prev|next|before|after|engine|audible|duration|ms|attempts|index|count|code|reason|seq|rate)=-?[0-9]+(?:\.[0-9]+)?\b"#
     )
 
     static func sanitize(_ value: String) -> String {

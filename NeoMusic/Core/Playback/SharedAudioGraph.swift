@@ -395,6 +395,9 @@
         ) { frameCount, outBuffers, outEngineSampleTime in
             state.pull(frameCount: frameCount, outBuffers: outBuffers, outEngineSampleTime: outEngineSampleTime)
         }
+        self.spatialOutput.diagnosticLogHandler = { message in
+            AppLogger.playback.notice("\(message, privacy: .public)")
+        }
     }
 
     deinit {

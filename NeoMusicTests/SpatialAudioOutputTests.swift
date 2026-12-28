@@ -541,4 +541,34 @@ final class SpatialAudioOutputTests: XCTestCase {
         let elapsed = finalSnapshot.elapsed ?? 0
         XCTAssertGreaterThanOrEqual(elapsed, 3.2, "Raced seek during onSwapped must reposition the newly swapped deck")
     }
+
+    func testConfigurationChangeRecoveryKeepsLocalPlaybackTimeContinuous() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = try makeToneWAV(in: dir, name: "route_switch.wav", seconds: 8.0, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: song, position: 1.5, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(250))
+
+        let check = await Task { @PlaybackAudioActor () -> (Double, Double, Double, Double) in
+            let lead = backend.graph.bufferedLeadSeconds
+            let before = backend.player.currentPlaybackTime ?? -1
+            let engineBefore = backend.player.enginePlaybackTime ?? -1
+            backend.player.recoverAfterConfigurationChange()
+            let after = backend.player.currentPlaybackTime ?? -1
+            return (lead, before, engineBefore, after)
+        }.value
+
+        XCTAssertGreaterThan(check.0, 0.2, "Expected active buffered lead during playback")
+        XCTAssertGreaterThan(check.2, check.1 + 0.15, "Engine render head should lead audible time by bufferedLeadSeconds")
+        XCTAssertEqual(check.3, check.1, accuracy: 0.08, "Route/configuration recovery must not rewind or jump forward by bufferedLeadSeconds")
+    }
 }

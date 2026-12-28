@@ -347,10 +347,21 @@ final class PlaybackAudioBackend {
             NotificationCenter.default.removeObserver(engineConfigurationObserver)
             self.engineConfigurationObserver = nil
         }
+        graph.spatialOutput.recoveryStartedHandler = nil
         engineConfigurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: graph.engine, queue: nil
         ) { [weak self] _ in
             Task { @PlaybackAudioActor [weak self] in self?.recoverAfterConfigurationChange() }
+        }
+        graph.spatialOutput.recoveryStartedHandler = { [weak self] in
+            Task { @PlaybackAudioActor [weak self] in
+                guard let self else { return }
+                let awaiting = self.graph.spatialOutput.isAwaitingPostRecoveryAdvance
+                let pos = self.player?.currentPlaybackTime ?? -1
+                AppLogger.playback.notice("spatial.recover.emit playing=\(self.isPlaying) awaiting=\(awaiting) position=\(pos)")
+                guard self.isPlaying else { return }
+                self.emitSnapshot(force: true)
+            }
         }
     }
 
@@ -361,6 +372,10 @@ final class PlaybackAudioBackend {
             pauseForRouteLossInternal()
         }
         guard player != nil, player.itemID != nil else { return }
+        let beforePos = player.currentPlaybackTime ?? -1
+        let enginePos = player.enginePlaybackTime ?? -1
+        let leadBeforeMs = graph.bufferedLeadSeconds * 1000
+        let isLocal = player.localNode != nil
         cancelFade()
         cancelGapless()
         discardAutoMix()
@@ -370,6 +385,9 @@ final class PlaybackAudioBackend {
         if incoming.itemID != nil {
             incoming.recoverAfterConfigurationChange()
         }
+        let afterPos = player.currentPlaybackTime ?? -1
+        let leadAfterMs = graph.bufferedLeadSeconds * 1000
+        AppLogger.playback.notice("route.config_change local=\(isLocal) playing=\(self.isPlaying) before=\(beforePos) after=\(afterPos) engine=\(enginePos) lead_ms=\(leadAfterMs) raw=\(leadBeforeMs)")
         prepareAutoMix()
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -399,6 +417,7 @@ final class PlaybackAudioBackend {
             NotificationCenter.default.removeObserver(engineConfigurationObserver)
             self.engineConfigurationObserver = nil
         }
+        graph.spatialOutput.recoveryStartedHandler = nil
         graph.stop()
 
         let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: savedAutoMixEnabled)
@@ -881,6 +900,7 @@ final class PlaybackAudioBackend {
             NotificationCenter.default.removeObserver(engineConfigurationObserver)
             self.engineConfigurationObserver = nil
         }
+        graph.spatialOutput.recoveryStartedHandler = nil
         stopInternal(resetGeneration: true)
         onSnapshot = nil
         onAdvanced = nil

@@ -10,6 +10,9 @@ typedef AVAudioFrameCount (^SpatialAudioRenderPullBlock)(
     AVAudioFramePosition * _Nullable outEngineSampleTime
 );
 
+typedef void (^SpatialAudioDiagnosticLogBlock)(NSString * _Nonnull message);
+typedef void (^SpatialAudioRecoveryStartedBlock)(void);
+
 @interface SpatialAudioOutputRenderer : NSObject
 
 @property (nonatomic, readonly) double sampleRate;
@@ -19,7 +22,10 @@ typedef AVAudioFrameCount (^SpatialAudioRenderPullBlock)(
 @property (nonatomic, readonly) BOOL delaysRateChangeUntilHasSufficientMediaData;
 @property (nonatomic, readonly) BOOL isRunning;
 @property (nonatomic, readonly) BOOL isHoldingPausedBuffer;
+@property (nonatomic, readonly) BOOL isAwaitingPostRecoveryAdvance;
 @property (nonatomic) float volume;
+@property (nonatomic, copy, nullable) SpatialAudioDiagnosticLogBlock diagnosticLogHandler;
+@property (nonatomic, copy, nullable) SpatialAudioRecoveryStartedBlock recoveryStartedHandler;
 
 - (instancetype)initWithSampleRate:(double)sampleRate
              maximumFramesPerSlice:(AVAudioFrameCount)maxFrames

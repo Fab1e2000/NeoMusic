@@ -12,6 +12,21 @@ final class DiagnosticsLogExporterTests: XCTestCase {
         XCTAssertEqual(DiagnosticsLogExporter.sanitize(recommendPath), recommendPath)
     }
 
+    func testSanitizePreservesPlaybackTimingNumbers() {
+        let messages = [
+            "stream.seek.request target=45.123456",
+            "stream.seek.ready elapsed_ms=26.789012 position=45.123456",
+            "stream.load.ready elapsed_ms=3.456789 position=12.345678",
+            "singalong.crossfade.start to_sing=true automix=false pos=8.951234",
+            "route.config_change local=true playing=true before=45.123 after=45.128 engine=45.673 lead_ms=545.2",
+            "spatial.recover rebuild=0 raw_audible=12.100 mono_audible=12.340 cursor=12.340 history_end=12.890 lead_ms=550.0",
+            "clock.jump prev=12.340123 next=12.110456 diff_ms=-229.667 seq=42 rate=1.000000",
+        ]
+        for message in messages {
+            XCTAssertEqual(DiagnosticsLogExporter.sanitize(message), message)
+        }
+    }
+
     func testSanitizeRedactsCredentialsPIIPathsAndURLs() {
         let samples: [(input: String, forbidden: [String])] = [
             (
