@@ -450,12 +450,21 @@
     }
 
     func startIfNeeded() throws {
+        try startOutputIfNeeded(didStartEngine: ensureEngineRunning())
+    }
+
+    @discardableResult
+    func ensureEngineRunning() throws -> Bool {
         var didStartEngine = false
         if !engine.isRunning {
             try withEngineLock { try startEngine(engine) }
             didStartEngine = true
         }
         installTapIfNeeded()
+        return didStartEngine
+    }
+
+    func startOutputIfNeeded(didStartEngine: Bool) throws {
         if engine.isInManualRenderingMode {
             do {
                 try spatialOutput.start()
@@ -479,8 +488,8 @@
         }
     }
 
-    func flushOutput() {
-        spatialOutput.flush()
+    func stopOutput() {
+        spatialOutput.stop()
     }
 
     func stopForReconfiguration() {

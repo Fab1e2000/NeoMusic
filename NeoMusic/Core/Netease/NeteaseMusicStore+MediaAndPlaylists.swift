@@ -52,16 +52,6 @@ extension NeteaseMusicStore {
 
     func probeAccompaniment(songID: Int64) async throws -> NeteaseMusicStream? {
         try Task.checkCancellation()
-        if let cached = accompanimentCache[songID] {
-            switch cached {
-            case .unavailable:
-                return nil
-            case .available(let stream) where stream.expiresAt > Date():
-                return stream
-            case .available:
-                accompanimentCache.removeValue(forKey: songID)
-            }
-        }
         if isOffline {
             if let owner = userID, let local = cachedAccompanimentURL(owner: owner, songID: songID) {
                 return NeteaseMusicStream(
@@ -73,6 +63,16 @@ extension NeteaseMusicStore {
                 )
             }
             throw URLError(.notConnectedToInternet)
+        }
+        if let cached = accompanimentCache[songID] {
+            switch cached {
+            case .unavailable:
+                return nil
+            case .available(let stream) where stream.expiresAt > Date():
+                return stream
+            case .available:
+                accompanimentCache.removeValue(forKey: songID)
+            }
         }
         if let existing = accompanimentProbeTasks[songID] {
             return try await existing.value

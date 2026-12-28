@@ -36,6 +36,7 @@ import Foundation
     private var pendingVocalLevel: Float?
     private var streamCacheConfig: StreamCacheConfiguration?
     private var initialPosition: Double?
+    private var pausedPosition: Double?
     private var currentSeekAnchor: Double = 0
     private var wantsPlayback = false
     private var finishedPosition: Double?
@@ -67,6 +68,7 @@ import Foundation
 
     var currentPlaybackTime: Double? {
         if let localNode { return localNode.currentTime }
+        if let pausedPosition { return pausedPosition }
         guard !isLoading else { return nil }
         if let finishedPosition { return finishedPosition }
         guard let raw = audio?.progress else { return nil }
@@ -119,7 +121,7 @@ import Foundation
         guard rate > 0, let audio else { return nil }
         if let exact = audio.exactEndHostTime { return exact }
         if let estimated = audio.estimatedEndHostTime { return estimated }
-        guard let pos = currentPlaybackTime, let dur = playbackDuration,
+        guard let pos = enginePlaybackTime, let dur = playbackDuration,
               dur > pos, let anchor = graph.currentHostTime else { return nil }
         return anchor + AVAudioTime.hostTime(forSeconds: dur - pos)
     }
@@ -130,7 +132,7 @@ import Foundation
             guard let end = localNode.exactEndHostTime(), let duration = localNode.duration else { return nil }
             return Self.hostTime(forPlaybackTime: targetTime, localEndHostTime: end, localDuration: duration)
         }
-        guard rate > 0, let pos = currentPlaybackTime,
+        guard rate > 0, let pos = enginePlaybackTime,
               let anchor = graph.currentHostTime else { return nil }
         return Self.hostTime(forPlaybackTime: targetTime, streamElapsed: pos, anchorHostTime: anchor)
     }
@@ -341,21 +343,37 @@ import Foundation
         }
         guard let audio else { return }
         audio.onBufferedDurationChanged = nil
+        if let pausedPosition {
+            seek(to: pausedPosition)
+            return
+        }
         guard startGraph() else { return }
         renderGate?.activate(startHostTime: hostTime ?? 0)
         audio.resumeAfterSeek = true
         if audio.state == .stopped { seek(to: 0) }
         audio.resume()
+        startStreamOutputIfReady()
     }
 
     @discardableResult
     private func startGraph() -> Bool {
         do {
-            try graph.startIfNeeded()
+            try graph.ensureEngineRunning()
             return true
         } catch {
             failPreparation(error)
             return false
+        }
+    }
+
+    // The decoder can still be buffering after play/resume. Prime only once it can render.
+    private func startStreamOutputIfReady() {
+        guard wantsPlayback, let audio, audio.state == .playing, !audio.isSeeking,
+              !graph.spatialOutput.isRunning else { return }
+        do {
+            try graph.startIfNeeded()
+        } catch {
+            failPreparation(error)
         }
     }
 
@@ -367,11 +385,11 @@ import Foundation
             if streamEffects == nil { sourceNode.volume = volume }
             if wantsPlayback, audio != nil {
                 renderGate?.deactivate()
-                if startGraph() { renderGate?.activate(startHostTime: 0) }
+                if startGraph() { resumeStreamRendering() }
             }
         } else if wantsPlayback, audio != nil {
             renderGate?.deactivate()
-            if startGraph() { renderGate?.activate(startHostTime: 0) }
+            if startGraph() { resumeStreamRendering() }
         }
     }
 
@@ -416,8 +434,13 @@ import Foundation
             return
         }
         if wantsPlayback, audio != nil, startGraph() {
-            renderGate?.activate(startHostTime: 0)
+            resumeStreamRendering()
         }
+    }
+
+    private func resumeStreamRendering() {
+        renderGate?.activate(startHostTime: 0)
+        startStreamOutputIfReady()
     }
 
     func attachAutoMixIfNeeded() {
@@ -447,6 +470,9 @@ import Foundation
 
     func pause() {
         let wasPlaying = wantsPlayback
+        if wasPlaying, localNode == nil, finishedPosition == nil, graph.bufferedLeadSeconds > 0 {
+            pausedPosition = currentPlaybackTime
+        }
         wantsPlayback = false
         renderGate?.deactivate()
         if let localNode {
@@ -464,6 +490,7 @@ import Foundation
 
     func seek(to seconds: Double) {
         guard itemID != nil else { return }
+        pausedPosition = nil
         seekCount += 1
         operation = "seek"
         operationStarted = ProcessInfo.processInfo.systemUptime
@@ -598,6 +625,7 @@ import Foundation
         pendingVocalLevel = nil
         streamCacheConfig = nil
         initialPosition = nil
+        pausedPosition = nil
         currentSeekAnchor = 0
         finishedPosition = nil
         wantsPlayback = false
@@ -643,6 +671,7 @@ import Foundation
             }
             player.volume = 1
             if streamEffects == nil { sourceNode?.volume = volume }
+            startStreamOutputIfReady()
             finishReadiness(.success(()))
         case .paused:
             guard !player.isSeeking, player.state == .paused else { return }

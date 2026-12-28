@@ -35,7 +35,7 @@ extension PlaybackAudioBackend {
     }
 
     private func isSelfRepeatTransition(outgoing: PlaybackResource, next: PlaybackResource) -> Bool {
-        if next.disablesAutoMix { return true }
+        if outgoing.disablesAutoMix || next.disablesAutoMix { return true }
         if let a = outgoing.songID, let b = next.songID, a == b { return true }
         if let a = outgoing.entryID, let b = next.entryID, a == b { return true }
         return false
@@ -47,9 +47,13 @@ extension PlaybackAudioBackend {
             discardAutoMix()
             let isSingleLoop = next.disablesAutoMix
                 || (outgoing.entryID != nil && outgoing.entryID == next.entryID)
-            autoMixStatus = isSingleLoop
-                ? "单曲循环时不使用 AutoMix，将完整播放并重头开始。"
-                : "相同曲目连续播放，使用常规衔接。"
+            if outgoing.isSingAlong || next.isSingAlong {
+                autoMixStatus = "跟唱伴奏不使用 AutoMix，使用常规衔接。"
+            } else {
+                autoMixStatus = isSingleLoop
+                    ? "单曲循环时不使用 AutoMix，将完整播放并重头开始。"
+                    : "相同曲目连续播放，使用常规衔接。"
+            }
             emitSnapshot(force: true)
             return
         }

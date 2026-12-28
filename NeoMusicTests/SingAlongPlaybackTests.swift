@@ -47,10 +47,10 @@ final class SingAlongPlaybackTests: XCTestCase {
         )
     }
 
-    private func makeWAVFile(in dir: URL, name: String, channels: UInt16 = 2) throws -> URL {
+    private func makeWAVFile(in dir: URL, name: String, channels: UInt16 = 2, seconds: Int = 1) throws -> URL {
         let url = dir.appendingPathComponent(name)
         let sampleRate: UInt32 = 16_000
-        let frames = 16_000
+        let frames = 16_000 * seconds
         let byteRate = sampleRate * UInt32(channels) * 2
         let blockAlign = channels * 2
         let dataBytes = UInt32(frames * Int(blockAlign))
@@ -92,6 +92,87 @@ final class SingAlongPlaybackTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         return NowPlayingModel(queue: songs, currentIndex: 0, isPlaying: false, elapsed: 0, defaults: defaults)
+    }
+
+    func testOfflineProbeRejectsBothMemoryCacheResultsWithoutLocalFile() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = NeteaseMusicStore(directory: dir)
+        store.updateOfflineStatus(true)
+        store.accompanimentCache[1] = .unavailable
+        store.accompanimentCache[2] = .available(NeteaseMusicStream(
+            url: URL(string: "https://example.com/accompaniment.m4a")!, expiresAt: .distantFuture,
+            quality: .high, fileExtension: "m4a", isAccompaniment: true
+        ))
+        for id: Int64 in [1, 2] {
+            do {
+                _ = try await store.probeAccompaniment(songID: id)
+                XCTFail("Offline probes require a local file")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .notConnectedToInternet)
+            }
+        }
+    }
+
+    func testInheritedAccompanimentTimeoutIsRecoverable() async throws {
+        do {
+            _ = try await NowPlayingModel.inheritedAccompaniment(timeout: .milliseconds(10)) {
+                try await Task.sleep(for: .seconds(5))
+                return nil
+            }
+            XCTFail("Expected a timeout")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+    }
+
+    func testCachedOutgoingAccompanimentDisablesAutoMixWithoutLoopMessage() async {
+        let status = await Task { @PlaybackAudioActor in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+            backend.graph.autoMixEnabled = true
+            backend.currentResource = PlaybackResource(url: URL(fileURLWithPath: "/a.m4a"), songID: "a",
+                disablesAutoMix: true, channelMix: .fourChannelSingAlong(initialVocalLevel: 0.4))
+            backend.preparedResource = PlaybackResource(url: URL(fileURLWithPath: "/b.wav"), songID: "b")
+            backend.prepareAutoMix()
+            return backend.autoMixStatus
+        }.value
+        XCTAssertTrue(status?.contains("跟唱") == true)
+        XCTAssertFalse(status?.contains("单曲循环") == true)
+    }
+
+    func testSeekDuringReplacementRetainsOriginalAndRestoresVolume() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let original = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("original.wav"), seconds: 6)
+        let replacement = try PlayerTestFixtures.silentAudio(at: dir.appendingPathComponent("replacement.wav"), seconds: 6)
+        let state = try await Task { @PlaybackAudioActor in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+            backend.load(url: original, nextURL: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            let swap = Task { @PlaybackAudioActor in
+                try await backend.replaceResource(resource: PlaybackResource(url: replacement),
+                    expectedGeneration: 1, nextGeneration: 2, sequence: 3, fallbackElapsed: 0,
+                    fadesTransition: true, onSwapped: { _ in true })
+            }
+            for _ in 0..<100 where backend.player.volume == 1 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let fading = backend.player.volume < 1
+            backend.seek(to: 3, generation: 1, sequence: 4)
+            do {
+                _ = try await swap.value
+                return false
+            } catch is CancellationError {
+                return fading && backend.currentResource?.url == original && backend.player.volume == 1
+                    && abs((backend.player.currentPlaybackTime ?? 0) - 3) < 0.15
+            }
+        }.value
+        XCTAssertTrue(state)
     }
 
     func testButtonHiddenWhenAccompanyFlagIsFalseOrMissing() async throws {
@@ -304,6 +385,11 @@ final class SingAlongPlaybackTests: XCTestCase {
         XCTAssertEqual(player.actualQuality, "exhigh")
         XCTAssertEqual(player.singAlongVocalLevel, 0.2, accuracy: 0.0001)
 
+        player.resolveCurrent(at: player.elapsed, replacing: true, requiringDownloadedFile: true)
+        await player.waitForResourceResolution()
+        XCTAssertEqual(player.loadedResourceURL, accA)
+        XCTAssertTrue(player.isSingAlongEnabled)
+
         // Manually disable -> restores lossless original AND remembers 0.2 per user preference.
         player.applySingAlongInteraction(trackID: "A", isEnabled: false, vocalLevel: 0.2)
         await player.waitForResourceResolution()
@@ -315,8 +401,8 @@ final class SingAlongPlaybackTests: XCTestCase {
     func testSingAlongToggleCrossfadesContinuouslyWithoutPausingPlayback() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let origURL = try makeWAVFile(in: dir, name: "fade_orig.wav", channels: 2)
-        let accURL = try makeWAVFile(in: dir, name: "fade_acc.wav", channels: 4)
+        let origURL = try makeWAVFile(in: dir, name: "fade_orig.wav", channels: 2, seconds: 4)
+        let accURL = try makeWAVFile(in: dir, name: "fade_acc.wav", channels: 4, seconds: 4)
 
         let backend = PlaybackAudioBackend()
         let recordedSnapshots = Mutex<[PlaybackBackendSnapshot]>([])

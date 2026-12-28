@@ -61,6 +61,71 @@ final class SpatialAudioOutputTests: XCTestCase {
         return dir
     }
 
+    func testEngineReadinessDoesNotPrimeOutput() async throws {
+        let ready = try await Task { @PlaybackAudioActor in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            return graph.engine.isRunning && !graph.spatialOutput.isRunning
+                && graph.engine.manualRenderingSampleTime == 0 && graph.bufferedLeadSeconds == 0
+        }.value
+        XCTAssertTrue(ready)
+    }
+
+    func testAutomaticFlushReplaysQueuedFramesBeforePullingNewAudio() throws {
+        let rendered = Mutex<Int64>(0)
+        let output = SpatialAudioOutputRenderer(sampleRate: 48_000, maximumFramesPerSlice: 512) { count, _, sample in
+            rendered.withLock { frames in
+                sample?.pointee = frames
+                frames += Int64(count)
+            }
+            return count
+        }
+        defer { output.stop() }
+        try output.start()
+        let renderer = try XCTUnwrap(output.value(forKey: "renderer") as? AVSampleBufferAudioRenderer)
+        let before = rendered.withLock { $0 }
+        XCTAssertGreaterThan(before, 12_000)
+        NotificationCenter.default.post(name: .AVSampleBufferAudioRendererWasFlushedAutomatically, object: renderer)
+        _ = output.allowedAudioSpatializationFormats // Synchronize with the pump queue.
+        XCTAssertLessThan(rendered.withLock { $0 } - before, 6_000)
+        XCTAssertGreaterThan(output.bufferedLeadSeconds, 0.2)
+    }
+
+    func testPauseClearsLeadAndResumesAtAudiblePosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for channels: UInt16 in [2, 4] {
+            let url = try makeToneWAV(in: dir, name: "pause-\(channels).wav", seconds: 5, channels: channels)
+            let state = try await Task { @PlaybackAudioActor in
+                let backend = PlaybackAudioBackend()
+                backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+                defer { backend.shutdown() }
+                let mix: PlaybackChannelMix = channels == 4 ? .fourChannelSingAlong(initialVocalLevel: 0.4) : .standard
+                backend.load(resource: PlaybackResource(url: url, channelMix: mix), next: nil,
+                             position: 1, generation: 1, sequence: 1)
+                try await backend.player.waitUntilReady()
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                let lead = backend.graph.bufferedLeadSeconds
+                let heard = backend.player.currentPlaybackTime ?? -1
+                backend.pause(generation: 1, sequence: 3)
+                for _ in 0..<100 where backend.graph.spatialOutput.isRunning {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                let frozen = backend.player.currentPlaybackTime ?? -2
+                let standby = backend.graph.engine.isRunning && backend.graph.bufferedLeadSeconds == 0
+                backend.play(generation: 1, sequence: 4)
+                try await backend.player.waitUntilReady()
+                return (lead, heard, frozen, standby, backend.player.currentPlaybackTime ?? -3)
+            }.value
+            XCTAssertGreaterThan(state.0, 0.2)
+            XCTAssertEqual(state.1, state.2, accuracy: 0.15)
+            XCTAssertTrue(state.3)
+            XCTAssertEqual(state.2, state.4, accuracy: 0.15)
+        }
+    }
+
     func testEngineOperatesInManualRenderingModeWithoutDirectDeviceOutput() async throws {
         let graph = SharedAudioGraph()
         let initial = await Task { @PlaybackAudioActor () -> (Bool, Double, AVAudioChannelCount, Bool) in

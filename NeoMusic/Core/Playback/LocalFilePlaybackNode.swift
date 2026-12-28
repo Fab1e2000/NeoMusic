@@ -141,7 +141,10 @@
             playerNode.pause()
         }
         isPlayingState = false
-        if let current { pausedTime = current }
+        if let current {
+            pausedTime = current
+            needsReschedule = true
+        }
     }
 
     func seek(to seconds: Double) {
@@ -286,7 +289,7 @@
 
     private func startEngineAndNodeIfNeeded(atHostTime hostTime: UInt64? = nil) {
         do {
-            try graph.startIfNeeded()
+            let started = try graph.ensureEngineRunning()
             try graph.withEngineLock {
                 let startTime = resolveStartTime(forHostTime: hostTime)
                 if #available(iOS 27.0, *) {
@@ -296,6 +299,7 @@
                 }
             }
             isPlayingState = true
+            try graph.startOutputIfNeeded(didStartEngine: started)
         } catch {
             let position = currentTime
             isPlayingState = false

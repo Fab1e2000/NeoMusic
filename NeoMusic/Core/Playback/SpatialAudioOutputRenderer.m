@@ -34,6 +34,13 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     float *_leftScratch;
     float *_rightScratch;
 
+    // Pump queue only. Absolute PTS indexes the ring; manual rendering advances
+    // one engine sample per stereo frame. Replay never advances the engine.
+    DSPComplex *_history;
+    int64_t _historyCapacity;
+    int64_t _historyEnd;
+    AVAudioFramePosition _engineEnd;
+    CMTime _resumeTime;
     int64_t _enqueuedFrames;
     AVAudioFrameCount _fadeInTotalFrames;
     AVAudioFrameCount _fadeInAppliedFrames;
@@ -83,6 +90,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     atomic_init(&_atomicRunning, 0);
     atomic_init(&_atomicDrainingTail, 0);
 
+    _historyCapacity = MAX((int64_t)ceil(_sampleRate * 0.65), _maxFrames);
+    _history = calloc((size_t)_historyCapacity, sizeof(*_history));
+    _resumeTime = kCMTimeZero;
     _leftScratch = (float *)calloc(_maxFrames, sizeof(float));
     _rightScratch = (float *)calloc(_maxFrames, sizeof(float));
 
@@ -120,6 +130,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         CFRelease(_formatDescription);
         _formatDescription = NULL;
     }
+    free(_history);
     free(_leftScratch);
     _leftScratch = NULL;
     free(_rightScratch);
@@ -178,14 +189,14 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
                     object:renderer
                      queue:nil
                 usingBlock:^(NSNotification * _Nonnull note) {
-        (void)note;
+        id source = note.object;
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) {
             return;
         }
         dispatch_async(strongSelf->_pumpQueue, ^{
-            if (strongSelf->_running && !strongSelf->_drainingTail) {
-                [strongSelf resetTimelineAndResumeLocked];
+            if (strongSelf->_renderer == source && strongSelf->_running && !strongSelf->_drainingTail) {
+                [strongSelf recoverOutputLocked:NO];
             }
         });
     }];
@@ -338,8 +349,12 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 }
 
 - (void)setEnqueuedFramesLocked:(int64_t)frames {
+    if (frames == 0) {
+        _historyEnd = 0;
+        _resumeTime = kCMTimeZero;
+    }
     _enqueuedFrames = frames;
-    atomic_store_explicit(&_atomicEnqueuedFrames, frames, memory_order_release);
+    atomic_store_explicit(&_atomicEnqueuedFrames, MAX(frames, _historyEnd), memory_order_release);
 }
 
 - (void)setRunningFlagLocked:(BOOL)running {
@@ -405,7 +420,15 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     abl->mBuffers[1].mData = _rightScratch;
 
     AVAudioFramePosition engineSampleTime = 0;
-    AVAudioFrameCount produced = _pullBlock(_maxFrames, abl, &engineSampleTime);
+    const int64_t pending = _historyEnd - _enqueuedFrames;
+    const int64_t index = _enqueuedFrames % _historyCapacity;
+    AVAudioFrameCount produced;
+    if (pending > 0) {
+        produced = (AVAudioFrameCount)MIN(pending, MIN(_maxFrames, _historyCapacity - index));
+        engineSampleTime = _engineEnd - pending;
+    } else {
+        produced = _pullBlock(_maxFrames, abl, &engineSampleTime);
+    }
     if (produced == 0) {
         return NO;
     }
@@ -439,8 +462,19 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         return NO;
     }
 
-    DSPSplitComplex split = { _leftScratch, _rightScratch };
-    vDSP_ztoc(&split, 1, (DSPComplex *)dataPtr, 2, (vDSP_Length)produced);
+    if (pending > 0) {
+        memcpy(dataPtr, _history + index, byteCount);
+    } else {
+        DSPSplitComplex split = { _leftScratch, _rightScratch };
+        vDSP_ztoc(&split, 1, (DSPComplex *)dataPtr, 2, (vDSP_Length)produced);
+        if (_history) {
+            size_t first = MIN(produced, _historyCapacity - index) * sizeof(*_history);
+            memcpy(_history + index, dataPtr, first);
+            memcpy(_history, dataPtr + first, byteCount - first);
+            _historyEnd = _enqueuedFrames + produced;
+            _engineEnd = engineSampleTime + produced;
+        }
+    }
     if (_fadeInAppliedFrames < _fadeInTotalFrames) {
         float *interleaved = (float *)dataPtr;
         float denom = (float)MAX((AVAudioFrameCount)1, _fadeInTotalFrames);
@@ -490,27 +524,24 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     _fadeInAppliedFrames = 0;
 }
 
-- (void)resetTimelineAndResumeLocked {
+- (void)recoverOutputLocked:(BOOL)rebuild {
     [self stopPumpLocked];
-    [_synchronizer setRate:0.0f time:kCMTimeZero];
-    [_renderer flush];
-    [self setEnqueuedFramesLocked:0];
+    int64_t audible = llround([self currentAudibleSeconds] * _sampleRate);
+    int64_t first = MAX(0, _historyEnd - _historyCapacity);
+    int64_t cursor = MIN(_historyEnd, MAX(first, audible));
+    _resumeTime = CMTimeMake(cursor, _timescale);
+    [_synchronizer setRate:0.0f time:_resumeTime];
+    if (rebuild) {
+        [self installFreshRendererLocked];
+    } else {
+        [_renderer flush];
+    }
+    // Keep the original PTS and the unread suffix across partial primes and repeated flushes.
+    _enqueuedFrames = cursor;
     [self clearAnchor];
     [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
     [self primeAndStartSynchronizerIfNeededLocked];
     [self startPumpLocked];
-}
-
-- (void)rebuildRendererLocked {
-    [self installFreshRendererLocked];
-    [_synchronizer setRate:0.0f time:kCMTimeZero];
-    [self setEnqueuedFramesLocked:0];
-    [self clearAnchor];
-    if (_running && !_drainingTail) {
-        [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
-        [self primeAndStartSynchronizerIfNeededLocked];
-        [self startPumpLocked];
-    }
 }
 
 - (void)primeAndStartSynchronizerIfNeededLocked {
@@ -533,7 +564,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         enqueuedChunks++;
     }
     if (enqueuedChunks > 0 && _synchronizer.rate == 0.0f) {
-        [_synchronizer setRate:1.0f time:kCMTimeZero];
+        [_synchronizer setRate:1.0f time:_resumeTime];
     }
 }
 
@@ -542,7 +573,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         return;
     }
     if (_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
-        [self rebuildRendererLocked];
+        [self recoverOutputLocked:YES];
         return;
     }
 
@@ -560,8 +591,8 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         iterations++;
     }
 
-    if (_running && !_drainingTail && _synchronizer.rate == 0.0f && _enqueuedFrames > 0) {
-        [_synchronizer setRate:1.0f time:kCMTimeZero];
+    if (_running && !_drainingTail && _synchronizer.rate == 0.0f && _enqueuedFrames > _resumeTime.value) {
+        [_synchronizer setRate:1.0f time:_resumeTime];
     }
 }
 

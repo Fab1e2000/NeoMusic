@@ -572,6 +572,10 @@ struct PlaybackResource: Sendable {
         onStateChange?()
     }
 
+    func activeResourceIsSingAlong() async -> Bool {
+        await backend.currentResource?.isSingAlong == true
+    }
+
     func replaceResource(url: URL, shouldResume: @escaping @MainActor () -> Bool) async throws {
         try await replaceResource(PlaybackResource(url: url), shouldResume: shouldResume)
     }

@@ -44,6 +44,9 @@ final class PlaybackAudioBackend {
     private nonisolated let routeLossLock = NSLock()
     private nonisolated(unsafe) var routeLossSuppressed = false
     private var requestedStartPosition: Double = 0
+    private var activeReplacementCandidate: StreamingPlaybackDeck?
+    private var vocalRestoreTask: Task<Void, Never>?
+    private var lastSeekSequence: UInt64 = 0
     private var currentVocalLevel: Float = 0.4
     private(set) var player: StreamingPlaybackDeck!
     var incoming: StreamingPlaybackDeck!
@@ -187,6 +190,7 @@ final class PlaybackAudioBackend {
         }
         player?.pause()
         incoming?.pause()
+        graph.stopOutput()
         if mixStartHostTime != nil {
             cancelFade()
             discardAutoMix()
@@ -252,6 +256,7 @@ final class PlaybackAudioBackend {
     }
 
     private func pauseForRouteLossInternal() {
+        invalidateReplacement()
         cancelOutputFadeAndStandby(restoreVolume: true)
         let wasActive = isPlaying || graph.engine.isRunning || (player?.rate ?? 0) > 0
         isPlaying = false
@@ -304,6 +309,7 @@ final class PlaybackAudioBackend {
     }
 
     func rebuildAfterMediaServicesReset(sequence: UInt64) {
+        invalidateReplacement()
         cancelOutputFadeAndStandby(restoreVolume: false)
         latestSequence = max(latestSequence, sequence)
         setRouteLossSuppressed(false)
@@ -455,6 +461,7 @@ final class PlaybackAudioBackend {
     func load(resource: PlaybackResource, next: PlaybackResource?, position: Double, generation: Int, sequence: UInt64) {
         guard generation >= self.generation else { return }
         self.generation = generation
+        lastSeekSequence = 0
         self.latestSequence = sequence
         stopInternal(resetGeneration: false)
         setRouteLossSuppressed(false)
@@ -486,7 +493,7 @@ final class PlaybackAudioBackend {
         // The old deck is being discarded. Rewinding it would schedule
         // another segment immediately before tearing down the node.
         incoming.volume = 0
-        player.volume = 1
+        if activeReplacementCandidate == nil { player.volume = 1 }
         fadeStart = nil
         isCrossfading = false
         gaplessStart = nil
@@ -549,14 +556,44 @@ final class PlaybackAudioBackend {
     }
 
     func setSingAlongVocalLevel(_ level: Float) {
+        vocalRestoreTask?.cancel()
+        vocalRestoreTask = nil
         let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
         currentVocalLevel = clamped
         player?.setVocalLevel(clamped)
         incoming?.setVocalLevel(clamped)
+        activeReplacementCandidate?.setVocalLevel(clamped)
     }
 
     func restoreFullVocalOnActiveStream() {
-        player?.setVocalLevel(1.0)
+        vocalRestoreTask?.cancel()
+        guard let targetDeck = player, currentResource?.isSingAlong == true else {
+            vocalRestoreTask = nil
+            player?.setVocalLevel(1.0)
+            return
+        }
+        let startLevel = currentVocalLevel
+        let steps = Self.singAlongCrossfadeSteps
+        let stepInterval = Self.singAlongCrossfadeDuration / Double(steps)
+        // Ramp the active 4ch deck back to full vocal smoothly without overwriting remembered currentVocalLevel.
+        vocalRestoreTask = Task { @PlaybackAudioActor [weak self, weak targetDeck] in
+            for step in 1...steps {
+                do {
+                    try await Task.sleep(for: .seconds(stepInterval))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, let targetDeck, self.player === targetDeck,
+                      self.currentResource?.isSingAlong == true else { return }
+                let p = Float(step) / Float(steps)
+                let eased = p * p * (3 - 2 * p)
+                targetDeck.setVocalLevel(startLevel + (1.0 - startLevel) * eased)
+            }
+            guard !Task.isCancelled, let self, let targetDeck, self.player === targetDeck,
+                  self.currentResource?.isSingAlong == true else { return }
+            targetDeck.setVocalLevel(1.0)
+            self.vocalRestoreTask = nil
+        }
     }
 
     func play(generation: Int, sequence: UInt64) {
@@ -581,7 +618,7 @@ final class PlaybackAudioBackend {
             if isCrossfading { incoming.play() }
             startFadeIn(afterInitialDelay: 0)
         } else if !player.isLoading || player.localNode != nil || engineWasRunning {
-            graph.masterVolume = 0
+            graph.masterVolume = graph.engine.isInManualRenderingMode ? 1 : 0
             player.play()
             if isCrossfading { incoming.play() }
             startFadeIn(afterInitialDelay: engineWasRunning ? 0 : Self.coldEngineFadeInLeadDuration)
@@ -596,6 +633,7 @@ final class PlaybackAudioBackend {
     func pause(generation: Int, sequence: UInt64, immediate: Bool = false) {
         guard acceptsTransport(generation: generation, sequence: sequence) else { return }
         latestSequence = max(latestSequence, sequence)
+        invalidateReplacement()
         let shouldSmoothFade = !immediate
             && graph.engine.isRunning
             && (isPlaying || isFadingOutToPause)
@@ -657,6 +695,7 @@ final class PlaybackAudioBackend {
             self.outputVolumeRampTask = nil
             self.player.pause()
             self.incoming.pause()
+            self.graph.stopOutput()
             if self.mixStartHostTime != nil {
                 self.cancelFade()
                 self.discardAutoMix()
@@ -677,13 +716,16 @@ final class PlaybackAudioBackend {
             emitSnapshot(force: true)
             return
         }
+        lastSeekSequence = sequence
+        invalidateReplacement()
         flushPendingPauseIfNeeded()
         cancelFade()
         cancelGapless()
         discardAutoMix()
         requestedStartPosition = max(0, seconds)
+        // Discard the old queue before rescheduling. The deck primes only when ready.
+        graph.stopOutput()
         player.seek(to: requestedStartPosition)
-        graph.flushOutput()
         prepareAutoMix()
         updateMonitorSchedule()
         emitSnapshot(force: true)
@@ -697,6 +739,9 @@ final class PlaybackAudioBackend {
     }
 
     private func stopInternal(resetGeneration: Bool) {
+        vocalRestoreTask?.cancel()
+        vocalRestoreTask = nil
+        invalidateReplacement()
         cancelOutputFadeAndStandby(restoreVolume: true)
         if resetGeneration { generation += 1 }
         automaticPredecessor = nil
@@ -751,7 +796,7 @@ final class PlaybackAudioBackend {
             setRouteLossSuppressed(false)
             isPlaying = true
             if !player.isLoading || player.localNode != nil || engineWasRunning {
-                graph.masterVolume = 0
+                graph.masterVolume = graph.engine.isInManualRenderingMode ? 1 : 0
                 player.play()
                 startFadeIn(afterInitialDelay: engineWasRunning ? 0 : Self.coldEngineFadeInLeadDuration)
             } else {
@@ -771,6 +816,13 @@ final class PlaybackAudioBackend {
         return true
     }
 
+    private func invalidateReplacement() {
+        guard let candidate = activeReplacementCandidate else { return }
+        activeReplacementCandidate = nil
+        player.volume = 1
+        candidate.clear()
+    }
+
     func replaceResource(
         resource: PlaybackResource,
         expectedGeneration: Int,
@@ -781,6 +833,8 @@ final class PlaybackAudioBackend {
         onSwapped: @escaping @MainActor @Sendable (Double) -> Bool
     ) async throws -> PlaybackBackendSnapshot {
         try Task.checkCancellation()
+        guard generation == expectedGeneration, sequence >= lastSeekSequence else { throw CancellationError() }
+        invalidateReplacement()
         flushPendingPauseIfNeeded()
         cancelFade()
         cancelGapless()
@@ -790,36 +844,40 @@ final class PlaybackAudioBackend {
         let initialFallback = shouldCrossfade ? (fallbackElapsed + graph.bufferedLeadSeconds) : fallbackElapsed
         let initialPosition = max(0, (!isPlaying && initialNative.map { abs($0 - fallbackElapsed) < 0.05 } == true)
             ? fallbackElapsed : (initialNative ?? initialFallback))
-        if case .fourChannelSingAlong(let initialLevel) = resource.channelMix {
-            currentVocalLevel = initialLevel.isFinite ? min(max(initialLevel, 0), 1) : currentVocalLevel
-        }
         let outgoing = player!
         let candidate = StreamingPlaybackDeck(graph: graph)
+        activeReplacementCandidate = candidate
+        defer {
+            if activeReplacementCandidate === candidate {
+                invalidateReplacement()
+                prepareAutoMix()
+            }
+        }
+        @PlaybackAudioActor func validateCandidate() throws {
+            guard activeReplacementCandidate === candidate, player === outgoing,
+                  generation == expectedGeneration, !Task.isCancelled,
+                  !shouldCrossfade || isPlaying else { throw CancellationError() }
+            if let error = candidate.error { throw error }
+        }
+
         candidate.volume = shouldCrossfade ? 0 : 1
+        if resource.isSingAlong {
+            vocalRestoreTask?.cancel()
+            vocalRestoreTask = nil
+        }
         candidate.load(url: resource.url, position: initialPosition, channelMix: resource.channelMix, streamCache: resource.streamCache)
         if resource.isSingAlong {
             candidate.setVocalLevel(currentVocalLevel)
         }
-        do {
+        try await candidate.waitUntilReady()
+        try validateCandidate()
+        if !shouldCrossfade, isPlaying, candidate.localNode == nil,
+           let live = outgoing.currentPlaybackTime,
+           live - (candidate.currentPlaybackTime ?? initialPosition) > 0.06 {
+            let dur = candidate.playbackDuration ?? outgoing.playbackDuration ?? 0
+            candidate.seek(to: dur > 0 ? min(max(0, dur - 0.02), live + 0.03) : live + 0.03)
             try await candidate.waitUntilReady()
-            guard expectedGeneration == self.generation, !Task.isCancelled else {
-                candidate.clear(); prepareAutoMix(); throw CancellationError()
-            }
-            if isPlaying, candidate.localNode == nil,
-               let live = shouldCrossfade ? outgoing.enginePlaybackTime : outgoing.currentPlaybackTime,
-               live - ((shouldCrossfade ? candidate.enginePlaybackTime : candidate.currentPlaybackTime) ?? initialPosition) > 0.06 {
-                let dur = candidate.playbackDuration ?? outgoing.playbackDuration ?? 0
-                candidate.seek(to: dur > 0 ? min(max(0, dur - 0.02), live + 0.03) : live + 0.03)
-                try await candidate.waitUntilReady()
-            }
-        } catch is CancellationError {
-            candidate.clear(); prepareAutoMix(); throw CancellationError()
-        } catch {
-            AppLogger.failure(AppLogger.playback, "backend.replacement.prepare", error: error)
-            candidate.clear(); prepareAutoMix(); throw error
-        }
-        guard expectedGeneration == self.generation, !Task.isCancelled else {
-            candidate.clear(); prepareAutoMix(); throw CancellationError()
+            try validateCandidate()
         }
 
         if shouldCrossfade && isPlaying && graph.engine.isRunning {
@@ -830,12 +888,8 @@ final class PlaybackAudioBackend {
                 handoffPosition = ready
             } else {
                 candidate.seek(to: livePosition)
-                try? await candidate.waitUntilReady()
-                guard expectedGeneration == self.generation, !Task.isCancelled, isPlaying else {
-                    outgoing.volume = 1
-                    candidate.clear(); prepareAutoMix()
-                    throw CancellationError()
-                }
+                try await candidate.waitUntilReady()
+                try validateCandidate()
                 handoffPosition = candidate.enginePlaybackTime ?? livePosition
             }
 
@@ -843,30 +897,15 @@ final class PlaybackAudioBackend {
             candidate.volume = 0
             outgoing.volume = 1
             candidate.play()
-            try? await candidate.waitUntilReady()
-            guard expectedGeneration == self.generation, !Task.isCancelled, isPlaying else {
-                outgoing.volume = 1
-                candidate.clear(); prepareAutoMix()
-                throw CancellationError()
-            }
-
+            try await candidate.waitUntilReady()
+            try validateCandidate()
             AppLogger.playback.notice("singalong.crossfade.start to_sing=\(resource.isSingAlong) automix=\(self.graph.autoMixEnabled) pos=\(handoffPosition)")
 
             let steps = Self.singAlongCrossfadeSteps
             let stepInterval = Self.singAlongCrossfadeDuration / Double(steps)
             for step in 1...steps {
-                do {
-                    try await Task.sleep(for: .seconds(stepInterval))
-                } catch {
-                    outgoing.volume = 1
-                    candidate.clear(); prepareAutoMix()
-                    throw CancellationError()
-                }
-                guard expectedGeneration == self.generation, !Task.isCancelled, isPlaying else {
-                    outgoing.volume = 1
-                    candidate.clear(); prepareAutoMix()
-                    throw CancellationError()
-                }
+                try await Task.sleep(for: .seconds(stepInterval))
+                try validateCandidate()
                 let p = Double(step) / Double(steps)
                 let eased = p * p * (3 - 2 * p)
                 let angle = eased * (.pi / 2)
@@ -875,12 +914,10 @@ final class PlaybackAudioBackend {
             }
             outgoing.volume = 0
             candidate.volume = 1
-            try? await Task.sleep(for: .seconds(Self.singAlongOutgoingDrainDuration))
-            guard expectedGeneration == self.generation, !Task.isCancelled else {
-                outgoing.volume = 1
-                candidate.clear(); prepareAutoMix()
-                throw CancellationError()
-            }
+            try await Task.sleep(for: .seconds(Self.singAlongOutgoingDrainDuration))
+            try validateCandidate()
+            if resource.isSingAlong { candidate.setVocalLevel(currentVocalLevel) }
+            activeReplacementCandidate = nil
 
             cancelFade(); cancelGapless()
             automaticPredecessor = nil
@@ -917,6 +954,9 @@ final class PlaybackAudioBackend {
             return finalSnapshot
         }
 
+        try validateCandidate()
+        if resource.isSingAlong { candidate.setVocalLevel(currentVocalLevel) }
+        activeReplacementCandidate = nil
         let wasPlaying = isPlaying
         cancelOutputFadeAndStandby(restoreVolume: true)
         outgoing.pause()
@@ -967,6 +1007,7 @@ final class PlaybackAudioBackend {
 
     @discardableResult
     private func promoteIncomingInternal() -> AutoMixHandoff? {
+        invalidateReplacement()
         var handoff: AutoMixHandoff?
         if mixStartHostTime != nil, let plan = transition {
             player.effects?.silence()
