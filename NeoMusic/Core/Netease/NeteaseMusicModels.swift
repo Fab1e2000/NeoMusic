@@ -68,7 +68,10 @@ struct NeteasePlaylistDetail: Codable, Sendable {
 enum NeteaseMusicQuality: String, Codable, CaseIterable, Sendable {
     case standard, high = "exhigh", lossless, hiRes = "hires"
     var title: String {
-        switch self { case .standard: "标准"; case .high: "高品质"; case .lossless: "无损"; case .hiRes: "Hi-Res" }
+        switch self { case .standard: "标准"; case .high: "高品质"; case .lossless: "无损"; case .hiRes: "高解析度无损" }
+    }
+    var isLosslessOrHigher: Bool {
+        switch self { case .standard, .high: false; case .lossless, .hiRes: true }
     }
     var fallbacks: [Self] {
         switch self { case .standard: [.standard]; case .high: [.high, .standard]; case .lossless: [.lossless, .high, .standard]; case .hiRes: [.hiRes, .lossless, .high, .standard] }

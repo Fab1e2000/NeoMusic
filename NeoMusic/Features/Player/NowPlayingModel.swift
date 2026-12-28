@@ -935,8 +935,20 @@ final class NowPlayingModel {
             isPlayingDownloadedResource = false
         }
     }
-    @ObservationIgnored var loadedResourceURL: URL?
-    var loadedAudioFileURL: URL?
+    @ObservationIgnored var loadedResourceURL: URL? {
+        didSet {
+            guard loadedResourceURL != oldValue else { return }
+            loadedResourceFormatName = loadedResourceURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:))
+        }
+    }
+    private(set) var loadedResourceFormatName: String?
+    var loadedAudioFileURL: URL? {
+        didSet {
+            guard loadedAudioFileURL != oldValue else { return }
+            loadedAudioFileSpec = loadedAudioFileURL.flatMap(AudioFileQualitySpec.inspect(url:))
+        }
+    }
+    private(set) var loadedAudioFileSpec: AudioFileQualitySpec?
     var isPlayingDownloadedResource = false
     func displaysDownloadedQuality(fileExists: Bool = false) -> Bool {
         if loadedEntry != nil || loadedAudioFileURL != nil { return isPlayingDownloadedResource }

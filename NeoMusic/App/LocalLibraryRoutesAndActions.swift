@@ -64,37 +64,62 @@ extension AppContainer {
                 let downloadedPath = self.songLibrary.downloadedFileID?(id)
                 let isDownloaded = self.player.displaysDownloadedQuality(fileExists: downloadedPath != nil)
                 if isDownloaded || !self.player.current.isOnline {
+                    let quality = self.player.actualQuality.flatMap(NeteaseMusicQuality.init(rawValue:))
+                    if let quality, !quality.isLosslessOrHigher {
+                        return nil
+                    }
                     let fileURL: URL? = if self.player.isPlayingDownloadedResource, let loadedURL = self.player.loadedAudioFileURL {
                         loadedURL
                     } else if let downloadedPath {
                         self.runtime.root.appending(path: downloadedPath)
                     } else if !self.player.current.isOnline {
-                        self.runtime.root.appending(path: id)
+                        self.player.loadedAudioFileURL ?? self.runtime.root.appending(path: id)
                     } else {
                         nil
                     }
-                    let qualityTitle = self.player.actualQuality.flatMap { NeteaseMusicQuality(rawValue: $0)?.title }
-                    let detail = isDownloaded ? (qualityTitle.map { "已下载 · \($0)" } ?? "已下载") : nil
-                    if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail, allowsSettings: isDownloaded) {
-                        return localQuality
-                    }
+                    let isLoadedFile = fileURL != nil && fileURL == self.player.loadedAudioFileURL
+                    let spec = isLoadedFile ? self.player.loadedAudioFileSpec : nil
+                    let fallbackFormat: String? = isLoadedFile
+                        ? nil
+                        : fileURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:))
                     if isDownloaded {
-                        return PlayerAudioQuality(title: qualityTitle ?? "已下载",
-                                                  detail: qualityTitle != nil ? "已下载" : nil,
-                                                  kind: .localFile,
-                                                  allowsSettings: true)
+                        let kind: PlayerAudioQuality.Kind
+                        if let quality {
+                            kind = quality == .hiRes ? .hiRes : .lossless
+                        } else if let spec {
+                            kind = spec.qualityKind
+                        } else if fallbackFormat != nil {
+                            kind = .lossless
+                        } else {
+                            return nil
+                        }
+                        return PlayerAudioQuality.losslessBadge(
+                            kind: kind,
+                            source: "已下载",
+                            spec: spec,
+                            fallbackFormat: fallbackFormat,
+                            allowsSettings: true
+                        )
                     }
-                    return nil
+                    guard spec != nil || fallbackFormat != nil else { return nil }
+                    return PlayerAudioQuality.losslessBadge(
+                        kind: spec?.qualityKind ?? .lossless,
+                        source: "本地文件",
+                        spec: spec,
+                        fallbackFormat: fallbackFormat,
+                        allowsSettings: false
+                    )
                 }
                 guard let value = self.player.actualQuality,
-                      let quality = NeteaseMusicQuality(rawValue: value) else { return nil }
-                let kind: PlayerAudioQuality.Kind = switch quality {
-                    case .standard: .standard
-                    case .high: .high
-                    case .lossless: .lossless
-                    case .hiRes: .hiRes
-                }
-                return PlayerAudioQuality(title: quality.title, kind: kind)
+                      let quality = NeteaseMusicQuality(rawValue: value),
+                      quality.isLosslessOrHigher else { return nil }
+                return PlayerAudioQuality.losslessBadge(
+                    kind: quality == .hiRes ? .hiRes : .lossless,
+                    source: "在线播放",
+                    spec: self.player.loadedAudioFileSpec,
+                    fallbackFormat: self.player.loadedResourceFormatName,
+                    allowsSettings: true
+                )
             }, openAudioQualitySettings: openAudioQualitySettings, playSimilar: { track in
                 guard let song = self.playerSimilarSong(id: track.id) else { return }
                 self.playSimilarSongs?(song)

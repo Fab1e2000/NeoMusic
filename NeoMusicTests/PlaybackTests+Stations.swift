@@ -302,16 +302,18 @@ extension PlaybackTests {
         }
         let onlineTrack = PlayerTrack(id: onlineSong.id, title: onlineSong.title, artists: onlineSong.artist, albumTitle: onlineSong.album, coverURL: nil, duration: 2)
         let badge = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
-        XCTAssertEqual(badge.kind, .localFile)
-        XCTAssertEqual(badge.title, "WAV")
-        XCTAssertEqual(badge.detail, "已下载 · 无损")
+        XCTAssertEqual(badge.kind, .lossless)
+        XCTAssertEqual(badge.title, "无损")
+        XCTAssertEqual(badge.detail, "已下载 · 32-bit/44.1 kHz WAV")
         XCTAssertTrue(badge.allowsSettings)
 
         container.player.play([pureLocalSong], from: "本地歌曲", shuffled: false)
         await container.player.waitForResourceResolution()
         let pureLocalTrack = PlayerTrack(id: pureLocalSong.id, title: pureLocalSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
         let localBadge = try XCTUnwrap(actions.audioQuality(for: pureLocalTrack))
-        XCTAssertEqual(localBadge.kind, .localFile)
+        XCTAssertEqual(localBadge.kind, .lossless)
+        XCTAssertEqual(localBadge.title, "无损")
+        XCTAssertEqual(localBadge.detail, "本地文件 · 32-bit/44.1 kHz WAV")
         XCTAssertFalse(localBadge.allowsSettings)
 
         container.player.play([onlineSong], from: "云端歌单", shuffled: false)
@@ -333,7 +335,7 @@ extension PlaybackTests {
         container.player.offlineSongIDs.insert(onlineSong.id)
         XCTAssertEqual(container.player.loadedAudioFileURL, cachedURL)
         XCTAssertFalse(container.player.displaysDownloadedQuality())
-        XCTAssertEqual(actions.audioQuality(for: onlineTrack)?.kind, .high)
+        XCTAssertNil(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), NeteaseMusicQuality.high.title)
 
         // Player & song menu "播放相似歌曲": enabled for online + downloaded NetEase, hidden for pure local.
@@ -352,5 +354,146 @@ extension PlaybackTests {
         XCTAssertTrue(onlineTitles.contains("播放相似歌曲"))
         XCTAssertTrue(downloadedTitles.contains("播放相似歌曲"))
         XCTAssertFalse(localTitles.contains("播放相似歌曲"))
+    }
+
+    @MainActor func testAudioQualityBadgeHidesBelowLosslessAndUsesHiResLosslessLabel() async throws {
+        XCTAssertEqual(NeteaseMusicQuality.hiRes.title, "高解析度无损")
+
+        let root = URL.temporaryDirectory.appending(path: "quality-badge-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let storeDir = root.appending(path: "store", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let flacURL = root.appending(path: "sample.flac")
+        try NeteaseDownloadedAudioTests.fixture("audio-local-tags", extension: "flac").write(to: flacURL)
+        let flacSpec = try XCTUnwrap(AudioFileQualitySpec.inspect(url: flacURL))
+        XCTAssertEqual(flacSpec.formatName, "FLAC")
+        XCTAssertEqual(flacSpec.sampleRate, 44_100)
+        XCTAssertEqual(flacSpec.bitDepth, 16)
+        XCTAssertEqual(flacSpec.summary, "16-bit/44.1 kHz FLAC")
+        XCTAssertFalse(flacSpec.isHiRes)
+
+        let mp3URL = root.appending(path: "sample.mp3")
+        try NeteaseDownloadedAudioTests.fixture("audio-local-tags", extension: "mp3").write(to: mp3URL)
+        XCTAssertNil(AudioFileQualitySpec.inspect(url: mp3URL))
+        XCTAssertNil(AudioFileQualitySpec.inspect(url: URL(fileURLWithPath: "/tmp/missing.aac")))
+        XCTAssertNil(AudioFileQualitySpec.inspect(url: URL(fileURLWithPath: "/tmp/missing.m4a")))
+
+        let hiResWavURL = root.appending(path: "hires.wav")
+        let hiResFormat = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 96_000, channels: 1))
+        let hiResBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: hiResFormat, frameCapacity: 96_000))
+        hiResBuffer.frameLength = hiResBuffer.frameCapacity
+        hiResBuffer.floatChannelData![0].initialize(repeating: 0, count: Int(hiResBuffer.frameLength))
+        try AVAudioFile(forWriting: hiResWavURL, settings: hiResFormat.settings).write(from: hiResBuffer)
+        let hiResSpec = try XCTUnwrap(AudioFileQualitySpec.inspect(url: hiResWavURL))
+        XCTAssertTrue(hiResSpec.isHiRes)
+        XCTAssertEqual(hiResSpec.summary, "32-bit/96 kHz WAV")
+
+        let suite = "PlaybackTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let audioURL = root.appending(path: "track.wav")
+        _ = try PlayerTestFixtures.silentAudio(at: audioURL, seconds: 4)
+        let container = AppContainer(albumDefaults: defaults, documents: root, store: storeDir)
+        defer { container.player.shutdownPlayback() }
+        let onlineSong = LibrarySongItem(
+            id: "netease:1:888", title: "Online", artist: "Artist", album: "Album",
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing, duration: 4
+        )
+        let onlineTrack = PlayerTrack(
+            id: onlineSong.id, title: onlineSong.title, artists: onlineSong.artist,
+            albumTitle: onlineSong.album, coverURL: nil, duration: 4
+        )
+        let actions = container.playerActions(navigate: { _, _ in }, openAudioQualitySettings: {})
+
+        var resolvedURL = audioURL
+        var resolvedQuality: String? = NeteaseMusicQuality.standard.rawValue
+        var resolvedDownloaded = false
+        container.player.configurePlayback(
+            resolveResource: { _ in
+                PlaybackResource(url: resolvedURL, quality: resolvedQuality, isDownloaded: resolvedDownloaded)
+            },
+            persistenceURL: storeDir.appending(path: "queue.json")
+        )
+
+        for hiddenQuality in [NeteaseMusicQuality.standard, .high] {
+            resolvedURL = audioURL
+            resolvedQuality = hiddenQuality.rawValue
+            resolvedDownloaded = false
+            container.player.play([onlineSong], from: "在线", shuffled: false)
+            await container.player.waitForResourceResolution()
+            XCTAssertNil(actions.audioQuality(for: onlineTrack), "Expected nil badge for online \(hiddenQuality)")
+            XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), hiddenQuality.title)
+        }
+
+        resolvedURL = flacURL
+        resolvedQuality = NeteaseMusicQuality.lossless.rawValue
+        resolvedDownloaded = false
+        container.player.play([onlineSong], from: "在线", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let lossless = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(lossless.kind, .lossless)
+        XCTAssertEqual(lossless.title, "无损")
+        XCTAssertEqual(lossless.detail, "在线播放 · 16-bit/44.1 kHz FLAC")
+        XCTAssertTrue(lossless.allowsSettings)
+
+        resolvedURL = hiResWavURL
+        resolvedQuality = NeteaseMusicQuality.hiRes.rawValue
+        resolvedDownloaded = false
+        container.player.play([onlineSong], from: "在线", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let hiRes = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(hiRes.kind, .hiRes)
+        XCTAssertEqual(hiRes.title, "高解析度无损")
+        XCTAssertEqual(hiRes.detail, "在线播放 · 32-bit/96 kHz WAV")
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "高解析度无损")
+
+        resolvedURL = audioURL
+        resolvedQuality = NeteaseMusicQuality.high.rawValue
+        resolvedDownloaded = true
+        container.player.play([onlineSong], from: "已下载", shuffled: false)
+        await container.player.waitForResourceResolution()
+        XCTAssertNil(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（高品质）")
+
+        resolvedURL = hiResWavURL
+        resolvedQuality = NeteaseMusicQuality.hiRes.rawValue
+        resolvedDownloaded = true
+        container.player.play([onlineSong], from: "已下载", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let downloadedHiRes = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(downloadedHiRes.kind, .hiRes)
+        XCTAssertEqual(downloadedHiRes.title, "高解析度无损")
+        XCTAssertEqual(downloadedHiRes.detail, "已下载 · 32-bit/96 kHz WAV")
+        XCTAssertTrue(downloadedHiRes.allowsSettings)
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（高解析度无损）")
+
+        let localHiResSong = song("hires.wav")
+        let localHiResTrack = PlayerTrack(
+            id: localHiResSong.id, title: localHiResSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 1
+        )
+        resolvedURL = hiResWavURL
+        resolvedQuality = nil
+        resolvedDownloaded = false
+        container.player.play([localHiResSong], from: "本地", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let localHiRes = try XCTUnwrap(actions.audioQuality(for: localHiResTrack))
+        XCTAssertEqual(localHiRes.kind, .hiRes)
+        XCTAssertEqual(localHiRes.title, "高解析度无损")
+        XCTAssertEqual(localHiRes.detail, "本地文件 · 32-bit/96 kHz WAV")
+        XCTAssertFalse(localHiRes.allowsSettings)
+
+        let localMP3Song = song("sample.mp3")
+        let localMP3Track = PlayerTrack(
+            id: localMP3Song.id, title: localMP3Song.title, artists: "", albumTitle: "", coverURL: nil, duration: 1
+        )
+        resolvedURL = mp3URL
+        resolvedQuality = nil
+        resolvedDownloaded = false
+        container.player.play([localMP3Song], from: "本地", shuffled: false)
+        await container.player.waitForResourceResolution()
+        XCTAssertNil(actions.audioQuality(for: localMP3Track))
     }
 }

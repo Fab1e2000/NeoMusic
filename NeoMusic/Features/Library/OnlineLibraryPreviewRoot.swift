@@ -4,7 +4,7 @@ import SwiftUI
 struct OnlineLibraryPreviewRoot: View {
     @State private var wifiQuality = "无损"
     @State private var cellularQuality = "高品质"
-    private let qualities = ["标准", "高品质", "无损", "Hi-Res"]
+    private let qualities = ["标准", "高品质", "无损", "高解析度无损"]
 
     var body: some View {
         NavigationStack { qualityPage }
