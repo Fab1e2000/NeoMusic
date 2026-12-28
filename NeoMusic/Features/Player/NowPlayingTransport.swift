@@ -171,7 +171,7 @@ extension NowPlayingModel {
         }
         if hasCurrent, unavailableIDs.contains(current.id), current.id.hasPrefix("netease:") {
             cancelPlaybackRetry()
-            audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil
+            audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil; loadedResourceFileExtension = nil
             if interruptedPlayback { errorMessage = "请登录原账号后重试" }
         }
         updateNowPlaying()
@@ -316,7 +316,7 @@ extension NowPlayingModel {
             configuringAudio = true
             audio?.stop(); loadedEntry = nil; preparedEntry = nil
             configuringAudio = false
-            isPlaying = false; actualQuality = nil
+            isPlaying = false; actualQuality = nil; loadedResourceFileExtension = nil
             errorMessage = "请登录原账号后重试"
             updateNowPlaying(); saveQueue()
             return
@@ -336,16 +336,22 @@ extension NowPlayingModel {
             updatingTime = true; elapsed = clamped; updatingTime = false
             isPlaying = intent
             actualQuality = nil
+            loadedResourceFileExtension = nil
             updateNowPlaying()
         }
         resolvingResource = true; errorMessage = nil
+        @MainActor final class ReplacementFlag {
+            var swapped = false
+        }
+        let swapFlag = ReplacementFlag()
         let singAlongTimeoutTask: Task<Void, Never>? = (requestedSingAlong && singAlongFallbackToOriginalOnFailure) ? Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(8))
             } catch {
                 return
             }
-            guard !Task.isCancelled, let self, self.resourceRevision == revision, self.resolvingResource else { return }
+            guard !Task.isCancelled, let self, self.resourceRevision == revision,
+                  self.resolvingResource, !swapFlag.swapped else { return }
             self.resourceRevision = UUID()
             self.resourceTask?.cancel()
             self.resourceTask = nil
@@ -358,7 +364,6 @@ extension NowPlayingModel {
         } : nil
         resourceTask = Task { [weak self] in
             defer { singAlongTimeoutTask?.cancel() }
-            var replacementSwapped = false
             var attemptSingAlong = requestedSingAlong
             while true {
                 do {
@@ -441,13 +446,15 @@ extension NowPlayingModel {
                     if replacing {
                         let replacementQuality = resolved.quality
                         let replacementURL = resolved.url
+                        let replacementFileExtension = resolved.fileExtension
                         let replacementIsDownloaded = resolved.isDownloaded
                         try await self.ensureAudioEngine().replaceResource(resolved, onSwapped: {
-                            replacementSwapped = true
+                            swapFlag.swapped = true
                             if self.resourceRevision == revision, self.currentEntryID == entry {
                                 self.actualQuality = replacementQuality
                                 self.isPlayingDownloadedResource = replacementIsDownloaded
                                 self.loadedResourceURL = replacementURL
+                                self.loadedResourceFileExtension = replacementFileExtension
                                 self.loadedAudioFileURL = replacementURL.isFileURL ? replacementURL : nil
                             }
                         }, fadesTransition: fadesTransition, shouldResume: { self.isPlaying })
@@ -456,6 +463,7 @@ extension NowPlayingModel {
                         self.configuringAudio = true
                         self.loadedEntry = entry
                         self.loadedResourceURL = resolved.url
+                        self.loadedResourceFileExtension = resolved.fileExtension
                         self.loadedAudioFileURL = resolved.url.isFileURL ? resolved.url : nil
                         self.isPlayingDownloadedResource = resolved.isDownloaded
                         self.noteReportingTrackLoad(position: resume)
@@ -467,6 +475,7 @@ extension NowPlayingModel {
                     self.setLoadingSingAlong(false)
                     self.actualQuality = resolved.quality
                     self.isPlayingDownloadedResource = resolved.isDownloaded
+                    self.loadedResourceFileExtension = resolved.fileExtension
                     self.loadedAudioFileURL = resolved.url.isFileURL ? resolved.url : nil
                     self.resourceTask = nil
                     self.syncTransport(); self.saveQueue()
@@ -475,17 +484,28 @@ extension NowPlayingModel {
                 } catch is CancellationError {
                     guard let self, self.resourceRevision == revision else { return }
                     if fadesTransition, let audio = self.audio {
-                        let enabled = await audio.activeResourceIsSingAlong()
-                        guard self.resourceRevision == revision, self.currentEntryID == entry else { return }
-                        self.setSingAlongEnabledState(enabled)
-                        self.onSingAlongUISync?(enabled, self.singAlongVocalLevel)
+                        if requestedSingAlong {
+                            let enabled = await audio.activeResourceIsSingAlong()
+                            guard self.resourceRevision == revision, self.currentEntryID == entry else { return }
+                            self.setSingAlongEnabledState(enabled)
+                            if enabled {
+                                audio.setSingAlongVocalLevel(Float(self.singAlongVocalLevel))
+                            }
+                            self.onSingAlongUISync?(enabled, self.singAlongVocalLevel)
+                        } else {
+                            // User explicitly requested exiting sing-along: never roll UI back to ON
+                            // or re-attenuate vocals if replacement was unexpectedly cancelled.
+                            self.setSingAlongEnabledState(false)
+                            audio.restoreFullVocalOnActiveStream()
+                            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+                        }
                     }
                     self.resolvingResource = false; self.setLoadingSingAlong(false); self.resourceTask = nil
                     self.syncTransport()
                     return
                 } catch {
                     guard let self, self.resourceRevision == revision, !Task.isCancelled else { return }
-                    if attemptSingAlong, singAlongFallbackToOriginalOnFailure, !replacementSwapped {
+                    if attemptSingAlong, singAlongFallbackToOriginalOnFailure, !swapFlag.swapped {
                         self.setSingAlongEnabledState(false)
                         self.setLoadingSingAlong(false)
                         self.resolvingResource = false
@@ -501,7 +521,7 @@ extension NowPlayingModel {
                     } else {
                         Self.actionablePlaybackErrorMessage(for: error)
                     }
-                    if actionableMessage == nil, !replacementSwapped,
+                    if actionableMessage == nil, !swapFlag.swapped,
                        self.playbackRetryCount < self.playbackRetryDelays.count {
                         let delay = self.playbackRetryDelays[self.playbackRetryCount]
                         self.playbackRetryCount += 1
@@ -521,22 +541,23 @@ extension NowPlayingModel {
                     AppLogger.playback.error("player.resource.failed track=\(trackTag, privacy: .public) code=\((error as NSError).code)")
                     self.resolvingResource = false; self.setLoadingSingAlong(false); self.resourceTask = nil
                     if !replacing { self.isPlaying = false; self.loadedEntry = nil }
-                    if replacementSwapped {
+                    if swapFlag.swapped {
                         let failedPosition = self.elapsed
                         self.configuringAudio = true
                         self.audio?.stop()
                         self.loadedEntry = nil
                         self.actualQuality = nil
+                        self.loadedResourceFileExtension = nil
                         self.storedElapsed = failedPosition
                         self.isPlaying = false
                         self.configuringAudio = false
                     }
-                    if isSeamlessDownloadSwap, !replacementSwapped, playbackError == nil {
+                    if isSeamlessDownloadSwap, !swapFlag.swapped, playbackError == nil {
                         AppLogger.playback.notice("player.resource.hot_swap_skipped track=\(trackTag, privacy: .public)")
                         self.syncTransport()
                         return
                     }
-                    if let onReplacementFailure, !replacementSwapped, playbackError == nil {
+                    if let onReplacementFailure, !swapFlag.swapped, playbackError == nil {
                         onReplacementFailure(actionableMessage ?? "请稍后重试。")
                     } else {
                         self.errorMessage = actionableMessage ?? Self.unifiedPlaybackErrorMessage
@@ -603,6 +624,7 @@ extension NowPlayingModel {
                     loadedEntry = nil
                     isPlaying = false
                     actualQuality = nil
+                    loadedResourceFileExtension = nil
                     updateNowPlaying()
                     saveQueue()
                 }
@@ -634,6 +656,7 @@ extension NowPlayingModel {
         loadedEntry = entry
         let promotedURL = advancedResource?.url ?? metadata?.url
         loadedResourceURL = promotedURL
+        loadedResourceFileExtension = advancedResource?.fileExtension
         loadedAudioFileURL = promotedURL?.isFileURL == true ? promotedURL : nil
         actualQuality = advancedResource?.quality ?? metadata?.quality
         isPlayingDownloadedResource = advancedResource?.isDownloaded ?? metadata?.isDownloaded ?? false
@@ -708,7 +731,8 @@ extension NowPlayingModel {
                               disablesAutoMix: disablesAutoMix)
             return
         }
-        guard (!resolvingResource || loadedEntry == currentEntryID), hasCurrent, loadedEntry == currentEntryID, let next,
+        guard !resolvingResource else { return }
+        guard hasCurrent, loadedEntry == currentEntryID, let next,
               !unavailableIDs.contains(occurrences[next].song.id), !Self.blocksPlayback(occurrences[next].song) else {
             clearNextPreparation()
             return
@@ -908,13 +932,14 @@ extension NowPlayingModel {
         configuringAudio = true
         defer { configuringAudio = false; syncTransport(); saveQueue() }
         guard hasCurrent, let url = resolveURL(current.id) else {
-            audio?.stop(); loadedEntry = nil; isPlaying = false
+            audio?.stop(); loadedEntry = nil; isPlaying = false; loadedResourceFileExtension = nil
             errorMessage = "文件已移除或不可用"; updateNowPlaying(); return
         }
         errorMessage = nil
         let currentEntry = occurrences[currentIndex].id
         loadedEntry = currentEntry
         loadedResourceURL = url
+        loadedResourceFileExtension = nil
         loadedAudioFileURL = url.isFileURL ? url : nil
         isPlayingDownloadedResource = false
         noteReportingTrackLoad(position: max(0, position))

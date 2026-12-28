@@ -10,6 +10,47 @@
         let analyzer: ThreadSafeSpectrumAnalyzer
         let renderBuffer: AVAudioPCMBuffer?
         weak var engine: AVAudioEngine?
+        private let clockLock = NSLock()
+        private var activeSliceEngineSample: AVAudioFramePosition = -1
+        private var busClocks: [Int: (nodeSample: AVAudioFramePosition, engineSample: AVAudioFramePosition)] = [:]
+
+        var currentSliceEngineSampleTime: AVAudioFramePosition? {
+            let value = clockLock.withLock { activeSliceEngineSample }
+            return value >= 0 ? value : nil
+        }
+
+        func recordNodeSampleClock(sampleRate: Double, nodeSample: AVAudioFramePosition, engineSample: AVAudioFramePosition) {
+            guard sampleRate.isFinite, sampleRate > 0 else { return }
+            let key = Int(sampleRate.rounded())
+            clockLock.withLock { busClocks[key] = (nodeSample, engineSample) }
+        }
+
+        func predictedNodeSampleTime(
+            forEngineSampleTime targetEngineSample: AVAudioFramePosition,
+            currentEngineSample: AVAudioFramePosition,
+            nodeRate: Double
+        ) -> AVAudioFramePosition {
+            let engineRate = SharedAudioGraph.manualRenderSampleRate
+            guard nodeRate.isFinite, nodeRate > 0 else { return targetEngineSample }
+            if abs(nodeRate - engineRate) < 1 {
+                return targetEngineSample
+            }
+            let key = Int(nodeRate.rounded())
+            if let observed = clockLock.withLock({ busClocks[key] }) {
+                let deltaEngine = targetEngineSample - observed.engineSample
+                let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (nodeRate / engineRate)).rounded())
+                return observed.nodeSample + deltaNode
+            }
+            // A freshly created non-48kHz input bus on AUMultiChannelMixer initializes its
+            // sample clock at `currentEngineSample` and then advances at `nodeRate`.
+            let deltaEngine = targetEngineSample - currentEngineSample
+            let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (nodeRate / engineRate)).rounded())
+            return currentEngineSample + deltaNode
+        }
+
+        func clearNodeSampleClocks() {
+            clockLock.withLock { busClocks.removeAll() }
+        }
 
         init(analyzer: ThreadSafeSpectrumAnalyzer, format: AVAudioFormat?) {
             self.analyzer = analyzer
@@ -31,6 +72,8 @@
             lock.lock()
             if let engine = self.engine, engine.isRunning, engine.isInManualRenderingMode {
                 let sampleTime = engine.manualRenderingSampleTime
+                clockLock.withLock { activeSliceEngineSample = sampleTime }
+                defer { clockLock.withLock { activeSliceEngineSample = -1 } }
                 do {
                     let status = try engine.renderOffline(framesToRender, to: renderBuffer)
                     if status == .success, renderBuffer.frameLength > 0,
@@ -107,6 +150,36 @@
     nonisolated func hostTime(forEngineSampleTime sampleTime: AVAudioFramePosition) -> UInt64? {
         let host = spatialOutput.audibleHostTime(forEngineSampleTime: sampleTime)
         return host > 0 ? host : nil
+    }
+
+    nonisolated func currentRenderSliceHostTime() -> UInt64? {
+        guard let sampleTime = renderState.currentSliceEngineSampleTime else { return nil }
+        return hostTime(forEngineSampleTime: sampleTime)
+    }
+
+    nonisolated func recordNodeSampleClock(sampleRate: Double, nodeSample: AVAudioFramePosition) {
+        guard let engineSample = renderState.currentSliceEngineSampleTime else { return }
+        renderState.recordNodeSampleClock(sampleRate: sampleRate, nodeSample: nodeSample, engineSample: engineSample)
+    }
+
+    nonisolated func recordNodeSampleClock(
+        sampleRate: Double,
+        nodeSample: AVAudioFramePosition,
+        engineSample: AVAudioFramePosition
+    ) {
+        renderState.recordNodeSampleClock(sampleRate: sampleRate, nodeSample: nodeSample, engineSample: engineSample)
+    }
+
+    nonisolated func predictedNodeSampleTime(
+        forEngineSampleTime targetEngineSample: AVAudioFramePosition,
+        currentEngineSample: AVAudioFramePosition,
+        nodeRate: Double
+    ) -> AVAudioFramePosition {
+        renderState.predictedNodeSampleTime(
+            forEngineSampleTime: targetEngineSample,
+            currentEngineSample: currentEngineSample,
+            nodeRate: nodeRate
+        )
     }
 
     nonisolated func hostTime(forNodeSampleTime sampleTime: AVAudioFramePosition, sampleRate: Double) -> UInt64? {
@@ -526,6 +599,7 @@
                 engine.stop()
             }
         }
+        renderState.clearNodeSampleClocks()
         invalidateOutputTap()
     }
 
@@ -540,6 +614,7 @@
         withEngineLock {
             engine.reset()
         }
+        renderState.clearNodeSampleClocks()
     }
 
     func invalidateOutputTap() {

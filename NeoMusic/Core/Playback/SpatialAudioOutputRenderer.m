@@ -213,7 +213,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             BOOL matchesRenderer = (strongSelf->_renderer == source);
             BOOL matchesEpoch = (strongSelf->_stateEpoch == expectedEpoch);
             if (!matchesRenderer || !matchesEpoch) {
-                SpatialAudioDiagnosticLogBlock logger = strongSelf->_diagnosticLogHandler;
+                SpatialAudioDiagnosticLogBlock logger = strongSelf.diagnosticLogHandler;
                 if (logger) {
                     NSString *msg = [NSString stringWithFormat:@"spatial.auto_flush.ignored renderer_match=%d epoch_match=%d",
                                      matchesRenderer ? 1 : 0, matchesEpoch ? 1 : 0];
@@ -222,7 +222,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
                 return;
             }
             if (strongSelf->_running && !strongSelf->_drainingTail) {
-                SpatialAudioDiagnosticLogBlock logger = strongSelf->_diagnosticLogHandler;
+                SpatialAudioDiagnosticLogBlock logger = strongSelf.diagnosticLogHandler;
                 if (logger) {
                     NSString *msg = [NSString stringWithFormat:@"spatial.auto_flush.recover enqueued=%.3f history_end=%.3f",
                                      (double)strongSelf->_enqueuedFrames / strongSelf->_sampleRate,
@@ -315,7 +315,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     int64_t threshold = cursor + (int64_t)_maxFrames;
     if (audibleFrames > threshold) {
         if (atomic_exchange_explicit(&_atomicRecoveringAwaitingAdvance, 0, memory_order_acq_rel) != 0) {
-            SpatialAudioDiagnosticLogBlock logger = _diagnosticLogHandler;
+            SpatialAudioDiagnosticLogBlock logger = self.diagnosticLogHandler;
             if (logger) {
                 NSString *msg = [NSString stringWithFormat:@"spatial.recover.cleared mono_audible=%.3f cursor=%.3f",
                                  (double)audibleFrames / _sampleRate,
@@ -671,7 +671,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     int64_t audible = [self monotonicAudibleFramesWithObserved:rawAudible enqueued:_historyEnd];
     int64_t first = MAX(0, _historyEnd - _historyCapacity);
     int64_t cursor = MIN(_historyEnd, MAX(first, audible));
-    SpatialAudioDiagnosticLogBlock logger = _diagnosticLogHandler;
+    SpatialAudioDiagnosticLogBlock logger = self.diagnosticLogHandler;
     if (logger) {
         NSString *msg = [NSString stringWithFormat:@"spatial.recover rebuild=%d raw_audible=%.3f mono_audible=%.3f cursor=%.3f history_end=%.3f lead_ms=%.1f",
                          rebuild ? 1 : 0,
@@ -698,7 +698,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
     [self primeAndStartSynchronizerIfNeededLocked];
     [self startPumpLocked];
-    SpatialAudioRecoveryStartedBlock recoveryHandler = _recoveryStartedHandler;
+    SpatialAudioRecoveryStartedBlock recoveryHandler = self.recoveryStartedHandler;
     if (recoveryHandler) {
         recoveryHandler();
     }
@@ -756,6 +756,21 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     }
 }
 
+- (void)refreshAnchorForResumedBufferLocked {
+    if (_historyEnd <= 0) {
+        [self clearAnchor];
+        return;
+    }
+    double resumeSeconds = CMTimeGetSeconds(_resumeTime);
+    if (!isfinite(resumeSeconds) || resumeSeconds < 0.0) {
+        resumeSeconds = 0.0;
+    }
+    double lead = MAX(0.0, ((double)_historyEnd / _sampleRate) - resumeSeconds);
+    uint64_t nowHost = mach_absolute_time();
+    uint64_t leadTicks = [self hostTicksFromSeconds:lead];
+    [self updateAnchorWithEngineSampleTime:_engineEnd hostTime:nowHost + leadTicks];
+}
+
 - (BOOL)startAndReturnError:(NSError * _Nullable * _Nullable)outError {
     __block BOOL ok = YES;
     __block NSError *startError = nil;
@@ -779,6 +794,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
             [self setRunningFlagLocked:YES];
             [self->_synchronizer setRate:1.0f time:self->_resumeTime];
+            [self refreshAnchorForResumedBufferLocked];
             [self startPumpLocked];
             [self pumpLocked];
             return;
@@ -854,6 +870,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
         [self setRunningFlagLocked:YES];
         [self->_synchronizer setRate:1.0f time:self->_resumeTime];
+        [self refreshAnchorForResumedBufferLocked];
         [self startPumpLocked];
         [self pumpLocked];
         resumed = YES;

@@ -169,6 +169,10 @@ import Foundation
         renderGate?.updateStartHostTime(hostTime)
     }
 
+    var activeVocalLevel: Float? {
+        audio?.vocalVolume ?? pendingVocalLevel
+    }
+
     func setVocalLevel(_ level: Float) {
         let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
         pendingVocalLevel = clamped
@@ -795,16 +799,27 @@ final class StreamRenderGate: @unchecked Sendable {
         if timestamp.pointee.mFlags.contains(.hostTimeValid) {
             hasValidHostTime = true
             sliceStart = timestamp.pointee.mHostTime
-        } else if timestamp.pointee.mFlags.contains(.sampleTimeValid),
-                  let mapped = graph?.hostTime(
-                      forNodeSampleTime: AVAudioFramePosition(timestamp.pointee.mSampleTime.rounded()),
-                      sampleRate: sampleRate
-                  ) {
-            hasValidHostTime = true
-            sliceStart = mapped
         } else {
-            hasValidHostTime = false
-            sliceStart = 0
+            if timestamp.pointee.mFlags.contains(.sampleTimeValid) {
+                graph?.recordNodeSampleClock(
+                    sampleRate: sampleRate,
+                    nodeSample: AVAudioFramePosition(timestamp.pointee.mSampleTime.rounded())
+                )
+            }
+            if let mapped = graph?.currentRenderSliceHostTime() {
+                hasValidHostTime = true
+                sliceStart = mapped
+            } else if timestamp.pointee.mFlags.contains(.sampleTimeValid),
+                      let mapped = graph?.hostTime(
+                          forNodeSampleTime: AVAudioFramePosition(timestamp.pointee.mSampleTime.rounded()),
+                          sampleRate: sampleRate
+                      ) {
+                hasValidHostTime = true
+                sliceStart = mapped
+            } else {
+                hasValidHostTime = false
+                sliceStart = 0
+            }
         }
         var skipFrames: AVAudioFrameCount = 0
         if targetHostTime > 0 {

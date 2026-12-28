@@ -755,6 +755,98 @@ final class TimedLyricsTests: XCTestCase {
         let doc = LyricsDocument.parse(refreshed.original)
         XCTAssertEqual(doc.lines.first?.time ?? 0, 1.69, accuracy: 0.001)
     }
+
+    func testAugmentWithClockAppliesLRCOffsetWithoutDoubleShiftingWordTimings() throws {
+        // Positive offset: raw LRC [00:01.150] - 0.150s == 1.000s, matching YRC [1000,900] with 0ms drift.
+        let positiveOriginal = """
+        [offset:150]
+        [00:01.150]春风
+        [00:05.150]夏雨
+        [00:09.150]秋叶
+        [00:13.150]冬雪
+        """
+        let yrc = """
+        [1000,900](1000,400,0)春(1400,500,0)风
+        [5000,900](5000,400,0)夏(5400,500,0)雨
+        [9000,900](9000,400,0)秋(9400,500,0)叶
+        [13000,900](13000,400,0)冬(13400,500,0)雪
+        """
+        let positiveAugmented = LyricsDocument.augmentWithClock(positiveOriginal, yrc: yrc)
+        XCTAssertEqual(positiveAugmented.clock, .originalLRC)
+        let positiveDoc = LyricsDocument.parse(positiveAugmented.text)
+        XCTAssertEqual(positiveDoc.lines.map(\.time), [1.0, 5.0, 9.0, 13.0])
+        XCTAssertEqual(positiveDoc.lines[0].words, [
+            .init(text: "春", start: 1.0, end: 1.4),
+            .init(text: "风", start: 1.4, end: 1.9),
+        ])
+
+        // Negative offset: raw LRC [00:00.500] - (-0.500s) == 1.000s, matching YRC [1000,900] without negative tags.
+        let negativeOriginal = "[offset:-500]\r[00:00.500]春风\r[00:04.500]夏雨\r[00:08.500]秋叶\r[00:12.500]冬雪"
+        let negativeAugmented = LyricsDocument.augmentWithClock(negativeOriginal, yrc: yrc)
+        XCTAssertEqual(negativeAugmented.clock, .originalLRC)
+        let negativeDoc = LyricsDocument.parse(negativeAugmented.text)
+        XCTAssertEqual(negativeDoc.lines.map(\.time), [1.0, 5.0, 9.0, 13.0])
+        XCTAssertEqual(negativeDoc.lines[0].words, [
+            .init(text: "春", start: 1.0, end: 1.4),
+            .init(text: "风", start: 1.4, end: 1.9),
+        ])
+    }
+
+    func testAugmentWithClockIgnoresCreditLinesAndDetectsGeneralizedOutOfOrderTimestamps() throws {
+        // 1. Healthy LRC with duplicate [00:00.000] credit lines must stay on .originalLRC instead of falsely switching to .standaloneYRC.
+        let healthyWithCredits = """
+        [00:00.000] 作词 : 方文山
+        [00:00.000] 作曲 : 周杰伦
+        [00:05.000]春风
+        [00:09.000]夏雨
+        [00:13.000]秋叶
+        [00:17.000]冬雪
+        """
+        let healthyYRC = """
+        [5000,900](5000,400,0)春(5400,500,0)风
+        [9000,900](9000,400,0)夏(9400,500,0)雨
+        [13000,900](13000,400,0)秋(13400,500,0)叶
+        [17000,900](17000,400,0)冬(17400,500,0)雪
+        """
+        let healthyResult = LyricsDocument.augmentWithClock(healthyWithCredits, yrc: healthyYRC)
+        XCTAssertEqual(healthyResult.clock, .originalLRC)
+
+        // 2. Short song with 4 credit lines + 4 sung lines where LRC has a single-timestamp out-of-order blank line:
+        // excluding credits keeps yrcCoversMostOfSong == true so broken LRC still falls back to .standaloneYRC.
+        let outOfOrderSingleBlank = """
+        [00:00.000] 作词 : A
+        [00:01.000] 作曲 : B
+        [00:02.000] 编曲 : C
+        [00:03.000] 制作人 : D
+        [00:05.000]春风
+        [00:09.500]
+        [00:09.000]夏雨
+        [00:13.000]秋叶
+        [00:17.000]冬雪
+        """
+        XCTAssertEqual(LyricsDocument.augmentWithClock(outOfOrderSingleBlank, yrc: healthyYRC).clock, .standaloneYRC)
+
+        // 3. Out-of-order sung lines also trigger .standaloneYRC.
+        let outOfOrderSung = """
+        [00:05.000]春风
+        [00:13.000]秋叶
+        [00:09.000]夏雨
+        [00:17.000]冬雪
+        """
+        XCTAssertEqual(LyricsDocument.augmentWithClock(outOfOrderSung, yrc: healthyYRC).clock, .standaloneYRC)
+    }
+
+    func testInlineWordsPreservesWordTimingsWithFullWidthAndMultipleBoundaryWhitespaces() throws {
+        // Full-width space U+3000 & NBSP U+00A0 & multiple leading/trailing blank spans.
+        let enhanced = "[00:01.000]<00:01.000> <00:01.050><00:01.050>\u{3000}君<00:01.400><00:01.400>と\u{00A0}<00:01.800><00:01.800>\u{3000}<00:01.900>"
+        let doc = LyricsDocument.parse(enhanced)
+        let line = try XCTUnwrap(doc.lines.first)
+        XCTAssertEqual(line.text, "君と")
+        XCTAssertEqual(line.words, [
+            .init(text: "君", start: 1.05, end: 1.4),
+            .init(text: "と", start: 1.4, end: 1.8),
+        ])
+    }
 }
 
 private final class AMLLMockURLProtocol: URLProtocol, @unchecked Sendable {

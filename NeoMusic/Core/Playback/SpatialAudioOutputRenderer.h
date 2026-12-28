@@ -24,8 +24,8 @@ typedef void (^SpatialAudioRecoveryStartedBlock)(void);
 @property (nonatomic, readonly) BOOL isHoldingPausedBuffer;
 @property (nonatomic, readonly) BOOL isAwaitingPostRecoveryAdvance;
 @property (nonatomic) float volume;
-@property (nonatomic, copy, nullable) SpatialAudioDiagnosticLogBlock diagnosticLogHandler;
-@property (nonatomic, copy, nullable) SpatialAudioRecoveryStartedBlock recoveryStartedHandler;
+@property (atomic, copy, nullable) SpatialAudioDiagnosticLogBlock diagnosticLogHandler;
+@property (atomic, copy, nullable) SpatialAudioRecoveryStartedBlock recoveryStartedHandler;
 
 - (instancetype)initWithSampleRate:(double)sampleRate
              maximumFramesPerSlice:(AVAudioFrameCount)maxFrames

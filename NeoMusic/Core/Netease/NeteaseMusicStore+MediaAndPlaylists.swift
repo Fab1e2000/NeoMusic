@@ -50,6 +50,15 @@ extension NeteaseMusicStore {
         streamCache.cachedAccompanimentURL(owner: owner, songID: songID)
     }
 
+    func invalidateAccompanimentProbes() {
+        accompanimentCache.removeAll()
+        let pending = accompanimentProbeTasks.values
+        accompanimentProbeTasks.removeAll()
+        for entry in pending {
+            entry.cancelAll()
+        }
+    }
+
     func probeAccompaniment(songID: Int64) async throws -> NeteaseMusicStream? {
         try Task.checkCancellation()
         if isOffline {
@@ -64,6 +73,8 @@ extension NeteaseMusicStore {
             }
             throw URLError(.notConnectedToInternet)
         }
+        let quality = playbackQuality
+        let key = AccompanimentCacheKey(songID: songID, quality: quality)
         if let cached = accompanimentCache[songID] {
             switch cached {
             case .unavailable:
@@ -74,34 +85,79 @@ extension NeteaseMusicStore {
                 accompanimentCache.removeValue(forKey: songID)
             }
         }
-        if let existing = accompanimentProbeTasks[songID] {
-            return try await existing.value
-        }
         let revision = generation
-        let quality = playbackQuality
-        let task = Task<NeteaseMusicStream?, Error> { [weak self] in
-            guard let self else { throw CancellationError() }
-            return try await self.run { [client] credential in
-                try await client.accompanimentStream(id: songID, quality: quality, credential: credential)
-            }
-        }
-        accompanimentProbeTasks[songID] = task
-        do {
-            let result = try await task.value
-            if generation == revision {
-                accompanimentProbeTasks.removeValue(forKey: songID)
-                if let result {
-                    accompanimentCache[songID] = .available(result)
-                } else {
-                    accompanimentCache[songID] = .unavailable
+        let inFlight: AccompanimentProbeInFlight
+        if let existing = accompanimentProbeTasks[key], !existing.isCompleted {
+            inFlight = existing
+        } else {
+            let created = AccompanimentProbeInFlight()
+            accompanimentProbeTasks[key] = created
+            let task = Task<Void, Never> { @MainActor [weak self, weak created] in
+                guard let created else { return }
+                guard let self else {
+                    created.finish(.failure(CancellationError()))
+                    return
+                }
+                do {
+                    let result = try await self.run { [client] credential in
+                        try await client.accompanimentStream(id: songID, quality: quality, credential: credential)
+                    }
+                    if self.generation == revision {
+                        if self.accompanimentProbeTasks[key] === created {
+                            self.accompanimentProbeTasks.removeValue(forKey: key)
+                        }
+                        if !created.isCompleted, self.playbackQuality == quality {
+                            self.accompanimentCache[songID] = result.map(AccompanimentProbeResult.available) ?? .unavailable
+                        }
+                    }
+                    created.finish(.success(result))
+                } catch {
+                    if self.generation == revision, self.accompanimentProbeTasks[key] === created {
+                        self.accompanimentProbeTasks.removeValue(forKey: key)
+                    }
+                    created.finish(.failure(error))
                 }
             }
-            return result
-        } catch {
-            if generation == revision {
-                accompanimentProbeTasks.removeValue(forKey: songID)
+            created.task = task
+            inFlight = created
+        }
+
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    if inFlight.waiters.isEmpty, !inFlight.isCompleted {
+                        inFlight.cancelAll()
+                        if self.generation == revision, self.accompanimentProbeTasks[key] === inFlight {
+                            self.accompanimentProbeTasks.removeValue(forKey: key)
+                        }
+                    }
+                    return
+                }
+                if inFlight.isCompleted {
+                    if self.playbackQuality == quality, let cached = self.accompanimentCache[songID] {
+                        switch cached {
+                        case .available(let stream): continuation.resume(returning: stream)
+                        case .unavailable: continuation.resume(returning: nil)
+                        }
+                    } else {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                    return
+                }
+                inFlight.waiters[waiterID] = continuation
             }
-            throw error
+        } onCancel: {
+            Task { @MainActor [weak self, weak inFlight] in
+                guard let inFlight else { return }
+                if inFlight.cancelWaiter(waiterID),
+                   let self,
+                   self.generation == revision,
+                   self.accompanimentProbeTasks[key] === inFlight {
+                    self.accompanimentProbeTasks.removeValue(forKey: key)
+                }
+            }
         }
     }
 

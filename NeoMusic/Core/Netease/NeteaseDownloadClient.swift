@@ -18,7 +18,7 @@ extension NeteaseMusicClient {
                   let text = item.url, let url = Self.url(text), url.host != nil,
                   url.user == nil, url.password == nil,
                   let type = item.type?.lowercased(), ["ncm", "mp3", "flac"].contains(type) else { continue }
-            let resolvedQuality = item.level.flatMap(NeteaseMusicQuality.init(rawValue:)) ?? candidate
+            let resolvedQuality = NeteaseMusicQuality.resolveServerLevel(item.level, fileExtension: type, requested: candidate)
             return .init(url: url, type: type, quality: resolvedQuality, size: item.size.flatMap { $0 > 0 ? $0 : nil })
         }
         throw NeteaseDownloadError.unavailable

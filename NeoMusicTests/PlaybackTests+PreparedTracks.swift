@@ -68,10 +68,13 @@ extension PlaybackTests {
     }
 
     func testManualNextReusesPreparedOccurrencesAndPreservesPauseAndLoop() async throws {
+        let suite = "PlaybackTests.ManualNext.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let url = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("tone.wav"), seconds: 4)
         defer { try? FileManager.default.removeItem(at: root) }
-        let model = NowPlayingModel(queue: [song("a"), song("b"), song("a")], currentIndex: 0, isPlaying: false)
+        let model = NowPlayingModel(queue: [song("a"), song("b"), song("a")], currentIndex: 0, isPlaying: false, defaults: defaults)
         defer { model.shutdownPlayback() }
         let state = root.appendingPathComponent("queue.json")
         model.configurePlayback(resolveURL: { _ in url }, persistenceURL: state)

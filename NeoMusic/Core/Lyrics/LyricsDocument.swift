@@ -636,6 +636,133 @@ extension LyricsDocument {
         !text.isEmpty && text.allSatisfy { $0.isWhitespace || $0.isPunctuation }
     }
 
+    private static func trimmingLeadingWhitespace(_ text: String) -> String {
+        guard let firstNonWS = text.unicodeScalars.firstIndex(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+            return ""
+        }
+        return String(text.unicodeScalars[firstNonWS...])
+    }
+
+    private static func trimmingTrailingWhitespace(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        var end = scalars.endIndex
+        while end > scalars.startIndex {
+            let prev = scalars.index(before: end)
+            if CharacterSet.whitespacesAndNewlines.contains(scalars[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(scalars[..<end])
+    }
+
+    private static func creditRowIndices(in tokens: [ParsedLineTokens]) -> Set<Int> {
+        let timedIndices = tokens.indices.filter {
+            let token = tokens[$0]
+            return !token.metadataOnly && !token.times.isEmpty && !token.remainder.isEmpty
+        }
+        guard !timedIndices.isEmpty else { return [] }
+        var credits = Set<Int>()
+        for index in timedIndices {
+            if isCreditText(tokens[index].remainder, strictOnly: false) {
+                credits.insert(index)
+            } else {
+                break
+            }
+        }
+        for index in timedIndices.reversed() {
+            if isCreditText(tokens[index].remainder, strictOnly: false) {
+                credits.insert(index)
+            } else {
+                break
+            }
+        }
+        for index in timedIndices where !credits.contains(index) {
+            if isCreditText(tokens[index].remainder, strictOnly: true) {
+                credits.insert(index)
+            }
+        }
+        return credits
+    }
+
+    private static func isCreditText(_ rawText: String, strictOnly: Bool) -> Bool {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        let lower = text.lowercased()
+        if creditCopyrightMarkers.contains(where: { lower.contains($0) }) { return true }
+        guard let (rolePart, valuePart) = splitCreditRoleAndValue(text), !valuePart.isEmpty else { return false }
+        let normalizedRole = rolePart.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedRole.isEmpty else { return false }
+        if isRecognizedCreditRole(normalizedRole, strictOnly: strictOnly) { return true }
+        let separators = CharacterSet(charactersIn: "/／、&+·,，")
+        let parts = normalizedRole
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard parts.count >= 2 else { return false }
+        return parts.allSatisfy { isRecognizedCreditRole($0, strictOnly: strictOnly) }
+    }
+
+    private static func splitCreditRoleAndValue(_ text: String) -> (role: String, value: String)? {
+        if let index = text.firstIndex(where: { $0 == "：" || $0 == ":" }) {
+            let role = String(text[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(text[text.index(after: index)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !role.isEmpty, role.count <= 28 { return (role, value) }
+        }
+        if let range = text.range(of: " by ", options: .caseInsensitive) {
+            let role = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !role.isEmpty, role.count <= 28 { return (role, value) }
+        }
+        return nil
+    }
+
+    private static func isRecognizedCreditRole(_ role: String, strictOnly: Bool) -> Bool {
+        if strictCreditRoles.contains(role) { return true }
+        return !strictOnly && edgeCreditRoles.contains(role)
+    }
+
+    private static let creditCopyrightMarkers: [String] = [
+        "未经著作权人许可", "未经许可", "未经授权", "不得翻唱", "不得以任何方式",
+        "本歌曲来自", "版权所有", "版权归", "纯音乐，请欣赏", "此歌曲为没有填词的纯音乐",
+        "all rights reserved"
+    ]
+
+    private static let strictCreditRoles: Set<String> = [
+        "作词", "作曲", "编曲", "词曲", "作词人", "作曲人", "编曲人",
+        "制作人", "制作", "联合制作人", "执行制作人", "配唱制作人", "音乐制作", "音乐制作人",
+        "监制", "执行监制", "总监制", "音乐总监", "艺术总监", "制作统筹", "艺人统筹", "项目统筹", "统筹",
+        "出品", "出品人", "出品方", "发行", "发行方", "企划", "总策划", "策划", "文案", "宣发", "宣传", "营销", "推广",
+        "录音", "录音师", "录音室", "录音棚", "人声录音", "人声录音师", "人声录音室",
+        "混音", "混音师", "混音室", "混音棚", "混音工程", "混音工程师",
+        "母带", "母带师", "母带处理", "母带工程", "母带工程师", "母带后期", "母带后期处理",
+        "和声", "和声编写", "和声演唱", "和声设计", "合声", "合声编写", "伴唱", "配唱",
+        "人声编辑", "音频编辑", "修音", "声乐指导",
+        "弦乐", "弦乐编写", "弦乐监制", "弦乐团", "管弦乐", "管乐", "铜管",
+        "吉他", "电吉他", "木吉他", "箱琴", "贝斯", "电贝斯", "鼓", "架子鼓", "打击乐",
+        "钢琴", "键盘", "合成器", "大提琴", "小提琴", "中提琴", "低音提琴",
+        "视觉", "视觉设计", "封面", "封面设计", "平面设计", "美工",
+        "版权", "词曲版权", "版权运营", "鸣谢", "特别鸣谢",
+        "翻译", "歌词翻译", "歌词制作", "滚动歌词", "lrc", "lrc制作", "op", "sp", "op/sp",
+        "lyrics", "lyric", "lyricist", "words",
+        "composer", "composed", "composition", "music",
+        "arranger", "arranged", "arrangement",
+        "producer", "produced", "executive producer", "co-producer", "vocal producer",
+        "mix", "mixed", "mixing", "mixing engineer",
+        "master", "mastered", "mastering", "mastering engineer",
+        "recording", "recorded", "recording engineer", "recording studio", "studio",
+        "vocals", "vocal", "backing vocals", "background vocals", "chorus",
+        "written", "writer", "songwriter",
+        "copyright", "publisher", "publishing", "label", "distributor"
+    ]
+
+    private static let edgeCreditRoles: Set<String> = [
+        "词", "曲", "编", "唱", "演唱", "原唱", "翻唱", "歌手", "艺人",
+        "歌名", "歌曲", "专辑", "合音", "主唱",
+        "singer", "artist", "song", "album", "title", "by"
+    ]
+
     // Empty spans between two timestamps encode a rest, not a longer sung word.
     // Supports standard A2 enhanced LRC forms: optional opening tag (using line start)
     // and optional closing tag on the final word (capped later against the next line).
@@ -652,7 +779,7 @@ extension LyricsDocument {
 
         if let firstRange = Range(tags[0].range, in: raw), firstRange.lowerBound > raw.startIndex {
             let leading = String(raw[raw.startIndex..<firstRange.lowerBound])
-            let trimmedLeading = leading.trimmingCharacters(in: .whitespaces)
+            let trimmedLeading = leading.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedLeading.isEmpty {
                 guard let lineStart else { return ([], false) }
                 previous = (raw.startIndex, lineStart)
@@ -685,33 +812,31 @@ extension LyricsDocument {
             let trailing = String(raw[previous.end..<raw.endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !trailing.isEmpty {
                 let rawTrailing = String(raw[previous.end..<raw.endIndex])
-                let trimmedEnd = rawTrailing.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+                let trimmedEnd = trimmingTrailingWhitespace(rawTrailing)
                 let estEnd = previous.time + estimatedWordDuration(trimmedEnd)
                 words.append(.init(text: trimmedEnd, start: previous.time, end: estEnd))
                 hasOpenFinalWord = true
             }
         }
 
-        if !words.isEmpty {
-            let first = words[0]
-            let trimmedStart = first.text.replacingOccurrences(of: #"^[ \t]+"#, with: "", options: .regularExpression)
-            if trimmedStart != first.text {
-                if trimmedStart.isEmpty {
-                    words.removeFirst()
-                } else {
-                    words[0] = .init(text: trimmedStart, start: first.start, end: first.end)
-                }
+        while let first = words.first {
+            let trimmedStart = trimmingLeadingWhitespace(first.text)
+            if trimmedStart == first.text { break }
+            if trimmedStart.isEmpty {
+                words.removeFirst()
+            } else {
+                words[0] = .init(text: trimmedStart, start: first.start, end: first.end)
+                break
             }
         }
-        if !words.isEmpty {
-            let last = words[words.count - 1]
-            let trimmedEnd = last.text.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
-            if trimmedEnd != last.text {
-                if trimmedEnd.isEmpty {
-                    words.removeLast()
-                } else {
-                    words[words.count - 1] = .init(text: trimmedEnd, start: last.start, end: last.end)
-                }
+        while let last = words.last {
+            let trimmedEnd = trimmingTrailingWhitespace(last.text)
+            if trimmedEnd == last.text { break }
+            if trimmedEnd.isEmpty {
+                words.removeLast()
+            } else {
+                words[words.count - 1] = .init(text: trimmedEnd, start: last.start, end: last.end)
+                break
             }
         }
 
@@ -872,7 +997,11 @@ extension LyricsDocument {
             previousEndMS = max(previousEndMS ?? entry.endMS, entry.endMS)
         }
 
-        if original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let normalizedOriginal = original
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalizedOriginal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .init(
                 text: fallback.joined(separator: "\n"),
                 clock: fallback.isEmpty ? .originalLRC : .standaloneYRC
@@ -917,47 +1046,96 @@ extension LyricsDocument {
 
         let maxMatchToleranceMS = 1000.0
         let maxReliableHybridDriftMS = 200.0
+        let rawRows = normalizedOriginal.components(separatedBy: "\n")
+        let parsedTokens = rawRows.map { parseLineTokens($0[...]) }
+        var segment = Timeline.Segment()
+        for token in parsedTokens {
+            segment.include(token, latest: true)
+        }
+        let appliedOffset = segment.appliedOffset
+        let creditRows = creditRowIndices(in: parsedTokens)
+
         var matchedLines = 0
         var originalSungCount = 0
         var maxMatchedDriftMS = 0.0
         var seenOriginalMS = Set<Int>()
         var hasDuplicateOriginalTimestamp = false
-        var hasOutOfOrderBlankTimestamp = false
-        let rawRows = original.components(separatedBy: "\n")
-        var previousOriginalMS: Int?
-        for rawRow in rawRows {
-            let token = parseLineTokens(rawRow[...])
+        var hasOutOfOrderTimestamp = false
+        var previousTimelineMS: Int?
+        for (rowIndex, token) in parsedTokens.enumerated() {
             guard !token.metadataOnly, !token.times.isEmpty else { continue }
             if token.remainder.isEmpty {
-                if token.times.count >= 2, let first = token.times.first, let last = token.times.last, last > first {
-                    previousOriginalMS = milliseconds(last)
+                let blankMS = token.times.compactMap { milliseconds(max(0, $0 - appliedOffset)) }
+                if blankMS.count >= 2 {
+                    for pairIndex in 1..<blankMS.count where blankMS[pairIndex] < blankMS[pairIndex - 1] {
+                        hasOutOfOrderTimestamp = true
+                    }
+                }
+                if let minBlank = blankMS.min(), let prev = previousTimelineMS, minBlank < prev {
+                    hasOutOfOrderTimestamp = true
+                }
+                if let maxBlank = blankMS.max() {
+                    previousTimelineMS = max(previousTimelineMS ?? maxBlank, maxBlank)
                 }
                 continue
             }
+            if creditRows.contains(rowIndex) { continue }
             originalSungCount += token.times.count
-            if let first = token.times.first, let ms = milliseconds(first) {
+            if token.times.count == 1, let first = token.times.first,
+               let ms = milliseconds(max(0, first - appliedOffset)) {
                 if !seenOriginalMS.insert(ms).inserted {
                     hasDuplicateOriginalTimestamp = true
                 }
-                if let prev = previousOriginalMS, ms < prev {
-                    hasOutOfOrderBlankTimestamp = true
+                if let prev = previousTimelineMS, ms < prev {
+                    hasOutOfOrderTimestamp = true
                 }
-                previousOriginalMS = nil
+                previousTimelineMS = max(previousTimelineMS ?? ms, ms)
+            } else {
+                for time in token.times {
+                    if let ms = milliseconds(max(0, time - appliedOffset)),
+                       !seenOriginalMS.insert(ms).inserted {
+                        hasDuplicateOriginalTimestamp = true
+                    }
+                }
             }
         }
-        let augmented = rawRows.map { row in
-            let token = parseLineTokens(row[...])
-            guard token.times.count == 1, let time = token.times.first,
-                  let end = row.firstIndex(of: "]") else { return row }
-            let prefix = String(row[...end])
-            let targetMS = time * 1000
+
+        let bakeOffset = appliedOffset != 0
+        let augmentedRows: [String] = rawRows.enumerated().compactMap { rowIndex, row in
+            let token = parsedTokens[rowIndex]
+            if bakeOffset, token.metadataOnly, token.offsetSeconds != nil, token.times.isEmpty {
+                return nil
+            }
+            guard !token.metadataOnly, token.times.count == 1, let time = token.times.first else {
+                if bakeOffset, !token.times.isEmpty {
+                    let rewrittenTags = token.times.compactMap { t -> String? in
+                        guard let ms = milliseconds(max(0, t - appliedOffset)) else { return nil }
+                        return "[\(tag(ms))]"
+                    }.joined()
+                    return rewrittenTags + token.remainder
+                }
+                return row
+            }
+            let effectiveTime = max(0, time - appliedOffset)
+            let prefix: String
+            if bakeOffset, let effectiveMS = milliseconds(effectiveTime) {
+                prefix = "[\(tag(effectiveMS))]"
+            } else if let end = row.firstIndex(of: "]") {
+                prefix = String(row[...end])
+            } else {
+                return row
+            }
+            let targetMS = effectiveTime * 1000
+            let isCredit = creditRows.contains(rowIndex)
 
             if let matches = exactCandidates[key(token.remainder)],
                let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
                abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: false) {
-                matchedLines += 1
-                maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
+                if !isCredit {
+                    matchedLines += 1
+                    maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
+                }
                 return formatted
             }
 
@@ -967,13 +1145,16 @@ extension LyricsDocument {
                let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
                abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: true) {
-                matchedLines += 1
-                maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
+                if !isCredit {
+                    matchedLines += 1
+                    maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
+                }
                 return formatted
             }
 
-            return row
-        }.joined(separator: "\n")
+            return bakeOffset ? (prefix + token.remainder) : row
+        }
+        let augmented = augmentedRows.joined(separator: "\n")
 
         // When LRC uses compressed multi-timestamp rows, merges multiple YRC phrases into one line,
         // or carries a drifted/corrupted line clock alongside a complete official YRC stream,
@@ -983,7 +1164,7 @@ extension LyricsDocument {
         let hybridClockIsUnreliable = yrcCoversMostOfSong && (
             matchedLines < min(fallbackEntries.count, originalSungCount)
                 || hasDuplicateOriginalTimestamp
-                || hasOutOfOrderBlankTimestamp
+                || hasOutOfOrderTimestamp
                 || maxMatchedDriftMS > maxReliableHybridDriftMS
         )
         if !fallback.isEmpty && (

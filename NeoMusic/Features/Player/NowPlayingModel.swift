@@ -931,6 +931,7 @@ final class NowPlayingModel {
     var loadedEntry: UUID? {
         didSet {
             loadedResourceURL = nil
+            loadedResourceFileExtension = nil
             loadedAudioFileURL = nil
             isPlayingDownloadedResource = false
         }
@@ -938,8 +939,18 @@ final class NowPlayingModel {
     @ObservationIgnored var loadedResourceURL: URL? {
         didSet {
             guard loadedResourceURL != oldValue else { return }
-            loadedResourceFormatName = loadedResourceURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:))
+            updateLoadedResourceFormatName()
         }
+    }
+    @ObservationIgnored var loadedResourceFileExtension: String? {
+        didSet {
+            guard loadedResourceFileExtension != oldValue else { return }
+            updateLoadedResourceFormatName()
+        }
+    }
+    private func updateLoadedResourceFormatName() {
+        loadedResourceFormatName = loadedResourceURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:))
+            ?? AudioFileQualitySpec.losslessFormatName(forExtension: loadedResourceFileExtension)
     }
     private(set) var loadedResourceFormatName: String?
     var loadedAudioFileURL: URL? {

@@ -83,11 +83,14 @@ extension AppContainer {
                         ? nil
                         : fileURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:))
                     if isDownloaded {
+                        if isLoadedFile, spec == nil {
+                            return nil
+                        }
                         let kind: PlayerAudioQuality.Kind
-                        if let quality {
-                            kind = quality == .hiRes ? .hiRes : .lossless
-                        } else if let spec {
+                        if let spec {
                             kind = spec.qualityKind
+                        } else if let quality {
+                            kind = quality == .hiRes ? .hiRes : .lossless
                         } else if fallbackFormat != nil {
                             kind = .lossless
                         } else {
@@ -113,10 +116,14 @@ extension AppContainer {
                 guard let value = self.player.actualQuality,
                       let quality = NeteaseMusicQuality(rawValue: value),
                       quality.isLosslessOrHigher else { return nil }
+                if self.player.loadedAudioFileURL != nil, self.player.loadedAudioFileSpec == nil {
+                    return nil
+                }
+                let spec = self.player.loadedAudioFileSpec
                 return PlayerAudioQuality.losslessBadge(
-                    kind: quality == .hiRes ? .hiRes : .lossless,
+                    kind: spec?.qualityKind ?? (quality == .hiRes ? .hiRes : .lossless),
                     source: "在线播放",
-                    spec: self.player.loadedAudioFileSpec,
+                    spec: spec,
                     fallbackFormat: self.player.loadedResourceFormatName,
                     allowsSettings: true
                 )

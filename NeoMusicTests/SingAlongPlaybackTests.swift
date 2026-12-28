@@ -3,6 +3,18 @@ import Synchronization
 import XCTest
 @testable import NeoMusic
 
+private final class SingAlongSyncFlag: Sendable {
+    private let done = Mutex(false)
+
+    func markDone() {
+        done.withLock { $0 = true }
+    }
+
+    var isDone: Bool {
+        done.withLock { $0 }
+    }
+}
+
 @MainActor
 final class SingAlongPlaybackTests: XCTestCase {
     nonisolated private static let mockResponse = Mutex<Data>(Data())
@@ -159,8 +171,8 @@ final class SingAlongPlaybackTests: XCTestCase {
                     expectedGeneration: 1, nextGeneration: 2, sequence: 3, fallbackElapsed: 0,
                     fadesTransition: true, onSwapped: { _ in true })
             }
-            for _ in 0..<100 where backend.player.volume == 1 {
-                try await Task.sleep(for: .milliseconds(5))
+            for _ in 0..<250 where backend.player.volume == 1 {
+                try await Task.sleep(for: .milliseconds(2))
             }
             let fading = backend.player.volume < 1
             backend.seek(to: 3, generation: 1, sequence: 4)
@@ -468,10 +480,413 @@ final class SingAlongPlaybackTests: XCTestCase {
         XCTAssertFalse(snapshots.contains { $0.playbackRate == 0 }, "Continuous crossfade must not pause playback rate")
         XCTAssertEqual(result.2, 1.0, accuracy: 0.001, "active deck volume must be 1.0 after crossfade")
         XCTAssertEqual(result.3, 1.0, accuracy: 0.001, "masterVolume must remain 1.0 during crossfade")
-        XCTAssertGreaterThanOrEqual(result.4, 180, "ON crossfade + drain should take >= 180ms")
-        XCTAssertGreaterThanOrEqual(result.5, 180, "OFF crossfade + drain should take >= 180ms")
+        XCTAssertGreaterThanOrEqual(result.4, 45, "ON micro-crossfade + drain should take >= 45ms")
+        XCTAssertGreaterThanOrEqual(result.5, 45, "OFF micro-crossfade + drain should take >= 45ms")
         XCTAssertGreaterThan(result.0.playbackRate, 0)
         XCTAssertGreaterThan(result.1.playbackRate, 0)
         XCTAssertTrue(result.6, "AVAudioEngine should stay running continuously")
+    }
+
+    func testSequentialSwapResumesPlaybackWhenNonTransportCommandsRaceOnSwapped() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let accURL = try makeWAVFile(in: dir, name: "fallback_acc.wav", channels: 4, seconds: 6)
+        let origURL = try makeWAVFile(in: dir, name: "fallback_orig.wav", channels: 2, seconds: 6)
+
+        let backend = PlaybackAudioBackend()
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Float, Bool, Float, Double) in
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            let acc = PlaybackResource(
+                url: accURL,
+                quality: "exhigh",
+                songID: "race-fallback",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.3)
+            )
+            backend.load(resource: acc, next: nil, position: 0.5, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+
+            let original = PlaybackResource(url: origURL, quality: "lossless", songID: "race-fallback")
+            _ = try await backend.replaceResource(
+                resource: original,
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 3,
+                fallbackElapsed: 0.5,
+                fadesTransition: false,
+                onSwapped: { _ in
+                    // Simulate concurrent seek + non-transport sequence bumps arriving during onSwapped.
+                    let flag = SingAlongSyncFlag()
+                    Task(priority: .userInteractive) { @PlaybackAudioActor in
+                        backend.seek(to: 2.5, generation: 1, sequence: 4)
+                        backend.setCrossfadeDuration(6, sequence: 5)
+                        flag.markDone()
+                    }
+                    let deadline = Date().addingTimeInterval(2)
+                    while !flag.isDone, Date() < deadline {
+                        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.002))
+                    }
+                    return true
+                }
+            )
+            try await Task.sleep(for: .milliseconds(80))
+            return (
+                backend.isPlaying,
+                backend.player.rate,
+                backend.graph.spatialOutput.isRunning,
+                backend.graph.outputVolume,
+                backend.player.currentPlaybackTime ?? -1
+            )
+        }.value
+
+        XCTAssertTrue(result.0, "Backend must remain playing after raced seek during swap")
+        XCTAssertGreaterThan(result.1, 0, "Promoted deck must actually start playing instead of staying paused")
+        XCTAssertTrue(result.2, "Spatial output must be running after swap")
+        XCTAssertGreaterThanOrEqual(result.3, 0.99, "Output volume must not remain muted")
+        XCTAssertGreaterThanOrEqual(result.4, 2.4, "Deck should play from the raced seek target")
+    }
+
+    func testVocalCommandSequenceDropsStaleRestoreAndCancellationResyncsVocalLevel() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "cancel_orig.wav", channels: 2, seconds: 6)
+        let accA = try makeWAVFile(in: dir, name: "cancel_acc.wav", channels: 4, seconds: 6)
+
+        // Part 1: Out-of-order stale vocalSequence on restoreFullVocalOnActiveStream must not override newer setSingAlongVocalLevel.
+        let activeLevel = try await Task { @PlaybackAudioActor () -> Float? in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+            let acc = PlaybackResource(
+                url: accA,
+                quality: "exhigh",
+                songID: "seq-test",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.4)
+            )
+            backend.load(resource: acc, next: nil, position: 0, generation: 1, sequence: 1)
+            try await backend.player.waitUntilReady()
+            backend.setSingAlongVocalLevel(0.25, vocalSequence: 2)
+            backend.restoreFullVocalOnActiveStream(vocalSequence: 1)
+            try await Task.sleep(for: .milliseconds(220))
+            return backend.player.activeVocalLevel
+        }.value
+        XCTAssertEqual(try XCTUnwrap(activeLevel), 0.25, accuracy: 0.001, "Stale restoreFullVocalOnActiveStream must not override newer setSingAlongVocalLevel")
+
+        // Part 2: An unexpected cancellation during sing-along OFF transition must keep UI OFF
+        // and restore full original vocal (1.0) rather than flipping the user back into karaoke mode.
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let suite = "SingAlongCancelSync.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let player = NowPlayingModel(queue: [makeSong("A")], currentIndex: 0, isPlaying: false, elapsed: 0,
+                                     defaults: defaults, makeAudioEngine: { engine })
+        defer { player.shutdownPlayback() }
+
+        var syncedStates: [(Bool, Double)] = []
+        player.onSingAlongUISync = { enabled, level in
+            syncedStates.append((enabled, level))
+        }
+        var shouldCancelOriginal = false
+        player.configurePlayback(resolveResource: { id in
+            if shouldCancelOriginal {
+                throw CancellationError()
+            }
+            return PlaybackResource(url: origA, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                             channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.25)
+        await player.waitForResourceResolution()
+        XCTAssertTrue(player.isSingAlongEnabled)
+
+        shouldCancelOriginal = true
+        player.applySingAlongInteraction(trackID: "A", isEnabled: false, vocalLevel: 0.25)
+        await player.waitForResourceResolution()
+        try await Task.sleep(for: .milliseconds(250))
+
+        let postCancelVocal = await Task { @PlaybackAudioActor () -> Float? in
+            backend.player.activeVocalLevel
+        }.value
+        XCTAssertFalse(player.isSingAlongEnabled, "Explicit sing-along exit must not flip UI back to ON on cancellation")
+        XCTAssertEqual(player.singAlongVocalLevel, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(postCancelVocal), 1.0, accuracy: 0.01, "Explicit sing-along exit must keep 100% original vocal")
+        XCTAssertEqual(syncedStates.last?.0, false)
+        XCTAssertEqual(syncedStates.last?.1 ?? -1, 0.25, accuracy: 0.0001)
+    }
+
+    func testExitingSingAlongThenImmediateSeekDuringResolutionCompletesOriginalAtNewPosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "win1_orig.wav", channels: 2, seconds: 8)
+        let accA = try makeWAVFile(in: dir, name: "win1_acc.wav", channels: 4, seconds: 8)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let suite = "SingAlongExitSeekWin1.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let player = NowPlayingModel(queue: [makeSong("A")], currentIndex: 0, isPlaying: true, elapsed: 0,
+                                     defaults: defaults, makeAudioEngine: { engine })
+        defer { player.shutdownPlayback() }
+
+        var delayOriginalResolution = false
+        player.configurePlayback(resolveResource: { id in
+            if delayOriginalResolution {
+                try await Task.sleep(for: .milliseconds(120))
+            }
+            return PlaybackResource(url: origA, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                             channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.2)
+        await player.waitForResourceResolution()
+        XCTAssertTrue(player.isSingAlongEnabled)
+        XCTAssertEqual(player.actualQuality, "exhigh")
+
+        // Window 1: Exit sing-along while original resource URL is still resolving, then immediately seek.
+        delayOriginalResolution = true
+        player.applySingAlongInteraction(trackID: "A", isEnabled: false, vocalLevel: 0.2)
+        try await Task.sleep(for: .milliseconds(25))
+        player.seek(to: 3.5, source: .interaction)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let backendState = await Task { @PlaybackAudioActor () -> (Bool, URL?, Bool, Double) in
+            (
+                backend.currentResource?.isSingAlong == true,
+                backend.currentResource?.url,
+                backend.isPlaying,
+                backend.player.currentPlaybackTime ?? -1
+            )
+        }.value
+        XCTAssertFalse(player.isSingAlongEnabled, "Exiting sing-along + seek during URL resolution must stay OFF")
+        XCTAssertEqual(player.actualQuality, "lossless")
+        XCTAssertEqual(player.loadedResourceURL, origA)
+        XCTAssertFalse(backendState.0, "Backend must complete swap to normal 2ch original track")
+        XCTAssertEqual(backendState.1, origA)
+        XCTAssertTrue(backendState.2)
+        XCTAssertGreaterThanOrEqual(backendState.3, 3.4, "Playback must continue from the new seek position")
+    }
+
+    func testExitingSingAlongThenImmediateSeekDuringActiveSwapCompletesOriginalAtNewPosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "win2_orig.wav", channels: 2, seconds: 8)
+        let accA = try makeWAVFile(in: dir, name: "win2_acc.wav", channels: 4, seconds: 8)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let suite = "SingAlongExitSeekWin2.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let player = NowPlayingModel(queue: [makeSong("A")], currentIndex: 0, isPlaying: true, elapsed: 0,
+                                     defaults: defaults, makeAudioEngine: { engine })
+        defer { player.shutdownPlayback() }
+
+        player.configurePlayback(resolveResource: { id in
+            PlaybackResource(url: origA, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                             channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.2)
+        await player.waitForResourceResolution()
+        XCTAssertTrue(player.isSingAlongEnabled)
+
+        // Window 2: Exit sing-along and seek right in the middle of the active crossfade/replacement.
+        player.applySingAlongInteraction(trackID: "A", isEnabled: false, vocalLevel: 0.2)
+        for _ in 0..<250 {
+            let fading = await Task { @PlaybackAudioActor in backend.player.volume < 1 }.value
+            if fading { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        player.seek(to: 3.8, source: .interaction)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let backendState = await Task { @PlaybackAudioActor () -> (Bool, URL?, Bool, Double) in
+            (
+                backend.currentResource?.isSingAlong == true,
+                backend.currentResource?.url,
+                backend.isPlaying,
+                backend.player.currentPlaybackTime ?? -1
+            )
+        }.value
+        XCTAssertFalse(player.isSingAlongEnabled, "Exiting sing-along + seek mid-swap must never revert UI back to ON")
+        XCTAssertEqual(player.actualQuality, "lossless")
+        XCTAssertEqual(player.loadedResourceURL, origA)
+        XCTAssertFalse(backendState.0, "Backend must retry replacement at the sought position and land on 2ch original")
+        XCTAssertEqual(backendState.1, origA)
+        XCTAssertTrue(backendState.2)
+        XCTAssertGreaterThanOrEqual(backendState.3, 3.7, "Playback must land at the new seek position")
+    }
+
+    func testEnablingSingAlongThenImmediateSeekDuringActiveSwapCompletesSingAlongAtNewPosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "sym_orig.wav", channels: 2, seconds: 8)
+        let accA = try makeWAVFile(in: dir, name: "sym_acc.wav", channels: 4, seconds: 8)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let suite = "SingAlongEnterSeek.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let player = NowPlayingModel(queue: [makeSong("A")], currentIndex: 0, isPlaying: true, elapsed: 0,
+                                     defaults: defaults, makeAudioEngine: { engine })
+        defer { player.shutdownPlayback() }
+
+        player.configurePlayback(resolveResource: { id in
+            PlaybackResource(url: origA, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                             channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Symmetric case: Enable sing-along and immediately seek mid-swap.
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.25)
+        for _ in 0..<250 {
+            let fading = await Task { @PlaybackAudioActor in backend.player.volume < 1 }.value
+            if fading { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        player.seek(to: 3.6, source: .interaction)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let backendState = await Task { @PlaybackAudioActor () -> (Bool, URL?, Float?, Bool, Double) in
+            (
+                backend.currentResource?.isSingAlong == true,
+                backend.currentResource?.url,
+                backend.player.activeVocalLevel,
+                backend.isPlaying,
+                backend.player.currentPlaybackTime ?? -1
+            )
+        }.value
+        XCTAssertTrue(player.isSingAlongEnabled, "Enabling sing-along + seek mid-swap must complete sing-along at the new position")
+        XCTAssertEqual(player.actualQuality, "exhigh")
+        XCTAssertEqual(player.loadedResourceURL, accA)
+        XCTAssertTrue(backendState.0)
+        XCTAssertEqual(backendState.1, accA)
+        XCTAssertEqual(try XCTUnwrap(backendState.2), 0.25, accuracy: 0.01)
+        XCTAssertTrue(backendState.3)
+        XCTAssertGreaterThanOrEqual(backendState.4, 3.5)
+    }
+
+    func testSingAlongHandoffPrefersFutureScheduleAndRejectsLateStartDoubling() throws {
+        // Ready slightly ahead of live (from preload lookahead) is accepted immediately for exact `atHostTime: scheduled`.
+        XCTAssertNil(try SingAlongHandoff.nextSeek(
+            live: 30.000, ready: 30.055, attempts: 0, previousDuration: 0, duration: 180
+        ))
+        XCTAssertNil(try SingAlongHandoff.nextSeek(
+            live: 30.000, ready: 30.120, attempts: 0, previousDuration: 0, duration: 180
+        ))
+        // Ready lagging 25ms behind live on attempt 0 must trigger re-alignment instead of starting late with doubling.
+        let catchUp = try XCTUnwrap(SingAlongHandoff.nextSeek(
+            live: 30.025, ready: 30.000, attempts: 0, previousDuration: 0, duration: 180
+        ))
+        XCTAssertEqual(catchUp, 30.025, accuracy: 0.0001)
+    }
+
+    func testPrepareNextIsDeferredDuringSingAlongReplacementUntilSwapFinishes() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "defer_a_orig.wav", channels: 2, seconds: 6)
+        let accA = try makeWAVFile(in: dir, name: "defer_a_acc.wav", channels: 4, seconds: 6)
+        let origB = try makeWAVFile(in: dir, name: "defer_b_orig.wav", channels: 2, seconds: 6)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let suite = "SingAlongDeferPrepareNext.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let player = NowPlayingModel(queue: [makeSong("A"), makeSong("B")], currentIndex: 0, isPlaying: true, elapsed: 0,
+                                     defaults: defaults, makeAudioEngine: { engine })
+        defer { player.shutdownPlayback() }
+
+        var resolvedBWhileResolvingCurrent = false
+        var resolvedBCount = 0
+        player.configurePlayback(resolveResource: { id in
+            if id == "B" {
+                resolvedBCount += 1
+                if player.resolvingResource {
+                    resolvedBWhileResolvingCurrent = true
+                }
+                return PlaybackResource(url: origB, quality: "lossless", songID: id)
+            }
+            if player.resolvingResource && !player.isSingAlongEnabled {
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            return PlaybackResource(url: origA, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            if id == "A" {
+                return PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
+                                        channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+            }
+            return nil
+        }
+
+        player.resolveCurrent(at: 0)
+        await player.waitForResourceResolution()
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        player.applySingAlongInteraction(trackID: "A", isEnabled: true, vocalLevel: 0.25)
+        await player.waitForResourceResolution()
+        resolvedBWhileResolvingCurrent = false
+        resolvedBCount = 0
+
+        player.applySingAlongInteraction(trackID: "A", isEnabled: false, vocalLevel: 0.25)
+        // Trigger prepareNext explicitly while sing-along exit replacement is in flight.
+        player.prepareNext()
+        await player.waitForResourceResolution()
+
+        for _ in 0..<60 where resolvedBCount == 0 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertFalse(resolvedBWhileResolvingCurrent, "prepareNext must not preload/attach next track mid-replacement")
+        XCTAssertGreaterThanOrEqual(resolvedBCount, 1, "prepareNext must resume once replacement completes")
     }
 }

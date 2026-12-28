@@ -22,6 +22,7 @@ struct PlaybackResource: Sendable {
     var disablesAutoMix: Bool = false
     var isDownloaded: Bool = false
     var channelMix: PlaybackChannelMix = .standard
+    var fileExtension: String? = nil
 
     var isSingAlong: Bool {
         if case .fourChannelSingAlong = channelMix { return true }
@@ -103,17 +104,21 @@ struct PlaybackResource: Sendable {
     /// 实时调节跟唱人声音量（0...1），不递增打断型序号、不清空待执行 Seek。
     func setSingAlongVocalLevel(_ level: Float) {
         let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
+        vocalCommandSequence &+= 1
+        let seq = vocalCommandSequence
         let backend = self.backend
         Task { @PlaybackAudioActor in
-            backend.setSingAlongVocalLevel(clamped)
+            backend.setSingAlongVocalLevel(clamped, vocalSequence: seq)
         }
     }
 
     /// 关闭跟唱时立刻在当前 4 声道流恢复 100% 原唱人声，不覆盖后续跟唱默认/记忆值。
     func restoreFullVocalOnActiveStream() {
+        vocalCommandSequence &+= 1
+        let seq = vocalCommandSequence
         let backend = self.backend
         Task { @PlaybackAudioActor in
-            backend.restoreFullVocalOnActiveStream()
+            backend.restoreFullVocalOnActiveStream(vocalSequence: seq)
         }
     }
 
@@ -151,6 +156,8 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored private var awaitingClockCatchUp = false
     @ObservationIgnored private var catchUpResumeTask: Task<Void, Never>?
+    @ObservationIgnored private var routeSwitchResyncTask: Task<Void, Never>?
+    @ObservationIgnored private var vocalCommandSequence: UInt64 = 0
     @ObservationIgnored var onAdvanced: ((AutoMixHandoff?) -> Void)?
     @ObservationIgnored var onAdvancedResource: ((PlaybackResource?, AutoMixHandoff?) -> Void)?
     @ObservationIgnored var onFinished: (() -> Void)?
@@ -241,13 +248,22 @@ struct PlaybackResource: Sendable {
         }
         notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self, weak backend] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
-            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+            let currentRouteOutputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            let outputs = currentRouteOutputs.map { $0.portType.rawValue }.joined(separator: ",")
             AppLogger.playback.notice("route.change reason=\(reason) outputs=\(outputs, privacy: .public)")
             guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else {
-                // Speaker <-> Headphones switch: freeze lyric extrapolation immediately on MainActor
-                // so the highlight never races ahead while hardware output re-initializes.
-                Task { @MainActor [weak self] in
-                    self?.holdClockForRouteSwitch()
+                let previousOutputs = (note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?
+                    .outputs.map { "\($0.portType.rawValue):\($0.uid)" } ?? []
+                let currentOutputs = currentRouteOutputs.map { "\($0.portType.rawValue):\($0.uid)" }
+                let outputPortChanged = !previousOutputs.isEmpty && previousOutputs != currentOutputs
+                let isExplicitDeviceSwitch = reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue
+                    || reason == AVAudioSession.RouteChangeReason.override.rawValue
+                if outputPortChanged || isExplicitDeviceSwitch {
+                    // Speaker <-> Headphones switch: freeze lyric extrapolation immediately on MainActor
+                    // so the highlight never races ahead while hardware output re-initializes.
+                    Task { @MainActor [weak self] in
+                        self?.holdClockForRouteSwitch()
+                    }
                 }
                 return
             }
@@ -297,13 +313,45 @@ struct PlaybackResource: Sendable {
         }
     }
 
-    private func holdClockForRouteSwitch() {
+    private func holdClockForRouteSwitch(resyncDelay: Duration = .milliseconds(250)) {
         guard hasLoadedItem, isPlaying, !isLoading, error == nil else { return }
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         let held = timelineAnchor.elapsed()
         awaitingClockCatchUp = true
         updateAnchor(baseElapsed: held, rate: 0, duration: duration)
         onTimeChange?()
+        scheduleRouteSwitchResync(generation: generation, delay: resyncDelay)
+    }
+
+    func holdClockForRouteSwitchForTesting(resyncDelay: Duration = .milliseconds(120)) {
+        holdClockForRouteSwitch(resyncDelay: resyncDelay)
+    }
+
+    private func cancelRouteSwitchResync() {
+        routeSwitchResyncTask?.cancel()
+        routeSwitchResyncTask = nil
+    }
+
+    private func scheduleRouteSwitchResync(generation: Int, delay: Duration) {
+        cancelRouteSwitchResync()
+        let backend = self.backend
+        routeSwitchResyncTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled,
+                  self.generation == generation,
+                  self.awaitingClockCatchUp,
+                  self.catchUpResumeTask == nil,
+                  self.playRequested, self.isPlaying, !self.isLoading, self.error == nil else { return }
+            self.routeSwitchResyncTask = nil
+            Task { @PlaybackAudioActor in
+                backend.publishTransportSnapshot(generation: generation)
+            }
+        }
     }
 
     private func cancelCatchUpResume() {
@@ -313,6 +361,7 @@ struct PlaybackResource: Sendable {
 
     private func scheduleCatchUpResume(heldElapsed: Double, audioNow: Double, rate: Double, generation: Int) {
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         guard rate > 0, heldElapsed > audioNow else { return }
         let waitSeconds = min(2.0, max(0.015, (heldElapsed - audioNow) / rate))
         catchUpResumeTask = Task { @MainActor [weak self] in
@@ -397,15 +446,20 @@ struct PlaybackResource: Sendable {
             if rawElapsed >= held {
                 cancelCatchUpResume()
                 resolvedElapsed = rawElapsed
-                if rate > 0 { awaitingClockCatchUp = false }
+                if rate > 0 {
+                    cancelRouteSwitchResync()
+                    awaitingClockCatchUp = false
+                }
             } else if held - rawElapsed > 2.0 {
                 cancelCatchUpResume()
+                cancelRouteSwitchResync()
                 awaitingClockCatchUp = false
                 resolvedElapsed = rawElapsed
             } else if rate > 0 {
                 let audioNow = rawElapsed + max(0, now - snapshot.hostTimestamp) * rate
                 if audioNow >= held {
                     cancelCatchUpResume()
+                    cancelRouteSwitchResync()
                     awaitingClockCatchUp = false
                     resolvedElapsed = duration > 0 ? min(audioNow, duration) : audioNow
                     anchorTimestamp = now
@@ -426,6 +480,7 @@ struct PlaybackResource: Sendable {
             let audioNow = rate > 0 ? rawElapsed + max(0, now - snapshot.hostTimestamp) * rate : rawElapsed
             if rate > 0, audioNow >= predicted {
                 cancelCatchUpResume()
+                cancelRouteSwitchResync()
                 awaitingClockCatchUp = false
                 resolvedElapsed = duration > 0 ? min(audioNow, duration) : audioNow
                 anchorTimestamp = now
@@ -443,6 +498,7 @@ struct PlaybackResource: Sendable {
             }
         } else {
             cancelCatchUpResume()
+            cancelRouteSwitchResync()
             awaitingClockCatchUp = false
             resolvedElapsed = if rate == 0, !previousLoading, !isLoading,
                                  timelineAnchor.rate == 0,
@@ -483,6 +539,7 @@ struct PlaybackResource: Sendable {
         generation = nextGeneration
         autoMixHandoff = nil
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         awaitingClockCatchUp = false
         if snapshot.sequence < preparationSequence {
             let shouldAdvance = playRequested
@@ -529,6 +586,7 @@ struct PlaybackResource: Sendable {
         let hadPreparedResource = preparedResource != nil
         autoMixHandoff = nil
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         awaitingClockCatchUp = false
         preparedResource = nil
         canPreloadNetwork = false
@@ -640,6 +698,7 @@ struct PlaybackResource: Sendable {
         generation += 1
         autoMixHandoff = nil
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         awaitingClockCatchUp = false
         isPlaybackConfirmed = false
         let nextGen = generation
@@ -671,6 +730,7 @@ struct PlaybackResource: Sendable {
     func seek(to seconds: Double, source: SeekSource = .interaction) {
         guard seconds.isFinite, hasLoadedItem else { return }
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         awaitingClockCatchUp = false
         let target = max(0, seconds)
         isCrossfading = false
@@ -711,15 +771,7 @@ struct PlaybackResource: Sendable {
         autoMixHandoff = nil
         let expectedGen = generation
         let nextGen = generation + 1
-        let fallbackElapsed = elapsed
-        let seq = nextTransportSequence()
-        pendingSeek = nil
-        let previous = backendReadyTask
         let backend = self.backend
-
-        await previous?.value
-        try Task.checkCancellation()
-        guard expectedGen == generation else { throw CancellationError() }
 
         let swappedHandler: @MainActor @Sendable (Double) -> Bool = { [weak self] position in
             guard let self, self.generation == expectedGen else { return false }
@@ -752,19 +804,48 @@ struct PlaybackResource: Sendable {
             return wantResume && self.isPlaying
         }
 
-        let finalSnapshot = try await backend.replaceResource(
-            resource: resource,
-            expectedGeneration: expectedGen,
-            nextGeneration: nextGen,
-            sequence: seq,
-            fallbackElapsed: fallbackElapsed,
-            fadesTransition: fadesTransition,
-            onSwapped: swappedHandler
-        )
+        var transportRetryCount = 0
+        while true {
+            while true {
+                try Task.checkCancellation()
+                guard expectedGen == generation else { throw CancellationError() }
+                let seqBeforeWait = commandSequence
+                let previous = backendReadyTask
+                await previous?.value
+                try Task.checkCancellation()
+                guard expectedGen == generation else { throw CancellationError() }
+                if commandSequence == seqBeforeWait && pendingSeek == nil { break }
+            }
 
-        try Task.checkCancellation()
-        if generation == nextGen {
-            apply(snapshot: finalSnapshot)
+            let fallbackElapsed = elapsed
+            let seq = nextTransportSequence()
+            pendingSeek = nil
+
+            do {
+                let finalSnapshot = try await backend.replaceResource(
+                    resource: resource,
+                    expectedGeneration: expectedGen,
+                    nextGeneration: nextGen,
+                    sequence: seq,
+                    fallbackElapsed: fallbackElapsed,
+                    fadesTransition: fadesTransition,
+                    onSwapped: swappedHandler
+                )
+
+                try Task.checkCancellation()
+                if generation == nextGen {
+                    apply(snapshot: finalSnapshot)
+                }
+                return
+            } catch is CancellationError {
+                try Task.checkCancellation()
+                guard expectedGen == generation else { throw CancellationError() }
+                let abortReason = await backend.lastReplacementAbortReason
+                guard abortReason == .interruptedByTransport, transportRetryCount < 16 else {
+                    throw CancellationError()
+                }
+                transportRetryCount += 1
+            }
         }
     }
 
@@ -858,6 +939,9 @@ struct PlaybackResource: Sendable {
         let hadItem = hasLoadedItem
         let frozenElapsed = elapsed
         autoMixHandoff = nil
+        cancelCatchUpResume()
+        cancelRouteSwitchResync()
+        awaitingClockCatchUp = false
         cancelActivation()
         isPlaying = false
         isPlaybackConfirmed = false
@@ -894,6 +978,7 @@ struct PlaybackResource: Sendable {
         resumeAfterInterruption = false
         autoMixHandoff = nil
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         awaitingClockCatchUp = false
         playRequested = false
         cancelActivation()
@@ -945,6 +1030,7 @@ struct PlaybackResource: Sendable {
         generation += 1
         autoMixHandoff = nil
         cancelCatchUpResume()
+        cancelRouteSwitchResync()
         awaitingClockCatchUp = false
         interrupted = false
         resumeAfterInterruption = false

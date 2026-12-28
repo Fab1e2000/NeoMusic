@@ -93,7 +93,7 @@ extension PlaybackAudioBackend {
                     AnalysisInput(id: a, url: currentFile?.url ?? outgoing.url, lease: currentFile),
                     AnalysisInput(id: b, url: nextFile?.url ?? next.url, lease: nextFile), threshold)
                 guard !Task.isCancelled, let self, self.planID == id, !self.isCrossfading, !self.isGaplessArmed else { return }
-                if let elapsed = self.player.currentPlaybackTime, elapsed >= plan.outgoingStartTime {
+                if let elapsed = self.player.enginePlaybackTime ?? self.player.currentPlaybackTime, elapsed >= plan.outgoingStartTime {
                     self.autoMixStatus = "准备完成时已过切入点，使用常规衔接。"
                     self.emitSnapshot(force: true)
                     return
@@ -135,7 +135,8 @@ extension PlaybackAudioBackend {
             return false
         }
         if mixStartHostTime == nil {
-            let remaining = plan.outgoingStartTime - elapsed
+            let engineElapsed = player.enginePlaybackTime ?? elapsed
+            let remaining = plan.outgoingStartTime - engineElapsed
             if remaining > 0.7 { return true }
             guard remaining > 0,
                   (incoming.autoMixDuration ?? 0) > 0,

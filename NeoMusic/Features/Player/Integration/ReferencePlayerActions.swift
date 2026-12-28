@@ -9,7 +9,7 @@ struct AudioFileQualitySpec: Equatable, Sendable {
 
     var isHiRes: Bool {
         guard let sampleRate else { return false }
-        return sampleRate > 48_000
+        return sampleRate > 48_000 && (bitDepth ?? 24) >= 24
     }
 
     var qualityKind: PlayerAudioQuality.Kind {
@@ -39,7 +39,11 @@ struct AudioFileQualitySpec: Equatable, Sendable {
     }
 
     static func losslessFormatName(for url: URL) -> String? {
-        switch url.pathExtension.lowercased() {
+        losslessFormatName(forExtension: url.pathExtension)
+    }
+
+    static func losslessFormatName(forExtension ext: String?) -> String? {
+        switch ext?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "wav": "WAV"
         case "flac": "FLAC"
         case "alac": "ALAC"

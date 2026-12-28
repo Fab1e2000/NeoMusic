@@ -402,7 +402,7 @@ final class NeteaseMusicClient: Sendable {
                     ? value : nil
             }
             return .init(url: url, expiresAt: Date().addingTimeInterval(max(0, (item.expi ?? 300) - 30)),
-                         quality: NeteaseMusicQuality(rawValue: item.level ?? "") ?? candidate,
+                         quality: NeteaseMusicQuality.resolveServerLevel(item.level, fileExtension: item.type, requested: candidate),
                          fileExtension: item.type, byteCount: item.size.flatMap { $0 > 0 ? $0 : nil },
                          checksum: validChecksum)
         }
@@ -466,7 +466,7 @@ final class NeteaseMusicClient: Sendable {
         return .init(
             url: url,
             expiresAt: Date().addingTimeInterval(max(0, (item.expi ?? 300) - 30)),
-            quality: NeteaseMusicQuality(rawValue: item.level ?? "") ?? quality,
+            quality: NeteaseMusicQuality.resolveServerLevel(item.level, fileExtension: item.type, requested: quality),
             fileExtension: item.type,
             byteCount: item.size.flatMap { $0 > 0 ? $0 : nil },
             checksum: validChecksum,

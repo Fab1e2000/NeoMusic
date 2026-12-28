@@ -589,12 +589,18 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
 
     @MainActor func testDownloadSourceFallsBackToRequestedQualityWhenCloudLevelIsMissing() async throws {
         let client = client([
-            #"{"code":200,"data":{"id":88001,"url":"http://m7.music.126.net/cloud.mp3","type":"mp3","level":null,"size":4096}}"#
+            #"{"code":200,"data":{"id":88001,"url":"http://m7.music.126.net/cloud.mp3","type":"mp3","level":null,"size":4096}}"#,
+            #"{"code":200,"data":{"id":88002,"url":"http://m7.music.126.net/cloud.flac","type":"flac","level":null,"size":8192}}"#
         ])
-        let source = try await client.downloadSource(id: 88001, quality: .lossless, credential: saved().credential)
-        XCTAssertEqual(source.type, "mp3")
-        XCTAssertEqual(source.quality, .lossless)
-        XCTAssertEqual(source.size, 4096)
+        let mp3Source = try await client.downloadSource(id: 88001, quality: .lossless, credential: saved().credential)
+        XCTAssertEqual(mp3Source.type, "mp3")
+        XCTAssertEqual(mp3Source.quality, .high)
+        XCTAssertEqual(mp3Source.size, 4096)
+
+        let flacSource = try await client.downloadSource(id: 88002, quality: .lossless, credential: saved().credential)
+        XCTAssertEqual(flacSource.type, "flac")
+        XCTAssertEqual(flacSource.quality, .lossless)
+        XCTAssertEqual(flacSource.size, 8192)
     }
 
     @MainActor func testCloudDownloadPlanningSkipsZeroAlbumIDAndStripsPlaceholderTags() async throws {

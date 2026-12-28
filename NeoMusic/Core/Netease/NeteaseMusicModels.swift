@@ -76,6 +76,34 @@ enum NeteaseMusicQuality: String, Codable, CaseIterable, Sendable {
     var fallbacks: [Self] {
         switch self { case .standard: [.standard]; case .high: [.high, .standard]; case .lossless: [.lossless, .high, .standard]; case .hiRes: [.hiRes, .lossless, .high, .standard] }
     }
+
+    static func resolveServerLevel(_ rawLevel: String?, fileExtension: String?, requested: Self) -> Self {
+        let ext = fileExtension?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isKnownLossy = ext.map { ["mp3", "aac", "ogg", "opus", "wma"].contains($0) } ?? false
+        let normalized = rawLevel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        let parsed: Self? = switch normalized {
+        case "standard", "higher": .standard
+        case "exhigh": .high
+        case "lossless": .lossless
+        case "hires", "jyeffect", "sky", "jymaster": .hiRes
+        default: nil
+        }
+
+        if let parsed {
+            if isKnownLossy, parsed.isLosslessOrHigher {
+                return .high
+            }
+            return parsed
+        }
+        if isKnownLossy, requested.isLosslessOrHigher {
+            return .high
+        }
+        if !normalized.isEmpty, requested.isLosslessOrHigher {
+            return .high
+        }
+        return requested
+    }
 }
 struct NeteaseMusicStream: Sendable {
     let url: URL

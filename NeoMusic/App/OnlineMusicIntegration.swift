@@ -138,12 +138,14 @@ final class OnlineLibraryIntegration {
             }
             let stream = try await music.stream(songID: parts.song)
             if let cached = music.cachedStreamURL(owner: parts.owner, songID: parts.song, stream: stream) {
-                return PlaybackResource(url: cached, quality: stream.quality.rawValue, songID: id)
+                return PlaybackResource(url: cached, quality: stream.quality.rawValue, songID: id,
+                                        fileExtension: stream.fileExtension)
             }
             let cacheConfig = music.streamCacheConfiguration(owner: parts.owner, songID: parts.song, stream: stream)
             return PlaybackResource(url: stream.url, expiresAt: stream.expiresAt, quality: stream.quality.rawValue,
                                     autoMixSource: music.autoMixSource(owner: parts.owner, songID: parts.song, stream: stream),
-                                    streamCache: cacheConfig)
+                                    streamCache: cacheConfig,
+                                    fileExtension: stream.fileExtension)
         }
         container.player.probeSingAlongAvailability = { [weak music, weak container] id in
             #if DEBUG && targetEnvironment(simulator)
@@ -200,7 +202,8 @@ final class OnlineLibraryIntegration {
                     quality: stream.quality.rawValue,
                     songID: id,
                     disablesAutoMix: true,
-                    channelMix: channelMix
+                    channelMix: channelMix,
+                    fileExtension: stream.fileExtension
                 )
             }
             if let cached = music.cachedStreamURL(owner: target.owner, songID: target.songID, stream: stream) {
@@ -209,7 +212,8 @@ final class OnlineLibraryIntegration {
                     quality: stream.quality.rawValue,
                     songID: id,
                     disablesAutoMix: true,
-                    channelMix: channelMix
+                    channelMix: channelMix,
+                    fileExtension: stream.fileExtension
                 )
             }
             let cacheConfig = music.streamCacheConfiguration(owner: target.owner, songID: target.songID, stream: stream)
@@ -220,7 +224,8 @@ final class OnlineLibraryIntegration {
                 songID: id,
                 streamCache: cacheConfig,
                 disablesAutoMix: true,
-                channelMix: channelMix
+                channelMix: channelMix,
+                fileExtension: stream.fileExtension
             )
         }
         container.player.onPlaybackConfirmed = { [weak account, weak container, weak music] song, collection in

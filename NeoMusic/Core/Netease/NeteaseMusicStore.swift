@@ -35,13 +35,19 @@ final class NeteaseMusicStore {
     var wifiQuality: NeteaseMusicQuality = .lossless {
         didSet {
             defaults.set(wifiQuality.rawValue, forKey: AppDefaultsKey.neteaseWiFiQuality)
-            if !isCellular, wifiQuality != oldValue { onQualityChange?() }
+            if !isCellular, wifiQuality != oldValue {
+                invalidateAccompanimentProbes()
+                onQualityChange?()
+            }
         }
     }
     var cellularQuality: NeteaseMusicQuality = .high {
         didSet {
             defaults.set(cellularQuality.rawValue, forKey: AppDefaultsKey.neteaseCellularQuality)
-            if isCellular, cellularQuality != oldValue { onQualityChange?() }
+            if isCellular, cellularQuality != oldValue {
+                invalidateAccompanimentProbes()
+                onQualityChange?()
+            }
         }
     }
     private(set) var isOffline = false
@@ -80,14 +86,59 @@ final class NeteaseMusicStore {
     @ObservationIgnored var writingPlaylistIDs: Set<Int64> = []
     @ObservationIgnored var detailTasks: [Int64: Task<Bool, Never>] = [:]
     @ObservationIgnored var detailTaskModes: [Int64: LoadMode] = [:]
+    struct AccompanimentCacheKey: Hashable, Sendable {
+        let songID: Int64
+        let quality: NeteaseMusicQuality
+    }
+
     enum AccompanimentProbeResult: Sendable {
         case available(NeteaseMusicStream)
         case unavailable
     }
 
+    @MainActor
+    final class AccompanimentProbeInFlight {
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<NeteaseMusicStream?, Error>] = [:]
+        private(set) var isCompleted = false
+
+        func finish(_ result: Result<NeteaseMusicStream?, Error>) {
+            guard !isCompleted else { return }
+            isCompleted = true
+            let pending = waiters.values
+            waiters.removeAll()
+            for continuation in pending {
+                continuation.resume(with: result)
+            }
+        }
+
+        @discardableResult
+        func cancelWaiter(_ id: UUID) -> Bool {
+            guard let continuation = waiters.removeValue(forKey: id) else { return false }
+            continuation.resume(throwing: CancellationError())
+            if waiters.isEmpty, !isCompleted {
+                isCompleted = true
+                task?.cancel()
+                return true
+            }
+            return false
+        }
+
+        func cancelAll() {
+            guard !isCompleted else { return }
+            isCompleted = true
+            task?.cancel()
+            let pending = waiters.values
+            waiters.removeAll()
+            for continuation in pending {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
     @ObservationIgnored var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
     @ObservationIgnored var accompanimentCache: [Int64: AccompanimentProbeResult] = [:]
-    @ObservationIgnored var accompanimentProbeTasks: [Int64: Task<NeteaseMusicStream?, Error>] = [:]
+    @ObservationIgnored var accompanimentProbeTasks: [AccompanimentCacheKey: AccompanimentProbeInFlight] = [:]
     @ObservationIgnored var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
@@ -199,7 +250,10 @@ final class NeteaseMusicStore {
         let previous = playbackQuality
         isCellular = cellular
         AppLogger.network.notice("network.state offline=\(self.isOffline) cellular=\(cellular)")
-        if playbackQuality != previous { onNetworkQualityChange?() }
+        if playbackQuality != previous {
+            invalidateAccompanimentProbes()
+            onNetworkQualityChange?()
+        }
     }
 
     nonisolated static func classifyNetworkPath(
@@ -279,7 +333,7 @@ final class NeteaseMusicStore {
         confirmedLikes = []; confirmedLikeDates = [:]; hasCompleteLikes = false; individuallyKnownLikes = []
         playlists = []; songs = [:]; playlistTracks = [:]; likedIDs = []; likedAt = [:]; lyricCache = [:]
         accompanimentCache.removeAll()
-        accompanimentProbeTasks.values.forEach { $0.cancel() }
+        accompanimentProbeTasks.values.forEach { $0.cancelAll() }
         accompanimentProbeTasks.removeAll()
         details = [:]; restoredPlaylists = []; detailDates = [:]; failedLoads = [:]; refreshedAt = nil; morePlaylistIDs = []
         isLoading = false; loadingPlaylists = []; playlistErrors = [:]; error = nil; onChange?()

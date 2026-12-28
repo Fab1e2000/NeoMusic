@@ -495,5 +495,231 @@ extension PlaybackTests {
         container.player.play([localMP3Song], from: "本地", shuffled: false)
         await container.player.waitForResourceResolution()
         XCTAssertNil(actions.audioQuality(for: localMP3Track))
+
+        // P6: Even if API/record quality claims hiRes/lossless, a confirmed non-lossless file (MP3) must hide the badge.
+        resolvedURL = mp3URL
+        resolvedQuality = NeteaseMusicQuality.hiRes.rawValue
+        resolvedDownloaded = false
+        container.player.play([onlineSong], from: "在线", shuffled: false)
+        await container.player.waitForResourceResolution()
+        XCTAssertNil(actions.audioQuality(for: onlineTrack))
+
+        resolvedURL = mp3URL
+        resolvedQuality = NeteaseMusicQuality.hiRes.rawValue
+        resolvedDownloaded = true
+        container.player.play([onlineSong], from: "已下载", shuffled: false)
+        await container.player.waitForResourceResolution()
+        XCTAssertNil(actions.audioQuality(for: onlineTrack))
+
+        // M6: Inspected spec takes precedence over mismatched API level so badge title matches popup detail.
+        resolvedURL = flacURL
+        resolvedQuality = NeteaseMusicQuality.hiRes.rawValue
+        resolvedDownloaded = true
+        container.player.play([onlineSong], from: "已下载", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let mismatchedHiRes = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(mismatchedHiRes.kind, .lossless)
+        XCTAssertEqual(mismatchedHiRes.title, "无损")
+        XCTAssertEqual(mismatchedHiRes.detail, "已下载 · 16-bit/44.1 kHz FLAC")
+
+        resolvedURL = hiResWavURL
+        resolvedQuality = NeteaseMusicQuality.lossless.rawValue
+        resolvedDownloaded = false
+        container.player.play([onlineSong], from: "在线", shuffled: false)
+        await container.player.waitForResourceResolution()
+        let mismatchedLossless = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(mismatchedLossless.kind, .hiRes)
+        XCTAssertEqual(mismatchedLossless.title, "高解析度无损")
+        XCTAssertEqual(mismatchedLossless.detail, "在线播放 · 32-bit/96 kHz WAV")
+
+        // M6: 16-bit/96 kHz & 24-bit/48 kHz are lossless; 24-bit/96 kHz is hi-res.
+        XCTAssertFalse(AudioFileQualitySpec(formatName: "FLAC", sampleRate: 48_000, bitDepth: 24).isHiRes)
+        XCTAssertFalse(AudioFileQualitySpec(formatName: "FLAC", sampleRate: 96_000, bitDepth: 16).isHiRes)
+        XCTAssertTrue(AudioFileQualitySpec(formatName: "FLAC", sampleRate: 96_000, bitDepth: 24).isHiRes)
+        XCTAssertTrue(AudioFileQualitySpec(formatName: "FLAC", sampleRate: 96_000, bitDepth: nil).isHiRes)
+
+        // M6: Uncached remote URL without file extension falls back to PlaybackResource.fileExtension.
+        container.player.loadedResourceURL = URL(string: "https://cdn.example.com/stream?id=888")
+        container.player.loadedAudioFileURL = nil
+        container.player.loadedResourceFileExtension = "flac"
+        container.player.actualQuality = NeteaseMusicQuality.lossless.rawValue
+        container.player.isPlayingDownloadedResource = false
+        let extensionFallback = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(extensionFallback.title, "无损")
+        XCTAssertEqual(extensionFallback.detail, "在线播放 · FLAC")
+    }
+
+    @MainActor func testNeteaseServerLevelResolutionNeverUpgradesLossyStreamsToLossless() async throws {
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel("higher", fileExtension: "mp3", requested: .hiRes), .standard)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel("none", fileExtension: "mp3", requested: .lossless), .high)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel(nil, fileExtension: "mp3", requested: .hiRes), .high)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel("dolby", fileExtension: "m4a", requested: .hiRes), .high)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel("jymaster", fileExtension: "flac", requested: .hiRes), .hiRes)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel("sky", fileExtension: "flac", requested: .lossless), .hiRes)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel("jyeffect", fileExtension: "mp3", requested: .hiRes), .high)
+        XCTAssertEqual(NeteaseMusicQuality.resolveServerLevel(nil, fileExtension: "flac", requested: .lossless), .lossless)
+
+        let streamReply = #"{"code":200,"data":[{"id":42,"url":"https://cdn.example.com/42.mp3","expi":1200,"level":"higher","type":"mp3","size":1024}]}"#
+        let downloadReply = #"{"code":200,"data":{"id":42,"url":"https://cdn.example.com/42.mp3","level":"higher","type":"mp3","size":1024}}"#
+        let session = NeteaseReplySequenceProtocol.session([streamReply, downloadReply])
+        defer { session.invalidateAndCancel() }
+        let client = NeteaseMusicClient(transport: NeteaseAccountClient(session: session))
+        let credential = try NeteaseCredential(musicU: "token", csrf: "csrf")
+
+        let stream = try await client.stream(id: 42, quality: .hiRes, credential: credential)
+        XCTAssertFalse(stream.quality.isLosslessOrHigher)
+        XCTAssertEqual(stream.quality, .standard)
+        XCTAssertEqual(stream.fileExtension, "mp3")
+
+        let download = try await client.downloadSource(id: 42, quality: .lossless, credential: credential)
+        XCTAssertFalse(download.quality.isLosslessOrHigher)
+        XCTAssertEqual(download.quality, .standard)
+    }
+
+    @MainActor func testAccompanimentProbeInvalidatesOnQualityChangeAndSupportsIndependentCancellation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "accompany-probe-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let suite = "AccompanimentProbeTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class MockState: @unchecked Sendable {
+            let lock = NSLock()
+            var requestCount = 0
+            var stopCount = 0
+            var shouldHang = false
+            var responseJSON = ""
+            var onStart: (() -> Void)?
+        }
+        let state = MockState()
+        AccompanimentProbeTestProtocol.handler = { request in
+            state.lock.lock()
+            state.requestCount += 1
+            let hang = state.shouldHang
+            let json = state.responseJSON
+            let onStart = state.onStart
+            state.lock.unlock()
+            onStart?()
+            return hang ? nil : Data(json.utf8)
+        }
+        AccompanimentProbeTestProtocol.onStop = {
+            state.lock.lock()
+            state.stopCount += 1
+            state.lock.unlock()
+        }
+        defer {
+            AccompanimentProbeTestProtocol.handler = nil
+            AccompanimentProbeTestProtocol.onStop = nil
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AccompanimentProbeTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        let store = NeteaseMusicStore(
+            client: NeteaseMusicClient(transport: transport),
+            directory: tempDir,
+            defaults: defaults,
+            networkTypeDebounce: .zero
+        )
+        let saved = NeteaseSavedSession(
+            profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+            credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+        )
+        await store.activate(saved, refresh: false)
+        store.wifiQuality = .lossless
+        store.cellularQuality = .high
+        store.updateNetworkType(isCellular: false)
+
+        // 1. Quality change invalidates accompanimentCache so the new quality triggers a fresh probe.
+        state.lock.withLock {
+            state.responseJSON = #"{"code":200,"data":[{"id":100,"url":"https://cdn.example.com/100-lossless.flac","expi":1200,"level":"lossless","type":"flac","accompany":true}]}"#
+        }
+        let first = try await store.probeAccompaniment(songID: 100)
+        XCTAssertEqual(first?.url.absoluteString, "https://cdn.example.com/100-lossless.flac")
+        let cachedHit = try await store.probeAccompaniment(songID: 100)
+        XCTAssertEqual(cachedHit?.url.absoluteString, "https://cdn.example.com/100-lossless.flac")
+        XCTAssertEqual(state.lock.withLock { state.requestCount }, 1)
+
+        state.lock.withLock {
+            state.responseJSON = #"{"code":200,"data":[{"id":100,"url":"https://cdn.example.com/100-hires.flac","expi":1200,"level":"hires","type":"flac","accompany":true}]}"#
+        }
+        store.wifiQuality = .hiRes
+        let afterQualityChange = try await store.probeAccompaniment(songID: 100)
+        XCTAssertEqual(afterQualityChange?.url.absoluteString, "https://cdn.example.com/100-hires.flac")
+        XCTAssertEqual(state.lock.withLock { state.requestCount }, 2)
+
+        // 2. Network switch (Wi-Fi -> Cellular) also invalidates accompanimentCache.
+        state.lock.withLock {
+            state.responseJSON = #"{"code":200,"data":[{"id":100,"url":"https://cdn.example.com/100-exhigh.mp3","expi":1200,"level":"exhigh","type":"mp3","accompany":true}]}"#
+        }
+        store.updateNetworkType(isCellular: true)
+        let afterNetworkSwitch = try await store.probeAccompaniment(songID: 100)
+        XCTAssertEqual(afterNetworkSwitch?.url.absoluteString, "https://cdn.example.com/100-exhigh.mp3")
+        XCTAssertEqual(state.lock.withLock { state.requestCount }, 3)
+
+        // 3. Cancelling one waiter exits immediately without blocking; cancelling the last waiter cancels the underlying request.
+        let started = expectation(description: "hanging accompaniment request started")
+        state.lock.withLock {
+            state.shouldHang = true
+            state.stopCount = 0
+            state.onStart = { started.fulfill() }
+        }
+
+        let waiter1 = Task { try await store.probeAccompaniment(songID: 200) }
+        await fulfillment(of: [started], timeout: 2.0)
+        let waiter2 = Task { try await store.probeAccompaniment(songID: 200) }
+        let probeKey = NeteaseMusicStore.AccompanimentCacheKey(songID: 200, quality: store.playbackQuality)
+        for _ in 0..<20 where (store.accompanimentProbeTasks[probeKey]?.waiters.count ?? 0) < 2 {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.accompanimentProbeTasks[probeKey]?.waiters.count, 2)
+
+        waiter1.cancel()
+        do {
+            _ = try await waiter1.value
+            XCTFail("Expected CancellationError for waiter1")
+        } catch is CancellationError {}
+        // waiter2 is still active, so the shared underlying request must NOT have been stopped yet.
+        XCTAssertEqual(state.lock.withLock { state.stopCount }, 0)
+
+        waiter2.cancel()
+        do {
+            _ = try await waiter2.value
+            XCTFail("Expected CancellationError for waiter2")
+        } catch is CancellationError {}
+
+        for _ in 0..<40 where state.lock.withLock({ state.stopCount }) == 0 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertGreaterThan(state.lock.withLock { state.stopCount }, 0)
+        XCTAssertNil(store.accompanimentProbeTasks[probeKey])
+    }
+}
+
+private final class AccompanimentProbeTestProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) -> Data?)?
+    nonisolated(unsafe) static var onStop: (() -> Void)?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let data = Self.handler?(request) else { return }
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        Self.onStop?()
     }
 }

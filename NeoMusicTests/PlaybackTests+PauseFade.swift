@@ -35,40 +35,47 @@ extension PlaybackTests {
         engine.prepareNext(url: songB)
         engine.crossfadeDuration = 5
 
-        // After the 34ms micro-fade finishes, the underlying player node MUST be paused in warm standby (volume == 0).
+        // After the 34ms micro-fade finishes, output must be silenced in warm standby (engine still running).
         var enteredWarmStandby = false
         for _ in 0..<40 {
             let state = await Task { @PlaybackAudioActor in
-                (backend.player.rate, backend.graph.masterVolume, backend.graph.engine.isRunning)
+                (
+                    backend.player.rate,
+                    backend.graph.outputVolume,
+                    backend.graph.engine.isRunning,
+                    backend.graph.engine.isInManualRenderingMode,
+                    backend.graph.spatialOutput.isRunning
+                )
             }.value
-            if state.0 == 0 && state.1 == 0 && state.2 {
+            let outputSilenced = state.3 ? (!state.4 && state.1 == 0) : (state.0 == 0 && state.1 == 0)
+            if outputSilenced && state.2 {
                 enteredWarmStandby = true
                 break
             }
             try await Task.sleep(for: .milliseconds(15))
         }
-        XCTAssertTrue(enteredWarmStandby, "Concurrent prepareNext during pause micro-fade must not abort player.pause()")
+        XCTAssertTrue(enteredWarmStandby, "Concurrent prepareNext during pause micro-fade must not abort standby pause")
 
-        // Standby timer (3.0s) must stop AVAudioEngine and restore masterVolume to 1.
+        // Standby timer (3.0s) must stop AVAudioEngine and restore output/master volume to 1.
         var exitedStandby = false
         for _ in 0..<180 {
             let state = await Task { @PlaybackAudioActor in
-                (backend.graph.engine.isRunning, backend.graph.masterVolume)
+                (backend.graph.engine.isRunning, backend.graph.masterVolume, backend.graph.outputVolume)
             }.value
-            if !state.0 && state.1 == 1 {
+            if !state.0 && state.1 == 1 && state.2 == 1 {
                 exitedStandby = true
                 break
             }
             try await Task.sleep(for: .milliseconds(25))
         }
-        XCTAssertTrue(exitedStandby, "Warm standby must pause AVAudioEngine after timeout and restore masterVolume")
+        XCTAssertTrue(exitedStandby, "Warm standby must pause AVAudioEngine after timeout and restore volume")
 
         // Resuming playback must fade back to full volume cleanly.
         engine.play()
         var resumedFullVolume = false
         for _ in 0..<100 {
             let ok = await Task { @PlaybackAudioActor in
-                backend.player.rate > 0 && backend.graph.masterVolume >= 0.99
+                backend.player.rate > 0 && backend.graph.outputVolume >= 0.99 && backend.graph.masterVolume >= 0.99
             }.value
             if ok { resumedFullVolume = true; break }
             try await Task.sleep(for: .milliseconds(20))
@@ -179,18 +186,26 @@ extension PlaybackTests {
         engine.pause()
         try await Task.sleep(for: .milliseconds(5))
         let midFade = await Task { @PlaybackAudioActor in
-            (backend.graph.masterVolume, backend.mixStartHostTime != nil)
+            (backend.graph.outputVolume, backend.mixStartHostTime != nil)
         }.value
         if midFade.0 > 0 {
-            XCTAssertTrue(midFade.1, "AutoMix must not reset outgoing deck back to 100% while masterVolume is still audible")
+            XCTAssertTrue(midFade.1, "AutoMix must not reset outgoing deck back to 100% while outputVolume is still audible")
         }
 
         var settled = false
         for _ in 0..<60 {
             let state = await Task { @PlaybackAudioActor in
-                (backend.player.rate, backend.incoming.rate, backend.mixStartHostTime == nil, backend.graph.masterVolume)
+                (
+                    backend.player.rate,
+                    backend.incoming.rate,
+                    backend.mixStartHostTime == nil,
+                    backend.graph.engine.isInManualRenderingMode,
+                    backend.graph.spatialOutput.isRunning,
+                    backend.graph.masterVolume
+                )
             }.value
-            if state.0 == 0 && state.1 == 0 && state.2 && state.3 == 0 {
+            let outputStopped = state.3 ? !state.4 : state.5 == 0
+            if state.0 == 0 && state.1 == 0 && state.2 && outputStopped {
                 settled = true
                 break
             }

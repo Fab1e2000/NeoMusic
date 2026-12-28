@@ -497,7 +497,10 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testRepeatAndManualQueueConfirmation() {
-        let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 1)
+        let suite = "PlaybackTests.RepeatConfirm.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 1, defaults: defaults)
         model.skipForward()
         XCTAssertEqual(model.currentIndex, 0)
         model.appendLater([song("c")])
