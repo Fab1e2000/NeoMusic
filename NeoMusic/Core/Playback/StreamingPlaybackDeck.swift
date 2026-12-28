@@ -72,11 +72,19 @@ import Foundation
         guard !isLoading else { return nil }
         if let finishedPosition { return finishedPosition }
         guard let raw = audio?.progress else { return nil }
-        if rate > 0 {
-            let lead = min(graph.bufferedLeadSeconds, max(0, raw - currentSeekAnchor))
-            return raw - lead
-        }
-        return raw
+        // Decoder state can change before the renderer drains or stops.
+        guard wantsPlayback else { return raw }
+        return max(currentSeekAnchor, raw - graph.bufferedLeadSeconds)
+    }
+
+    var audibleStart: Double {
+        localNode?.audibleStart ?? currentSeekAnchor
+    }
+
+    func inheritAudibleStart(from outgoing: StreamingPlaybackDeck) {
+        // Queued samples before the incoming segment still belong to this song.
+        currentSeekAnchor = outgoing.audibleStart
+        localNode?.audibleStart = currentSeekAnchor
     }
 
     var playbackDuration: Double? {
@@ -468,15 +476,15 @@ import Foundation
         return false
     }
 
-    func pause() {
+    func pause(at position: Double? = nil) {
         let wasPlaying = wantsPlayback
         if wasPlaying, localNode == nil, finishedPosition == nil, graph.bufferedLeadSeconds > 0 {
-            pausedPosition = currentPlaybackTime
+            pausedPosition = position ?? currentPlaybackTime
         }
         wantsPlayback = false
         renderGate?.deactivate()
         if let localNode {
-            localNode.pause()
+            localNode.pause(at: position)
             onChange?()
             return
         }

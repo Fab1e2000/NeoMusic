@@ -13,6 +13,7 @@
     private let totalFrames: AVAudioFramePosition
 
     private var anchoredFrame: AVAudioFramePosition = 0
+    var audibleStart: Double = 0
     private var pausedTime: Double?
     private var finished = false
     private var isPlayingState = false
@@ -56,21 +57,9 @@
     }
 
     var currentTime: Double? {
-        guard sampleRate > 0 else { return nil }
-        if finished { return duration }
-        if let pausedTime { return pausedTime }
-        if isPlayingState, graph.engine.isRunning,
-           let nodeTime = playerNode.lastRenderTime,
-           nodeTime.isSampleTimeValid,
-           let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
-           playerTime.sampleTime >= 0
-        {
-            lastRenderedFrame = anchoredFrame + min(totalFrames - anchoredFrame, playerTime.sampleTime)
-            let rawSeconds = Double(lastRenderedFrame) / sampleRate
-            let minAnchorSeconds = Double(anchoredFrame) / sampleRate
-            return max(minAnchorSeconds, rawSeconds - graph.bufferedLeadSeconds)
-        }
-        return Double(lastRenderedFrame) / sampleRate
+        guard let raw = engineTime else { return nil }
+        guard isPlayingState, !finished, pausedTime == nil else { return raw }
+        return max(audibleStart, raw - graph.bufferedLeadSeconds)
     }
 
     init(file: AVAudioFile, graph: SharedAudioGraph, volume: Float, initialPosition: Double,
@@ -102,7 +91,7 @@
             AVAudioFramePosition((Self.clampedSeconds($0, duration: Double(totalFrames) / sampleRate) * sampleRate).rounded())
         }
         pausedTime = nil
-        if finished || (totalFrames > 0 && (lastRenderedFrame >= totalFrames || (resumeFrame ?? 0) >= totalFrames)) {
+        if finished || (totalFrames > 0 && (resumeFrame ?? lastRenderedFrame) >= totalFrames) {
             scheduleFrom(frame: 0, startPlaying: true, atHostTime: hostTime)
             return
         }
@@ -134,9 +123,9 @@
         return anchorHostTime + AVAudioTime.hostTime(forSeconds: remainingSeconds)
     }
 
-    func pause() {
+    func pause(at position: Double? = nil) {
         wantsPlayback = false
-        let current = currentTime
+        let current = position ?? currentTime
         graph.withEngineLock {
             playerNode.pause()
         }
@@ -236,6 +225,7 @@
             }
         }
         anchoredFrame = min(max(0, frame), totalFrames)
+        audibleStart = Double(anchoredFrame) / sampleRate
         lastRenderedFrame = anchoredFrame
         finished = false
         needsReschedule = false

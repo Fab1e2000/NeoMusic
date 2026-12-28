@@ -449,6 +449,30 @@
         }
     }
 
+    var outputVolume: Float {
+        get {
+            engine.isInManualRenderingMode ? spatialOutput.volume : masterVolume
+        }
+        set {
+            let clamped = min(max(newValue, 0), 1)
+            if engine.isInManualRenderingMode {
+                spatialOutput.volume = clamped
+            } else {
+                masterVolume = clamped
+            }
+        }
+    }
+
+    func pauseHoldingBuffer() -> Bool {
+        guard engine.isInManualRenderingMode else { return false }
+        return spatialOutput.pauseHoldingBuffer()
+    }
+
+    func resumeHoldingBuffer() -> Bool {
+        guard engine.isInManualRenderingMode else { return false }
+        return spatialOutput.resumeHoldingBuffer()
+    }
+
     func startIfNeeded() throws {
         try startOutputIfNeeded(didStartEngine: ensureEngineRunning())
     }

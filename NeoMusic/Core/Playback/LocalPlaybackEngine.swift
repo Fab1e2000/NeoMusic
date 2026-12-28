@@ -307,6 +307,7 @@ struct PlaybackResource: Sendable {
         if snapshot.sequence < commandSequence { return }
 
         let previousDuration = duration
+        let previouslyConfirmed = isPlaybackConfirmed
         let previousLoading = isLoading
         let previousCrossfading = isCrossfading
         let previousAutoMixHandoff = autoMixHandoff
@@ -350,7 +351,7 @@ struct PlaybackResource: Sendable {
         let autoMixHandoffChanged = (previousAutoMixHandoff == nil) != (autoMixHandoff == nil)
             || previousAutoMixHandoff?.startedAt != autoMixHandoff?.startedAt
         if previousDuration != duration || previousLoading != isLoading || previousCrossfading != isCrossfading
-            || autoMixHandoffChanged || previousError != error {
+            || previouslyConfirmed != isPlaybackConfirmed || autoMixHandoffChanged || previousError != error {
             onStateChange?()
         } else {
             onTimeChange?()
@@ -607,8 +608,8 @@ struct PlaybackResource: Sendable {
                 self.isCrossfading = false
                 self.isLoading = false
                 self.isPlaying = true
-                self.isPlaybackConfirmed = true
-                self.updateAnchor(baseElapsed: position, rate: 1, duration: self.duration)
+                // Keep the outgoing clock until the timestamped post-swap snapshot arrives.
+                // The main actor may run this callback well after the audio actor sampled position.
                 self.onStateChange?()
                 return true
             }

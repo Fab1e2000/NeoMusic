@@ -92,6 +92,85 @@ final class SpatialAudioOutputTests: XCTestCase {
         XCTAssertGreaterThan(output.bufferedLeadSeconds, 0.2)
     }
 
+    func testSlowSeekRequiresFutureStartAndRejectsMissedRetry() throws {
+        let first = try XCTUnwrap(SingAlongHandoff.nextSeek(
+            live: 24.5487, ready: 23.8873, attempts: 0, previousDuration: 0, duration: 120
+        ))
+        XCTAssertEqual(first, 24.5487)
+        let retry = try XCTUnwrap(SingAlongHandoff.nextSeek(
+            live: 24.826, ready: first, attempts: 1, previousDuration: 0.271, duration: 120
+        ))
+        let liveAfterSeek = 24.826 + 0.331
+        XCTAssertGreaterThan(retry, liveAfterSeek)
+        XCTAssertNil(try SingAlongHandoff.nextSeek(
+            live: liveAfterSeek, ready: retry, attempts: 2, previousDuration: 0.331, duration: 120
+        ))
+        XCTAssertThrowsError(try SingAlongHandoff.nextSeek(
+            live: retry + 0.28, ready: retry, attempts: 2, previousDuration: 0.8, duration: 120
+        ))
+    }
+
+    func testTimelineDoesNotAdvanceBeforeAudibleStartSeekOrResume() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for channels: UInt16 in [2, 4] {
+            let url = try makeToneWAV(in: dir, name: "prime-\(channels).wav", seconds: 8, channels: channels)
+            try await Task { @PlaybackAudioActor in
+                let backend = PlaybackAudioBackend()
+                let snapshots = Mutex<[PlaybackBackendSnapshot]>([])
+                backend.bootstrap(onSnapshot: { snapshot in
+                    snapshots.withLock { $0.append(snapshot) }
+                }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+                defer { backend.shutdown() }
+                let mix: PlaybackChannelMix = channels == 4 ? .fourChannelSingAlong(initialVocalLevel: 0.4) : .standard
+                backend.load(resource: PlaybackResource(url: url, channelMix: mix), next: nil,
+                             position: 0, generation: 1, sequence: 1)
+                backend.play(generation: 1, sequence: 2)
+                for sequence: UInt64 in [2, 3, 5] {
+                    var start = 0.0
+                    if sequence == 3 {
+                        start = 3
+                        backend.seek(to: start, generation: 1, sequence: 3)
+                    } else if sequence == 5 {
+                        let before = try XCTUnwrap(backend.player.currentPlaybackTime)
+                        backend.pause(generation: 1, sequence: 4)
+                        for _ in 0..<100 where backend.graph.spatialOutput.isRunning {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        start = try XCTUnwrap(backend.player.currentPlaybackTime)
+                        XCTAssertEqual(start, before, accuracy: 0.05)
+                        backend.play(generation: 1, sequence: 5)
+                    }
+                    try await backend.player.waitUntilReady()
+                    if sequence != 5 {
+                        let first = try XCTUnwrap(backend.player.currentPlaybackTime)
+                        XCTAssertEqual(first, start, accuracy: 0.06)
+                        let rate = backend.effectivePlaybackRate(at: start)
+                        let anchor = PlaybackTimelineAnchor(baseElapsed: start, hostTimestamp: 10, rate: rate, duration: 8)
+                        XCTAssertEqual(anchor.elapsed(at: 10.55), start)
+                    }
+                    for _ in 0..<150 {
+                        if let last = snapshots.withLock({ $0.last }),
+                           last.playbackRate > 0 {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    let samples = snapshots.withLock { $0.filter { $0.sequence == sequence } }
+                    XCTAssertGreaterThan(samples.last?.playbackRate ?? 0, 0)
+                    if sequence == 5 {
+                        // Hot pause resumes immediately at rate 1 with no priming stall; verify real audio advances.
+                        try await Task.sleep(for: .milliseconds(150))
+                        XCTAssertGreaterThan(try XCTUnwrap(backend.player.currentPlaybackTime), start + 0.05)
+                    } else {
+                        XCTAssertFalse(samples.contains { ($0.elapsed ?? start) <= start && $0.playbackRate > 0 })
+                        XCTAssertGreaterThan(samples.last?.elapsed ?? 0, start)
+                    }
+                }
+            }.value
+        }
+    }
+
     func testPauseClearsLeadAndResumesAtAudiblePosition() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -114,10 +193,11 @@ final class SpatialAudioOutputTests: XCTestCase {
                     try await Task.sleep(for: .milliseconds(5))
                 }
                 let frozen = backend.player.currentPlaybackTime ?? -2
-                let standby = backend.graph.engine.isRunning && backend.graph.bufferedLeadSeconds == 0
+                let holding = backend.graph.engine.isRunning && backend.graph.spatialOutput.isHoldingPausedBuffer
                 backend.play(generation: 1, sequence: 4)
                 try await backend.player.waitUntilReady()
-                return (lead, heard, frozen, standby, backend.player.currentPlaybackTime ?? -3)
+                let resumed = backend.player.currentPlaybackTime ?? -3
+                return (lead, heard, frozen, holding, resumed)
             }.value
             XCTAssertGreaterThan(state.0, 0.2)
             XCTAssertEqual(state.1, state.2, accuracy: 0.15)
@@ -236,7 +316,11 @@ final class SpatialAudioOutputTests: XCTestCase {
             singBackend.load(resource: original, next: nil, position: 0, generation: 1, sequence: 1)
             singBackend.play(generation: 1, sequence: 2)
             try await singBackend.player.waitUntilReady()
-            try await Task.sleep(for: .milliseconds(80))
+            for _ in 0..<150 {
+                if singBackend.effectivePlaybackRate(at: singBackend.player.currentPlaybackTime) > 0 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertGreaterThan(singBackend.effectivePlaybackRate(at: singBackend.player.currentPlaybackTime), 0)
 
             recordedSnapshots.withLock { $0.removeAll() }
             let acc = PlaybackResource(
@@ -246,6 +330,8 @@ final class SpatialAudioOutputTests: XCTestCase {
                 disablesAutoMix: true,
                 channelMix: .fourChannelSingAlong(initialVocalLevel: 0.5)
             )
+            let preOnElapsed = try XCTUnwrap(singBackend.player.currentPlaybackTime)
+            let preOnTime = ProcessInfo.processInfo.systemUptime
             let onSnap = try await singBackend.replaceResource(
                 resource: acc,
                 expectedGeneration: 1,
@@ -255,9 +341,15 @@ final class SpatialAudioOutputTests: XCTestCase {
                 fadesTransition: true,
                 onSwapped: { _ in true }
             )
+            XCTAssertEqual(
+                try XCTUnwrap(onSnap.elapsed) - preOnElapsed,
+                onSnap.hostTimestamp - preOnTime, accuracy: 0.06
+            )
             singBackend.setSingAlongVocalLevel(0.2)
             try await Task.sleep(for: .milliseconds(40))
 
+            let preOffElapsed = try XCTUnwrap(singBackend.player.currentPlaybackTime)
+            let preOffTime = ProcessInfo.processInfo.systemUptime
             let offSnap = try await singBackend.replaceResource(
                 resource: original,
                 expectedGeneration: 2,
@@ -266,6 +358,10 @@ final class SpatialAudioOutputTests: XCTestCase {
                 fallbackElapsed: 0.3,
                 fadesTransition: true,
                 onSwapped: { _ in true }
+            )
+            XCTAssertEqual(
+                try XCTUnwrap(offSnap.elapsed) - preOffElapsed,
+                offSnap.hostTimestamp - preOffTime, accuracy: 0.06
             )
             return (
                 onSnap.playbackRate,

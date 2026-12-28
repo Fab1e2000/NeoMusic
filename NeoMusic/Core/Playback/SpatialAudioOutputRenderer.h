@@ -18,6 +18,8 @@ typedef AVAudioFrameCount (^SpatialAudioRenderPullBlock)(
 @property (nonatomic, readonly) AVAudioSpatializationFormats allowedAudioSpatializationFormats;
 @property (nonatomic, readonly) BOOL delaysRateChangeUntilHasSufficientMediaData;
 @property (nonatomic, readonly) BOOL isRunning;
+@property (nonatomic, readonly) BOOL isHoldingPausedBuffer;
+@property (nonatomic) float volume;
 
 - (instancetype)initWithSampleRate:(double)sampleRate
              maximumFramesPerSlice:(AVAudioFrameCount)maxFrames
@@ -25,6 +27,8 @@ typedef AVAudioFrameCount (^SpatialAudioRenderPullBlock)(
 - (instancetype)init NS_UNAVAILABLE;
 
 - (BOOL)startAndReturnError:(NSError * _Nullable * _Nullable)outError;
+- (BOOL)pauseHoldingBuffer;
+- (BOOL)resumeHoldingBuffer;
 - (void)pauseWithTailDrain:(BOOL)drainTail;
 - (void)flush;
 - (void)stop;

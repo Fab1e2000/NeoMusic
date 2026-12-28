@@ -45,6 +45,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     AVAudioFrameCount _fadeInTotalFrames;
     AVAudioFrameCount _fadeInAppliedFrames;
     BOOL _running;
+    BOOL _pausedHoldingBuffer;
     BOOL _drainingTail;
     BOOL _requestingMediaData;
     uint64_t _stateEpoch;
@@ -58,7 +59,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     _Atomic(uint8_t) _anchorValid;
 
     _Atomic(int64_t) _atomicEnqueuedFrames;
+    _Atomic(int64_t) _atomicResumeFrames;
     _Atomic(uint8_t) _atomicRunning;
+    _Atomic(uint8_t) _atomicHoldingPausedBuffer;
     _Atomic(uint8_t) _atomicDrainingTail;
 }
 
@@ -87,7 +90,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     atomic_init(&_anchorHostTime, 0);
     atomic_init(&_anchorValid, 0);
     atomic_init(&_atomicEnqueuedFrames, 0);
+    atomic_init(&_atomicResumeFrames, 0);
     atomic_init(&_atomicRunning, 0);
+    atomic_init(&_atomicHoldingPausedBuffer, 0);
     atomic_init(&_atomicDrainingTail, 0);
 
     _historyCapacity = MAX((int64_t)ceil(_sampleRate * 0.65), _maxFrames);
@@ -180,6 +185,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 
     AVSampleBufferAudioRenderer *renderer = [[AVSampleBufferAudioRenderer alloc] init];
     renderer.allowedAudioSpatializationFormats = AVAudioSpatializationFormatMonoStereoAndMultichannel;
+    renderer.volume = 1.0f;
     [_synchronizer addRenderer:renderer];
     _renderer = renderer;
 
@@ -195,8 +201,18 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             return;
         }
         dispatch_async(strongSelf->_pumpQueue, ^{
-            if (strongSelf->_renderer == source && strongSelf->_running && !strongSelf->_drainingTail) {
+            if (strongSelf->_renderer != source) {
+                return;
+            }
+            if (strongSelf->_running && !strongSelf->_drainingTail) {
                 [strongSelf recoverOutputLocked:NO];
+            } else if (strongSelf->_pausedHoldingBuffer) {
+                strongSelf->_pausedHoldingBuffer = NO;
+                atomic_store_explicit(&strongSelf->_atomicHoldingPausedBuffer, 0, memory_order_release);
+                strongSelf->_resumeTime = kCMTimeZero;
+                atomic_store_explicit(&strongSelf->_atomicResumeFrames, 0, memory_order_release);
+                [strongSelf setEnqueuedFramesLocked:0];
+                [strongSelf clearAnchor];
             }
         });
     }];
@@ -222,6 +238,31 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     return atomic_load_explicit(&_atomicRunning, memory_order_acquire) != 0;
 }
 
+- (BOOL)isHoldingPausedBuffer {
+    __block BOOL holding = NO;
+    [self runOnPumpQueueSync:^{
+        holding = self->_pausedHoldingBuffer;
+    }];
+    return holding;
+}
+
+- (float)volume {
+    __block float value = 1.0f;
+    [self runOnPumpQueueSync:^{
+        value = self->_renderer ? self->_renderer.volume : 1.0f;
+    }];
+    return value;
+}
+
+- (void)setVolume:(float)volume {
+    float clamped = isfinite(volume) ? fminf(fmaxf(volume, 0.0f), 1.0f) : 1.0f;
+    [self runOnPumpQueueSync:^{
+        if (self->_renderer) {
+            self->_renderer.volume = clamped;
+        }
+    }];
+}
+
 - (AVAudioSpatializationFormats)allowedAudioSpatializationFormats {
     __block AVAudioSpatializationFormats formats = AVAudioSpatializationFormatMonoStereoAndMultichannel;
     [self runOnPumpQueueSync:^{
@@ -244,12 +285,16 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 
 - (double)bufferedLeadSeconds {
     uint8_t active = atomic_load_explicit(&_atomicRunning, memory_order_acquire);
+    uint8_t holding = atomic_load_explicit(&_atomicHoldingPausedBuffer, memory_order_acquire);
     uint8_t draining = atomic_load_explicit(&_atomicDrainingTail, memory_order_acquire);
-    if (!active && !draining) {
+    if (!active && !holding && !draining) {
         return 0.0;
     }
     int64_t enqueued = atomic_load_explicit(&_atomicEnqueuedFrames, memory_order_acquire);
-    double lead = ((double)enqueued / _sampleRate) - [self currentAudibleSeconds];
+    double audible = holding
+        ? ((double)atomic_load_explicit(&_atomicResumeFrames, memory_order_acquire) / _sampleRate)
+        : [self currentAudibleSeconds];
+    double lead = ((double)enqueued / _sampleRate) - audible;
     if (!isfinite(lead) || lead < 0.0) {
         return 0.0;
     }
@@ -612,10 +657,24 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             [self pumpLocked];
             return;
         }
+        if (self->_pausedHoldingBuffer && !self->_drainingTail
+            && self->_renderer && self->_renderer.status != AVQueuedSampleBufferRenderingStatusFailed) {
+            self->_stateEpoch++;
+            self->_pausedHoldingBuffer = NO;
+            atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
+            [self setRunningFlagLocked:YES];
+            [self->_synchronizer setRate:1.0f time:self->_resumeTime];
+            [self startPumpLocked];
+            [self pumpLocked];
+            return;
+        }
         self->_stateEpoch++;
+        self->_pausedHoldingBuffer = NO;
+        atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
         BOOL wasDraining = self->_drainingTail;
         [self setDrainingFlagLocked:NO];
         if (wasDraining) {
+            self->_resumeTime = kCMTimeZero;
             [self->_synchronizer setRate:0.0f time:kCMTimeZero];
             [self->_renderer flush];
             [self setEnqueuedFramesLocked:0];
@@ -623,11 +682,13 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         }
         if (self->_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
             [self installFreshRendererLocked];
+            self->_resumeTime = kCMTimeZero;
             [self setEnqueuedFramesLocked:0];
             [self clearAnchor];
         }
         [self setRunningFlagLocked:YES];
         if (self->_enqueuedFrames == 0) {
+            self->_resumeTime = kCMTimeZero;
             [self->_synchronizer setRate:0.0f time:kCMTimeZero];
             [self armFadeInWithFramesLocked:kFadeInFramesAfterReset];
         }
@@ -640,15 +701,66 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     return ok;
 }
 
+- (BOOL)pauseHoldingBuffer {
+    __block BOOL held = NO;
+    [self runOnPumpQueueSync:^{
+        if (!self->_running || self->_drainingTail || !self->_renderer
+            || self->_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            return;
+        }
+        self->_stateEpoch++;
+        [self stopPumpLocked];
+        double audible = [self currentAudibleSeconds];
+        int64_t audibleFrames = llround(audible * self->_sampleRate);
+        int64_t first = MAX(0, self->_historyEnd - self->_historyCapacity);
+        int64_t cursor = MIN(self->_historyEnd, MAX(first, audibleFrames));
+        self->_resumeTime = CMTimeMake(cursor, self->_timescale);
+        atomic_store_explicit(&self->_atomicResumeFrames, cursor, memory_order_release);
+        [self setRunningFlagLocked:NO];
+        [self setDrainingFlagLocked:NO];
+        self->_pausedHoldingBuffer = YES;
+        atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 1, memory_order_release);
+        [self->_synchronizer setRate:0.0f time:self->_resumeTime];
+        held = YES;
+    }];
+    return held;
+}
+
+- (BOOL)resumeHoldingBuffer {
+    __block BOOL resumed = NO;
+    [self runOnPumpQueueSync:^{
+        if (!self->_pausedHoldingBuffer || self->_drainingTail || !self->_renderer
+            || self->_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            return;
+        }
+        self->_stateEpoch++;
+        self->_pausedHoldingBuffer = NO;
+        atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
+        [self setRunningFlagLocked:YES];
+        [self->_synchronizer setRate:1.0f time:self->_resumeTime];
+        [self startPumpLocked];
+        [self pumpLocked];
+        resumed = YES;
+    }];
+    return resumed;
+}
+
 - (void)pauseWithTailDrain:(BOOL)drainTail {
     [self runOnPumpQueueSync:^{
         self->_stateEpoch++;
         uint64_t epoch = self->_stateEpoch;
         [self stopPumpLocked];
+        self->_pausedHoldingBuffer = NO;
+        atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
+        atomic_store_explicit(&self->_atomicResumeFrames, 0, memory_order_release);
 
         if (!drainTail) {
             [self setRunningFlagLocked:NO];
             [self setDrainingFlagLocked:NO];
+            self->_resumeTime = kCMTimeZero;
+            if (self->_renderer) {
+                self->_renderer.volume = 1.0f;
+            }
             [self->_synchronizer setRate:0.0f time:[self->_synchronizer currentTime]];
             [self->_renderer flush];
             [self setEnqueuedFramesLocked:0];
@@ -661,6 +773,10 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         if (lead <= 0.001) {
             [self setRunningFlagLocked:NO];
             [self setDrainingFlagLocked:NO];
+            self->_resumeTime = kCMTimeZero;
+            if (self->_renderer) {
+                self->_renderer.volume = 1.0f;
+            }
             [self->_synchronizer setRate:0.0f time:[self->_synchronizer currentTime]];
             [self->_renderer flush];
             [self setEnqueuedFramesLocked:0];
@@ -681,6 +797,10 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
                     return;
                 }
                 [strongSelf setDrainingFlagLocked:NO];
+                strongSelf->_resumeTime = kCMTimeZero;
+                if (strongSelf->_renderer) {
+                    strongSelf->_renderer.volume = 1.0f;
+                }
                 [strongSelf->_synchronizer setRate:0.0f time:[strongSelf->_synchronizer currentTime]];
                 [strongSelf->_renderer flush];
                 [strongSelf setEnqueuedFramesLocked:0];
@@ -694,7 +814,14 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     [self runOnPumpQueueSync:^{
         self->_stateEpoch++;
         [self stopPumpLocked];
+        self->_pausedHoldingBuffer = NO;
+        atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
+        atomic_store_explicit(&self->_atomicResumeFrames, 0, memory_order_release);
         [self setDrainingFlagLocked:NO];
+        self->_resumeTime = kCMTimeZero;
+        if (self->_renderer) {
+            self->_renderer.volume = 1.0f;
+        }
         [self->_synchronizer setRate:0.0f time:kCMTimeZero];
         [self->_renderer flush];
         [self setEnqueuedFramesLocked:0];
