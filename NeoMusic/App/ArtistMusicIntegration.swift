@@ -377,7 +377,7 @@ import Observation
         let albumRouteID = CatalogRouteIdentity.albumID(value.id)
         let addedOrder = LibraryRecentAdditions.addedOrder(for: store?.albumAddedDate(value.id))
         return .init(id: albumRouteID, title: value.title, subtitle: value.artist, artwork: cover,
-                     route: .album(albumRouteID), isFavorite: subscribedAlbumIDs.contains(value.id),
+                     route: .album(albumRouteID), isInLibrary: subscribedAlbumIDs.contains(value.id),
                      addedOrder: addedOrder, year: value.releaseYear, sourceOwnerID: owner.map(String.init),
                      albumArtist: value.artist, albumBackdrop: prepared ?? retained,
                      artistReferences: (value.artists ?? []).map {
@@ -445,7 +445,8 @@ import Observation
         }
         return .init(kind: .album, title: value.album.title, subtitle: value.album.artist,
                      caption: CollectionDetail.releaseYearCaption(item.year), artwork: cover, tint: Color(.systemBackground),
-                     albumBackdrop: item.albumBackdrop, isFavorite: item.isFavorite, songs: value.songs.map(songItem),
+                     albumBackdrop: item.albumBackdrop, isInLibrary: item.isInLibrary,
+                     isPinned: container.pinnedAlbums.ids.contains(item.id), songs: value.songs.map(songItem),
                      route: .album(item.id), albumReleaseDateText: Self.albumReleaseDateText(value.album.publishTime),
                      albumArtistRoute: artistRoute)
     }
@@ -665,8 +666,12 @@ import Observation
                   !account.isLoggingOut else { return }
             do {
                 try Task.checkCancellation()
-                if route.isCatalogAlbum { try await store.setAlbumSubscribed(id: id, subscribed: subscribed) }
-                else { try await store.setArtistSubscribed(id: id, subscribed: subscribed) }
+                if route.isCatalogAlbum {
+                    try await store.setAlbumSubscribed(id: id, subscribed: subscribed)
+                    if !subscribed { container.pinnedAlbums.remove(CatalogRouteIdentity.albumID(id)) }
+                } else {
+                    try await store.setArtistSubscribed(id: id, subscribed: subscribed)
+                }
                 guard !Task.isCancelled, capturedOwner == owner, revision == store.sessionRevision else { return }
                 if !route.isCatalogAlbum { container.toasts.show(subscribed ? .favorited : .unfavorited) }
             } catch is CancellationError {
@@ -718,7 +723,26 @@ import Observation
                 else { self.container.toasts.show(.error(self.error(route) ?? "无法载入曲目")) }
             }
         }
-        actions.toggleFavorite = { [weak self] in self?.toggle($0) }
+        actions.toggleFavorite = { [weak self] route in
+            guard !route.isCatalogAlbum else { return }
+            self?.toggle(route)
+        }
+        actions.canAddToLibrary = { [weak self] route in
+            guard let self, route.isCatalogAlbum, let id = Self.number(route) else { return false }
+            return !self.subscribedAlbumIDs.contains(id)
+        }
+        actions.addToLibrary = { [weak self] route in
+            guard route.isCatalogAlbum else { return }
+            self?.setSubscribed(route, subscribed: true)
+        }
+        actions.canDelete = { [weak self] route in
+            guard let self, route.isCatalogAlbum, let id = Self.number(route) else { return false }
+            return self.subscribedAlbumIDs.contains(id)
+        }
+        actions.delete = { [weak self] route in
+            guard route.isCatalogAlbum else { return }
+            self?.setSubscribed(route, subscribed: false)
+        }
         actions.playNext = { [weak self] route in self?.enqueue(route, next: true) }
         actions.playLater = { [weak self] route in self?.enqueue(route, next: false) }
         actions.addToPlaylist = { [weak self] route in self?.enqueue(route, next: nil) }

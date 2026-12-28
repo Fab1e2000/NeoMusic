@@ -334,7 +334,7 @@ extension NeteaseDownloadTests {
         let account = account(downloads: store) { nil }
         let app = AppContainer()
         let runtime = LocalLibraryRuntime(documents: root, store: localStore, songLibrary: app.songLibrary,
-            playlistLibrary: app.playlistLibrary, player: app.player, favoriteAlbums: app.favoriteAlbums,
+            playlistLibrary: app.playlistLibrary, player: app.player,
             pinnedAlbums: app.pinnedAlbums, deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs)
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
         await runtime.restoreCachedState()

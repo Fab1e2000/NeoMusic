@@ -104,10 +104,8 @@ final class DownloadedLibraryTests: XCTestCase {
         library.replaceOnlinePlaylists(items: [alias], songs: [:], ownerID: "2")
         XCTAssertFalse(library.playlists.contains { $0.id == id })
         app.menuActions.togglePin(.playlist(id))
-        app.menuActions.toggleFavorite(.playlist(id))
         XCTAssertEqual(library.pinnedPlaylists.filter { $0.id == id }.count, 1)
-        XCTAssertEqual(library.playlist(id)?.isFavorite, true)
-        XCTAssertEqual(library.playlist(alias.id)?.isFavorite, false)
+        XCTAssertEqual(library.playlist(alias.id)?.isPinned, false)
         await library.flushPersistence()
 
         var renamed = snapshot
@@ -116,13 +114,11 @@ final class DownloadedLibraryTests: XCTestCase {
         library.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "3")
         XCTAssertEqual(library.playlist(id)?.title, renamed.title)
         XCTAssertEqual(library.playlist(id)?.isPinned, true)
-        XCTAssertEqual(library.playlist(id)?.isFavorite, true)
 
         let restarted = PlaylistLibrary(playlists: [])
         republish(restarted, item: renamed)
         XCTAssertTrue(restarted.configurePersistence(url: url, songs: [track]))
         XCTAssertEqual(restarted.playlist(id)?.isPinned, true)
-        XCTAssertEqual(restarted.playlist(id)?.isFavorite, true)
         XCTAssertEqual(restarted.songs(in: id).map(\.id), [track.id])
         XCTAssertFalse(try XCTUnwrap(AtomicJSONStore.read(PlaylistLibrary.Snapshot.self, from: url))
             .playlists.contains { $0.id == id })
@@ -571,19 +567,19 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertEqual(resolvedIDs, tracks.prefix(3).map(\.id))
     }
 
-    func testDownloadedAlbumKeepsAccountFavoriteAndUsesDownloadDate() throws {
+    func testDownloadedAlbumKeepsLibraryMembershipAndUsesDownloadDate() throws {
         let app = AppContainer()
         let older = "catalog:album:2"
         let newer = "catalog:album:4"
         app.catalog.albums = [.init(id: newer, title: "New", artwork: .missing, route: .album(newer),
-                                    isFavorite: true, addedOrder: 1, sourceOwnerID: "12")]
+                                    isInLibrary: true, addedOrder: 1, sourceOwnerID: "12")]
         app.catalog.downloadedAlbums = [
-            .init(id: older, title: "Old", artwork: .missing, route: .album(older), addedOrder: 10),
-            .init(id: newer, title: "New", artwork: .missing, route: .album(newer), addedOrder: 20)
+            .init(id: older, title: "Old", artwork: .missing, route: .album(older), isInLibrary: false, addedOrder: 10),
+            .init(id: newer, title: "New", artwork: .missing, route: .album(newer), isInLibrary: false, addedOrder: 20)
         ]
         XCTAssertEqual(app.downloadedAlbumItems.map(\.id), [newer, older])
-        XCTAssertTrue(try XCTUnwrap(app.downloadedAlbumItems.first).isFavorite)
-        XCTAssertTrue(try XCTUnwrap(app.musicPickerSource.albums().first).isFavorite)
+        XCTAssertTrue(try XCTUnwrap(app.downloadedAlbumItems.first).isInLibrary)
+        XCTAssertTrue(try XCTUnwrap(app.musicPickerSource.albums().first).isInLibrary)
     }
 
     func testDownloadedAlbumBatchKeepsRequestedOrderAndSkipsUnavailableTracks() throws {

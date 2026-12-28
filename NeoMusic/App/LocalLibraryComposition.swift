@@ -24,22 +24,6 @@ extension CollectionDetail {
     }
 }
 
-extension PlaylistLibrary {
-    func toggleFavoriteSaving(_ id: String) async throws -> Bool {
-        guard let before = playlist(id)?.isFavorite else { return false }
-        toggleFavorite(id)
-        await flushPersistence()
-        if let message = persistenceError {
-            if playlist(id)?.isFavorite != before {
-                toggleFavorite(id)
-                await flushPersistence()
-            }
-            throw NSError(domain: "Playlist", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
-        }
-        return playlist(id)?.isFavorite ?? before
-    }
-}
-
 @MainActor
 extension AppContainer {
     var songs: [LibrarySongItem] { runtime.localSongs }
@@ -105,7 +89,6 @@ extension AppContainer {
     func withPinState(_ album: LibraryShelfItem) -> LibraryShelfItem {
         var album = album
         album.isPinned = pinnedAlbums.ids.contains(album.id)
-        if !CatalogRouteIdentity.isCatalogID(album.id) { album.isFavorite = favoriteAlbums.ids.contains(album.id) }
         return album
     }
 
@@ -310,7 +293,7 @@ extension AppContainer {
     private func loadAndPlayLibraryArtist(_ artist: LibraryArtistEntry, shuffled: Bool) async {
         let id = artist.id
         let session = catalog.activeArtistSession?()
-        let ownedAlbums = artist.albums.filter { $0.sourceOwnerID != nil && $0.isFavorite }
+        let ownedAlbums = artist.albums.filter { $0.sourceOwnerID != nil && $0.isInLibrary }
         var loaded: [LibrarySongItem] = []
         var failure: String?
         if let load = catalog.loadAlbumSongs, session != nil, !ownedAlbums.isEmpty {
@@ -354,7 +337,7 @@ extension AppContainer {
         }
         guard !Task.isCancelled, let current = libraryArtist(id),
               ownedAlbums.isEmpty || session == catalog.activeArtistSession?() else { return }
-        let currentAlbums = Set(current.albums.filter(\.isFavorite).map(\.id))
+        let currentAlbums = Set(current.albums.filter(\.isInLibrary).map(\.id))
         var seen = Set<String>()
         let playable = (current.songs + loaded.filter { currentAlbums.contains($0.albumID) }).filter { track in
             let stableID = track.onlineSongID ?? catalog.downloadedOnlineSongID?(track.id)
@@ -384,8 +367,8 @@ extension AppContainer {
         guard let album = albumItem(id) else { return nil }
         return CollectionDetail(kind: .album, title: album.title, subtitle: album.subtitle,
             caption: CollectionDetail.releaseYearCaption(album.year),
-            artwork: album.artwork, tint: Color(.systemBackground), albumBackdrop: album.albumBackdrop, isFavorite: favoriteAlbums.ids.contains(id),
-            isPinned: pinnedAlbums.ids.contains(id), songs: orderedSongs, route: .album(id),
+            artwork: album.artwork, tint: Color(.systemBackground), albumBackdrop: album.albumBackdrop,
+            isInLibrary: true, isPinned: pinnedAlbums.ids.contains(id), songs: orderedSongs, route: .album(id),
             albumArtistRoute: albumArtistRoute(albumCredits: album.artistReferences, tracks: orderedSongs))
     }
 
@@ -397,8 +380,9 @@ extension AppContainer {
     func playlistDetail(_ id: String) -> CollectionDetail? {
         guard let playlist = playlistLibrary.playlist(id) else { return nil }
         return CollectionDetail(kind: .playlist, title: playlist.title, subtitle: nil, caption: nil,
-            artwork: playlist.artwork, tint: Color(.systemBackground), isFavorite: playlist.isFavorite,
-            isPinned: playlist.isPinned, songs: id == "favorites" ? favorites : playlistLibrary.songs(in: id), route: .playlist(id))
+            artwork: playlist.artwork, tint: Color(.systemBackground),
+            isInLibrary: true, isPinned: playlist.isPinned,
+            songs: id == "favorites" ? favorites : playlistLibrary.songs(in: id), route: .playlist(id))
     }
 
     func songAlbumPreview(_ song: LibrarySongItem, route: LibraryRoute) -> LibraryNavigationPreview? {

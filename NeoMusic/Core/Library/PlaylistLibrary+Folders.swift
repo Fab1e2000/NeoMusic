@@ -47,7 +47,7 @@ extension PlaylistLibrary {
         placement[playlistID] = folderID
         if case .downloaded = PlaylistRouteIdentity(playlistID) {
             var preference = downloadedPreferences[playlistID] ?? DownloadedPreference(
-                isFavorite: item.isFavorite,
+                isFavorite: false,
                 isPinned: item.isPinned,
                 folder: folderID
             )

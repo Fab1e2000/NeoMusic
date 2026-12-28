@@ -68,7 +68,6 @@ final class LocalLibraryRuntime {
     private let songLibrary: SongLibrary
     private let playlistLibrary: PlaylistLibrary
     private let player: NowPlayingModel
-    private let favoriteAlbums: LibrarySelectionSet
     private let pinnedAlbums: LibrarySelectionSet
     private let deletedAlbums: LibrarySelectionSet
     private let defaults: UserDefaults
@@ -80,7 +79,7 @@ final class LocalLibraryRuntime {
     init(documents: URL = .documentsDirectory,
          store: URL = AppStoragePaths.library,
          songLibrary: SongLibrary, playlistLibrary: PlaylistLibrary, player: NowPlayingModel,
-         favoriteAlbums: LibrarySelectionSet, pinnedAlbums: LibrarySelectionSet,
+         pinnedAlbums: LibrarySelectionSet,
          deletedAlbums: LibrarySelectionSet, defaults: UserDefaults = .standard,
          backdropPreparer: AlbumArtworkBackdropPreparer = .shared,
          beforeCacheWrite: (@Sendable () async -> Void)? = nil,
@@ -88,7 +87,6 @@ final class LocalLibraryRuntime {
         self.songLibrary = songLibrary
         self.playlistLibrary = playlistLibrary
         self.player = player
-        self.favoriteAlbums = favoriteAlbums
         self.pinnedAlbums = pinnedAlbums
         self.deletedAlbums = deletedAlbums
         self.defaults = defaults

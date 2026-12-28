@@ -50,7 +50,7 @@ extension DownloadedLibraryTests {
         let runtime = LocalLibraryRuntime(
             documents: root, store: localStore, songLibrary: app.songLibrary,
             playlistLibrary: app.playlistLibrary, player: app.player,
-            favoriteAlbums: app.favoriteAlbums, pinnedAlbums: app.pinnedAlbums,
+            pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs
         )
         await runtime.restoreCachedState()
@@ -204,7 +204,7 @@ extension DownloadedLibraryTests {
         let runtime = LocalLibraryRuntime(
             documents: root, store: localStore, songLibrary: app.songLibrary,
             playlistLibrary: app.playlistLibrary, player: app.player,
-            favoriteAlbums: app.favoriteAlbums, pinnedAlbums: app.pinnedAlbums,
+            pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs
         )
         await runtime.restoreCachedState()
@@ -339,7 +339,7 @@ extension DownloadedLibraryTests {
         var published: [String] = []
         let runtime = LocalLibraryRuntime(
             documents: root, store: root, songLibrary: app.songLibrary, playlistLibrary: app.playlistLibrary,
-            player: app.player, favoriteAlbums: app.favoriteAlbums, pinnedAlbums: app.pinnedAlbums,
+            player: app.player, pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, beforeCacheWrite: { await gate.pauseIfArmed() },
             onLocalSongsApplied: { songs in published.append(contentsOf: songs.map(\.title)) }
         )
@@ -427,7 +427,7 @@ extension DownloadedLibraryTests {
         let runtime = LocalLibraryRuntime(
             documents: root, store: localStore, songLibrary: app.songLibrary,
             playlistLibrary: app.playlistLibrary, player: app.player,
-            favoriteAlbums: app.favoriteAlbums, pinnedAlbums: app.pinnedAlbums,
+            pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, defaults: defaults,
             beforeCacheWrite: { await gate.pauseIfArmed() },
             onLocalSongsApplied: app.downloads.setLocalSongs

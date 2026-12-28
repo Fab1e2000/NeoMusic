@@ -7,7 +7,6 @@ enum AppDefaultsKey {
     static let songTransitionStyle = "playback.songTransitionStyle"
     static let crossfadeDuration = "playback.crossfadeDuration"
     static let pinnedAlbums = "pinnedAlbums"
-    static let favoriteAlbums = "favoriteAlbums"
     static let favoriteArtists = "favoriteArtists"
     static let deletedAlbums = "deletedAlbums"
     static let pinnedSongs = "pinnedSongs"

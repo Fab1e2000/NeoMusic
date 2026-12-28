@@ -136,28 +136,11 @@ extension PlaylistLibrary {
         else if error != nil, loadedOnlinePlaylistIDs.contains(item.id) { loadedOnlinePlaylistIDs.remove(item.id) }
     }
 
-    func retainOnlinePlaylist(_ item: LibraryPlaylistItem, songs: [LibrarySongItem]) {
-        guard let owner = onlineOwnerID, item.sourceOwnerID == owner, canEditOnlinePreferences else { return }
-        var artworkFile: URL?
-        if case .file(let url) = item.artwork { artworkFile = url }
-        let retained = RetainedOnlinePlaylist(title: item.title, subtitle: item.subtitle,
-                                             artworkFile: artworkFile, songIDs: songs.map(\.id))
-        var preference = onlinePreferences[item.id] ?? OnlinePreference(favorite: item.isFavorite,
-            pinned: item.isPinned, folder: nil, firstSeen: item.addedAt ?? Date(), lastPlayed: item.lastPlayedAt)
-        preference.retained = retained
-        onlinePreferences[item.id] = preference
-        if !playlists.contains(where: { $0.id == item.id }) { playlists.append(item) }
-        contents[item.id] = songs
-        saveOnlinePreferences(force: true)
-    }
-
     func replaceOnlinePlaylists(items: [LibraryPlaylistItem], songs: [String: [LibrarySongItem]], ownerID: String?) {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             restoreOnlineIdentity(ownerID: ownerID)
-            let sameOwner = onlineOwnerID == ownerID
-            let previousItems = sameOwner ? Dictionary(uniqueKeysWithValues: playlists.filter { $0.sourceOwnerID == ownerID && $0.isReadOnly }.map { ($0.id, $0) }) : [:]
             if onlineOwnerID != ownerID {
                 saveOnlinePreferences()
                 onlinePreferences = [:]
@@ -176,34 +159,18 @@ extension PlaylistLibrary {
             for id in oldOnline { updatedPlacement[id] = nil }
             var updatedPlaylists = playlists.filter { !$0.isReadOnly }
             let discoveredAt = Date()
-            var visible = items
-            let supplied = Set(items.map(\.id))
-            if let ownerID {
-                for (id, preference) in onlinePreferences.sorted(by: { $0.key < $1.key }) where !supplied.contains(id) {
-                    guard let retained = preference.retained else { continue }
-                    let cover: Artwork
-                    if let previous = previousItems[id], case .file = previous.artwork { cover = previous.artwork }
-                    else { cover = retained.artworkFile.map(Artwork.file) ?? .playlist }
-                    visible.append(LibraryPlaylistItem(id: id, title: retained.title, artwork: cover,
-                        sourceOwnerID: ownerID, subtitle: retained.subtitle))
-                }
-            }
             var newOnlineContents: [String: [LibrarySongItem]] = [:]
             var inserted = Set<String>()
-            for var item in visible where item.sourceOwnerID == ownerID && ownerID != nil && inserted.insert(item.id).inserted {
+            for var item in items where item.sourceOwnerID == ownerID && ownerID != nil && inserted.insert(item.id).inserted {
                 if let preference = onlinePreferences[item.id] {
                     item.addedAt = preference.firstSeen
                     item.lastPlayedAt = preference.lastPlayed
-                    item.isFavorite = preference.favorite
                     item.isPinned = preference.pinned
                     if let folder = preference.folder, folders.contains(where: { $0.id == folder }) { updatedPlacement[item.id] = folder }
                 }
                 if item.addedAt == nil { item.addedAt = discoveredAt }
                 updatedPlaylists.append(item)
-                let retainedSongs = onlinePreferences[item.id]?.retained.map { retained in
-                    (sameOwner ? contents[item.id] : nil) ?? retained.songIDs.map(LibrarySongItem.unavailable)
-                }
-                newOnlineContents[item.id] = songs[item.id] ?? retainedSongs ?? []
+                newOnlineContents[item.id] = songs[item.id] ?? []
             }
             for id in oldOnline where newOnlineContents[id] == nil {
                 contents[id] = nil
@@ -397,9 +364,9 @@ extension PlaylistLibrary {
         for item in playlists where item.sourceOwnerID == owner {
             let saved = previous[item.id]
             let folder = persistenceLocation != nil && persistenceURL == nil ? saved?.folder : placement[item.id]
-            updated[item.id] = OnlinePreference(favorite: item.isFavorite, pinned: item.isPinned,
+            updated[item.id] = OnlinePreference(favorite: false, pinned: item.isPinned,
                 folder: folder, firstSeen: item.addedAt, lastPlayed: item.lastPlayedAt,
-                retained: saved?.retained, localTracks: saved?.localTracks)
+                retained: nil, localTracks: saved?.localTracks)
         }
         if previous != updated { onlinePreferences = updated }
         preferencesByOwner[owner] = updated

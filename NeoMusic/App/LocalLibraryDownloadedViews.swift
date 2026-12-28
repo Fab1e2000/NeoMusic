@@ -105,7 +105,7 @@ extension AppContainer {
         let artist = artistPreferences.primaryAlbumArtist(albumCredits: item.artistReferences, tracks: tracks, owner: libraryArtistOwner)
         return CollectionDetail(kind: .album, title: item.title, subtitle: item.subtitle,
             caption: CollectionDetail.releaseYearCaption(item.year), artwork: item.artwork,
-            tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop, isFavorite: item.isFavorite,
+            tint: Color(.systemBackground), albumBackdrop: item.albumBackdrop, isInLibrary: item.isInLibrary,
             isPinned: item.isPinned, songs: tracks, route: .downloadedAlbum(id),
             albumArtistRoute: artist.map(LibraryRoute.downloadedArtist))
     }
@@ -161,6 +161,8 @@ extension AppContainer {
             self.playlistLibrary.pendingAddition = .init(songs: collection.songs)
         }
         actions.toggleFavorite = { ordinary.toggleFavorite(original($0)) }
+        actions.addToLibrary = { _ in }
+        actions.canAddToLibrary = { _ in false }
         actions.togglePin = { ordinary.togglePin(original($0)) }
         actions.showsPlaylistEditingActions = { _ in false }
         actions.canDelete = { _ in false }

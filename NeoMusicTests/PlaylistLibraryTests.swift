@@ -114,7 +114,6 @@ final class PlaylistLibraryTests: XCTestCase {
         item.isSubscribed = true
         let page = PlaylistLibrary(playlists: [])
         page.replaceOnlinePlaylists(items: [item], songs: [:], ownerID: "1")
-        page.retainOnlinePlaylist(item, songs: [])
         var requested: String?
         page.unsubscribeOnlinePlaylist = { requested = $0 }
         XCTAssertTrue(page.canUnsubscribe(item.id))
@@ -126,6 +125,30 @@ final class PlaylistLibraryTests: XCTestCase {
         XCTAssertNil(page.playlist(item.id))
         page.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "1")
         XCTAssertNil(page.playlist(item.id))
+    }
+
+    func testLegacyRetainedUnsubscribedPlaylistIsIgnoredWhenSyncingOnlinePlaylists() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("playlists.json")
+        let prefsURL = root.appendingPathComponent("online-playlist-preferences-1.json")
+        let legacy: [String: PlaylistLibrary.OnlinePreference] = [
+            "netease-playlist:1:77": .init(
+                favorite: true,
+                pinned: false,
+                folder: nil,
+                firstSeen: Date(),
+                lastPlayed: nil,
+                retained: .init(title: "Ghost", subtitle: "Home", artworkFile: nil, songIDs: [])
+            )
+        ]
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try AtomicJSONStore.write(legacy, to: prefsURL)
+
+        let page = PlaylistLibrary(playlists: [])
+        XCTAssertTrue(page.configurePersistence(url: url, songs: []))
+        page.replaceOnlinePlaylists(items: [], songs: [:], ownerID: "1")
+        XCTAssertNil(page.playlist("netease-playlist:1:77"))
     }
 
     func testMixedPlaylistRestoresSavedOnlineMetadataOnlyAfterMatchingIdentity() async throws {
@@ -574,14 +597,14 @@ final class AlbumMenuTests: XCTestCase {
         actions.removeDownload = { _ in requestedRemoval = true }
         actions.requestDelete = { _ in requestedDeletion = true }
         let initial = actions.toolbarSections(for: item, route: route)
-        XCTAssertEqual(initial.first?.map(\.title), ["下载", "喜爱"])
-        XCTAssertFalse(initial.flatMap { $0 }.contains { $0.title == "移除下载" })
+        XCTAssertEqual(initial.first?.map(\.title), ["下载"])
+        XCTAssertFalse(initial.flatMap { $0 }.contains { $0.title == "喜爱" || $0.title == "移除下载" })
         let download = try XCTUnwrap(initial.flatMap { $0 }.first { $0.title == "下载" })
         XCTAssertFalse(download.isDisabled)
         download.perform()
         XCTAssertTrue(downloaded)
         let completed = actions.toolbarSections(for: item, route: route)
-        XCTAssertEqual(completed.first?.map(\.title), ["喜爱"])
+        XCTAssertEqual(completed.first?.map(\.title), [])
         let removal = try XCTUnwrap(completed.flatMap { $0 }.first { $0.title == "移除下载" })
         XCTAssertFalse(removal.isDisabled)
         removal.perform()

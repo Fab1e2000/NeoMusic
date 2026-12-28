@@ -254,7 +254,7 @@ final class PlaylistLibrary {
                         } else { artwork = item.isSystem ? .favorites : .playlist }
                         return LibraryPlaylistItem(id: item.id, title: item.title, artwork: artwork,
                             description: item.description, showsOnProfile: item.showsOnProfile,
-                            isFavorite: item.isFavorite, isPinned: item.isPinned, isSystem: item.isSystem,
+                            isPinned: item.isPinned, isSystem: item.isSystem,
                             addedOrder: item.addedOrder, lastPlayedOrder: item.lastPlayedOrder, updatedOrder: item.updatedOrder, addedAt: item.addedAt, lastPlayedAt: item.lastPlayedAt, updatedAt: item.updatedAt)
                     }
                     var folderIDs = Set<String>()
@@ -438,7 +438,7 @@ final class PlaylistLibrary {
                 if let data { nextArtwork[item.id] = (image, data) }
             } else { data = nil }
             return SavedPlaylist(id: item.id, title: item.title, description: item.description,
-                showsOnProfile: item.showsOnProfile, isFavorite: item.isFavorite, isPinned: item.isPinned,
+                showsOnProfile: item.showsOnProfile, isFavorite: false, isPinned: item.isPinned,
                 isSystem: item.isSystem, addedOrder: item.addedOrder, lastPlayedOrder: item.lastPlayedOrder,
                 updatedOrder: item.updatedOrder, artworkData: data, addedAt: item.addedAt, lastPlayedAt: item.lastPlayedAt, updatedAt: item.updatedAt, songs: contents[item.id, default: []].map(\.id))
         }
@@ -763,7 +763,6 @@ final class PlaylistLibrary {
         guard let preference = downloadedPreferences[item.id] else { return item }
         var result = item
         result.isPinned = preference.isPinned
-        result.isFavorite = preference.isFavorite
         return result
     }
 
@@ -778,7 +777,7 @@ final class PlaylistLibrary {
               let snapshotIndex = downloadedSnapshotItems.firstIndex(where: { $0.id == id }) else { return false }
         guard localPlaylistReadError == nil else { return true }
         var preference = downloadedPreferences[id] ?? DownloadedPreference(
-            isFavorite: downloadedSnapshotItems[snapshotIndex].isFavorite,
+            isFavorite: false,
             isPinned: downloadedSnapshotItems[snapshotIndex].isPinned,
             folder: placement[id]
         )
@@ -791,14 +790,6 @@ final class PlaylistLibrary {
         }
         persist()
         return true
-    }
-
-    func toggleFavorite(_ id: String) {
-        if toggleDownloadedPreference(\.isFavorite, for: id) { return }
-        guard let index = indexOfPlaylist(id), !playlists[index].isSystem,
-              canChangePreferences(for: playlists[index]) else { return }
-        playlists[index].isFavorite.toggle()
-        persist()
     }
 
     func togglePin(_ id: String) {

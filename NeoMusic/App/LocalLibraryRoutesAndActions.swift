@@ -274,13 +274,16 @@ extension AppContainer {
             toggleFavorite: { route in
                 if self.catalog.handles(route) { self.catalog.actions.toggleFavorite(route); return }
                 switch route {
-                case .playlist(let id):
-                    self.playlistLibrary.toggleFavorite(id)
-                case .album(let id): self.favoriteAlbums.toggle(id)
                 case .artist(let id): self.favoriteArtists.toggle(id)
                 case .libraryArtist(let id): self.toggleLibraryArtistFavorite(id)
                 default: break
                 }
+            },
+            addToLibrary: { route in
+                if self.catalog.handles(route) { self.catalog.actions.addToLibrary(route) }
+            },
+            canAddToLibrary: { route in
+                self.catalog.handles(route) ? self.catalog.actions.canAddToLibrary(route) : false
             },
             usesHostDeletionConfirmation: { route in
                 guard case .playlist(let id) = route else { return false }
@@ -312,7 +315,7 @@ extension AppContainer {
                 return true
             },
             canDelete: { route in
-                if self.catalog.handles(route) { return false }
+                if self.catalog.handles(route) { return self.catalog.actions.canDelete(route) }
                 return switch route {
                 case .playlist(let id): self.playlistLibrary.playlist(id)?.isAccountEditable == true || self.playlistLibrary.canDelete(id) || self.playlistLibrary.canUnsubscribe(id) || self.playlistLibrary.canDeleteDownloaded(id)
                 case .album: true
@@ -349,6 +352,7 @@ extension AppContainer {
                 self.playlistLibrary.pendingDeletion = self.playlistLibrary.playlists.first { $0.id == id }
             },
             delete: { route in
+                if self.catalog.handles(route) { self.catalog.actions.delete(route); return }
                 switch route {
                 case .playlist(let id):
                     if !self.playlistLibrary.canUnsubscribe(id) { LibraryHaptics.mediumImpact() }
