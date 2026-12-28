@@ -149,7 +149,8 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var preparationSequence: UInt64 = 0
     @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private var interrupted = false
-    @ObservationIgnored private var lastRouteSwitchUptime: TimeInterval = 0
+    @ObservationIgnored private var awaitingClockCatchUp = false
+    @ObservationIgnored private var catchUpResumeTask: Task<Void, Never>?
     @ObservationIgnored var onAdvanced: ((AutoMixHandoff?) -> Void)?
     @ObservationIgnored var onAdvancedResource: ((PlaybackResource?, AutoMixHandoff?) -> Void)?
     @ObservationIgnored var onFinished: (() -> Void)?
@@ -297,10 +298,39 @@ struct PlaybackResource: Sendable {
     }
 
     private func holdClockForRouteSwitch() {
-        guard hasLoadedItem, isPlaying, !isLoading, error == nil, timelineAnchor.rate > 0 else { return }
-        lastRouteSwitchUptime = ProcessInfo.processInfo.systemUptime
-        updateAnchor(baseElapsed: timelineAnchor.elapsed(), rate: 0, duration: duration)
+        guard hasLoadedItem, isPlaying, !isLoading, error == nil else { return }
+        cancelCatchUpResume()
+        let held = timelineAnchor.elapsed()
+        awaitingClockCatchUp = true
+        updateAnchor(baseElapsed: held, rate: 0, duration: duration)
         onTimeChange?()
+    }
+
+    private func cancelCatchUpResume() {
+        catchUpResumeTask?.cancel()
+        catchUpResumeTask = nil
+    }
+
+    private func scheduleCatchUpResume(heldElapsed: Double, audioNow: Double, rate: Double, generation: Int) {
+        cancelCatchUpResume()
+        guard rate > 0, heldElapsed > audioNow else { return }
+        let waitSeconds = min(2.0, max(0.015, (heldElapsed - audioNow) / rate))
+        catchUpResumeTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(Int((waitSeconds * 1000).rounded())))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled,
+                  self.generation == generation,
+                  self.awaitingClockCatchUp,
+                  self.playRequested, self.isPlaying, !self.isLoading, self.error == nil else { return }
+            self.catchUpResumeTask = nil
+            self.awaitingClockCatchUp = false
+            AppLogger.playback.notice("clock.catchup.resume position=\(heldElapsed) prev=\(audioNow) ms=\(waitSeconds * 1000) rate=\(rate)")
+            self.updateAnchor(baseElapsed: heldElapsed, rate: rate, duration: self.duration)
+            self.onTimeChange?()
+        }
     }
 
     private func updateAnchor(baseElapsed: Double, rate: Double, duration: Double? = nil, hostTimestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -351,27 +381,69 @@ struct PlaybackResource: Sendable {
         let rawElapsed = snapshot.elapsed ?? timelineAnchor.elapsed(at: snapshot.hostTimestamp)
         let rate: Double = playRequested && isPlaying && !isLoading && error == nil ? snapshot.playbackRate : 0
         isPlaybackConfirmed = rate > 0
-        if timelineAnchor.rate > 0, rate > 0, !previousLoading, !isLoading {
-            let predicted = timelineAnchor.elapsed(at: snapshot.hostTimestamp)
-            let diffMs = (rawElapsed - predicted) * 1000
-            if diffMs < -50 || diffMs > 250 {
-                AppLogger.playback.notice("clock.jump prev=\(predicted) next=\(rawElapsed) diff_ms=\(diffMs) seq=\(snapshot.sequence) rate=\(rate)")
-            }
+        let predicted = timelineAnchor.elapsed(at: snapshot.hostTimestamp)
+        let diffMs = (rawElapsed - predicted) * 1000
+        if !previousLoading, !isLoading, playRequested, isPlaying, (diffMs < -20 || diffMs > 250) {
+            AppLogger.playback.notice("clock.jump prev=\(predicted) next=\(rawElapsed) diff_ms=\(diffMs) seq=\(snapshot.sequence) rate=\(rate) catchup=\(self.awaitingClockCatchUp)")
         }
-        let withinRouteSwitchWindow = lastRouteSwitchUptime > 0
-            && snapshot.hostTimestamp >= lastRouteSwitchUptime
-            && (snapshot.hostTimestamp - lastRouteSwitchUptime) < 1.2
-        let resolvedElapsed: Double
-        if withinRouteSwitchWindow {
-            if rawElapsed >= timelineAnchor.baseElapsed {
+
+        var resolvedElapsed: Double
+        var effectiveRate = rate
+        var anchorTimestamp = snapshot.hostTimestamp
+        let now = ProcessInfo.processInfo.systemUptime
+        let allowCatchUpHold = playRequested && isPlaying && !previousLoading && !isLoading && error == nil
+        if awaitingClockCatchUp && allowCatchUpHold {
+            let held = timelineAnchor.baseElapsed
+            if rawElapsed >= held {
+                cancelCatchUpResume()
                 resolvedElapsed = rawElapsed
-                if rate > 0 { lastRouteSwitchUptime = 0 }
+                if rate > 0 { awaitingClockCatchUp = false }
+            } else if held - rawElapsed > 2.0 {
+                cancelCatchUpResume()
+                awaitingClockCatchUp = false
+                resolvedElapsed = rawElapsed
+            } else if rate > 0 {
+                let audioNow = rawElapsed + max(0, now - snapshot.hostTimestamp) * rate
+                if audioNow >= held {
+                    cancelCatchUpResume()
+                    awaitingClockCatchUp = false
+                    resolvedElapsed = duration > 0 ? min(audioNow, duration) : audioNow
+                    anchorTimestamp = now
+                } else {
+                    // Keep the word highlight rock-steady until audio catches back up,
+                    // then resume automatically instead of waiting for the 5s backend heartbeat.
+                    resolvedElapsed = held
+                    effectiveRate = 0
+                    scheduleCatchUpResume(heldElapsed: held, audioNow: audioNow, rate: rate, generation: generation)
+                }
             } else {
-                // Never snap lyrics backward during a Speaker <-> Headphones route transition.
-                resolvedElapsed = timelineAnchor.baseElapsed
+                cancelCatchUpResume()
+                resolvedElapsed = held
+                effectiveRate = 0
+            }
+        } else if allowCatchUpHold, timelineAnchor.rate > 0, rawElapsed < predicted,
+                  (predicted - rawElapsed) > 0.04, (predicted - rawElapsed) <= 1.0 {
+            let audioNow = rate > 0 ? rawElapsed + max(0, now - snapshot.hostTimestamp) * rate : rawElapsed
+            if rate > 0, audioNow >= predicted {
+                cancelCatchUpResume()
+                awaitingClockCatchUp = false
+                resolvedElapsed = duration > 0 ? min(audioNow, duration) : audioNow
+                anchorTimestamp = now
+            } else {
+                // Sudden backward clock dip during continuous playback (e.g., Speaker <-> Bluetooth switch):
+                // hold steady at the current presented position instead of snapping the highlight backward.
+                awaitingClockCatchUp = true
+                resolvedElapsed = predicted
+                effectiveRate = 0
+                if rate > 0 {
+                    scheduleCatchUpResume(heldElapsed: predicted, audioNow: audioNow, rate: rate, generation: generation)
+                } else {
+                    cancelCatchUpResume()
+                }
             }
         } else {
-            if lastRouteSwitchUptime > 0 { lastRouteSwitchUptime = 0 }
+            cancelCatchUpResume()
+            awaitingClockCatchUp = false
             resolvedElapsed = if rate == 0, !previousLoading, !isLoading,
                                  timelineAnchor.rate == 0,
                                  abs(rawElapsed - timelineAnchor.baseElapsed) < 0.05 {
@@ -380,12 +452,11 @@ struct PlaybackResource: Sendable {
                 rawElapsed
             }
         }
-        let effectiveRate = (withinRouteSwitchWindow && rawElapsed < timelineAnchor.baseElapsed) ? 0 : rate
         updateAnchor(
             baseElapsed: resolvedElapsed,
             rate: effectiveRate,
             duration: duration,
-            hostTimestamp: snapshot.hostTimestamp
+            hostTimestamp: anchorTimestamp
         )
 
         let autoMixHandoffChanged = (previousAutoMixHandoff == nil) != (autoMixHandoff == nil)
@@ -403,11 +474,16 @@ struct PlaybackResource: Sendable {
         onStateChange?()
     }
 
+    func applySnapshotForTesting(_ snapshot: PlaybackBackendSnapshot) {
+        apply(snapshot: snapshot)
+    }
+
     private func handleBackendAdvanced(previousGeneration: Int, nextGeneration: Int, snapshot: PlaybackBackendSnapshot) {
         guard previousGeneration == generation else { return }
         generation = nextGeneration
         autoMixHandoff = nil
-        lastRouteSwitchUptime = 0
+        cancelCatchUpResume()
+        awaitingClockCatchUp = false
         if snapshot.sequence < preparationSequence {
             let shouldAdvance = playRequested
             stop()
@@ -452,6 +528,8 @@ struct PlaybackResource: Sendable {
     private func completeFinishedPlayback(snapshot: PlaybackBackendSnapshot) {
         let hadPreparedResource = preparedResource != nil
         autoMixHandoff = nil
+        cancelCatchUpResume()
+        awaitingClockCatchUp = false
         preparedResource = nil
         canPreloadNetwork = false
         resumeAfterInterruption = false
@@ -561,7 +639,8 @@ struct PlaybackResource: Sendable {
         let expectedGen = generation
         generation += 1
         autoMixHandoff = nil
-        lastRouteSwitchUptime = 0
+        cancelCatchUpResume()
+        awaitingClockCatchUp = false
         isPlaybackConfirmed = false
         let nextGen = generation
         cancelActivation()
@@ -591,7 +670,8 @@ struct PlaybackResource: Sendable {
 
     func seek(to seconds: Double, source: SeekSource = .interaction) {
         guard seconds.isFinite, hasLoadedItem else { return }
-        lastRouteSwitchUptime = 0
+        cancelCatchUpResume()
+        awaitingClockCatchUp = false
         let target = max(0, seconds)
         isCrossfading = false
         autoMixHandoff = nil
@@ -813,7 +893,8 @@ struct PlaybackResource: Sendable {
     func pause() {
         resumeAfterInterruption = false
         autoMixHandoff = nil
-        lastRouteSwitchUptime = 0
+        cancelCatchUpResume()
+        awaitingClockCatchUp = false
         playRequested = false
         cancelActivation()
         let frozenElapsed = elapsed
@@ -832,6 +913,8 @@ struct PlaybackResource: Sendable {
         if began {
             PlaybackAudioSessionCoordinator.invalidatePlaybackSession()
             autoMixHandoff = nil
+            cancelCatchUpResume()
+            awaitingClockCatchUp = false
             if !interrupted { resumeAfterInterruption = playRequested }
             interrupted = true
             playRequested = false
@@ -861,7 +944,8 @@ struct PlaybackResource: Sendable {
         if pendingSeek != nil { backendReadyTask?.cancel() }
         generation += 1
         autoMixHandoff = nil
-        lastRouteSwitchUptime = 0
+        cancelCatchUpResume()
+        awaitingClockCatchUp = false
         interrupted = false
         resumeAfterInterruption = false
         playRequested = false

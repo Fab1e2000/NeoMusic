@@ -571,4 +571,70 @@ final class SpatialAudioOutputTests: XCTestCase {
         XCTAssertGreaterThan(check.2, check.1 + 0.15, "Engine render head should lead audible time by bufferedLeadSeconds")
         XCTAssertEqual(check.3, check.1, accuracy: 0.08, "Route/configuration recovery must not rewind or jump forward by bufferedLeadSeconds")
     }
+
+    func testClockCatchUpResumesWithoutFiveSecondFreeze() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = try makeToneWAV(in: dir, name: "catchup_resume.wav", seconds: 15.0, channels: 2)
+
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: song, position: 7.72, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+
+        // Establish a steady forward clock around 7.72s.
+        let baseNow = ProcessInfo.processInfo.systemUptime
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: 1, sequence: 99, isLoading: false, isCrossfading: false,
+            elapsed: 7.728, duration: 15.0, playbackRate: 1.0,
+            isStreamingNetwork: false, canPreloadNetwork: false,
+            failedNextURL: nil, error: nil, hostTimestamp: baseNow
+        ))
+        XCTAssertEqual(engine.timelineAnchor.rate, 1.0)
+
+        // Simulate Bluetooth route-switch dip: audio pauses at 7.469s while display is at 7.728s.
+        let dipTime = ProcessInfo.processInfo.systemUptime
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: 1, sequence: 99, isLoading: false, isCrossfading: false,
+            elapsed: 7.469, duration: 15.0, playbackRate: 0.0,
+            isStreamingNetwork: false, canPreloadNetwork: false,
+            failedNextURL: nil, error: nil, hostTimestamp: dipTime
+        ))
+        let held = engine.timelineAnchor.baseElapsed
+        XCTAssertEqual(engine.timelineAnchor.rate, 0.0, "Display clock must hold steady instead of snapping backward")
+        XCTAssertGreaterThanOrEqual(held, 7.728)
+
+        // Simulate spatial.recover.cleared: audio resumes at 7.491s (still ~240ms behind held display).
+        // No further backend snapshot will arrive for 5s, so LocalPlaybackEngine must resume on its own.
+        let resumeTime = ProcessInfo.processInfo.systemUptime
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: 1, sequence: 99, isLoading: false, isCrossfading: false,
+            elapsed: 7.491, duration: 15.0, playbackRate: 1.0,
+            isStreamingNetwork: false, canPreloadNetwork: false,
+            failedNextURL: nil, error: nil, hostTimestamp: resumeTime
+        ))
+        XCTAssertEqual(engine.timelineAnchor.rate, 0.0, "Clock should keep holding while audio catches up")
+        XCTAssertEqual(engine.timelineAnchor.baseElapsed, held, accuracy: 0.001)
+
+        // At 100ms audio is still ~140ms behind held, so the clock must stay paused on held.
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(engine.timelineAnchor.rate, 0.0, "Clock should still hold before audio reaches held position")
+
+        // After catch-up (~240ms total, well under the 5s backend heartbeat), clock must resume forward from held.
+        var resumed = false
+        for _ in 0..<25 {
+            if engine.timelineAnchor.rate > 0 {
+                resumed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(resumed, "Lyric clock must resume automatically after catch-up without waiting for the 5s heartbeat")
+        XCTAssertGreaterThanOrEqual(engine.elapsed, held, "Resumed lyric clock must continue forward without snapping backward")
+    }
 }
