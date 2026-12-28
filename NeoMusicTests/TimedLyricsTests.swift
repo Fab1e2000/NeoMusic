@@ -655,6 +655,106 @@ final class TimedLyricsTests: XCTestCase {
         let recoveredAfterExpiry = await client.wordTimedLyrics(songID: 701)
         XCTAssertEqual(recoveredAfterExpiry?.lines.first?.text, "夜曲")
     }
+
+    func testYRCPrefersStandaloneTimelineWhenLRCHasDuplicateTimestampOrOutOfOrderBlank() throws {
+        // Modeled on 1987994785 (《垂直落下》 CANDY LIVE):
+        // - line 1 LRC is 1.135s early (>1.0s tolerance)
+        // - out-of-order dual-timestamp blank line [00:16.894][00:17.262] lands after [00:17.170]
+        // - lines 3 & 4 share duplicate [00:24.325] (line 4 is 4.245s early!)
+        // - YRC is complete across all 4 sung lines.
+        let original = """
+        [00:00.555]あなたは言うんだ
+        [00:16.894][00:17.262]
+        [00:17.170]放っておいたら
+        [00:24.325]あなたを活かすためだけに
+        [00:24.325]私はいるんだよ
+        """
+        let yrc = """
+        [1690,3520](1690,300,0)あ(1990,400,0)な(2390,400,0)た(2790,400,0)は(3190,400,0)言(3590,400,0)う(3990,400,0)ん(4390,820,0)だ
+        [16950,3410](16950,500,0)放(17450,500,0)っ(17950,500,0)て(18450,500,0)お(18950,500,0)い(19450,450,0)た(19900,460,0)ら
+        [24650,3890](24650,500,0)あ(25150,500,0)な(25650,500,0)た(26150,500,0)を(26650,500,0)活(27150,500,0)か(27650,400,0)す(28050,490,0)ためだけに
+        [28570,3280](28570,500,0)私(29070,500,0)は(29570,500,0)い(30070,500,0)る(30570,500,0)ん(31070,390,0)だ(31460,390,0)よ
+        """
+        let augmented = LyricsDocument.augmentWithClock(original, yrc: yrc)
+        XCTAssertEqual(augmented.clock, .standaloneYRC)
+
+        let doc = LyricsDocument.parse(augmented.text)
+        let sung = doc.lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(sung.count, 4)
+        XCTAssertEqual(sung.map(\.time), [1.69, 16.95, 24.65, 28.57])
+        for line in sung {
+            XCTAssertFalse(line.words.isEmpty)
+            XCTAssertEqual(line.time, line.words[0].start, accuracy: 0.001)
+        }
+        // Duplicate-timestamp line 3 ("あなたを活かすためだけに") is active at 25.0s instead of skipped.
+        let playerLyrics = doc.playerLyrics
+        let activeAt25 = try XCTUnwrap(playerLyrics.activeLine(at: 25.0))
+        XCTAssertEqual(playerLyrics.lines[activeAt25].text, "あなたを活かすためだけに")
+        let activeAt29 = try XCTUnwrap(playerLyrics.activeLine(at: 29.0))
+        XCTAssertEqual(playerLyrics.lines[activeAt29].text, "私はいるんだよ")
+    }
+
+    @MainActor func testYRCPrefersStandaloneTimelineAndYtlrcWhenLRCDriftsOver200ms() async throws {
+        // Modeled on 529391584: every line matches within ±1000ms, yet late lines drift -0.34s..-0.59s.
+        let payload = #"""
+        {"code":200,
+         "lrc":{"lyric":"[02:21.97]不幸自慢して良いですか\n[02:25.17]最後までちゃんと聞いてますか\n[02:28.87]意味が無いんですか\n[03:02.90]望む世界じゃないから"},
+         "yrc":{"lyric":"[142360,3160](142360,1580,0)不幸自慢して(143940,1580,0)良いですか\n[145550,3630](145550,1800,0)最後までちゃんと(147350,1830,0)聞いてますか\n[149210,3000](149210,1500,0)意味が無い(150710,1500,0)んですか\n[183490,3000](183490,1500,0)望む世界じゃ(184990,1500,0)ないから"},
+         "tlyric":{"lyric":"[02:21.97]旧译1\n[02:25.17]旧译2\n[02:28.87]旧译3\n[03:02.90]旧译4"},
+         "ytlrc":{"lyric":"[02:22.360]新译1\n[02:25.550]新译2\n[02:29.210]新译3\n[03:03.490]新译4"}}
+        """#
+        let session = NeteaseReplySequenceProtocol.session([payload])
+        defer { session.invalidateAndCancel() }
+        let client = NeteaseMusicClient(transport: NeteaseAccountClient(session: session))
+        let response = try await client.lyrics(id: 529391584, credential: .init(musicU: "test"))
+        XCTAssertEqual(response.timingVersion, NeteaseMusicLyrics.currentTimingVersion)
+
+        let doc = try await LyricsDocument.onlineLyrics(original: response.original, translation: response.translation)
+        let sung = doc.lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(sung.map(\.time), [142.36, 145.55, 149.21, 183.49])
+        XCTAssertEqual(sung.map(\.translation), ["新译1", "新译2", "新译3", "新译4"])
+        for line in sung {
+            XCTAssertEqual(line.time, line.words[0].start, accuracy: 0.001)
+        }
+    }
+
+    @MainActor func testCachedHybridLyricsWithStaleTimingVersionRefreshesOnline() async throws {
+        XCTAssertGreaterThanOrEqual(NeteaseMusicLyrics.currentTimingVersion, 3)
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "lyrics-cache-refresh-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let suiteName = "LyricsCacheRefresh-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let freshPayload = #"""
+        {"code":200,
+         "lrc":{"lyric":"[00:00.555]春风\n[00:05.00]夏雨\n[00:09.00]秋叶\n[00:13.00]冬雪"},
+         "yrc":{"lyric":"[1690,1000](1690,500,0)春(2190,500,0)风\n[5000,1000](5000,500,0)夏(5500,500,0)雨\n[9000,1000](9000,500,0)秋(9500,500,0)叶\n[13000,1000](13000,500,0)冬(13500,500,0)雪"}}
+        """#
+        let session = NeteaseReplySequenceProtocol.session([freshPayload])
+        defer { session.invalidateAndCancel() }
+        let transport = NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        let store = NeteaseMusicStore(client: NeteaseMusicClient(transport: transport), directory: tempDir, defaults: defaults)
+        let saved = NeteaseSavedSession(
+            profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+            credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+        )
+        await store.activate(saved, refresh: false)
+
+        let stale = NeteaseMusicLyrics(
+            original: "[00:00.555]<00:01.690>春<00:02.190>风<00:02.690>",
+            translation: "",
+            timingChecked: true,
+            timingVersion: 2
+        )
+        let pages = NeteasePageCache(directory: tempDir)
+        try await pages.save(stale, scope: "1", key: "lyrics:1987994785")
+
+        let refreshed = try await store.lyrics(songID: 1987994785)
+        XCTAssertEqual(refreshed.timingVersion, NeteaseMusicLyrics.currentTimingVersion)
+        let doc = LyricsDocument.parse(refreshed.original)
+        XCTAssertEqual(doc.lines.first?.time ?? 0, 1.69, accuracy: 0.001)
+    }
 }
 
 private final class AMLLMockURLProtocol: URLProtocol, @unchecked Sendable {

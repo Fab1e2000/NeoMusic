@@ -460,4 +460,85 @@ final class SpatialAudioOutputTests: XCTestCase {
         }
         XCTAssertEqual(finishedCount, 1, "Short audio natural completion must drain tail and trigger onFinished")
     }
+
+    func testAdvancePreparedFlushesQueuedOutput() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "adv_a.wav", seconds: 4.0, channels: 2)
+        let songB = try makeToneWAV(in: dir, name: "adv_b.wav", seconds: 4.0, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(resource: PlaybackResource(url: songA, songID: "a"), next: PlaybackResource(url: songB, songID: "b"), position: 0, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+
+        let beforeLead = await Task { @PlaybackAudioActor () -> Double in
+            backend.graph.bufferedLeadSeconds
+        }.value
+        XCTAssertGreaterThan(beforeLead, 0.2)
+
+        // Manual advancePrepared directly on the backend with shouldContinuePlaying=false must stop/flush the outgoing renderer queue.
+        let flushed = await Task { @PlaybackAudioActor () -> (Bool, Double, Bool) in
+            let ok = backend.advancePrepared(expectedGeneration: 1, nextGeneration: 2, shouldContinuePlaying: false, sequence: 50)
+            return (ok, backend.graph.bufferedLeadSeconds, backend.graph.spatialOutput.isRunning)
+        }.value
+        XCTAssertTrue(flushed.0)
+        XCTAssertEqual(flushed.1, 0, accuracy: 0.0001, "advancePrepared must flush stale outgoing spatial buffer")
+        XCTAssertFalse(flushed.2)
+    }
+
+    func testReplaceResourceAppliesRacedSeekDuringSwapCallback() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "race_a.wav", seconds: 6.0, channels: 2)
+        let songB = try makeToneWAV(in: dir, name: "race_b.wav", seconds: 6.0, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        await Task { @PlaybackAudioActor in
+            backend.bootstrap(
+                onSnapshot: { _ in },
+                onAdvanced: { _, _, _ in },
+                onFinished: { _, _ in }
+            )
+            backend.load(resource: PlaybackResource(url: songA, songID: "a"), next: nil, position: 0.5, generation: 1, sequence: 1)
+            try? await backend.player.waitUntilReady()
+            backend.play(generation: 1, sequence: 2)
+            try? await backend.player.waitUntilReady()
+        }.value
+        defer {
+            Task { @PlaybackAudioActor in backend.shutdown() }
+        }
+
+        let finalSnapshot = try await Task { @PlaybackAudioActor in
+            try await backend.replaceResource(
+                resource: PlaybackResource(url: songB, songID: "b"),
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 10,
+                fallbackElapsed: 0.5,
+                fadesTransition: false,
+                onSwapped: { _ in
+                    // Simulate a seek arriving from @MainActor under the pre-swap generation (1)
+                    // while onSwapped is in flight after PlaybackAudioBackend switched to generation (2).
+                    let done = DispatchSemaphore(value: 0)
+                    Task { @PlaybackAudioActor in
+                        backend.seek(to: 3.25, generation: 1, sequence: 11)
+                        done.signal()
+                    }
+                    _ = done.wait(timeout: .now() + 2)
+                    return true
+                }
+            )
+        }.value
+
+        XCTAssertEqual(finalSnapshot.sequence, 11, "Raced seek during onSwapped must advance snapshot sequence instead of being dropped")
+        let elapsed = finalSnapshot.elapsed ?? 0
+        XCTAssertGreaterThanOrEqual(elapsed, 3.2, "Raced seek during onSwapped must reposition the newly swapped deck")
+    }
 }

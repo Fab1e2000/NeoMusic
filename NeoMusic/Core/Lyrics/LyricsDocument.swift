@@ -916,8 +916,36 @@ extension LyricsDocument {
         }
 
         let maxMatchToleranceMS = 1000.0
+        let maxReliableHybridDriftMS = 200.0
         var matchedLines = 0
-        let augmented = original.components(separatedBy: "\n").map { row in
+        var originalSungCount = 0
+        var maxMatchedDriftMS = 0.0
+        var seenOriginalMS = Set<Int>()
+        var hasDuplicateOriginalTimestamp = false
+        var hasOutOfOrderBlankTimestamp = false
+        let rawRows = original.components(separatedBy: "\n")
+        var previousOriginalMS: Int?
+        for rawRow in rawRows {
+            let token = parseLineTokens(rawRow[...])
+            guard !token.metadataOnly, !token.times.isEmpty else { continue }
+            if token.remainder.isEmpty {
+                if token.times.count >= 2, let first = token.times.first, let last = token.times.last, last > first {
+                    previousOriginalMS = milliseconds(last)
+                }
+                continue
+            }
+            originalSungCount += token.times.count
+            if let first = token.times.first, let ms = milliseconds(first) {
+                if !seenOriginalMS.insert(ms).inserted {
+                    hasDuplicateOriginalTimestamp = true
+                }
+                if let prev = previousOriginalMS, ms < prev {
+                    hasOutOfOrderBlankTimestamp = true
+                }
+                previousOriginalMS = nil
+            }
+        }
+        let augmented = rawRows.map { row in
             let token = parseLineTokens(row[...])
             guard token.times.count == 1, let time = token.times.first,
                   let end = row.firstIndex(of: "]") else { return row }
@@ -929,6 +957,7 @@ extension LyricsDocument {
                abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: false) {
                 matchedLines += 1
+                maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
                 return formatted
             }
 
@@ -939,15 +968,29 @@ extension LyricsDocument {
                abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS,
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: true) {
                 matchedLines += 1
+                maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
                 return formatted
             }
 
             return row
         }.joined(separator: "\n")
 
-        // When LRC uses compressed multi-timestamp rows or merges multiple YRC phrases into one line,
-        // 1-to-1 LRC matching drops most/all official YRC timings. Fall back to the complete YRC stream.
-        if !fallback.isEmpty && (matchedLines == 0 || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)) {
+        // When LRC uses compressed multi-timestamp rows, merges multiple YRC phrases into one line,
+        // or carries a drifted/corrupted line clock alongside a complete official YRC stream,
+        // prefer the unified standalone YRC timeline (with ytlrc translation) over a split hybrid clock.
+        let yrcCoversMostOfSong = fallbackEntries.count >= 4
+            && fallbackEntries.count * 10 >= originalSungCount * 9
+        let hybridClockIsUnreliable = yrcCoversMostOfSong && (
+            matchedLines < min(fallbackEntries.count, originalSungCount)
+                || hasDuplicateOriginalTimestamp
+                || hasOutOfOrderBlankTimestamp
+                || maxMatchedDriftMS > maxReliableHybridDriftMS
+        )
+        if !fallback.isEmpty && (
+            matchedLines == 0
+                || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)
+                || hybridClockIsUnreliable
+        ) {
             return .init(text: fallback.joined(separator: "\n"), clock: .standaloneYRC)
         }
         return .init(text: augmented, clock: .originalLRC)

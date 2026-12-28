@@ -63,6 +63,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     _Atomic(uint8_t) _atomicRunning;
     _Atomic(uint8_t) _atomicHoldingPausedBuffer;
     _Atomic(uint8_t) _atomicDrainingTail;
+    _Atomic(uint64_t) _atomicStateEpoch;
 }
 
 - (instancetype)initWithSampleRate:(double)sampleRate
@@ -94,6 +95,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     atomic_init(&_atomicRunning, 0);
     atomic_init(&_atomicHoldingPausedBuffer, 0);
     atomic_init(&_atomicDrainingTail, 0);
+    atomic_init(&_atomicStateEpoch, 0);
 
     _historyCapacity = MAX((int64_t)ceil(_sampleRate * 0.65), _maxFrames);
     _history = calloc((size_t)_historyCapacity, sizeof(*_history));
@@ -200,8 +202,9 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         if (!strongSelf) {
             return;
         }
+        uint64_t expectedEpoch = atomic_load_explicit(&strongSelf->_atomicStateEpoch, memory_order_acquire);
         dispatch_async(strongSelf->_pumpQueue, ^{
-            if (strongSelf->_renderer != source) {
+            if (strongSelf->_renderer != source || strongSelf->_stateEpoch != expectedEpoch) {
                 return;
             }
             if (strongSelf->_running && !strongSelf->_drainingTail) {
@@ -391,6 +394,12 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     double dt = [self secondsFromHostTicks:(anchorHost - targetHostTime)];
     AVAudioFramePosition delta = (AVAudioFramePosition)llround(dt * _sampleRate);
     return anchorSample > delta ? (anchorSample - delta) : 0;
+}
+
+- (uint64_t)bumpStateEpochLocked {
+    self->_stateEpoch++;
+    atomic_store_explicit(&self->_atomicStateEpoch, self->_stateEpoch, memory_order_release);
+    return self->_stateEpoch;
 }
 
 - (void)setEnqueuedFramesLocked:(int64_t)frames {
@@ -583,6 +592,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     }
     // Keep the original PTS and the unread suffix across partial primes and repeated flushes.
     _enqueuedFrames = cursor;
+    atomic_store_explicit(&_atomicEnqueuedFrames, MAX(cursor, _historyEnd), memory_order_release);
     [self clearAnchor];
     [self armFadeInWithFramesLocked:kFadeInFramesAfterSpatialReset];
     [self primeAndStartSynchronizerIfNeededLocked];
@@ -659,7 +669,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
         }
         if (self->_pausedHoldingBuffer && !self->_drainingTail
             && self->_renderer && self->_renderer.status != AVQueuedSampleBufferRenderingStatusFailed) {
-            self->_stateEpoch++;
+            [self bumpStateEpochLocked];
             self->_pausedHoldingBuffer = NO;
             atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
             [self setRunningFlagLocked:YES];
@@ -668,7 +678,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             [self pumpLocked];
             return;
         }
-        self->_stateEpoch++;
+        [self bumpStateEpochLocked];
         self->_pausedHoldingBuffer = NO;
         atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
         BOOL wasDraining = self->_drainingTail;
@@ -708,7 +718,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             || self->_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
             return;
         }
-        self->_stateEpoch++;
+        [self bumpStateEpochLocked];
         [self stopPumpLocked];
         double audible = [self currentAudibleSeconds];
         int64_t audibleFrames = llround(audible * self->_sampleRate);
@@ -733,7 +743,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             || self->_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
             return;
         }
-        self->_stateEpoch++;
+        [self bumpStateEpochLocked];
         self->_pausedHoldingBuffer = NO;
         atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
         [self setRunningFlagLocked:YES];
@@ -747,8 +757,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 
 - (void)pauseWithTailDrain:(BOOL)drainTail {
     [self runOnPumpQueueSync:^{
-        self->_stateEpoch++;
-        uint64_t epoch = self->_stateEpoch;
+        uint64_t epoch = [self bumpStateEpochLocked];
         [self stopPumpLocked];
         self->_pausedHoldingBuffer = NO;
         atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);
@@ -761,7 +770,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             if (self->_renderer) {
                 self->_renderer.volume = 1.0f;
             }
-            [self->_synchronizer setRate:0.0f time:[self->_synchronizer currentTime]];
+            [self->_synchronizer setRate:0.0f time:kCMTimeZero];
             [self->_renderer flush];
             [self setEnqueuedFramesLocked:0];
             [self clearAnchor];
@@ -777,7 +786,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
             if (self->_renderer) {
                 self->_renderer.volume = 1.0f;
             }
-            [self->_synchronizer setRate:0.0f time:[self->_synchronizer currentTime]];
+            [self->_synchronizer setRate:0.0f time:kCMTimeZero];
             [self->_renderer flush];
             [self setEnqueuedFramesLocked:0];
             [self clearAnchor];
@@ -801,7 +810,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
                 if (strongSelf->_renderer) {
                     strongSelf->_renderer.volume = 1.0f;
                 }
-                [strongSelf->_synchronizer setRate:0.0f time:[strongSelf->_synchronizer currentTime]];
+                [strongSelf->_synchronizer setRate:0.0f time:kCMTimeZero];
                 [strongSelf->_renderer flush];
                 [strongSelf setEnqueuedFramesLocked:0];
                 [strongSelf clearAnchor];
@@ -812,7 +821,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 
 - (void)flush {
     [self runOnPumpQueueSync:^{
-        self->_stateEpoch++;
+        [self bumpStateEpochLocked];
         [self stopPumpLocked];
         self->_pausedHoldingBuffer = NO;
         atomic_store_explicit(&self->_atomicHoldingPausedBuffer, 0, memory_order_release);

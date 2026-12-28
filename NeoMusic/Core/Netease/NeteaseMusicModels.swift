@@ -96,7 +96,7 @@ struct NeteaseMusicStream: Sendable {
     }
 }
 struct NeteaseMusicLyrics: Codable, Sendable {
-    static let currentTimingVersion = 2
+    static let currentTimingVersion = 3
     let original: String
     let translation: String
     var timingChecked: Bool? = nil
