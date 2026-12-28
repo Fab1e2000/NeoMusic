@@ -92,7 +92,6 @@ final class AppContainer {
     private(set) lazy var referenceLibrary: PlayerLyricsController = {
         let root = runtime.root
         return PlayerLyricsController(reader: PlayerLyricsStoreAdapter(
-            storageDirectory: AppStoragePaths.lyrics,
             root: root,
             resolveAudioURL: { id in
                 let url = root.appending(path: id)

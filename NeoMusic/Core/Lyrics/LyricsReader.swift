@@ -1,5 +1,4 @@
 import AVFoundation
-import CryptoKit
 import Foundation
 
 actor LyricsReader {
@@ -13,24 +12,9 @@ actor LyricsReader {
             }
         }
     }
-    private let storageDirectory: URL
-    private let acceptsImportedLyrics: @Sendable (LyricsDocument) -> Bool
 
-    init(storageDirectory: URL, acceptsImportedLyrics: @escaping @Sendable (LyricsDocument) -> Bool = { !$0.isEmpty }) {
-        self.storageDirectory = storageDirectory
-        self.acceptsImportedLyrics = acceptsImportedLyrics
-    }
-
-    func load(songID: String, audioURL: URL, root: URL) async throws -> LyricsDocument {
+    func load(audioURL: URL, root: URL) async throws -> LyricsDocument {
         try Task.checkCancellation()
-        var importedFailure: Error?
-        do {
-            if let imported = try loadImported(songID: songID) { return imported }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            importedFailure = error
-        }
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let canonicalAudio = audioURL.resolvingSymlinksInPath().standardizedFileURL
         guard canonicalAudio.pathComponents.starts(with: canonicalRoot), canonicalAudio.pathComponents.count > canonicalRoot.count else { throw Failure.outsideLibrary }
@@ -94,27 +78,8 @@ actor LyricsReader {
             result.source = "内嵌歌词"
             if !result.isEmpty { return result }
         }
-        if let failure = sidecarFailure ?? importedFailure { throw failure }
+        if let failure = sidecarFailure { throw failure }
         return LyricsDocument()
-    }
-
-    func loadImported(songID: String) throws -> LyricsDocument? {
-        try Task.checkCancellation()
-        let saved = importedURL(songID)
-        guard FileManager.default.fileExists(atPath: saved.path) else { return nil }
-        var document = try Self.decode(Self.readBounded(saved))
-        guard acceptsImportedLyrics(document) else { return nil }
-        document.source = "已导入歌词"
-        return document
-    }
-
-    func importFile(_ url: URL, songID: String) throws {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let data = try Self.readBounded(url)
-        guard try acceptsImportedLyrics(Self.decode(data)) else { throw Failure.invalidFile }
-        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        try data.write(to: importedURL(songID), options: .atomic)
     }
 
     @concurrent static func loadDownloadedFile(_ url: URL) async throws -> LyricsDocument {
@@ -129,11 +94,6 @@ actor LyricsReader {
         }
         try Task.checkCancellation()
         return document
-    }
-
-    private func importedURL(_ id: String) -> URL {
-        let key = SHA256.hexDigest(of: Data(id.utf8))
-        return storageDirectory.appendingPathComponent(key).appendingPathExtension("lrc")
     }
 
     private func read(_ url: URL) throws -> LyricsDocument {

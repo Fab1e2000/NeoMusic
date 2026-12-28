@@ -47,8 +47,7 @@ extension XCTestCase {
 
     static func library() -> ReferenceLibrary {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        return ReferenceLibrary(reader: ReferenceLyricsReader(storageDirectory: root.appendingPathComponent("lyrics"),
-            root: root, resolveAudioURL: { _ in nil }))
+        return ReferenceLibrary(reader: ReferenceLyricsReader(root: root, resolveAudioURL: { _ in nil }))
     }
 
     nonisolated static func makeOfflineURLSession() -> URLSession {
