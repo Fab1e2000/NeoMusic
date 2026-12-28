@@ -34,6 +34,7 @@ struct AppShell<Library: View>: View {
     @State private var emptyHome = HomeContentModel()
     @State private var emptyHeroDeck = HomeHeroDeckModel()
     @State private var playerActionsCache = PlayerActionsCache()
+    @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.homeMusicIntegration) private var home
     @Environment(\.artistMusicIntegration) private var artists
     @Environment(\.searchMusicIntegration) private var search
@@ -66,8 +67,34 @@ struct AppShell<Library: View>: View {
         tabNavigations.colorScheme(for: selection)
     }
 
+    private var activePageColorScheme: ColorScheme? {
+        tabNavigations.activeColorScheme(for: selection)
+    }
+
     private var presentationColorScheme: ColorScheme? {
-        isPlayerPresented ? playerPresentationColorScheme : chromeColorScheme
+        isPlayerPresented ? playerPresentationColorScheme : activePageColorScheme
+    }
+
+    private var resolvedSheetColorScheme: ColorScheme {
+        Self.resolvedPresentationColorScheme(
+            isPlayerPresented: isPlayerPresented,
+            playerColorScheme: playerPresentationColorScheme,
+            activePageColorScheme: activePageColorScheme,
+            systemColorScheme: systemColorScheme
+        )
+    }
+
+    private var resolvedPageSheetColorScheme: ColorScheme {
+        activePageColorScheme ?? systemColorScheme
+    }
+
+    static func resolvedPresentationColorScheme(
+        isPlayerPresented: Bool,
+        playerColorScheme: ColorScheme,
+        activePageColorScheme: ColorScheme?,
+        systemColorScheme: ColorScheme
+    ) -> ColorScheme {
+        (isPlayerPresented ? playerColorScheme : activePageColorScheme) ?? systemColorScheme
     }
 
     var body: some View {
@@ -105,12 +132,12 @@ struct AppShell<Library: View>: View {
             .ignoresSafeArea()
             .sheet(isPresented: $showsAccount) {
                 AccountPage(account: account)
-                    .preferredColorScheme(presentationColorScheme)
+                    .preferredColorScheme(resolvedSheetColorScheme)
                     .presentationSizing(.page)
             }
             .sheet(isPresented: loginPresentation) {
                 AccountPage(account: account, initialRoute: .login, onLoginCompleted: finishSuccessfulLogin)
-                    .preferredColorScheme(presentationColorScheme)
+                    .preferredColorScheme(resolvedSheetColorScheme)
                     .presentationSizing(.page)
             }
             .sheet(isPresented: $showsAudioQualitySettings) {
@@ -128,7 +155,7 @@ struct AppShell<Library: View>: View {
                     .modifier(MusicQualityFeedback())
                     .environment(\.songRowPlayback, nowPlaying)
                     .environment(\.libraryToastCenter, toasts)
-                    .preferredColorScheme(presentationColorScheme)
+                    .preferredColorScheme(resolvedSheetColorScheme)
                 }
             }
             .onChange(of: artworkSessions) { previous, current in
@@ -145,9 +172,9 @@ struct AppShell<Library: View>: View {
                 home?.openNowPlaying = { isPlayerPresented = true }
             }
             .libraryToastFeedback(toasts)
-            .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: chromeColorScheme)
-            .moveToFolderSheet(playlistLibrary, colorScheme: presentationColorScheme)
-            .playlistEditSheet(playlistLibrary, songs: playlistEditorSongs, colorScheme: presentationColorScheme)
+            .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: resolvedPageSheetColorScheme)
+            .moveToFolderSheet(playlistLibrary, colorScheme: resolvedSheetColorScheme)
+            .playlistEditSheet(playlistLibrary, songs: playlistEditorSongs, colorScheme: resolvedSheetColorScheme)
             .playlistCoverCustomization(playlistLibrary, colorScheme: presentationColorScheme)
             .downloadRemovalConfirmation(colorScheme: presentationColorScheme)
             .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
