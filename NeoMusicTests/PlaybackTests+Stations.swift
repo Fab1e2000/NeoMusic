@@ -304,7 +304,7 @@ extension PlaybackTests {
         let badge = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(badge.kind, .lossless)
         XCTAssertEqual(badge.title, "无损")
-        XCTAssertEqual(badge.detail, "已下载 · 32-bit/44.1 kHz WAV")
+        XCTAssertEqual(badge.detail, "32位/44.1 kHz WAV")
         XCTAssertTrue(badge.allowsSettings)
 
         container.player.play([pureLocalSong], from: "本地歌曲", shuffled: false)
@@ -313,7 +313,7 @@ extension PlaybackTests {
         let localBadge = try XCTUnwrap(actions.audioQuality(for: pureLocalTrack))
         XCTAssertEqual(localBadge.kind, .lossless)
         XCTAssertEqual(localBadge.title, "无损")
-        XCTAssertEqual(localBadge.detail, "本地文件 · 32-bit/44.1 kHz WAV")
+        XCTAssertEqual(localBadge.detail, "32位/44.1 kHz WAV")
         XCTAssertFalse(localBadge.allowsSettings)
 
         container.player.play([onlineSong], from: "云端歌单", shuffled: false)
@@ -371,7 +371,7 @@ extension PlaybackTests {
         XCTAssertEqual(flacSpec.formatName, "FLAC")
         XCTAssertEqual(flacSpec.sampleRate, 44_100)
         XCTAssertEqual(flacSpec.bitDepth, 16)
-        XCTAssertEqual(flacSpec.summary, "16-bit/44.1 kHz FLAC")
+        XCTAssertEqual(flacSpec.summary, "16位/44.1 kHz FLAC")
         XCTAssertFalse(flacSpec.isHiRes)
 
         let mp3URL = root.appending(path: "sample.mp3")
@@ -388,7 +388,7 @@ extension PlaybackTests {
         try AVAudioFile(forWriting: hiResWavURL, settings: hiResFormat.settings).write(from: hiResBuffer)
         let hiResSpec = try XCTUnwrap(AudioFileQualitySpec.inspect(url: hiResWavURL))
         XCTAssertTrue(hiResSpec.isHiRes)
-        XCTAssertEqual(hiResSpec.summary, "32-bit/96 kHz WAV")
+        XCTAssertEqual(hiResSpec.summary, "32位/96 kHz WAV")
 
         let suite = "PlaybackTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -436,7 +436,7 @@ extension PlaybackTests {
         let lossless = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(lossless.kind, .lossless)
         XCTAssertEqual(lossless.title, "无损")
-        XCTAssertEqual(lossless.detail, "在线播放 · 16-bit/44.1 kHz FLAC")
+        XCTAssertEqual(lossless.detail, "16位/44.1 kHz FLAC")
         XCTAssertTrue(lossless.allowsSettings)
 
         resolvedURL = hiResWavURL
@@ -447,7 +447,7 @@ extension PlaybackTests {
         let hiRes = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(hiRes.kind, .hiRes)
         XCTAssertEqual(hiRes.title, "高解析度无损")
-        XCTAssertEqual(hiRes.detail, "在线播放 · 32-bit/96 kHz WAV")
+        XCTAssertEqual(hiRes.detail, "32位/96 kHz WAV")
         XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "高解析度无损")
 
         resolvedURL = audioURL
@@ -466,7 +466,7 @@ extension PlaybackTests {
         let downloadedHiRes = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(downloadedHiRes.kind, .hiRes)
         XCTAssertEqual(downloadedHiRes.title, "高解析度无损")
-        XCTAssertEqual(downloadedHiRes.detail, "已下载 · 32-bit/96 kHz WAV")
+        XCTAssertEqual(downloadedHiRes.detail, "32位/96 kHz WAV")
         XCTAssertTrue(downloadedHiRes.allowsSettings)
         XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（高解析度无损）")
 
@@ -482,7 +482,7 @@ extension PlaybackTests {
         let localHiRes = try XCTUnwrap(actions.audioQuality(for: localHiResTrack))
         XCTAssertEqual(localHiRes.kind, .hiRes)
         XCTAssertEqual(localHiRes.title, "高解析度无损")
-        XCTAssertEqual(localHiRes.detail, "本地文件 · 32-bit/96 kHz WAV")
+        XCTAssertEqual(localHiRes.detail, "32位/96 kHz WAV")
         XCTAssertFalse(localHiRes.allowsSettings)
 
         let localMP3Song = song("sample.mp3")
@@ -520,7 +520,7 @@ extension PlaybackTests {
         let mismatchedHiRes = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(mismatchedHiRes.kind, .lossless)
         XCTAssertEqual(mismatchedHiRes.title, "无损")
-        XCTAssertEqual(mismatchedHiRes.detail, "已下载 · 16-bit/44.1 kHz FLAC")
+        XCTAssertEqual(mismatchedHiRes.detail, "16位/44.1 kHz FLAC")
 
         resolvedURL = hiResWavURL
         resolvedQuality = NeteaseMusicQuality.lossless.rawValue
@@ -530,7 +530,7 @@ extension PlaybackTests {
         let mismatchedLossless = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(mismatchedLossless.kind, .hiRes)
         XCTAssertEqual(mismatchedLossless.title, "高解析度无损")
-        XCTAssertEqual(mismatchedLossless.detail, "在线播放 · 32-bit/96 kHz WAV")
+        XCTAssertEqual(mismatchedLossless.detail, "32位/96 kHz WAV")
 
         // M6: 16-bit/96 kHz & 24-bit/48 kHz are lossless; 24-bit/96 kHz is hi-res.
         XCTAssertFalse(AudioFileQualitySpec(formatName: "FLAC", sampleRate: 48_000, bitDepth: 24).isHiRes)
@@ -546,7 +546,12 @@ extension PlaybackTests {
         container.player.isPlayingDownloadedResource = false
         let extensionFallback = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(extensionFallback.title, "无损")
-        XCTAssertEqual(extensionFallback.detail, "在线播放 · FLAC")
+        XCTAssertEqual(extensionFallback.detail, "FLAC")
+
+        container.player.loadedResourceFileExtension = nil
+        let unknownFormat = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
+        XCTAssertEqual(unknownFormat.title, "无损")
+        XCTAssertNil(unknownFormat.detail)
     }
 
     @MainActor func testNeteaseServerLevelResolutionNeverUpgradesLossyStreamsToLossless() async throws {

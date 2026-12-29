@@ -19,7 +19,7 @@ struct AudioFileQualitySpec: Equatable, Sendable {
     var summary: String {
         var metrics: [String] = []
         if let bitDepth, bitDepth > 0 {
-            metrics.append("\(bitDepth)-bit")
+            metrics.append("\(bitDepth)位")
         }
         if let sampleRate, sampleRate > 0 {
             metrics.append(Self.formattedSampleRate(sampleRate))
@@ -120,14 +120,12 @@ struct AudioFileQualitySpec: Equatable, Sendable {
 extension PlayerAudioQuality {
     static func losslessBadge(
         kind: Kind,
-        source: String,
         spec: AudioFileQualitySpec? = nil,
         fallbackFormat: String? = nil,
         allowsSettings: Bool
     ) -> Self {
         let title = kind == .hiRes ? "高解析度无损" : "无损"
-        let formatText = spec?.summary ?? fallbackFormat
-        let detail = formatText.map { "\(source) · \($0)" } ?? source
+        let detail = spec?.summary ?? fallbackFormat
         return Self(title: title, detail: detail, kind: kind, allowsSettings: allowsSettings)
     }
 }

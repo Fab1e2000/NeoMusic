@@ -98,7 +98,6 @@ extension AppContainer {
                         }
                         return PlayerAudioQuality.losslessBadge(
                             kind: kind,
-                            source: "已下载",
                             spec: spec,
                             fallbackFormat: fallbackFormat,
                             allowsSettings: true
@@ -107,7 +106,6 @@ extension AppContainer {
                     guard spec != nil || fallbackFormat != nil else { return nil }
                     return PlayerAudioQuality.losslessBadge(
                         kind: spec?.qualityKind ?? .lossless,
-                        source: "本地文件",
                         spec: spec,
                         fallbackFormat: fallbackFormat,
                         allowsSettings: false
@@ -122,7 +120,6 @@ extension AppContainer {
                 let spec = self.player.loadedAudioFileSpec
                 return PlayerAudioQuality.losslessBadge(
                     kind: spec?.qualityKind ?? (quality == .hiRes ? .hiRes : .lossless),
-                    source: "在线播放",
                     spec: spec,
                     fallbackFormat: self.player.loadedResourceFormatName,
                     allowsSettings: true
