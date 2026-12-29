@@ -70,10 +70,39 @@ enum DebugLaunchRouter {
 
     static func playbackTestAccount() -> NeteaseAccount? {
         guard ProcessInfo.processInfo.arguments.contains("-uiTestLocalPlayback") else { return nil }
+        let root = URL.temporaryDirectory.appending(path: "NeoMusicPlaybackUITest")
+        let neteaseRoot = root.appending(path: "Netease")
+        let musicDir = AppStoragePaths.musicDirectory(in: root.appending(path: "Documents"))
+        let client = NeteaseAccountClient()
+        let credentialStore = NeteaseCredentialStore(operations: .ephemeralEmpty)
+        let avatarClient = NeteaseAvatarClient()
+        let avatarSnapshotStore = NeteaseAvatarSnapshotStore(fileURL: neteaseRoot.appending(path: "avatar.plist"))
+        let musicClient = NeteaseMusicClient(transport: client)
+        let music = NeteaseMusicStore(client: musicClient, directory: neteaseRoot.appending(path: "Music"))
+        let downloads = NeteaseDownloadStore(
+            client: musicClient,
+            directory: neteaseRoot.appending(path: "Downloads"),
+            musicDirectory: musicDir
+        )
         return NeteaseAccount(
-            client: NeteaseAccountClient(),
-            credentialStore: NeteaseCredentialStore(operations: .ephemeralEmpty),
-            avatarClient: NeteaseAvatarClient()
+            readSession: { try await credentialStore.read() },
+            saveSession: { try await credentialStore.save($0) },
+            deleteSession: { try await credentialStore.delete() },
+            validateCredential: { try await client.profile(credential: $0) },
+            cachedAvatar: { await avatarClient.cachedData(for: $0) },
+            loadAvatar: { try await avatarClient.data(for: $0) },
+            clearAvatarCache: {
+                avatarSnapshotStore.clear()
+                avatarClient.clearCache()
+            },
+            clearSessionCookies: { client.clearSessionCookies(for: $0) },
+            loadStartupAvatar: { await avatarSnapshotStore.loadInBackground() },
+            music: music,
+            home: NeteaseHomeStore(client: musicClient),
+            artists: NeteaseArtistStore(client: musicClient),
+            downloads: downloads,
+            search: NeteaseSearchStore(client: NeteaseSearchClient(transport: client)),
+            saveAvatarSnapshot: { await avatarSnapshotStore.save($0, for: $1) }
         )
     }
 

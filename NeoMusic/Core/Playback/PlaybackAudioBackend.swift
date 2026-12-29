@@ -70,10 +70,10 @@ enum SingAlongHandoff {
     // without falsely aborting healthy transitions (audible jumps are > 150ms).
     static let tolerance = 0.060
     // Preload lookahead so `ready > live` lands on a sample-accurate future `atHostTime: scheduled`
-    // rather than starting 10-25ms behind `outgoing` (which causes Haas-effect doubling).
-    static let localLookahead = 0.060
-    static let streamLookahead = 0.100
-    // Only accept immediate unscheduled start (`ready <= live`) on attempt 0 if lag is <= ~1.5 render slices.
+    // across 2048-frame (42.67ms) coalesced renders rather than starting behind `outgoing`.
+    static let localLookahead = 0.090
+    static let streamLookahead = 0.120
+    // Only accept immediate unscheduled start (`ready <= live`) if lag stays inside the Haas fusion window.
     static let immediateStartLagTolerance = 0.016
     static let futureScheduleWindow = 0.250
 
@@ -83,14 +83,15 @@ enum SingAlongHandoff {
         if ready > live && (attempts > 0 || (ready - live) <= futureScheduleWindow) {
             return nil
         }
-        let behindTolerance = attempts == 0 ? immediateStartLagTolerance : tolerance
-        if live >= ready && (live - ready) <= behindTolerance {
+        if live >= ready && (live - ready) <= immediateStartLagTolerance {
             return nil
         }
         guard attempts < 2 else { throw CancellationError() }
-        // A cached seek normally finishes in one slice. Only pay for a future
-        // scheduled start when the first seek actually missed the render head.
-        let margin = attempts == 0 ? 0 : min(1.5, previousDuration * 1.5 + 0.05)
+        // Give retries enough lookahead to clear at least two 2048-frame (~42.67ms) chunks
+        // so the candidate lands on a sample-accurate future `atHostTime: scheduled`.
+        let margin = attempts == 0
+            ? localLookahead
+            : min(1.5, max(localLookahead, previousDuration * 1.5 + localLookahead))
         let target = live + margin
         if let duration, duration > 0, target + 0.25 >= duration { throw CancellationError() }
         return target
@@ -172,9 +173,9 @@ final class PlaybackAudioBackend {
     private static let pauseSilenceFlushDuration: TimeInterval = 0.014
     private static let coldEngineFadeInLeadDuration: TimeInterval = 0.008
     private static let warmEngineStandbyDuration: TimeInterval = 3.0
-    private static let singAlongCrossfadeDuration: TimeInterval = 0.032
-    private static let singAlongCrossfadeSteps = 6
-    private static let singAlongOutgoingDrainDuration: TimeInterval = 0.022
+    private static let singAlongCrossfadeDuration: TimeInterval = 0.18
+    private static let singAlongCrossfadeSteps = 8
+    private static let singAlongOutgoingDrainDuration: TimeInterval = 0.095
     private static let singAlongVocalRestoreDuration: TimeInterval = 0.18
     private static let singAlongVocalRestoreSteps = 18
 
@@ -251,9 +252,11 @@ final class PlaybackAudioBackend {
         standbyEnginePauseTask?.cancel()
         standbyEnginePauseTask = nil
         isFadingOutToPause = false
-        if restoreVolume, canAccessMasterVolume {
-            graph.masterVolume = 1
+        if restoreVolume {
             graph.outputVolume = 1
+            if canAccessMasterVolume {
+                graph.masterVolume = 1
+            }
         }
     }
 
@@ -269,9 +272,7 @@ final class PlaybackAudioBackend {
         if flushOutput {
             graph.stopOutput()
         }
-        if canAccessMasterVolume {
-            graph.outputVolume = 1
-        }
+        graph.outputVolume = 1
     }
 
     private func flushPendingPauseIfNeeded() {
@@ -300,9 +301,11 @@ final class PlaybackAudioBackend {
         if !isPlaying {
             if graph.engine.isRunning {
                 scheduleStandbyEnginePause()
-            } else if canAccessMasterVolume {
-                graph.masterVolume = 1
+            } else {
                 graph.outputVolume = 1
+                if canAccessMasterVolume {
+                    graph.masterVolume = 1
+                }
             }
         }
     }
@@ -369,9 +372,11 @@ final class PlaybackAudioBackend {
                 self.graph.pause()
                 self.graph.masterVolume = 1
                 self.graph.outputVolume = 1
-            } else if self.canAccessMasterVolume {
-                self.graph.masterVolume = 1
+            } else {
                 self.graph.outputVolume = 1
+                if self.canAccessMasterVolume {
+                    self.graph.masterVolume = 1
+                }
             }
         }
     }
@@ -438,6 +443,7 @@ final class PlaybackAudioBackend {
         cancelFade()
         cancelGapless()
         discardAutoMix()
+        graph.invalidateClockGeneration()
         graph.invalidateOutputTap()
         graph.rebuildAutoMixForHardwareSampleRateChangeIfNeeded()
         player.recoverAfterConfigurationChange()
@@ -795,12 +801,20 @@ final class PlaybackAudioBackend {
                 startFadeIn(afterInitialDelay: engineWasRunning ? 0 : Self.coldEngineFadeInLeadDuration)
             }
         } else if !player.isLoading || player.localNode != nil || engineWasRunning {
-            graph.masterVolume = graph.engine.isInManualRenderingMode ? 1 : 0
-            if graph.engine.isInManualRenderingMode { graph.outputVolume = 1 }
+            if graph.engine.isInManualRenderingMode {
+                graph.masterVolume = 1
+                if !engineWasRunning || graph.outputVolume >= 0.999 {
+                    graph.outputVolume = 1
+                }
+            } else {
+                graph.masterVolume = 0
+            }
             player.play()
             if isCrossfading { incoming.play() }
             startFadeIn(afterInitialDelay: engineWasRunning ? 0 : Self.coldEngineFadeInLeadDuration)
         } else {
+            graph.outputVolume = 1
+            if canAccessMasterVolume { graph.masterVolume = 1 }
             player.play()
             if isCrossfading { incoming.play() }
         }
@@ -1129,6 +1143,16 @@ final class PlaybackAudioBackend {
 
         var usedAlignmentFallback = false
         if shouldCrossfade && isPlaying && graph.engine.isRunning {
+            // Wait up to one ~48ms render cycle for a newly attached local node to observe
+            // its real CoreAudio mixer bus clock (`lastRenderTime`) before computing handoff.
+            if let localNode = candidate.localNode, !localNode.hasObservedManualRenderClock {
+                let clockDeadline = ContinuousClock.now + .milliseconds(75)
+                while !localNode.hasObservedManualRenderClock && ContinuousClock.now < clockDeadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                    try validateCandidate()
+                }
+            }
+
             @PlaybackAudioActor func logCrossfadeAbort(reason: String, diffMs: Int? = nil, attempts: Int = 0) {
                 let diffText = diffMs.map { String($0) } ?? "na"
                 AppLogger.playback.notice("singalong.crossfade.abort reason=\(reason, privacy: .public) to_sing=\(resource.isSingAlong) attempts=\(attempts) diff_ms=\(diffText, privacy: .public)")
@@ -1308,16 +1332,11 @@ final class PlaybackAudioBackend {
                 break
             }
 
-            // Alignment failed without a real user cancellation.
+            // Alignment failed without a real user cancellation:
+            // fall through symmetrically to a pop-free sequential swap for both entering and exiting sing-along.
             logCrossfadeAbort(reason: alignmentAbortReason ?? "unknown", diffMs: alignmentAbortDiffMs, attempts: attempts)
             outgoing.volume = 1
             candidate.volume = 0
-            // Never trap the user in sing-along when exiting fails tight alignment checks:
-            // fall through to a pop-free sequential swap back to the original track.
-            guard !resource.isSingAlong else {
-                lastReplacementAbortReason = .alignmentFailed
-                throw CancellationError()
-            }
             candidate.pause()
             usedAlignmentFallback = true
         }

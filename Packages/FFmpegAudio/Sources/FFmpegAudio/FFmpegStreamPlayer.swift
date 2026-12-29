@@ -164,7 +164,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     private let scratchCapacityFrames: Int = 4096
     private let scratch4Ch: UnsafeMutablePointer<Float>?
     private let startupBufferFrames: Int
-    private let seekReadyFrames: Int = 1024
+    private let seekReadyFrames: Int = 2048
 
     private let ringBuffer: PCMRingBuffer
     private let renderControl: OpaquePointer
@@ -738,6 +738,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         let decodeChunkFrames = 4096
         let pcmBuffer = UnsafeMutablePointer<Float>.allocate(capacity: decodeChunkFrames * decodedChannels)
         defer { pcmBuffer.deallocate() }
+        var needsSeekProgressSync = false
 
         while isSessionActive(sessionID) {
             drainRenderEvents(sessionID: sessionID)
@@ -770,6 +771,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                         ff_render_control_set_flags(renderControl, FF_RENDER_FLAG_IS_SEEKING, false)
                     }
                 }
+                needsSeekProgressSync = true
             }
 
             // 2. Wait for space in PCM ring buffer (or wake immediately on seek/stop), draining RT events promptly.
@@ -803,6 +805,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 continue
             }
             if readStatus == FF_AUDIO_EOF {
+                needsSeekProgressSync = false
                 var eofTransition: FFmpegPlayerState?
                 let accepted = stateLock.withLock { () -> Bool in
                     let flags = ff_render_control_get_flags(renderControl)
@@ -846,6 +849,19 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             }
 
             if framesRead > 0 {
+                if needsSeekProgressSync {
+                    needsSeekProgressSync = false
+                    if ptsSeconds.isFinite, ptsSeconds >= 0 {
+                        stateLock.withLock {
+                            let flags = ff_render_control_get_flags(renderControl)
+                            if (flags & FF_RENDER_FLAG_STOP_REQUESTED) == 0,
+                               _sessionID == sessionID,
+                               _pendingSeekTarget == nil {
+                                ff_render_control_set_progress(renderControl, ptsSeconds)
+                            }
+                        }
+                    }
+                }
                 var offsetFrames = 0
                 let total = Int(framesRead)
                 while offsetFrames < total && isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {

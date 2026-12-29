@@ -270,8 +270,10 @@ extension PlaybackAudioBackend {
             remaining = nil
         }
         guard let remaining, remaining <= 1.5 else { return }
-        if player.localNode == nil, !player.hasExactEndHostTime, remaining > 0.4 {
-            return
+        if player.localNode == nil, !player.hasExactEndHostTime {
+            if incoming.localNode != nil || remaining > 0.4 {
+                return
+            }
         }
         guard let endHostTime = gaplessLatencyAdjustedEndHostTime() else { return }
         gaplessStart = endHostTime
@@ -281,23 +283,24 @@ extension PlaybackAudioBackend {
     }
 
     func updateFade(elapsed: Double?, duration: Double?) {
+        let renderElapsed = player.enginePlaybackTime ?? elapsed
         guard crossfadeEnabled, !graph.autoMixEnabled, preparedResource?.prefersGaplessTransition != true, !isSelfRepeatPrepared,
               isPlaying, !player.isLoading,
-              let elapsed, let duration,
+              let renderElapsed, let duration,
               duration > 2,
               (isCrossfading || preparedResource?.isValid == true), incoming.error == nil,
               let nextDuration = incoming.playbackDuration else { return }
         let overlap = min(crossfadeDuration, max(0, duration - 1), nextDuration / 2)
         guard overlap > 0 else { return }
-        if fadeStart == nil, duration - elapsed <= overlap, duration > elapsed,
-           incoming.isReadyForHandoff(bufferedFor: min(duration - elapsed, 1.5)) {
-            fadeStart = elapsed
+        if fadeStart == nil, duration - renderElapsed <= overlap, duration > renderElapsed,
+           incoming.isReadyForHandoff(bufferedFor: min(duration - renderElapsed, 1.5)) {
+            fadeStart = renderElapsed
             isCrossfading = true
             incoming.volume = 0
             incoming.play()
         }
         guard let start = fadeStart else { return }
-        let fraction = min(1.0, max(0.0, (elapsed - start) / max(0.01, duration - start)))
+        let fraction = min(1.0, max(0.0, (renderElapsed - start) / max(0.01, duration - start)))
         let gains = AutoMixFadeEnvelope.gains(at: fraction)
         player.volume = gains.outgoing
         incoming.volume = gains.incoming

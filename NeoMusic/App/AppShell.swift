@@ -143,10 +143,18 @@ struct AppShell<Library: View>: View {
             .environment(\.frontAMSidebarVisible, isSidebarVisible)
             .environment(\.openAccountPage, OpenAccountPageAction { showsAccount = true })
             .onChange(of: playlistTabItems.map(\.id)) { _, ids in
-                tabNavigations.prunePlaylists(keeping: Set(ids), keepingFolders: Set(playlistFolderTabItems.map(\.id)))
+                let kept = Set(ids)
+                tabNavigations.prunePlaylists(keeping: kept, keepingFolders: Set(playlistFolderTabItems.map(\.id)))
+                if case .playlist(let id) = selection, !kept.contains(id) {
+                    selection = .playlists
+                }
             }
             .onChange(of: playlistFolderTabItems.map(\.id)) { _, folderIDs in
-                tabNavigations.prunePlaylists(keeping: Set(playlistTabItems.map(\.id)), keepingFolders: Set(folderIDs))
+                let keptFolders = Set(folderIDs)
+                tabNavigations.prunePlaylists(keeping: Set(playlistTabItems.map(\.id)), keepingFolders: keptFolders)
+                if case .playlistFolder(let id) = selection, !keptFolders.contains(id) {
+                    selection = .playlists
+                }
             }
             .ignoresSafeArea()
             .sheet(isPresented: $showsAccount) {

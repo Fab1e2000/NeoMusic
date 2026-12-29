@@ -821,11 +821,17 @@ final class SingAlongPlaybackTests: XCTestCase {
         XCTAssertNil(try SingAlongHandoff.nextSeek(
             live: 30.000, ready: 30.120, attempts: 0, previousDuration: 0, duration: 180
         ))
-        // Ready lagging 25ms behind live on attempt 0 must trigger re-alignment instead of starting late with doubling.
+        // Ready lagging 25ms behind live on attempt 0 must trigger re-alignment with lookahead
+        // instead of starting late with Haas doubling.
         let catchUp = try XCTUnwrap(SingAlongHandoff.nextSeek(
             live: 30.025, ready: 30.000, attempts: 0, previousDuration: 0, duration: 180
         ))
-        XCTAssertEqual(catchUp, 30.025, accuracy: 0.0001)
+        XCTAssertEqual(catchUp, 30.025 + SingAlongHandoff.localLookahead, accuracy: 0.0001)
+        // Even on attempt 1, a 42ms lag (> 16ms Haas fusion window) must still re-seek instead of doubling.
+        let retryCatchUp = try XCTUnwrap(SingAlongHandoff.nextSeek(
+            live: 30.042, ready: 30.000, attempts: 1, previousDuration: 0.02, duration: 180
+        ))
+        XCTAssertGreaterThanOrEqual(retryCatchUp, 30.042 + SingAlongHandoff.localLookahead)
     }
 
     func testPrepareNextIsDeferredDuringSingAlongReplacementUntilSwapFinishes() async throws {

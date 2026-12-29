@@ -71,10 +71,13 @@ import Foundation
         if let pausedPosition { return pausedPosition }
         guard !isLoading else { return nil }
         if let finishedPosition { return finishedPosition }
-        guard let raw = audio?.progress else { return nil }
         // Decoder state can change before the renderer drains or stops.
-        guard wantsPlayback else { return raw }
-        return max(currentSeekAnchor, raw - graph.bufferedLeadSeconds)
+        guard wantsPlayback else { return audio?.progress }
+        let (raw, lead): (Double?, Double) = graph.withEngineLock {
+            (audio?.progress, graph.bufferedLeadSeconds)
+        }
+        guard let raw else { return nil }
+        return max(currentSeekAnchor, raw - lead)
     }
 
     var audibleStart: Double {
@@ -356,13 +359,13 @@ import Foundation
         guard let audio else { return }
         audio.onBufferedDurationChanged = nil
         if let pausedPosition {
-            seek(to: pausedPosition)
+            seek(to: pausedPosition, scheduledHostTime: hostTime ?? 0)
             return
         }
         guard startGraph() else { return }
         renderGate?.activate(startHostTime: hostTime ?? 0)
         audio.resumeAfterSeek = true
-        if audio.state == .stopped { seek(to: 0) }
+        if audio.state == .stopped { seek(to: 0, scheduledHostTime: hostTime ?? 0) }
         audio.resume()
         startStreamOutputIfReady()
     }
@@ -504,7 +507,7 @@ import Foundation
         }
     }
 
-    func seek(to seconds: Double) {
+    func seek(to seconds: Double, scheduledHostTime: UInt64 = 0) {
         guard itemID != nil else { return }
         pausedPosition = nil
         seekCount += 1
@@ -528,7 +531,7 @@ import Foundation
         if (audio.state == .stopped || audio.state == .error), let source {
             if wantsPlayback {
                 guard startGraph() else { return }
-                renderGate?.activate(startHostTime: 0)
+                renderGate?.activate(startHostTime: scheduledHostTime)
             }
             observeStandbyBuffer(audio)
             audio.play(
@@ -540,7 +543,7 @@ import Foundation
         } else {
             if wantsPlayback {
                 guard startGraph() else { return }
-                renderGate?.activate(startHostTime: 0)
+                renderGate?.activate(startHostTime: scheduledHostTime)
             }
             audio.seek(to: seconds, resumeAfterSeek: wantsPlayback)
             observeStandbyBuffer(audio)

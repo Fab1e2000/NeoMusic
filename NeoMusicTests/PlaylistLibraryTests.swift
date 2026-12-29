@@ -768,3 +768,71 @@ final class OnlineSongTrailingSwipeTests: XCTestCase {
         XCTAssertEqual(playlist?.performsFirstActionWithFullSwipe, true)
     }
 }
+
+@MainActor
+final class AppContainerLibrarySongsAggregationTests: XCTestCase {
+    private func makeContainer() throws -> (AppContainer, URL) {
+        let root = URL.temporaryDirectory.appending(path: "LibrarySongsTests-\(UUID().uuidString)")
+        let docs = root.appending(path: "Documents")
+        let store = root.appending(path: "Library")
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let container = AppContainer(documents: docs, store: store)
+        return (container, root)
+    }
+
+    func testLibrarySongsFiltersCrossAccountPlaceholdersWithoutShadowingAndBackfillsAddedOrder() throws {
+        let (container, root) = try makeContainer()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let newerDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let olderDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let otherAccountTrack = LibrarySongItem(
+            id: "netease:100:555", title: "Old Account Track", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 1, artwork: .missing, unavailabilityReason: "请登录原账号"
+        )
+        let currentAccountTrack = LibrarySongItem(
+            id: "netease:200:555", title: "Active Account Track", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 1, artwork: .missing, isFavorite: true, favoriteAddedAt: newerDate
+        )
+        let localDownloadedTrack = LibrarySongItem(
+            id: "downloaded-777.flac", title: "Downloaded Track", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 2, artwork: .missing, addedOrder: LibraryRecentAdditions.addedOrder(for: olderDate)
+        )
+        let onlineDuplicateOfDownloaded = LibrarySongItem(
+            id: "netease:200:777", title: "Downloaded Track", artist: "Artist", album: "Album", albumArtist: "Artist",
+            trackNumber: 2, artwork: .missing
+        )
+
+        container.catalog.activeArtistOwner = { "200" }
+        container.catalog.downloadedOnlineSongID = { $0 == "downloaded-777.flac" ? 777 : nil }
+        container.songLibrary.replace([localDownloadedTrack])
+        container.songLibrary.replaceOnline([currentAccountTrack, onlineDuplicateOfDownloaded])
+
+        let localPlaylist = try XCTUnwrap(
+            container.playlistLibrary.createPlaylist(named: "Local Mix", artwork: .playlist, in: nil)
+        )
+        _ = container.playlistLibrary.addSongs([otherAccountTrack, localDownloadedTrack], to: localPlaylist.id)
+        container.playlistLibrary.replaceOnlinePlaylists(
+            items: [
+                LibraryPlaylistItem(
+                    id: "netease-playlist:200:1", title: "Cloud Mix", artwork: .playlist,
+                    addedAt: olderDate, sourceOwnerID: "200"
+                )
+            ],
+            songs: ["netease-playlist:200:1": [onlineDuplicateOfDownloaded]],
+            ownerID: "200"
+        )
+
+        let aggregated = container.librarySongs
+        XCTAssertFalse(aggregated.contains(where: { $0.id == "netease:100:555" }),
+                       "Cross-account unavailable placeholder must not appear in librarySongs")
+        XCTAssertTrue(aggregated.contains(where: { $0.id == "netease:200:555" }),
+                      "Cross-account placeholder must not shadow active account's playable track")
+        let matching777 = aggregated.filter { $0.id == "downloaded-777.flac" || $0.id == "netease:200:777" }
+        XCTAssertEqual(matching777.count, 1,
+                       "Downloaded local track and online track with same online ID must deduplicate")
+        let active555 = try XCTUnwrap(aggregated.first(where: { $0.id == "netease:200:555" }))
+        XCTAssertEqual(active555.addedOrder, LibraryRecentAdditions.addedOrder(for: newerDate),
+                       "Online favorite track should backfill addedOrder from favoriteAddedAt")
+    }
+}

@@ -10,6 +10,7 @@
         let analyzer: ThreadSafeSpectrumAnalyzer
         let renderBuffer: AVAudioPCMBuffer?
         weak var engine: AVAudioEngine?
+        weak var spatialOutput: SpatialAudioOutputRenderer?
         private let clockLock = NSLock()
         private var activeSliceEngineSample: AVAudioFramePosition = -1
         private var clockGenerationValue: UInt64 = 0
@@ -67,6 +68,7 @@
                             buffers[1].mDataByteSize = UInt32(byteCount)
                             outEngineSampleTime?.pointee = sampleTime
                             produced = actualFrames
+                            spatialOutput?.noteRenderedFrames(produced)
                         }
                     }
                 } catch {
@@ -422,6 +424,7 @@
         ) { frameCount, outBuffers, outEngineSampleTime in
             state.pull(frameCount: frameCount, outBuffers: outBuffers, outEngineSampleTime: outEngineSampleTime)
         }
+        state.spatialOutput = self.spatialOutput
         self.spatialOutput.diagnosticLogHandler = { message in
             AppLogger.playback.notice("\(message, privacy: .public)")
         }
@@ -550,6 +553,10 @@
 
     func stopOutput() {
         spatialOutput.stop()
+    }
+
+    func invalidateClockGeneration() {
+        renderState.invalidateClockGeneration()
     }
 
     func stopForReconfiguration() {

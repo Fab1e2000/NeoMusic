@@ -106,7 +106,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     atomic_init(&_atomicDrainingTail, 0);
     atomic_init(&_atomicStateEpoch, 0);
 
-    _historyCapacity = MAX((int64_t)ceil(_sampleRate * 0.65), _maxFrames);
+    _historyCapacity = MAX((int64_t)ceil(_sampleRate * 0.65), (int64_t)_enqueueChunkFrames * 2);
     _history = calloc((size_t)_historyCapacity, sizeof(*_history));
     _resumeTime = kCMTimeZero;
     _leftScratch = (float *)calloc(_maxFrames, sizeof(float));
@@ -366,6 +366,13 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     return prev;
 }
 
+- (void)noteRenderedFrames:(AVAudioFrameCount)frames {
+    if (frames == 0) {
+        return;
+    }
+    atomic_fetch_add_explicit(&_atomicEnqueuedFrames, (int64_t)frames, memory_order_release);
+}
+
 - (double)bufferedLeadSeconds {
     uint8_t active = atomic_load_explicit(&_atomicRunning, memory_order_acquire);
     uint8_t holding = atomic_load_explicit(&_atomicHoldingPausedBuffer, memory_order_acquire);
@@ -525,7 +532,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
 - (void)startPumpLocked {
     // Do NOT register requestMediaDataWhenReadyOnQueue: alongside a lead cap:
     // returning while isReadyForMoreMediaData == YES triggers a 100% CPU busy-spin loop.
-    // The periodic dispatch timer wakes every 8ms, fills up to kMaxQueuedLeadSeconds, and sleeps.
+    // The periodic dispatch timer wakes every 12ms, fills up to kMaxQueuedLeadSeconds, and sleeps.
     if (!_pumpTimer) {
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pumpQueue);
         dispatch_source_set_timer(

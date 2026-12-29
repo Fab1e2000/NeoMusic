@@ -114,7 +114,7 @@ final class SpatialAudioOutputTests: XCTestCase {
         let first = try XCTUnwrap(SingAlongHandoff.nextSeek(
             live: 24.5487, ready: 23.8873, attempts: 0, previousDuration: 0, duration: 120
         ))
-        XCTAssertEqual(first, 24.5487)
+        XCTAssertEqual(first, 24.5487 + SingAlongHandoff.localLookahead, accuracy: 0.0001)
         let retry = try XCTUnwrap(SingAlongHandoff.nextSeek(
             live: 24.826, ready: first, attempts: 1, previousDuration: 0.271, duration: 120
         ))
@@ -1119,5 +1119,225 @@ final class SpatialAudioOutputTests: XCTestCase {
 
         XCTAssertGreaterThan(metrics.2, 0.05, "Second 96kHz Hi-Res node must render non-zero audio immediately on slice 1")
         XCTAssertEqual(metrics.0, metrics.1, accuracy: 0.02, "Second 96kHz node clock must stay calibrated")
+    }
+
+    func testExitingSingAlong44100To44100LocalOriginalProducesAudioImmediatelyWithoutFakeProgress() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let acc441 = try makeToneWAV(in: dir, name: "sing_441_4ch.wav", seconds: 10.0, channels: 4, sampleRate: 44_100, amplitude: 0.45)
+        let orig441 = try makeToneWAV(in: dir, name: "orig_441_2ch.wav", seconds: 10.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+
+        let metrics = try await Task { @PlaybackAudioActor () -> (Float, Double, Double, Bool) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            // Pre-run the offline 48kHz engine by ~32 seconds (3000 slices) so `currentEngineSample`
+            // (1,536,000) and `currentEngineSample * 44100/48000` (1,411,200) diverge by ~2.6 seconds,
+            // then play 44.1kHz sing-along so a 44.1kHz track is actively connected to `mainMixerNode`
+            // when exiting to the 44.1kHz local original.
+            try backend.graph.ensureEngineRunning()
+            let renderFormat = backend.graph.engine.manualRenderingFormat
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: 512)!
+            try backend.graph.withEngineLock {
+                for _ in 0..<3000 {
+                    _ = try backend.graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            let acc = PlaybackResource(
+                url: acc441,
+                quality: "exhigh",
+                songID: "exit-441-silent",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.3)
+            )
+            backend.load(resource: acc, next: nil, position: 1.0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<150 {
+                if backend.effectivePlaybackRate(at: backend.player.currentPlaybackTime) > 0 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let preExitElapsed = backend.player.currentPlaybackTime ?? 1.0
+            let offSnap = try await backend.replaceResource(
+                resource: PlaybackResource(url: orig441, quality: "lossless", songID: "exit-441-silent"),
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 3,
+                fallbackElapsed: preExitElapsed,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+
+            // Pause background pump and directly inspect rendered PCM from the newly promoted 44.1kHz local original.
+            backend.graph.stopOutput()
+            let beforeTime = backend.player.enginePlaybackTime ?? -1
+            var peak: Float = 0
+            try backend.graph.withEngineLock {
+                for _ in 0..<6 {
+                    _ = try backend.graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = backend.player.enginePlaybackTime ?? -1
+            return (peak, beforeTime, afterTime, backend.currentResource?.isSingAlong == false && offSnap.playbackRate > 0)
+        }.value
+
+        XCTAssertTrue(metrics.3, "Replacement must finish on the original track with active playback")
+        XCTAssertGreaterThan(metrics.0, 0.1,
+                             "44.1kHz local original must immediately output audible PCM after exiting 44.1kHz sing-along")
+        XCTAssertGreaterThan(metrics.2, metrics.1 + 0.04,
+                             "Original local track clock must genuinely advance across rendered slices")
+    }
+
+    func testFutureScheduledLocalNodeDoesNotReportFakeAdvanceBeforeStart() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let orig441 = try makeToneWAV(in: dir, name: "future_441.wav", seconds: 6.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+
+        let (beforeStartTime, beforeStartPeak, afterStartTime, afterStartPeak) = try await Task { @PlaybackAudioActor () -> (Double, Float, Double, Float) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            let file = try AVAudioFile(forReading: orig441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 1.0)
+
+            // Establish spatial anchor so hostTime -> targetEngineSample maps ~0.5s into the future.
+            try graph.startOutputIfNeeded(didStartEngine: true)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            node.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            // Render ~0.1s (10 slices) well before the +0.5s scheduled start: must stay silent AND report anchored 1.0s.
+            var earlyPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            earlyPeak = max(earlyPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let earlyTime = node.engineTime ?? -1
+
+            // Render past the +0.5s scheduled start (~0.55s more = 52 slices): must now output audio AND advance past 1.0s.
+            var latePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            latePeak = max(latePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let lateTime = node.engineTime ?? -1
+            node.stopAndClean()
+            return (earlyTime, earlyPeak, lateTime, latePeak)
+        }.value
+
+        XCTAssertLessThan(beforeStartPeak, 0.001, "Node must remain silent before its scheduled start time")
+        XCTAssertEqual(beforeStartTime, 1.0, accuracy: 0.001,
+                       "Node must not fabricate forward progress while playerTime.sampleTime < 0")
+        XCTAssertGreaterThan(afterStartPeak, 0.1, "Node must output audible PCM once scheduled start time passes")
+        XCTAssertGreaterThan(afterStartTime, 1.1, "Node clock must advance normally after audible start")
+    }
+
+    func testCrossfadeUsesRenderHeadSoShortCrossfadeStartsAtRenderOverlap() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "xfade_a.wav", seconds: 4.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+        let songB = try makeToneWAV(in: dir, name: "xfade_b.wav", seconds: 4.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+
+        let (startedFadeBeforeSpeakerWindow, outgoingVolumeNearEOF) = try await Task { @PlaybackAudioActor () -> (Bool, Float) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.setCrossfadeEnabled(true, sequence: 1)
+            backend.setCrossfadeDuration(1.0, sequence: 2)
+            backend.load(
+                resource: PlaybackResource(url: songA, quality: "lossless", songID: "a"),
+                next: PlaybackResource(url: songB, quality: "lossless", songID: "b"),
+                position: 2.6,
+                generation: 1,
+                sequence: 3
+            )
+            backend.play(generation: 1, sequence: 4)
+            try await backend.player.waitUntilReady()
+
+            // Wait until the render head enters the final 1.0s overlap (>= 3.05s) while speaker time
+            // is still ~0.5s earlier (< 2.8s). `updateFade` must arm using render head time.
+            for _ in 0..<120 {
+                if (backend.player.enginePlaybackTime ?? 0) >= 3.05 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let speakerTime = backend.player.currentPlaybackTime ?? 0
+            let renderTime = backend.player.enginePlaybackTime ?? 0
+            backend.updateFade(elapsed: speakerTime, duration: 4.0)
+            let armedEarly = backend.isCrossfading && speakerTime < 3.0 && renderTime >= 3.0
+
+            // Advance render head close to EOF (~3.9s) and verify outgoing volume is nearly faded out.
+            for _ in 0..<150 {
+                let enginePos = backend.player.enginePlaybackTime ?? 0
+                backend.updateFade(elapsed: backend.player.currentPlaybackTime, duration: 4.0)
+                if enginePos >= 3.85 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return (armedEarly, backend.player.volume)
+        }.value
+
+        XCTAssertTrue(startedFadeBeforeSpeakerWindow,
+                      "Crossfade must arm against render-head time instead of speaker-delayed currentPlaybackTime")
+        XCTAssertLessThan(outgoingVolumeNearEOF, 0.35,
+                          "Short 1s crossfade must nearly finish fading out before render head reaches EOF")
+    }
+
+    func testAutoMixToggleDuringPauseFadeNeverLeavesOutputVolumeZero() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "vol_a.wav", seconds: 4.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+
+        let finalVolume = try await Task { @PlaybackAudioActor () -> Float in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.load(
+                resource: PlaybackResource(url: songA, quality: "lossless", songID: "vol-a"),
+                next: nil, position: 0, generation: 1, sequence: 1
+            )
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            try await Task.sleep(for: .milliseconds(40))
+
+            // Start smooth pause fade, then toggle AutoMix during the 34ms fade window and resume.
+            backend.pause(generation: 1, sequence: 3)
+            backend.setAutoMixEnabled(true, sequence: 4)
+            backend.play(generation: 1, sequence: 5)
+            try await Task.sleep(for: .milliseconds(60))
+            return backend.graph.outputVolume
+        }.value
+
+        XCTAssertGreaterThanOrEqual(finalVolume, 0.99,
+                                    "Resuming after toggling AutoMix during pause fade must restore full outputVolume")
     }
 }

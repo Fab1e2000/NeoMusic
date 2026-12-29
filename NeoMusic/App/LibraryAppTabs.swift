@@ -87,6 +87,7 @@ struct LibraryAppTabs<Library: View>: View {
                                 .environment(\.libraryDownloads, environment.libraryDownloads)
                                 .environment(\.artworkLoadAction, environment.artworkLoadAction)
                                 .environment(\.playlistSignInPage, environment.playlistSignInPage)
+                                .environment(\.colorScheme, colorScheme ?? environment.colorScheme)
                                 .environment(\.locale, environment.locale)
                                 .environment(\.dynamicTypeSize, environment.dynamicTypeSize)
                         )

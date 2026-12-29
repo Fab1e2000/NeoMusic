@@ -244,6 +244,9 @@ extension AppContainer {
         case .album(let id):
             guard let detail = albumDetail(id) else { return nil }
             return .init(kind: .localAlbum, id: id, ownerID: nil, title: detail.title)
+        case .libraryArtistAlbum(let artist, let album):
+            guard let detail = libraryArtistAlbum(artist, albumID: album) else { return nil }
+            return .init(kind: .localAlbum, id: album, ownerID: nil, title: detail.title)
         case .playlist(let id), .downloadedPlaylist(let id):
             guard let item = playlistLibrary.playlist(id) else { return nil }
             if item.isSystem { return .init(kind: .favorites, id: id, ownerID: playbackAccountID, title: item.title) }
@@ -783,7 +786,7 @@ private struct LocalDestination: View {
 
     @ViewBuilder var body: some View {
         switch route {
-        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist, .downloadedArtist:
+        case .album, .playlist, .downloadedAlbum, .downloadedPlaylist, .downloadedArtist, .libraryArtistAlbum:
             container.destination(route)
                 .environment(\.songMenuActions, container.songActions(for: route))
                 #if DEBUG

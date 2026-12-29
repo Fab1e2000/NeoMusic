@@ -33,13 +33,39 @@ extension AppContainer {
     var librarySongs: [LibrarySongItem] {
         let owner = libraryArtistOwner
         let local = songs
+        let recentAdditions = playlistLibrary.recentlyAddedSongs()
         var seen = Set<String>()
         var seenOnlineIDs = Set<Int64>()
         var result: [LibrarySongItem] = []
 
-        func appendSong(_ raw: LibrarySongItem) {
-            let song = visibleLibrarySong(id: raw.id) ?? raw
-            if let onlineID = song.onlineSongID {
+        func appendSong(_ raw: LibrarySongItem, fallbackAddedAt: Date? = nil) {
+            var song = visibleLibrarySong(id: raw.id) ?? raw
+            if song.isOnline {
+                let wrongOwner = owner == nil || (song.onlineOwnerID != nil && song.onlineOwnerID != owner)
+                if wrongOwner || song.unavailabilityReason != nil {
+                    if let offline = downloadedSong(for: song),
+                       offline.unavailabilityReason == nil,
+                       !deletedAlbums.ids.contains(offline.albumID) {
+                        song = offline
+                    } else {
+                        return
+                    }
+                }
+            } else if song.unavailabilityReason != nil || deletedAlbums.ids.contains(song.albumID) {
+                return
+            }
+            if song.addedOrder == 0 {
+                let dates = [
+                    song.favoriteAddedAt,
+                    recentAdditions[song.id]?.addedAt,
+                    recentAdditions[raw.id]?.addedAt,
+                    fallbackAddedAt
+                ].compactMap { $0 }
+                if let latest = dates.max() {
+                    song.addedOrder = LibraryRecentAdditions.addedOrder(for: latest)
+                }
+            }
+            if let onlineID = song.onlineSongID ?? favoriteSourceSongID(for: song.id) {
                 guard seenOnlineIDs.insert(onlineID).inserted else { return }
             }
             guard seen.insert(song.id).inserted else { return }
@@ -47,18 +73,15 @@ extension AppContainer {
         }
 
         for song in favorites {
-            appendSong(song)
+            appendSong(song, fallbackAddedAt: song.favoriteAddedAt)
         }
         for playlist in playlistLibrary.playlists where !playlist.isSystem && !playlist.isDownloadedSnapshot
             && (playlist.sourceOwnerID == nil || playlist.sourceOwnerID == owner) {
             for track in playlistLibrary.songs(in: playlist.id) {
-                appendSong(track)
+                appendSong(track, fallbackAddedAt: playlist.addedAt)
             }
         }
         for song in local {
-            if let onlineID = favoriteSourceSongID(for: song.id), seenOnlineIDs.contains(onlineID) {
-                continue
-            }
             appendSong(song)
         }
         return result

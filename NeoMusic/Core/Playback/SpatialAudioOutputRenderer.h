@@ -39,6 +39,7 @@ typedef void (^SpatialAudioRecoveryStartedBlock)(void);
 - (void)flush;
 - (void)stop;
 
+- (void)noteRenderedFrames:(AVAudioFrameCount)frames;
 - (uint64_t)audibleHostTimeForEngineSampleTime:(AVAudioFramePosition)engineSampleTime;
 - (AVAudioFramePosition)engineSampleTimeForHostTime:(uint64_t)targetHostTime;
 
