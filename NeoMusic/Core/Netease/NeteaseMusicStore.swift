@@ -124,16 +124,20 @@ final class NeteaseMusicStore {
             return false
         }
 
-        func cancelAll() {
+        func cancelAll(with error: Error = CancellationError()) {
             guard !isCompleted else { return }
             isCompleted = true
             task?.cancel()
             let pending = waiters.values
             waiters.removeAll()
             for continuation in pending {
-                continuation.resume(throwing: CancellationError())
+                continuation.resume(throwing: error)
             }
         }
+    }
+
+    enum AccompanimentProbeInvalidationError: Error {
+        case qualityChanged
     }
 
     @ObservationIgnored var lyricCache: [Int64: NeteaseMusicLyrics] = [:]

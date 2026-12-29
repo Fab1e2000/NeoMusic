@@ -482,8 +482,12 @@ import Foundation
 
     func pause(at position: Double? = nil) {
         let wasPlaying = wantsPlayback
-        if wasPlaying, localNode == nil, finishedPosition == nil, graph.bufferedLeadSeconds > 0 {
-            pausedPosition = position ?? currentPlaybackTime
+        if wasPlaying, localNode == nil, finishedPosition == nil {
+            if let position, position.isFinite {
+                pausedPosition = max(0, position)
+            } else if graph.bufferedLeadSeconds > 0 {
+                pausedPosition = currentPlaybackTime
+            }
         }
         wantsPlayback = false
         renderGate?.deactivate()

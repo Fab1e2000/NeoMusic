@@ -80,9 +80,11 @@ struct ArtistCatalogDestination: View {
         let preview = navigationPreview.flatMap { $0.route == route ? $0 : nil }
         let loadedDetail = integration.albumDetail(id)
         let error = LibraryNetworkAccess.isOffline && loadedDetail != nil ? nil : integration.error(route)
+        let membership = integration.albumMembershipState(id)
         let detail = loadedDetail ?? preview.map {
             CollectionDetail(kind: .album, title: $0.title, subtitle: $0.subtitle, artwork: $0.artwork,
-                             tint: .clear, albumBackdrop: $0.albumBackdrop, songs: [], route: route)
+                             tint: .clear, albumBackdrop: $0.albumBackdrop,
+                             isInLibrary: membership.isInLibrary, isPinned: membership.isPinned, songs: [], route: route)
         }
         return CollectionDetailView(detail: detail, awaitingDetail: loadedDetail == nil && error == nil,
                                     loadError: error, retry: { Task { await integration.load(route) } })

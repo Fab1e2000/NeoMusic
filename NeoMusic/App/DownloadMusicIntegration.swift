@@ -568,6 +568,7 @@ final class DownloadMusicIntegration {
                 subtitle: subtitle,
                 artwork: local?.artwork ?? .missing,
                 route: .album(routeID),
+                isInLibrary: false,
                 addedOrder: LibraryRecentAdditions.addedOrder(for: first.downloadedAt),
                 year: first.metadata.year ?? local?.year,
                 albumBackdrop: local?.artworkBackdrop

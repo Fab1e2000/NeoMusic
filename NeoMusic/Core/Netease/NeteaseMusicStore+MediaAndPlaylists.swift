@@ -50,16 +50,29 @@ extension NeteaseMusicStore {
         streamCache.cachedAccompanimentURL(owner: owner, songID: songID)
     }
 
-    func invalidateAccompanimentProbes() {
+    func invalidateAccompanimentProbes(reason error: Error = AccompanimentProbeInvalidationError.qualityChanged) {
         accompanimentCache.removeAll()
         let pending = accompanimentProbeTasks.values
         accompanimentProbeTasks.removeAll()
         for entry in pending {
-            entry.cancelAll()
+            entry.cancelAll(with: error)
         }
     }
 
     func probeAccompaniment(songID: Int64) async throws -> NeteaseMusicStream? {
+        for attempt in 0..<3 {
+            do {
+                return try await probeAccompanimentOnce(songID: songID)
+            } catch AccompanimentProbeInvalidationError.qualityChanged {
+                try Task.checkCancellation()
+                guard attempt < 2 else { throw URLError(.cancelled) }
+                continue
+            }
+        }
+        throw URLError(.cancelled)
+    }
+
+    private func probeAccompanimentOnce(songID: Int64) async throws -> NeteaseMusicStream? {
         try Task.checkCancellation()
         if isOffline {
             if let owner = userID, let local = cachedAccompanimentURL(owner: owner, songID: songID) {
@@ -142,7 +155,7 @@ extension NeteaseMusicStore {
                         case .unavailable: continuation.resume(returning: nil)
                         }
                     } else {
-                        continuation.resume(throwing: CancellationError())
+                        continuation.resume(throwing: AccompanimentProbeInvalidationError.qualityChanged)
                     }
                     return
                 }

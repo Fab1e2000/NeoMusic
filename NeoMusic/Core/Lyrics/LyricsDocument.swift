@@ -984,17 +984,77 @@ extension LyricsDocument {
         }
 
         fallbackEntries.sort { $0.startMS < $1.startMS }
-        var fallback: [String] = []
-        fallback.reserveCapacity(fallbackEntries.count)
-        var previousEndMS: Int?
-        for entry in fallbackEntries {
-            if let prev = previousEndMS, entry.startMS - prev > 4000 {
-                fallback.append("[\(tag(prev))]")
+        let fallbackRelaxedKeys = fallbackEntries.map { relaxedMatchKey($0.spans.map(\.text).joined()) }
+        func buildStandaloneFallback(preserving unmatchedSung: [(effectiveMS: Int, text: String)],
+                                     matchedPairs: [(lrcMS: Int, yrcMS: Int)],
+                                     matchedYRCStartMS: Set<Int>) -> [String] {
+            guard !fallbackEntries.isEmpty else { return [] }
+            let sortedPairs = matchedPairs.sorted { $0.lrcMS < $1.lrcMS }
+            let missingEntries: [(startMS: Int, endMS: Int, formatted: String)] = unmatchedSung.compactMap { entry in
+                let relaxed = relaxedMatchKey(entry.text)
+                guard !relaxed.isEmpty else { return nil }
+                let shift: Int
+                if let nearest = sortedPairs.min(by: { abs($0.lrcMS - entry.effectiveMS) < abs($1.lrcMS - entry.effectiveMS) }) {
+                    shift = nearest.yrcMS - nearest.lrcMS
+                } else {
+                    shift = 0
+                }
+                var alignedMS = max(0, entry.effectiveMS + shift)
+                let prevAnchor = sortedPairs.last { $0.lrcMS < entry.effectiveMS }
+                let nextAnchor = sortedPairs.first { $0.lrcMS > entry.effectiveMS }
+                if let prevAnchor, let nextAnchor, prevAnchor.yrcMS + 1 < nextAnchor.yrcMS - 1 {
+                    alignedMS = min(max(alignedMS, prevAnchor.yrcMS + 1), nextAnchor.yrcMS - 1)
+                } else if let prevAnchor {
+                    alignedMS = max(alignedMS, prevAnchor.yrcMS + 1)
+                } else if let nextAnchor, nextAnchor.yrcMS > 0 {
+                    alignedMS = min(alignedMS, nextAnchor.yrcMS - 1)
+                }
+
+                // Distinguish wording variants / drifted matches from genuinely missing lines:
+                // - Matched YRC lines already correspond to another LRC row, so only suppress exact start collisions.
+                // - Unmatched YRC lines may be wording variants or drifted lines, so check their time window / text.
+                let alreadyCoveredByYRC = fallbackEntries.enumerated().contains { index, yrcEntry in
+                    let isMatchedYRC = matchedYRCStartMS.contains(yrcEntry.startMS)
+                    if isMatchedYRC {
+                        return abs(yrcEntry.startMS - alignedMS) <= 300
+                    }
+                    let inTimeWindow = (alignedMS >= yrcEntry.startMS - 800 && alignedMS <= yrcEntry.endMS + 800)
+                        || abs(yrcEntry.startMS - alignedMS) <= 1200
+                    if inTimeWindow { return true }
+                    if fallbackRelaxedKeys[index] == relaxed,
+                       abs(yrcEntry.startMS - alignedMS) <= 5000 {
+                        return true
+                    }
+                    return false
+                }
+                guard !alreadyCoveredByYRC else { return nil }
+                return (alignedMS, alignedMS, "[\(tag(alignedMS))]\(entry.text)")
             }
-            fallback.append("[\(tag(entry.startMS))]" + entry.spans.map {
-                "<\(tag($0.start))>\($0.text)<\(tag($0.end))>"
-            }.joined())
-            previousEndMS = max(previousEndMS ?? entry.endMS, entry.endMS)
+            var combined: [(startMS: Int, endMS: Int, order: Int, formatted: String)] = []
+            combined.reserveCapacity(fallbackEntries.count + missingEntries.count)
+            for (index, entry) in fallbackEntries.enumerated() {
+                let formatted = "[\(tag(entry.startMS))]" + entry.spans.map {
+                    "<\(tag($0.start))>\($0.text)<\(tag($0.end))>"
+                }.joined()
+                combined.append((entry.startMS, entry.endMS, index, formatted))
+            }
+            for (offset, entry) in missingEntries.enumerated() {
+                combined.append((entry.startMS, entry.endMS, fallbackEntries.count + offset, entry.formatted))
+            }
+            combined.sort {
+                $0.startMS == $1.startMS ? $0.order < $1.order : $0.startMS < $1.startMS
+            }
+            var lines: [String] = []
+            lines.reserveCapacity(combined.count)
+            var previousEndMS: Int?
+            for entry in combined {
+                if let prev = previousEndMS, entry.startMS - prev > 4000 {
+                    lines.append("[\(tag(prev))]")
+                }
+                lines.append(entry.formatted)
+                previousEndMS = max(previousEndMS ?? entry.endMS, entry.endMS)
+            }
+            return lines
         }
 
         let normalizedOriginal = original
@@ -1002,6 +1062,7 @@ extension LyricsDocument {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         if normalizedOriginal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let fallback = buildStandaloneFallback(preserving: [], matchedPairs: [], matchedYRCStartMS: [])
             return .init(
                 text: fallback.joined(separator: "\n"),
                 clock: fallback.isEmpty ? .originalLRC : .standaloneYRC
@@ -1056,6 +1117,9 @@ extension LyricsDocument {
         let creditRows = creditRowIndices(in: parsedTokens)
 
         var matchedLines = 0
+        var matchedClockPairs: [(lrcMS: Int, yrcMS: Int)] = []
+        var matchedYRCStartMS = Set<Int>()
+        var unmatchedSungEntries: [(effectiveMS: Int, text: String)] = []
         var originalSungCount = 0
         var maxMatchedDriftMS = 0.0
         var seenOriginalMS = Set<Int>()
@@ -1107,6 +1171,29 @@ extension LyricsDocument {
                 return nil
             }
             guard !token.metadataOnly, token.times.count == 1, let time = token.times.first else {
+                if !token.metadataOnly, token.times.count > 1, !token.remainder.isEmpty, !creditRows.contains(rowIndex) {
+                    let exactKey = key(token.remainder)
+                    let relaxed = relaxedMatchKey(token.remainder)
+                    for t in token.times {
+                        let effective = max(0, t - appliedOffset)
+                        guard let ms = milliseconds(effective) else { continue }
+                        let targetMS = effective * 1000
+                        if let matches = exactCandidates[exactKey],
+                           let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
+                           abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS {
+                            matchedClockPairs.append((ms, match.ms))
+                            matchedYRCStartMS.insert(match.ms)
+                        } else if !relaxed.isEmpty,
+                                  let matches = relaxedCandidates[relaxed],
+                                  let match = matches.min(by: { abs(Double($0.ms) - targetMS) < abs(Double($1.ms) - targetMS) }),
+                                  abs(Double(match.ms) - targetMS) <= maxMatchToleranceMS {
+                            matchedClockPairs.append((ms, match.ms))
+                            matchedYRCStartMS.insert(match.ms)
+                        } else {
+                            unmatchedSungEntries.append((ms, token.remainder))
+                        }
+                    }
+                }
                 if bakeOffset, !token.times.isEmpty {
                     let rewrittenTags = token.times.compactMap { t -> String? in
                         guard let ms = milliseconds(max(0, t - appliedOffset)) else { return nil }
@@ -1134,6 +1221,8 @@ extension LyricsDocument {
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: false) {
                 if !isCredit {
                     matchedLines += 1
+                    matchedClockPairs.append((Int(targetMS.rounded()), match.ms))
+                    matchedYRCStartMS.insert(match.ms)
                     maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
                 }
                 return formatted
@@ -1147,11 +1236,16 @@ extension LyricsDocument {
                let formatted = formatAligned(originalText: token.remainder, spans: match.spans, prefix: prefix, relaxed: true) {
                 if !isCredit {
                     matchedLines += 1
+                    matchedClockPairs.append((Int(targetMS.rounded()), match.ms))
+                    matchedYRCStartMS.insert(match.ms)
                     maxMatchedDriftMS = max(maxMatchedDriftMS, abs(Double(match.ms) - targetMS))
                 }
                 return formatted
             }
 
+            if !isCredit, !token.remainder.isEmpty, let effectiveMS = milliseconds(effectiveTime) {
+                unmatchedSungEntries.append((effectiveMS, token.remainder))
+            }
             return bakeOffset ? (prefix + token.remainder) : row
         }
         let augmented = augmentedRows.joined(separator: "\n")
@@ -1167,11 +1261,15 @@ extension LyricsDocument {
                 || hasOutOfOrderTimestamp
                 || maxMatchedDriftMS > maxReliableHybridDriftMS
         )
-        if !fallback.isEmpty && (
-            matchedLines == 0
-                || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)
-                || hybridClockIsUnreliable
-        ) {
+        let isStructurallyIncompatible = matchedLines == 0
+            || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)
+        if !fallbackEntries.isEmpty && (isStructurallyIncompatible || hybridClockIsUnreliable) {
+            let preserved = isStructurallyIncompatible ? [] : unmatchedSungEntries
+            let fallback = buildStandaloneFallback(
+                preserving: preserved,
+                matchedPairs: matchedClockPairs,
+                matchedYRCStartMS: matchedYRCStartMS
+            )
             return .init(text: fallback.joined(separator: "\n"), clock: .standaloneYRC)
         }
         return .init(text: augmented, clock: .originalLRC)

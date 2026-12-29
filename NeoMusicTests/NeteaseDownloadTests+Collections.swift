@@ -486,4 +486,97 @@ extension NeteaseDownloadTests {
         }
         XCTAssertEqual(app.player.queue.suffix(3).map(\.id), Array(repeating: otherPath, count: 3))
     }
+
+    @MainActor func testRealDownloadedUnsubscribedAlbumIsNotInLibraryAndOnlineAlbumPinUpdatesDetailsLive() async throws {
+        let root = try directory()
+        let path = "网易云/Track [12].flac"
+        let file = root.appending(path: "Music/" + path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: file)
+        let record = NeteaseDownloadRecord(metadata: song(12), relativePath: path, lyricsRelativePath: nil,
+                                          quality: .lossless, downloadedAt: Date(), ownerID: 1)
+        try persist(Saved(records: [record]), root: root)
+        let downloadStore = store(root)
+        await downloadStore.restore()
+
+        let suite = "AlbumPinLive.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppContainer(albumDefaults: defaults)
+
+        let artistSession = NeteaseCapturedHandlerProtocol.session { request in
+            switch request.url?.path ?? "" {
+            case "/eapi/album/sublist":
+                return #"{"code":200,"hasMore":false,"data":[{"id":10,"name":"Album A","artists":[{"id":1,"name":"Artist"}],"size":1,"subTime":1700000000000}]}"#
+            case "/eapi/artist/sublist":
+                return #"{"code":200,"hasMore":false,"data":[]}"#
+            case "/eapi/v1/album/10":
+                return #"{"code":200,"album":{"id":10,"name":"Album A","artist":{"id":1,"name":"Artist"},"size":1},"songs":[{"id":12,"name":"Song","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album A"}}]}"#
+            case "/eapi/v1/artist/1":
+                return #"{"code":200,"artist":{"id":1,"name":"Artist"},"hotSongs":[]}"#
+            case "/eapi/artist/albums/1":
+                return #"{"code":200,"more":false,"hotAlbums":[{"id":10,"name":"Album A","artist":{"id":1,"name":"Artist"},"size":1,"type":"专辑"}]}"#
+            case "/eapi/artist/introduction":
+                return #"{"code":200,"briefDesc":"","introduction":[]}"#
+            case "/eapi/discovery/simiArtist":
+                return #"{"code":200,"artists":[]}"#
+            default:
+                return #"{"code":200}"#
+            }
+        }
+        defer { artistSession.invalidateAndCancel() }
+        let artistClient = NeteaseMusicClient(
+            transport: NeteaseAccountClient(session: artistSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+        )
+        let artistStore = NeteaseArtistStore(client: artistClient, directory: root.appending(path: "Artists"))
+        await artistStore.activate(try saved(), refresh: false)
+        let savedSession = try saved()
+        let acct = NeteaseAccount(
+            readSession: { savedSession },
+            saveSession: { _ in },
+            deleteSession: {},
+            validateCredential: { _ in savedSession.profile },
+            cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() },
+            clearAvatarCache: {},
+            artists: artistStore,
+            downloads: downloadStore
+        )
+        await acct.restore()
+
+        let downloads = DownloadMusicIntegration(account: acct, container: app)
+        var bridge = OnlineBridge()
+        downloads.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+        defer { withExtendedLifetime(downloads) {} }
+        await downloads.restore()
+
+        // Before subscribing to album 3 (the downloaded record's albumID), the real downloaded album projection must have isInLibrary == false.
+        let downloaded = try XCTUnwrap(app.downloadedAlbumItems.first { $0.id == "catalog:album:3" })
+        XCTAssertFalse(downloaded.isInLibrary, "Real downloaded unsubscribed album must not expose library membership")
+
+        // Now connect ArtistMusicIntegration, load subscribed album + detail + artist detail, and toggle pin live.
+        let artistIntegration = ArtistMusicIntegration(account: acct, container: app)
+        artistIntegration.connect()
+        await artistStore.activate(savedSession, refresh: true)
+        await artistStore.refresh(force: true)
+        await artistIntegration.load(.album("catalog:album:10"))
+        await artistIntegration.load(.artist("catalog:artist:1"))
+
+        XCTAssertEqual(artistIntegration.albumDetail(10)?.isInLibrary, true)
+        XCTAssertEqual(artistIntegration.albumDetail(10)?.isPinned, false)
+        XCTAssertEqual(artistIntegration.artistDetail(1)?.albums.first(where: { $0.id == "catalog:album:10" })?.isPinned, false)
+        XCTAssertEqual(app.albums.first(where: { $0.id == "catalog:album:10" })?.isPinned, false)
+
+        app.menuActions.togglePin(.album("catalog:album:10"))
+        XCTAssertEqual(artistIntegration.albumDetail(10)?.isPinned, true, "Album detail must reflect pin immediately")
+        XCTAssertEqual(artistIntegration.artistDetail(1)?.albums.first(where: { $0.id == "catalog:album:10" })?.isPinned, true,
+                       "Artist detail album card must reflect pin immediately")
+        XCTAssertEqual(app.albums.first(where: { $0.id == "catalog:album:10" })?.isPinned, true)
+
+        app.menuActions.togglePin(.album("catalog:album:10"))
+        XCTAssertEqual(artistIntegration.albumDetail(10)?.isPinned, false, "Album detail must reflect unpin immediately")
+        XCTAssertEqual(artistIntegration.artistDetail(1)?.albums.first(where: { $0.id == "catalog:album:10" })?.isPinned, false,
+                       "Artist detail album card must reflect unpin immediately")
+    }
 }

@@ -78,7 +78,8 @@ extension AppContainer {
     func isAlbumDownloaded(_ id: String) -> Bool { !albumSongs(id).isEmpty }
 
     var albums: [LibraryShelfItem] {
-        catalog.albums + songLibrary.albumIndex.items.filter { !deletedAlbums.ids.contains($0.id) }.map(withPinState)
+        catalog.albums.map(withPinState)
+            + songLibrary.albumIndex.items.filter { !deletedAlbums.ids.contains($0.id) }.map(withPinState)
     }
 
     func albumItem(_ id: String) -> LibraryShelfItem? {
@@ -242,7 +243,7 @@ extension AppContainer {
                 guard album.sourceOwnerID == owner else { return false }
                 return catalogIDs == nil || trackAlbums?.contains(album.id) == true
                     || album.artistReferences.contains { catalogIDs?.contains($0.id) == true }
-            }
+            }.map(withPinState)
             if catalog.artistOwnerID == owner {
                 subscribed = catalog.artists.filter { catalogIDs?.contains($0.id) != false }
             }

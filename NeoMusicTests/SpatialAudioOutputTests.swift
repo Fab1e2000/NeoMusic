@@ -931,4 +931,87 @@ final class SpatialAudioOutputTests: XCTestCase {
         XCTAssertGreaterThan(metrics.2, 0.05, "96kHz Hi-Res local file must render non-zero audio immediately instead of sitting silent")
         XCTAssertEqual(metrics.0, metrics.1, accuracy: 0.015, "96kHz local clock must advance accurately without negative playerTime stall")
     }
+
+    func testStreamingDeckPauseExplicitPositionSurvivesZeroBufferedLead() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fourChannelURL = try makeToneWAV(in: dir, name: "hot_pause_4ch.wav", seconds: 4.0, channels: 4)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Double, Double?) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.stop(generation: 99, sequence: 99) }
+
+            let resource = PlaybackResource(
+                url: fourChannelURL,
+                quality: "exhigh",
+                songID: "hot-pause-4ch",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.5)
+            )
+            backend.load(resource: resource, next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where (backend.player.enginePlaybackTime ?? 0) < 0.25 {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            // Simulate spatial renderer auto-flush during hot pause: bufferedLeadSeconds drops to 0.
+            backend.graph.stopOutput()
+            let leadAfterFlush = backend.graph.bufferedLeadSeconds
+            let heldPosition = 0.12
+            backend.player.pause(at: heldPosition)
+            return (backend.player.localNode == nil, leadAfterFlush, backend.player.currentPlaybackTime)
+        }.value
+
+        XCTAssertTrue(result.0, "4-channel deck must exercise the streaming FFmpeg path (localNode == nil)")
+        XCTAssertEqual(result.1, 0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(result.2), 0.12, accuracy: 0.001,
+                       "Explicit pause(at:) position must be preserved even after spatial output auto-flushes to 0 lead")
+    }
+
+    func testRouteLossDuringAutoFlushedHotPausePreservesAudiblePosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fourChannelURL = try makeToneWAV(in: dir, name: "route_loss_hot_pause_4ch.wav", seconds: 4.0, channels: 4)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Double, Double?) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.stop(generation: 99, sequence: 99) }
+
+            let resource = PlaybackResource(
+                url: fourChannelURL,
+                quality: "exhigh",
+                songID: "route-loss-hot-pause",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.5)
+            )
+            backend.load(resource: resource, next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where (backend.player.enginePlaybackTime ?? 0) < 0.35 {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            // Enter smooth hot pause so backend records heldPausePosition while keeping player active.
+            backend.pause(generation: 1, sequence: 3, immediate: false)
+            for _ in 0..<100 where !backend.isHoldingPausedOutput {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let heldPos = try XCTUnwrap(backend.heldPausePosition)
+
+            // Simulate spatial renderer auto-flush during hot pause (lead drops to 0), then headphone disconnect.
+            backend.graph.stopOutput()
+            backend.suppressPlaybackForUnavailableRoute()
+            for _ in 0..<60 where backend.isHoldingPausedOutput {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return (backend.player.localNode == nil, heldPos, backend.player.currentPlaybackTime)
+        }.value
+
+        XCTAssertTrue(result.0)
+        XCTAssertEqual(try XCTUnwrap(result.2), result.1, accuracy: 0.01,
+                       "Route loss during auto-flushed hot pause must preserve the recorded audible pause position")
+    }
 }

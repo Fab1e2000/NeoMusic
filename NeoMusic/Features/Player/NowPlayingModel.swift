@@ -495,10 +495,31 @@ final class NowPlayingModel {
             pauseReportingSegment()
             cancelPlaybackRetry()
             if resolvingResource {
-                resourceRevision = UUID()
+                let revision = UUID()
+                resourceRevision = revision
                 resourceTask?.cancel()
                 resourceTask = nil
                 resolvingResource = false
+                setLoadingSingAlong(false)
+                if let audio, loadedEntry == currentEntryID {
+                    let desiredSingAlong = isSingAlongEnabled
+                    let entry = currentEntryID
+                    Task { @MainActor [weak self] in
+                        let activeSingAlong = await audio.activeResourceIsSingAlong()
+                        guard let self, self.resourceRevision == revision, self.currentEntryID == entry else { return }
+                        if !desiredSingAlong {
+                            self.setSingAlongEnabledState(false)
+                            audio.restoreFullVocalOnActiveStream()
+                            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+                        } else {
+                            self.setSingAlongEnabledState(activeSingAlong)
+                            if activeSingAlong {
+                                audio.setSingAlongVocalLevel(Float(self.singAlongVocalLevel))
+                            }
+                            self.onSingAlongUISync?(activeSingAlong, self.singAlongVocalLevel)
+                        }
+                    }
+                }
             }
             lastAutoMixHandoff = nil
             advanceAfterRecommendations = nil

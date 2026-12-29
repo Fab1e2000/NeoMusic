@@ -766,6 +766,7 @@ struct PlaybackResource: Sendable {
 
     func replaceResource(_ resource: PlaybackResource, onSwapped: @escaping @MainActor @Sendable () -> Void = {},
                          fadesTransition: Bool = false,
+                         swapGate: PlaybackSwapGate? = nil,
                          shouldResume: @escaping @MainActor () -> Bool) async throws {
         try Task.checkCancellation()
         autoMixHandoff = nil
@@ -818,7 +819,7 @@ struct PlaybackResource: Sendable {
             }
 
             let fallbackElapsed = elapsed
-            let seq = nextTransportSequence()
+            let seq = commandSequence
             pendingSeek = nil
 
             do {
@@ -829,6 +830,7 @@ struct PlaybackResource: Sendable {
                     sequence: seq,
                     fallbackElapsed: fallbackElapsed,
                     fadesTransition: fadesTransition,
+                    swapGate: swapGate,
                     onSwapped: swappedHandler
                 )
 

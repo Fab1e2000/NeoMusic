@@ -275,7 +275,7 @@ enum LibraryArtistCatalog {
                       !LibraryMetadataPlaceholder.isMissing(first.album) else { return nil }
                 let cover = ordered.first { $0.artwork != .missing } ?? first
                 return LibraryShelfItem(id: id, title: first.album, subtitle: first.albumArtist,
-                    artwork: cover.artwork, route: .album(id),
+                    artwork: cover.artwork, route: .album(id), isInLibrary: false,
                     addedOrder: addedOrder, year: first.year,
                     sourceOwnerID: first.onlineOwnerID, albumBackdrop: cover.artworkBackdrop)
             }

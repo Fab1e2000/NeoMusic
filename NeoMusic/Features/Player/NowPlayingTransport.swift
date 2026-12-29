@@ -340,10 +340,20 @@ extension NowPlayingModel {
             updateNowPlaying()
         }
         resolvingResource = true; errorMessage = nil
-        @MainActor final class ReplacementFlag {
-            var swapped = false
+        let swapGate = PlaybackSwapGate()
+        let abortSingAlongEnableToOriginal: @MainActor (Bool) -> Void = { [weak self] showToast in
+            guard let self else { return }
+            self.resolvingResource = false
+            self.resourceTask = nil
+            self.setSingAlongEnabledState(false)
+            self.setLoadingSingAlong(false)
+            self.audio?.restoreFullVocalOnActiveStream()
+            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+            if showToast {
+                self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
+            }
+            self.syncTransport()
         }
-        let swapFlag = ReplacementFlag()
         let singAlongTimeoutTask: Task<Void, Never>? = (requestedSingAlong && singAlongFallbackToOriginalOnFailure) ? Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(8))
@@ -351,16 +361,10 @@ extension NowPlayingModel {
                 return
             }
             guard !Task.isCancelled, let self, self.resourceRevision == revision,
-                  self.resolvingResource, !swapFlag.swapped else { return }
+                  self.resolvingResource, swapGate.tryTimeout() else { return }
             self.resourceRevision = UUID()
             self.resourceTask?.cancel()
-            self.resourceTask = nil
-            self.resolvingResource = false
-            self.setSingAlongEnabledState(false)
-            self.setLoadingSingAlong(false)
-            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
-            self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
-            self.syncTransport()
+            abortSingAlongEnableToOriginal(true)
         } : nil
         resourceTask = Task { [weak self] in
             defer { singAlongTimeoutTask?.cancel() }
@@ -393,33 +397,28 @@ extension NowPlayingModel {
                                 guard self.resourceRevision == revision, self.hasCurrent,
                                       self.occurrences[self.currentIndex].id == entry else { return }
                                 self.markSingAlongAvailability(trackID: songID, available: false)
+                                self.onSingAlongAvailabilityChanged?()
+                                if singAlongFallbackToOriginalOnFailure {
+                                    abortSingAlongEnableToOriginal(true)
+                                    return
+                                }
                                 self.setSingAlongEnabledState(false)
                                 self.setLoadingSingAlong(false)
                                 self.onSingAlongUISync?(false, self.singAlongVocalLevel)
-                                self.onSingAlongAvailabilityChanged?()
-                                if singAlongFallbackToOriginalOnFailure {
-                                    self.resolvingResource = false
-                                    self.resourceTask = nil
-                                    self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
-                                    self.syncTransport()
-                                    return
-                                }
                                 attemptSingAlong = false
                             }
-                        } catch is CancellationError {
+                        } catch is CancellationError where Task.isCancelled || self.resourceRevision != revision {
                             throw CancellationError()
                         } catch {
                             guard self.resourceRevision == revision, !Task.isCancelled else { return }
+                            if singAlongFallbackToOriginalOnFailure {
+                                abortSingAlongEnableToOriginal(true)
+                                return
+                            }
                             self.setSingAlongEnabledState(false)
                             self.setLoadingSingAlong(false)
                             self.onSingAlongUISync?(false, self.singAlongVocalLevel)
                             self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
-                            if singAlongFallbackToOriginalOnFailure {
-                                self.resolvingResource = false
-                                self.resourceTask = nil
-                                self.syncTransport()
-                                return
-                            }
                             attemptSingAlong = false
                         }
                     }
@@ -449,7 +448,6 @@ extension NowPlayingModel {
                         let replacementFileExtension = resolved.fileExtension
                         let replacementIsDownloaded = resolved.isDownloaded
                         try await self.ensureAudioEngine().replaceResource(resolved, onSwapped: {
-                            swapFlag.swapped = true
                             if self.resourceRevision == revision, self.currentEntryID == entry {
                                 self.actualQuality = replacementQuality
                                 self.isPlayingDownloadedResource = replacementIsDownloaded
@@ -457,7 +455,7 @@ extension NowPlayingModel {
                                 self.loadedResourceFileExtension = replacementFileExtension
                                 self.loadedAudioFileURL = replacementURL.isFileURL ? replacementURL : nil
                             }
-                        }, fadesTransition: fadesTransition, shouldResume: { self.isPlaying })
+                        }, fadesTransition: fadesTransition, swapGate: swapGate, shouldResume: { self.isPlaying })
                         guard self.resourceRevision == revision, !Task.isCancelled else { return }
                     } else {
                         self.configuringAudio = true
@@ -505,14 +503,8 @@ extension NowPlayingModel {
                     return
                 } catch {
                     guard let self, self.resourceRevision == revision, !Task.isCancelled else { return }
-                    if attemptSingAlong, singAlongFallbackToOriginalOnFailure, !swapFlag.swapped {
-                        self.setSingAlongEnabledState(false)
-                        self.setLoadingSingAlong(false)
-                        self.resolvingResource = false
-                        self.resourceTask = nil
-                        self.onSingAlongUISync?(false, self.singAlongVocalLevel)
-                        self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
-                        self.syncTransport()
+                    if attemptSingAlong, singAlongFallbackToOriginalOnFailure, !swapGate.isCommitted {
+                        abortSingAlongEnableToOriginal(true)
                         return
                     }
                     let playbackError = self.audio?.error
@@ -521,7 +513,7 @@ extension NowPlayingModel {
                     } else {
                         Self.actionablePlaybackErrorMessage(for: error)
                     }
-                    if actionableMessage == nil, !swapFlag.swapped,
+                    if actionableMessage == nil, !swapGate.isCommitted,
                        self.playbackRetryCount < self.playbackRetryDelays.count {
                         let delay = self.playbackRetryDelays[self.playbackRetryCount]
                         self.playbackRetryCount += 1
@@ -541,7 +533,7 @@ extension NowPlayingModel {
                     AppLogger.playback.error("player.resource.failed track=\(trackTag, privacy: .public) code=\((error as NSError).code)")
                     self.resolvingResource = false; self.setLoadingSingAlong(false); self.resourceTask = nil
                     if !replacing { self.isPlaying = false; self.loadedEntry = nil }
-                    if swapFlag.swapped {
+                    if swapGate.isCommitted {
                         let failedPosition = self.elapsed
                         self.configuringAudio = true
                         self.audio?.stop()
@@ -552,12 +544,12 @@ extension NowPlayingModel {
                         self.isPlaying = false
                         self.configuringAudio = false
                     }
-                    if isSeamlessDownloadSwap, !swapFlag.swapped, playbackError == nil {
+                    if isSeamlessDownloadSwap, !swapGate.isCommitted, playbackError == nil {
                         AppLogger.playback.notice("player.resource.hot_swap_skipped track=\(trackTag, privacy: .public)")
                         self.syncTransport()
                         return
                     }
-                    if let onReplacementFailure, !swapFlag.swapped, playbackError == nil {
+                    if let onReplacementFailure, !swapGate.isCommitted, playbackError == nil {
                         onReplacementFailure(actionableMessage ?? "请稍后重试。")
                     } else {
                         self.errorMessage = actionableMessage ?? Self.unifiedPlaybackErrorMessage

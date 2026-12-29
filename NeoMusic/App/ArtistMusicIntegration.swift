@@ -70,6 +70,8 @@ import Observation
                   case .album(let id) = CatalogRouteIdentity(key),
                   let detail = detailStates["album:\(id)"]?.album else { return nil }
             return LibraryShelfItem(id: key, title: detail.title, subtitle: detail.subtitle, artwork: detail.artwork,
+                                    isInLibrary: subscribedAlbumIDs.contains(id),
+                                    isPinned: container.pinnedAlbums.ids.contains(key),
                                     sourceOwnerID: owner.map(String.init), albumBackdrop: detail.albumBackdrop)
         }
         container.catalog.actions = collectionActions
@@ -378,6 +380,7 @@ import Observation
         let addedOrder = LibraryRecentAdditions.addedOrder(for: store?.albumAddedDate(value.id))
         return .init(id: albumRouteID, title: value.title, subtitle: value.artist, artwork: cover,
                      route: .album(albumRouteID), isInLibrary: subscribedAlbumIDs.contains(value.id),
+                     isPinned: container.pinnedAlbums.ids.contains(albumRouteID),
                      addedOrder: addedOrder, year: value.releaseYear, sourceOwnerID: owner.map(String.init),
                      albumArtist: value.artist, albumBackdrop: prepared ?? retained,
                      artistReferences: (value.artists ?? []).map {
@@ -403,7 +406,33 @@ import Observation
         return normalized == "single" || normalized == "ep" || normalized == "ep/single"
     }
 
-    func artistDetail(_ id: Int64) -> ArtistDetail? { state("artist:\(id)").artist }
+    private func withLiveAlbumState(_ item: LibraryShelfItem) -> LibraryShelfItem {
+        var item = item
+        if let albumID = CatalogRouteIdentity.parseAlbumID(item.id) {
+            item.isInLibrary = subscribedAlbumIDs.contains(albumID)
+        }
+        item.isPinned = container.pinnedAlbums.ids.contains(item.id)
+        return item
+    }
+
+    func artistDetail(_ id: Int64) -> ArtistDetail? {
+        guard let detail = state("artist:\(id)").artist else { return nil }
+        return ArtistDetail(
+            name: detail.name,
+            artwork: detail.artwork,
+            isFavorite: subscribedArtistIDs.contains(id),
+            albums: detail.albums.map(withLiveAlbumState),
+            id: detail.id,
+            biography: detail.biography,
+            songs: detail.songs,
+            singles: detail.singles.map(withLiveAlbumState),
+            similar: detail.similar,
+            latest: detail.latest.map(withLiveAlbumState),
+            latestCaption: detail.latestCaption,
+            shareURL: detail.shareURL,
+            errors: detail.errors
+        )
+    }
     private func makeArtistDetail(_ id: Int64) -> ArtistDetail? {
         guard store?.userID == owner, let value = store?.details[id] else { return nil }
         let releases = store?.releases[id] ?? []
@@ -418,15 +447,27 @@ import Observation
         }
         return detail
     }
+    func albumMembershipState(_ id: Int64) -> (isInLibrary: Bool, isPinned: Bool) {
+        (subscribedAlbumIDs.contains(id), container.pinnedAlbums.ids.contains(CatalogRouteIdentity.albumID(id)))
+    }
+
     func albumDetail(_ id: Int64) -> CollectionDetail? {
-        if let detail = state("album:\(id)").album { return detail }
+        let albumRouteID = CatalogRouteIdentity.albumID(id)
+        let inLibrary = subscribedAlbumIDs.contains(id)
+        let pinned = container.pinnedAlbums.ids.contains(albumRouteID)
+        if var detail = state("album:\(id)").album {
+            detail.isInLibrary = inLibrary
+            detail.isPinned = pinned
+            return detail
+        }
         guard LibraryNetworkAccess.isOffline else { return nil }
         let tracks = container.songs.filter { $0.onlineAlbumID == id }.sorted(by: LibrarySongItem.albumOrder)
         guard let first = tracks.first else { return nil }
         return CollectionDetail(kind: .album, title: first.album, subtitle: first.albumArtist,
                                 caption: CollectionDetail.releaseYearCaption(tracks.compactMap(\.year).first),
                                 artwork: first.artwork, tint: Color(.systemBackground),
-                                albumBackdrop: first.artworkBackdrop, songs: tracks, route: .album(first.albumID),
+                                albumBackdrop: first.artworkBackdrop, isInLibrary: inLibrary, isPinned: pinned,
+                                songs: tracks, route: .album(first.albumID),
                                 albumArtistRoute: container.albumArtistRoute(tracks: tracks))
     }
     private func makeAlbumDetail(_ id: Int64) -> CollectionDetail? {

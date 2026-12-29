@@ -847,6 +847,143 @@ final class TimedLyricsTests: XCTestCase {
             .init(text: "と", start: 1.4, end: 1.8),
         ])
     }
+
+    func testStandaloneYRCPreservesMissingOriginalSungLineWhenCoverageIs90PercentAndDrifted() throws {
+        // 10 original sung lines; YRC covers 9 of them (90%) with a 250ms drift on line 6,
+        // and genuinely omits line 5 ("独白的一句"). Switching to .standaloneYRC must NOT drop line 5.
+        let original = """
+        [00:01.000]第一句
+        [00:03.000]第二句
+        [00:05.000]第三句
+        [00:07.000]第四句
+        [00:09.000]独白的一句
+        [00:11.000]第六句
+        [00:13.000]第七句
+        [00:15.000]第八句
+        [00:17.000]第九句
+        [00:19.000]第十句
+        """
+        let yrc = """
+        [1000,1000](1000,500,0)第(1500,500,0)一句
+        [3000,1000](3000,500,0)第(3500,500,0)二句
+        [5000,1000](5000,500,0)第(5500,500,0)三句
+        [7000,1000](7000,500,0)第(7500,500,0)四句
+        [11250,1000](11250,500,0)第(11750,500,0)六句
+        [13250,1000](13250,500,0)第(13750,500,0)七句
+        [15250,1000](15250,500,0)第(15750,500,0)八句
+        [17250,1000](17250,500,0)第(17750,500,0)九句
+        [19250,1000](19250,500,0)第(19750,500,0)十句
+        """
+
+        let augmented = LyricsDocument.augmentWithClock(original, yrc: yrc)
+        XCTAssertEqual(augmented.clock, .standaloneYRC)
+
+        let doc = LyricsDocument.parse(augmented.text)
+        let sung = doc.lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(sung.count, 10, "Missing sung line from original LRC must be preserved")
+        XCTAssertEqual(sung.map(\.text), [
+            "第一句", "第二句", "第三句", "第四句", "独白的一句",
+            "第六句", "第七句", "第八句", "第九句", "第十句"
+        ])
+        XCTAssertGreaterThan(sung[4].time, sung[3].time)
+        XCTAssertLessThan(sung[4].time, sung[5].time)
+        XCTAssertFalse(sung[5].words.isEmpty)
+        XCTAssertEqual(sung[5].time, 11.25, accuracy: 0.001)
+    }
+
+    func testStandaloneYRCPreservesMissingRepeatedChorusAndAvoidsDuplicatingWordingVariants() throws {
+        // Case 1: Repeated chorus line ("第二句") at 00:09.000 is missing from YRC even though "第二句" appears at 00:03.000.
+        let repeatedOriginal = """
+        [00:01.000]第一句
+        [00:03.000]第二句
+        [00:05.000]第三句
+        [00:07.000]第四句
+        [00:09.000]第二句
+        [00:11.000]第六句
+        [00:13.000]第七句
+        [00:15.000]第八句
+        [00:17.000]第九句
+        [00:19.000]第十句
+        """
+        let repeatedYRC = """
+        [1000,1000](1000,500,0)第(1500,500,0)一句
+        [3000,1000](3000,500,0)第(3500,500,0)二句
+        [5000,1000](5000,500,0)第(5500,500,0)三句
+        [7000,1000](7000,500,0)第(7500,500,0)四句
+        [11250,1000](11250,500,0)第(11750,500,0)六句
+        [13250,1000](13250,500,0)第(13750,500,0)七句
+        [15250,1000](15250,500,0)第(15750,500,0)八句
+        [17250,1000](17250,500,0)第(17750,500,0)九句
+        [19250,1000](19250,500,0)第(19750,500,0)十句
+        """
+        let repeatedResult = LyricsDocument.augmentWithClock(repeatedOriginal, yrc: repeatedYRC)
+        XCTAssertEqual(repeatedResult.clock, .standaloneYRC)
+        let repeatedSung = LyricsDocument.parse(repeatedResult.text).lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(repeatedSung.count, 10, "Missing second occurrence of a repeated chorus line must be preserved")
+        XCTAssertEqual(repeatedSung[4].text, "第二句")
+        XCTAssertGreaterThan(repeatedSung[4].time, repeatedSung[3].time)
+        XCTAssertLessThan(repeatedSung[4].time, repeatedSung[5].time)
+
+        // Case 2: Same-timestamp wording variant ("春风啊" vs "春风呀") must NOT duplicate the line at 00:03.000.
+        let variantOriginal = """
+        [00:01.000]第一句
+        [00:03.000]春风啊
+        [00:05.000]第三句
+        [00:07.000]第四句
+        """
+        let variantYRC = """
+        [1000,1000](1000,500,0)第(1500,500,0)一句
+        [3000,1000](3000,500,0)春(3500,500,0)风呀
+        [5000,1000](5000,500,0)第(5500,500,0)三句
+        [7000,1000](7000,500,0)第(7500,500,0)四句
+        """
+        let variantResult = LyricsDocument.augmentWithClock(variantOriginal, yrc: variantYRC)
+        XCTAssertEqual(variantResult.clock, .standaloneYRC)
+        let variantSung = LyricsDocument.parse(variantResult.text).lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(variantSung.map(\.text), ["第一句", "春风呀", "第三句", "第四句"],
+                       "Wording variant at the same timestamp must not produce duplicate lines")
+
+        // Case 3a: Tightly spaced missing line (00:08.500, only 500ms after matched line 4 ends at 00:08.000).
+        let denseOriginal = """
+        [00:01.000]第一句
+        [00:03.000]第二句
+        [00:05.000]第三句
+        [00:07.000]第四句
+        [00:08.500]紧邻补句
+        [00:11.000]第六句
+        [00:13.000]第七句
+        [00:15.000]第八句
+        [00:17.000]第九句
+        [00:19.000]第十句
+        """
+        let denseResult = LyricsDocument.augmentWithClock(denseOriginal, yrc: repeatedYRC)
+        XCTAssertEqual(denseResult.clock, .standaloneYRC)
+        let denseSung = LyricsDocument.parse(denseResult.text).lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(denseSung.map(\.text), [
+            "第一句", "第二句", "第三句", "第四句", "紧邻补句",
+            "第六句", "第七句", "第八句", "第九句", "第十句"
+        ])
+
+        // Case 3b: Compressed multi-timestamp repeat ([00:05.000][00:09.000]第三句) where 00:05 matches YRC and 00:09 is missing.
+        let compressedOriginal = """
+        [00:01.000]第一句
+        [00:03.000]第二句
+        [00:05.000][00:09.000]第三句
+        [00:07.000]第四句
+        [00:11.000]第六句
+        [00:13.000]第七句
+        [00:15.000]第八句
+        [00:17.000]第九句
+        [00:19.000]第十句
+        """
+        let compressedResult = LyricsDocument.augmentWithClock(compressedOriginal, yrc: repeatedYRC)
+        XCTAssertEqual(compressedResult.clock, .standaloneYRC)
+        let compressedSung = LyricsDocument.parse(compressedResult.text).lines.filter { !$0.text.isEmpty }
+        XCTAssertEqual(compressedSung.map(\.text), [
+            "第一句", "第二句", "第三句", "第四句", "第三句",
+            "第六句", "第七句", "第八句", "第九句", "第十句"
+        ])
+    }
 }
 
 private final class AMLLMockURLProtocol: URLProtocol, @unchecked Sendable {

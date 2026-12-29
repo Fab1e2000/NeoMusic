@@ -579,7 +579,57 @@ final class DownloadedLibraryTests: XCTestCase {
         ]
         XCTAssertEqual(app.downloadedAlbumItems.map(\.id), [newer, older])
         XCTAssertTrue(try XCTUnwrap(app.downloadedAlbumItems.first).isInLibrary)
+        XCTAssertFalse(try XCTUnwrap(app.downloadedAlbumItems.last).isInLibrary)
         XCTAssertTrue(try XCTUnwrap(app.musicPickerSource.albums().first).isInLibrary)
+    }
+
+    func testLikedSingleSongDoesNotMarkInferredAlbumAsInLibraryOrLoadWholeAlbum() async throws {
+        let app = AppContainer()
+        let artistRef = LibraryArtistReference(id: "catalog:artist:42", name: "Artist 42")
+        let likedSong = LibrarySongItem(
+            id: OnlineSongIdentity.format(owner: 7, song: 1001),
+            title: "Single Favorite",
+            artist: "Artist 42",
+            album: "Unsubscribed Album",
+            albumArtist: "Artist 42",
+            trackNumber: 1,
+            artwork: .missing,
+            isFavorite: true,
+            onlineAlbumID: 99,
+            artistReferences: [artistRef]
+        )
+        app.songLibrary.replaceOnline([likedSong])
+        let artistSession = UUID()
+        app.catalog.activeArtistOwner = { "7" }
+        app.catalog.activeArtistSession = { artistSession }
+        var loadedAlbumIDs: [String] = []
+        app.catalog.loadAlbumSongs = { id in
+            loadedAlbumIDs.append(id)
+            return [
+                likedSong,
+                LibrarySongItem(
+                    id: OnlineSongIdentity.format(owner: 7, song: 1002),
+                    title: "Other Track",
+                    artist: "Artist 42",
+                    album: "Unsubscribed Album",
+                    albumArtist: "Artist 42",
+                    trackNumber: 2,
+                    artwork: .missing,
+                    onlineAlbumID: 99,
+                    artistReferences: [artistRef]
+                )
+            ]
+        }
+
+        let artist = try XCTUnwrap(app.libraryArtists.first { $0.id.itemID == "catalog:artist:42" })
+        let inferredAlbum = try XCTUnwrap(artist.albums.first { $0.id == "catalog:album:99" })
+        XCTAssertFalse(inferredAlbum.isInLibrary,
+                       "An online album inferred solely from a liked song must not be treated as in-library")
+
+        let task = app.playLibraryArtist(artist.id, shuffled: false)
+        await task?.value
+        XCTAssertTrue(loadedAlbumIDs.isEmpty, "Playing library artist must not fetch whole unsubscribed albums")
+        XCTAssertEqual(app.player.queue.map(\.id), [likedSong.id])
     }
 
     func testDownloadedAlbumBatchKeepsRequestedOrderAndSkipsUnavailableTracks() throws {
