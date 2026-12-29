@@ -98,13 +98,17 @@ struct HeroCardShell<Background: View>: View {
     @ViewBuilder let background: () -> Background
 
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ScaledMetric(relativeTo: .footnote) private var subtitleLineSpacing: CGFloat = 4
+
+    private var heroWidth: CGFloat { HomeMetrics.heroWidth(isRegular: sizeClass == .regular) }
+    private var heroHeight: CGFloat { HomeMetrics.heroHeight(isRegular: sizeClass == .regular) }
 
     var body: some View {
         if let zoomSource {
             Button(action: action) {
                 Color.clear
-                    .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+                    .frame(width: heroWidth, height: heroHeight)
                     .overlay {
                         HostedLibraryCardArtwork(
                             sources: zoomSource.sources,
@@ -135,7 +139,7 @@ struct HeroCardShell<Background: View>: View {
 
     private func cardSurface(fixedHeight: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Spacer(minLength: (!fixedHeight && textSize.isAccessibilitySize) ? HomeMetrics.heroHeight - DesignTokens.Spacing.heroCardInset : 0)
+            Spacer(minLength: (!fixedHeight && textSize.isAccessibilitySize) ? heroHeight - DesignTokens.Spacing.heroCardInset : 0)
             if let eyebrow, !eyebrow.isEmpty {
                 Text(eyebrow)
                     .font(.footnote)
@@ -162,11 +166,11 @@ struct HeroCardShell<Background: View>: View {
         .padding([.leading, .bottom], DesignTokens.Spacing.heroCardInset)
         .padding(.top, fixedHeight ? 0 : DesignTokens.Spacing.heroCardInset)
         .padding(.trailing, trailingInset)
-        .frame(width: HomeMetrics.heroWidth, alignment: .leading)
+        .frame(width: heroWidth, alignment: .leading)
         .fixedSize(horizontal: false, vertical: !fixedHeight && textSize.isAccessibilitySize)
         .frame(
-            minHeight: HomeMetrics.heroHeight,
-            maxHeight: fixedHeight ? HomeMetrics.heroHeight : nil,
+            minHeight: heroHeight,
+            maxHeight: fixedHeight ? heroHeight : nil,
             alignment: .bottomLeading
         )
         .background {
@@ -201,6 +205,7 @@ struct HomeSimilarArtistsHeroCard: View {
     let state: HomeQuickActionState
     let action: () -> Void
     @Environment(\.artworkLoadAction) private var loadArtwork
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var resolvedPaletteURL: URL?
     @State private var resolvedPalette: SimilarArtistCardPalette?
 
@@ -265,23 +270,27 @@ struct HomeSimilarArtistsHeroCard: View {
 
     @ViewBuilder
     private var artistCluster: some View {
+        let isRegular = sizeClass == .regular
+        let heroWidth = HomeMetrics.heroWidth(isRegular: isRegular)
+        let heroHeight = HomeMetrics.heroHeight(isRegular: isRegular)
+        let scale = heroWidth / HomeMetrics.heroWidth
         let portraits = Array(card.portraits.prefix(3))
         ZStack(alignment: .topLeading) {
             Color.clear
             if portraits.indices.contains(0) {
-                portraitCircle(portraits[0], diameter: 142, index: 0)
-                    .position(x: portraits.count == 1 ? HomeMetrics.heroWidth * 0.5 : 87, y: 86)
+                portraitCircle(portraits[0], diameter: 142 * scale, index: 0)
+                    .position(x: portraits.count == 1 ? heroWidth * 0.5 : 87 * scale, y: 86 * scale)
             }
             if portraits.indices.contains(1) {
-                portraitCircle(portraits[1], diameter: 80, index: 1)
-                    .position(x: 192, y: 140)
+                portraitCircle(portraits[1], diameter: 80 * scale, index: 1)
+                    .position(x: 192 * scale, y: 140 * scale)
             }
             if portraits.indices.contains(2) {
-                portraitCircle(portraits[2], diameter: 72, index: 2)
-                    .position(x: 127, y: 191)
+                portraitCircle(portraits[2], diameter: 72 * scale, index: 2)
+                    .position(x: 127 * scale, y: 191 * scale)
             }
         }
-        .frame(width: HomeMetrics.heroWidth, height: HomeMetrics.heroHeight)
+        .frame(width: heroWidth, height: heroHeight)
         .allowsHitTesting(false)
     }
 
@@ -362,6 +371,7 @@ struct HomeRadarPlaylistHeroCard: View {
     @Environment(\.openLibraryRoute) private var openRoute
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var coverVisible = false
     @ScaledMetric(relativeTo: .footnote) private var featuredCreditLineSpacing: CGFloat = 4
 
@@ -369,9 +379,10 @@ struct HomeRadarPlaylistHeroCard: View {
         let category = UIContentSizeCategory(textSize)
         let traits = UITraitCollection(preferredContentSizeCategory: category)
         let font = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits)
+        let creditWidth = HomeMetrics.heroWidth(isRegular: sizeClass == .regular) - DesignTokens.Spacing.heroCardInset - 14 - 6
         return HeroArtistCreditsFormatter.fit(
             card.artistNames,
-            maxWidth: HeroArtistCreditsFormatter.defaultWidth,
+            maxWidth: creditWidth,
             maxLines: textSize.isAccessibilitySize ? 2 : 3,
             font: font,
             lineSpacing: featuredCreditLineSpacing
@@ -435,6 +446,7 @@ struct HomeRadarPlaylistHeroCard: View {
 struct HomeHeroPlaceholderHeroCard: View {
     let card: HomeHeroPlaceholderCardItem
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ScaledMetric(relativeTo: .caption) private var eyebrowSize: CGFloat = 12
     @ScaledMetric(relativeTo: .footnote) private var subtitleSize: CGFloat = 13
 
@@ -468,8 +480,8 @@ struct HomeHeroPlaceholderHeroCard: View {
         }
         .multilineTextAlignment(.leading)
         .padding(DesignTokens.Spacing.heroCardInset)
-        .frame(width: HomeMetrics.heroWidth, alignment: .leading)
-        .frame(minHeight: HomeMetrics.heroHeight, alignment: .bottomLeading)
+        .frame(width: HomeMetrics.heroWidth(isRegular: sizeClass == .regular), alignment: .leading)
+        .frame(minHeight: HomeMetrics.heroHeight(isRegular: sizeClass == .regular), alignment: .bottomLeading)
         .background(Color(.secondarySystemBackground))
         .clipShape(.rect(cornerRadius: DesignTokens.Radius.heroCard))
         .overlay {

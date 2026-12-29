@@ -642,7 +642,7 @@ extension AppContainer {
                     .environment(\.collectionMenuActions, downloadedMenuActions)
             } else { ContentUnavailableView("艺人已不可用", systemImage: "music.microphone") }
         case .downloadedCategory(.downloaded): EmptyView()
-        case .category(.songs): SongsListView(songs: songs, playAll: playSongs)
+        case .category(.songs): SongsListView(songs: librarySongs, playAll: playSongs)
         case .category(.albums): AlbumsGridView(albums: albums.map(withPinState), playAll: playAlbums)
         case .category(.artists): ArtistsListView(artists: libraryArtists)
         case .category(.playlists): PlaylistsListView(library: playlistLibrary)

@@ -11,7 +11,8 @@
 
 static const double kMaxQueuedLeadSeconds = 0.55;
 static const int kPrimeChunkCount = 50;
-static const uint64_t kPumpIntervalNanos = 8ULL * NSEC_PER_MSEC;
+static const AVAudioFrameCount kTargetEnqueueFrames = 2048;
+static const uint64_t kPumpIntervalNanos = 12ULL * NSEC_PER_MSEC;
 static const uint64_t kPumpLeewayNanos = 2ULL * NSEC_PER_MSEC;
 static const AVAudioFrameCount kFadeInFramesAfterReset = 864; // ~18ms at 48kHz for start/seek
 static const AVAudioFrameCount kFadeInFramesAfterSpatialReset = 9600; // 200ms at 48kHz for spatial mode switch/rebuild
@@ -21,6 +22,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     double _sampleRate;
     int32_t _timescale;
     AVAudioFrameCount _maxFrames;
+    AVAudioFrameCount _enqueueChunkFrames;
     SpatialAudioRenderPullBlock _pullBlock;
 
     dispatch_queue_t _pumpQueue;
@@ -80,6 +82,7 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     _sampleRate = (isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
     _timescale = (int32_t)llround(_sampleRate);
     _maxFrames = maxFrames > 0 ? maxFrames : 512;
+    _enqueueChunkFrames = MAX(_maxFrames, kTargetEnqueueFrames);
     _pullBlock = [pullBlock copy];
 
     mach_timebase_info_data_t timebase = {0, 0};
@@ -552,41 +555,27 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     size_t bufferListSize = sizeof(AudioBufferList) + sizeof(AudioBuffer);
     uint8_t storage[bufferListSize];
     AudioBufferList *abl = (AudioBufferList *)storage;
-    abl->mNumberBuffers = 2;
-    abl->mBuffers[0].mNumberChannels = 1;
-    abl->mBuffers[0].mDataByteSize = _maxFrames * (UInt32)sizeof(float);
-    abl->mBuffers[0].mData = _leftScratch;
-    abl->mBuffers[1].mNumberChannels = 1;
-    abl->mBuffers[1].mDataByteSize = _maxFrames * (UInt32)sizeof(float);
-    abl->mBuffers[1].mData = _rightScratch;
 
     AVAudioFramePosition engineSampleTime = 0;
     const int64_t pending = _historyEnd - _enqueuedFrames;
     const int64_t index = _enqueuedFrames % _historyCapacity;
-    AVAudioFrameCount produced;
-    if (pending > 0) {
-        produced = (AVAudioFrameCount)MIN(pending, MIN(_maxFrames, _historyCapacity - index));
-        engineSampleTime = _engineEnd - pending;
-    } else {
-        produced = _pullBlock(_maxFrames, abl, &engineSampleTime);
-    }
-    if (produced == 0) {
+    const AVAudioFrameCount targetFrames = (pending > 0)
+        ? (AVAudioFrameCount)MIN(pending, MIN((int64_t)_enqueueChunkFrames, _historyCapacity - index))
+        : _enqueueChunkFrames;
+    if (targetFrames == 0) {
         return NO;
     }
-    if (produced > _maxFrames) {
-        produced = _maxFrames;
-    }
 
-    size_t byteCount = (size_t)produced * sizeof(float) * 2;
+    size_t maxByteCount = (size_t)targetFrames * sizeof(float) * 2;
     CMBlockBufferRef blockBuffer = NULL;
     OSStatus status = CMBlockBufferCreateWithMemoryBlock(
         kCFAllocatorDefault,
         NULL,
-        byteCount,
+        maxByteCount,
         kCFAllocatorDefault,
         NULL,
         0,
-        byteCount,
+        maxByteCount,
         kCMBlockBufferAssureMemoryNowFlag,
         &blockBuffer
     );
@@ -598,24 +587,78 @@ static const void * const kPumpQueueKey = &kPumpQueueKey;
     size_t totalLength = 0;
     char *dataPtr = NULL;
     status = CMBlockBufferGetDataPointer(blockBuffer, 0, &lengthAtOffset, &totalLength, &dataPtr);
-    if (status != noErr || !dataPtr || totalLength < byteCount) {
+    if (status != noErr || !dataPtr || totalLength < maxByteCount) {
         CFRelease(blockBuffer);
         return NO;
     }
 
+    AVAudioFrameCount produced = 0;
     if (pending > 0) {
-        memcpy(dataPtr, _history + index, byteCount);
+        produced = targetFrames;
+        engineSampleTime = _engineEnd - pending;
+        memcpy(dataPtr, _history + index, (size_t)produced * sizeof(float) * 2);
     } else {
-        DSPSplitComplex split = { _leftScratch, _rightScratch };
-        vDSP_ztoc(&split, 1, (DSPComplex *)dataPtr, 2, (vDSP_Length)produced);
+        while (produced < targetFrames) {
+            AVAudioFrameCount want = MIN(_maxFrames, targetFrames - produced);
+            abl->mNumberBuffers = 2;
+            abl->mBuffers[0].mNumberChannels = 1;
+            abl->mBuffers[0].mDataByteSize = want * (UInt32)sizeof(float);
+            abl->mBuffers[0].mData = _leftScratch;
+            abl->mBuffers[1].mNumberChannels = 1;
+            abl->mBuffers[1].mDataByteSize = want * (UInt32)sizeof(float);
+            abl->mBuffers[1].mData = _rightScratch;
+
+            AVAudioFramePosition sliceSampleTime = 0;
+            AVAudioFrameCount subProduced = _pullBlock(want, abl, &sliceSampleTime);
+            if (subProduced == 0) {
+                break;
+            }
+            if (subProduced > want) {
+                subProduced = want;
+            }
+            if (produced == 0) {
+                engineSampleTime = sliceSampleTime;
+            }
+            DSPSplitComplex split = { _leftScratch, _rightScratch };
+            size_t dstOffsetBytes = (size_t)produced * sizeof(float) * 2;
+            vDSP_ztoc(&split, 1, (DSPComplex *)(dataPtr + dstOffsetBytes), 2, (vDSP_Length)subProduced);
+            produced += subProduced;
+            if (subProduced < want) {
+                break;
+            }
+        }
+        if (produced == 0) {
+            CFRelease(blockBuffer);
+            return NO;
+        }
+        size_t byteCount = (size_t)produced * sizeof(float) * 2;
         if (_history) {
-            size_t first = MIN(produced, _historyCapacity - index) * sizeof(*_history);
+            size_t first = MIN((int64_t)produced, _historyCapacity - index) * sizeof(*_history);
             memcpy(_history + index, dataPtr, first);
             memcpy(_history, dataPtr + first, byteCount - first);
             _historyEnd = _enqueuedFrames + produced;
             _engineEnd = engineSampleTime + produced;
         }
     }
+
+    size_t byteCount = (size_t)produced * sizeof(float) * 2;
+    if (byteCount < maxByteCount) {
+        CMBlockBufferRef trimmed = NULL;
+        OSStatus trimStatus = CMBlockBufferCreateWithBufferReference(
+            kCFAllocatorDefault,
+            blockBuffer,
+            0,
+            byteCount,
+            0,
+            &trimmed
+        );
+        CFRelease(blockBuffer);
+        if (trimStatus != noErr || !trimmed) {
+            return NO;
+        }
+        blockBuffer = trimmed;
+    }
+
     if (_fadeInAppliedFrames < _fadeInTotalFrames) {
         float *interleaved = (float *)dataPtr;
         float denom = (float)MAX((AVAudioFrameCount)1, _fadeInTotalFrames);

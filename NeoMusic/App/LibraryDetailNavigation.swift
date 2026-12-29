@@ -53,7 +53,8 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
             },
             zoomAlignment: { route in
                 switch route {
-                case .album, .playlist, .downloadedAlbum, .downloadedPlaylist: return { $0.libraryArtworkAlignmentRect() }
+                case .album, .playlist, .downloadedAlbum, .downloadedPlaylist, .libraryArtistAlbum:
+                    return { $0.libraryArtworkAlignmentRect() }
                 default: return nil
                 }
             },

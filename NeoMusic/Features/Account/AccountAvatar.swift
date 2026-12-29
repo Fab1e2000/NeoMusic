@@ -200,21 +200,21 @@ struct SidebarAccountFooter: View {
             }
         } label: {
             HStack(spacing: 12) {
-                AccountAvatar(account: account, size: 34)
+                AccountAvatar(account: account, size: 32)
                 Text(account.profile?.nickname ?? "登录云音乐")
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.leading, 30)
+            .padding(.leading, 22)
             .padding(.trailing, 16)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-            .background(.ultraThinMaterial)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .background(.bar, ignoresSafeAreaEdges: .bottom)
             .overlay(alignment: .top) {
                 Rectangle()
-                    .fill(Color(uiColor: .separator).opacity(0.6))
+                    .fill(Color(uiColor: .separator).opacity(0.35))
                     .frame(height: 0.5)
             }
             .contentShape(.rect)

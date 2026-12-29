@@ -18,6 +18,13 @@ actor NeteaseCredentialStore {
             update: { SecItemUpdate($0, $1) },
             delete: { SecItemDelete($0) }
         )
+
+        static let ephemeralEmpty = Operations(
+            copy: { _ in (errSecItemNotFound, nil) },
+            add: { _ in errSecSuccess },
+            update: { _, _ in errSecSuccess },
+            delete: { _ in errSecItemNotFound }
+        )
     }
 
     private let operations: Operations

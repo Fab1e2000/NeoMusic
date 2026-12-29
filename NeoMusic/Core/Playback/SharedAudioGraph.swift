@@ -520,8 +520,14 @@
 
     func startOutputIfNeeded(didStartEngine: Bool) throws {
         if engine.isInManualRenderingMode {
+            let wasRunning = spatialOutput.isRunning
             do {
                 try spatialOutput.start()
+                if !wasRunning {
+                    let session = AVAudioSession.sharedInstance()
+                    let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.channels?.count ?? 0)" }.joined(separator: ",")
+                    AppLogger.playback.notice("spatial.session route=\(route, privacy: .public) sr=\(session.sampleRate) iobuf_ms=\(session.ioBufferDuration * 1000) lat_ms=\(session.outputLatency * 1000) ch=\(session.outputNumberOfChannels)")
+                }
             } catch {
                 if didStartEngine {
                     withEngineLock {

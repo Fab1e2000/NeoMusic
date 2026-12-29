@@ -20,8 +20,15 @@ final class AppRuntime {
     private var recoveringMissingArtworkFiles: Set<URL> = []
 
     init(account: NeteaseAccount? = nil, container: AppContainer = .shared) {
-        let account = account ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
-                                               avatarClient: NeteaseAvatarClient())
+        #if DEBUG && targetEnvironment(simulator)
+        let defaultAccount = DebugLaunchRouter.playbackTestAccount()
+            ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
+                              avatarClient: NeteaseAvatarClient())
+        #else
+        let defaultAccount = NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
+                                            avatarClient: NeteaseAvatarClient())
+        #endif
+        let account = account ?? defaultAccount
         self.account = account
         self.container = container
         onlineLibrary = OnlineLibraryIntegration(account: account, container: container)

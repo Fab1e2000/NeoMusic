@@ -29,6 +29,41 @@ extension AppContainer {
     var songs: [LibrarySongItem] { runtime.localSongs }
     var allSongs: [LibrarySongItem] { runtime.allSongs }
 
+    /// 资料库“歌曲”页聚合：本地歌曲 + 喜爱歌曲 + 当前账号/本地播放列表中的歌曲（按在线 ID 去重）。
+    var librarySongs: [LibrarySongItem] {
+        let owner = libraryArtistOwner
+        let local = songs
+        var seen = Set<String>()
+        var seenOnlineIDs = Set<Int64>()
+        var result: [LibrarySongItem] = []
+
+        func appendSong(_ raw: LibrarySongItem) {
+            let song = visibleLibrarySong(id: raw.id) ?? raw
+            if let onlineID = song.onlineSongID {
+                guard seenOnlineIDs.insert(onlineID).inserted else { return }
+            }
+            guard seen.insert(song.id).inserted else { return }
+            result.append(song)
+        }
+
+        for song in favorites {
+            appendSong(song)
+        }
+        for playlist in playlistLibrary.playlists where !playlist.isSystem && !playlist.isDownloadedSnapshot
+            && (playlist.sourceOwnerID == nil || playlist.sourceOwnerID == owner) {
+            for track in playlistLibrary.songs(in: playlist.id) {
+                appendSong(track)
+            }
+        }
+        for song in local {
+            if let onlineID = favoriteSourceSongID(for: song.id), seenOnlineIDs.contains(onlineID) {
+                continue
+            }
+            appendSong(song)
+        }
+        return result
+    }
+
     func downloadedSong(for song: LibrarySongItem) -> LibrarySongItem? {
         guard let file = songLibrary.downloadedFileID?(song.id) else { return nil }
         return songLibrary.song(id: file)

@@ -68,6 +68,15 @@ enum DebugLaunchRouter {
         return container
     }
 
+    static func playbackTestAccount() -> NeteaseAccount? {
+        guard ProcessInfo.processInfo.arguments.contains("-uiTestLocalPlayback") else { return nil }
+        return NeteaseAccount(
+            client: NeteaseAccountClient(),
+            credentialStore: NeteaseCredentialStore(operations: .ephemeralEmpty),
+            avatarClient: NeteaseAvatarClient()
+        )
+    }
+
     private static func writeFourChannelProbeWAV(to url: URL, durationSeconds: Int) throws {
         let sampleRate: UInt32 = 16_000
         let channels: UInt16 = 4
