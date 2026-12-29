@@ -25,6 +25,9 @@ struct LibraryAppTabs<Library: View>: View {
     var playlistTabs: [AppTabPlaylist] = []
     var playlistFolders: [AppTabFolder] = []
     var favoritesArtwork: Artwork = .favorites
+    var onCreatePlaylist: (@MainActor () -> Void)? = nil
+    var sidebarContextMenu: ((AppTab) -> UIMenu?)? = nil
+    var artistsSplit: (@MainActor (LibraryDetailNavigation) -> (primary: AnyView, secondary: AnyView))? = nil
     var onSidebarVisibilityChange: ((Bool) -> Void)? = nil
     @Environment(NeteaseAccount.self) private var account
     @Environment(\.artworkLoadAction) private var loadArtwork
@@ -88,6 +91,7 @@ struct LibraryAppTabs<Library: View>: View {
                                 .environment(\.dynamicTypeSize, environment.dynamicTypeSize)
                         )
                     } : nil,
+                    sidebarContextMenu: isPad ? sidebarContextMenu : nil,
                     onSidebarVisibilityChange: onSidebarVisibilityChange) { environment in
             fallbackNavigations.prunePlaylists(keeping: Set(playlistTitles.keys),
                                                keepingFolders: Set(folderTitles.keys))
@@ -167,13 +171,22 @@ struct LibraryAppTabs<Library: View>: View {
 
         let playlistsGroupNodes = fixedNodes + rootFolderNodes + rootPlaylistNodes
         if !playlistsGroupNodes.isEmpty {
+            let actions: [FrontAMTabSidebarAction] = onCreatePlaylist.map { handler in
+                [FrontAMTabSidebarAction(
+                    identifier: "sidebar.newPlaylist",
+                    title: "新建播放列表",
+                    image: UIImage(systemName: "plus"),
+                    handler: handler
+                )]
+            } ?? []
             groups.append(FrontAMTabGroup(
                 identifier: "sidebar.playlists",
                 title: "播放列表",
                 image: UIImage(systemName: "music.note.list"),
                 replacesTopTab: compactPlaylists ? .playlists : nil,
                 nodes: playlistsGroupNodes,
-                sidebarOnly: !compactPlaylists
+                sidebarOnly: !compactPlaylists,
+                sidebarActions: actions
             ))
         }
         return groups
@@ -248,6 +261,17 @@ struct LibraryAppTabs<Library: View>: View {
                                                 provider: loadArtwork.provider, displayScale: displayScale)
                 }
                 let bridge = configureSection(id, environment: environment)
+                if isPad && id == .artists, let artistsSplit {
+                    return tab(id, title: nil, image: nil, navigation: bridge) { [destination] in
+                        let pair = artistsSplit(bridge)
+                        return bridge.makeSplitViewController(
+                            primary: pair.primary,
+                            primaryTitle: id.title,
+                            secondary: pair.secondary,
+                            compact: destination(route)
+                        )
+                    }
+                }
                 let rootTitle = pageTitle ?? ((title != nil || id == .favorites) ? "" : id.title)
                 return tab(id, title: title, image: icon, navigation: bridge) { [destination] in
                     let nav = bridge.makeNavigationController(root: destination(route), rootTitle: rootTitle)

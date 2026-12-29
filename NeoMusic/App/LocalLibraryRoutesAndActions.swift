@@ -1,4 +1,5 @@
 import FrontAMNavigation
+import FrontAMPages
 import FrontAMPlayer
 import SwiftUI
 import UIKit
@@ -537,7 +538,14 @@ extension AppContainer {
            referencePlayer: referencePlayer, referenceLibrary: referenceLibrary, makePlayerActions: playerActions,
            isInitialContentReady: showRestoredTrack, libraryRuntime: runtime, libraryPath: launchPath,
            isPlayerPresented: ["nowplaying", "paused", "queue"].contains(launchPage),
-           playlistEditorSongs: { self.allSongs })
+           playlistEditorSongs: { self.allSongs },
+           artistsSplit: { bridge in
+               let state = ArtistsSplitSelectionModel()
+               return (
+                   primary: AnyView(LocalArtistsSplitPrimary(container: self, state: state, navigation: bridge)),
+                   secondary: AnyView(LocalArtistsSplitSecondary(container: self, state: state))
+               )
+           })
         .environment(\.frontAMPlaylistEditorInitialText, playlistEditorInitialText)
         .environment(\.libraryDownloads, downloads)
         .environment(\.collectionMenuActions, menuActions)
@@ -595,10 +603,10 @@ extension AppContainer {
                 .libraryRootLargeTitle()
                 .environment(\.collectionMenuActions, downloadedMenuActions)
         case .downloadedCategory(.songs):
-            SongsListView(songs: downloadedSongs, playAll: playSongs)
+            SongsListView(songs: downloadedSongs, downloadedOnly: true, playAll: playSongs)
                 .environment(\.songMenuActions, songActions(for: route))
         case .downloadedCategory(.albums):
-            AlbumsGridView(albums: downloadedAlbumRows, playAll: { ids, shuffled in
+            AlbumsGridView(albums: downloadedAlbumRows, downloadedOnly: true, playAll: { ids, shuffled in
                 let tracks = self.downloadedAlbumSongs(ids)
                 self.player.requestPlay(tracks, from: "专辑", shuffled: shuffled)
             })
@@ -737,6 +745,34 @@ struct LocalLibraryHome: View {
                     }
                 }
         }
+    }
+}
+
+private struct LocalArtistsSplitPrimary: View {
+    var container: AppContainer
+    let state: ArtistsSplitSelectionModel
+    weak var navigation: LibraryDetailNavigation?
+
+    var body: some View {
+        ArtistsPrimaryListView(artists: container.libraryArtists, state: state) { _ in
+            navigation?.popSecondaryToRoot(animated: false)
+        }
+    }
+}
+
+private struct LocalArtistsSplitSecondary: View {
+    var container: AppContainer
+    let state: ArtistsSplitSelectionModel
+
+    var body: some View {
+        ArtistsSecondaryDetailView(
+            artists: container.libraryArtists,
+            state: state,
+            beginPlayArtist: { artist, shuffled in
+                container.playLibraryArtist(artist.id, shuffled: shuffled)
+            },
+            isCatalogAlbum: { CatalogRouteIdentity.parseAlbumID($0) != nil }
+        )
     }
 }
 

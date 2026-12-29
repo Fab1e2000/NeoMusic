@@ -1,5 +1,6 @@
 import FrontAMCore
 import FrontAMNavigation
+import FrontAMPages
 import FrontAMPlayer
 import SwiftUI
 
@@ -26,8 +27,12 @@ struct AppShell<Library: View>: View {
     @State var libraryPath: [LibraryRoute] = []
     @State var isPlayerPresented = false
     var playlistEditorSongs: @MainActor () -> [LibrarySongItem] = { [] }
+    var artistsSplit: (@MainActor (LibraryDetailNavigation) -> (primary: AnyView, secondary: AnyView))? = nil
     @State private var showsAccount = false
     @State private var showsAudioQualitySettings = false
+    @State private var showsSidebarNewPlaylist = false
+    @State private var renamingSidebarFolder: PlaylistFolder?
+    @State private var deletingSidebarFolder: PlaylistFolder?
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var isSidebarVisible = false
     @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
@@ -35,6 +40,7 @@ struct AppShell<Library: View>: View {
     @State private var emptyHeroDeck = HomeHeroDeckModel()
     @State private var playerActionsCache = PlayerActionsCache()
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.collectionMenuActions) private var collectionMenuActions
     @Environment(\.homeMusicIntegration) private var home
     @Environment(\.artistMusicIntegration) private var artists
     @Environment(\.searchMusicIntegration) private var search
@@ -98,7 +104,7 @@ struct AppShell<Library: View>: View {
                      openInCurrentTab: openInCurrentTab) { openFromPlayer, popupClosed in
             let tabBarScheme = tabNavigations.tabBarColorScheme(for: selection)
             LibraryAppTabs(selection: $selection,
-                library: library.libraryToasts(toasts).playlistDeletionConfirmation(playlistLibrary),
+                library: library.libraryToasts(toasts),
                 destination: { route in
                     AnyView(LibraryStartupContent(runtime: libraryRuntime) {
                         (artists?.destination(route) ?? detailDestination(route)).libraryToasts(toasts)
@@ -116,6 +122,23 @@ struct AppShell<Library: View>: View {
                 playlistTabs: playlistTabItems,
                 playlistFolders: playlistFolderTabItems,
                 favoritesArtwork: favoritesTabArtwork,
+                onCreatePlaylist: {
+                    DispatchQueue.main.async { showsSidebarNewPlaylist = true }
+                },
+                sidebarContextMenu: sidebarContextMenu(for:),
+                artistsSplit: artistsSplit.map { factory in
+                    { bridge in
+                        let pair = factory(bridge)
+                        return (
+                            primary: AnyView(LibraryStartupContent(runtime: libraryRuntime) {
+                                pair.primary.libraryToasts(toasts)
+                            }),
+                            secondary: AnyView(LibraryStartupContent(runtime: libraryRuntime) {
+                                pair.secondary.libraryToasts(toasts)
+                            })
+                        )
+                    }
+                },
                 onSidebarVisibilityChange: { isSidebarVisible = $0 })
             .environment(\.frontAMSidebarVisible, isSidebarVisible)
             .environment(\.openAccountPage, OpenAccountPageAction { showsAccount = true })
@@ -168,10 +191,19 @@ struct AppShell<Library: View>: View {
                 home?.openNowPlaying = { isPlayerPresented = true }
             }
             .libraryToastFeedback(toasts)
+            .playlistDeletionConfirmation(playlistLibrary)
             .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: resolvedPageSheetColorScheme)
             .moveToFolderSheet(playlistLibrary, colorScheme: resolvedSheetColorScheme)
             .playlistEditSheet(playlistLibrary, songs: playlistEditorSongs, colorScheme: resolvedSheetColorScheme)
             .playlistCoverCustomization(playlistLibrary, colorScheme: presentationColorScheme)
+            .modifier(SidebarPlaylistDialogs(
+                playlistLibrary: playlistLibrary,
+                selection: $selection,
+                showsNewPlaylist: $showsSidebarNewPlaylist,
+                renamingFolder: $renamingSidebarFolder,
+                deletingFolder: $deletingSidebarFolder,
+                colorScheme: resolvedPageSheetColorScheme
+            ))
             .downloadRemovalConfirmation(colorScheme: presentationColorScheme)
             .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
             .modifier(PlayerPopup(isPresented: $isPlayerPresented, isSuppressed: !isInitialContentReady,
@@ -280,6 +312,36 @@ struct AppShell<Library: View>: View {
         if selection == .search, effectiveSearchContent == nil { return detailNavigation }
         return tabNavigations.navigation(for: selection)
     }
+    private func sidebarContextMenu(for tab: AppTab) -> UIMenu? {
+        switch tab {
+        case .favorites:
+            guard let item = playlistLibrary.playlist("favorites") else { return nil }
+            let sections = collectionMenuActions.sections(for: item.shelfItem, route: .playlist("favorites"))
+            return sections.isEmpty ? nil : sections.nativeMenu(firstSectionIsRow: true)
+        case .playlist(let id):
+            guard let item = playlistLibrary.playlist(id) else { return nil }
+            let sections = collectionMenuActions.sections(for: item.shelfItem, route: .playlist(id))
+            return sections.isEmpty ? nil : sections.nativeMenu(firstSectionIsRow: true)
+        case .playlistFolder(let id):
+            guard let folder = playlistLibrary.folder(id) else { return nil }
+            let sections: LibraryMenuSections = [
+                [
+                    LibraryMenuItem(title: "重新命名", systemImage: "pencil") {
+                        renamingSidebarFolder = folder
+                    }
+                ],
+                [
+                    LibraryMenuItem(title: "删除文件夹", systemImage: "trash", isDestructive: true) {
+                        deletingSidebarFolder = folder
+                    }
+                ]
+            ]
+            return sections.nativeMenu(firstSectionIsRow: false)
+        default:
+            return nil
+        }
+    }
+
     private func openInCurrentTab(_ route: LibraryRoute, preview: LibraryNavigationPreview?) {
         if selection == .search, effectiveSearchContent == nil {
             selection = .library
@@ -296,6 +358,59 @@ struct LibraryStartupContent<Content: View>: View {
 
     var body: some View {
         if runtime?.isInitialPresentationReady != false { content() }
+    }
+}
+
+private struct SidebarPlaylistDialogs: ViewModifier {
+    let playlistLibrary: PlaylistLibrary
+    @Binding var selection: AppTab
+    @Binding var showsNewPlaylist: Bool
+    @Binding var renamingFolder: PlaylistFolder?
+    @Binding var deletingFolder: PlaylistFolder?
+    let colorScheme: ColorScheme?
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $showsNewPlaylist) {
+                NewPlaylistView(library: playlistLibrary) { createdID, _ in
+                    selection = .playlist(createdID)
+                }
+                .preferredColorScheme(colorScheme)
+            }
+            .nativeTextInputAlert(
+                "重新命名",
+                isPresented: Binding(
+                    get: { renamingFolder != nil },
+                    set: { if !$0 { renamingFolder = nil } }
+                ),
+                colorScheme: colorScheme,
+                text: renamingFolder?.name ?? "",
+                placeholder: "文件夹名称",
+                cancelTitle: "取消",
+                submitTitle: "存储"
+            ) { name in
+                if let folder = renamingFolder {
+                    playlistLibrary.renameFolder(folder.id, to: name)
+                }
+            }
+            .nativeAlert(
+                "删除文件夹",
+                message: "确定要删除“\(deletingFolder?.name ?? "")”吗？这会删除其中的本地播放列表，云端歌单将移回最外层。",
+                isPresented: Binding(
+                    get: { deletingFolder != nil },
+                    set: { if !$0 { deletingFolder = nil } }
+                ),
+                colorScheme: colorScheme,
+                actions: [
+                    NativeAlertAction("删除文件夹和播放列表", style: .destructive) {
+                        if let folder = deletingFolder {
+                            if selection == .playlistFolder(folder.id) { selection = .playlists }
+                            playlistLibrary.deleteFolder(folder.id)
+                        }
+                    },
+                    NativeAlertAction("取消", style: .cancel),
+                ]
+            )
     }
 }
 

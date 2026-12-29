@@ -302,6 +302,60 @@ final class IPadNavigationTests: XCTestCase {
         app.buttons["account.close"].tapWhenReady()
         XCTAssertTrue(quality.waitForNonExistence(timeout: 5))
     }
+
+    func testNewPlaylistFromSidebarAndToolbarAcceptsInput() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        device.orientation = .landscapeLeft
+        defer { device.orientation = original }
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+
+        // Ensure sidebar is visible
+        let account = app.buttons["sidebar.account.open"]
+        if !account.waitForExistence(timeout: 3) {
+            app.buttons["ToggleSideBar"].tapWhenReady()
+        }
+
+        // Open New Playlist from sidebar action
+        let sidebarCreate = app.buttons["新建播放列表"].firstMatch
+        let sidebarCell = app.cells.containing(NSPredicate(format: "label CONTAINS %@", "新建播放列表")).firstMatch
+        if sidebarCell.waitForExistence(timeout: 3) && sidebarCell.isHittable {
+            sidebarCell.tap()
+        } else {
+            sidebarCreate.tapWhenReady()
+        }
+
+        let titleField = app.textFields["播放列表标题"]
+        titleField.assertReady()
+        titleField.tap()
+        titleField.typeText("测试歌单")
+        XCTAssertTrue(titleField.waitForValue("测试歌单", timeout: 5), "TextField value was: \(String(describing: titleField.value))")
+
+        let createButton = app.buttons["创建"]
+        XCTAssertTrue(createButton.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        app.buttons["取消"].tapWhenReady()
+        if app.buttons["放弃更改"].waitForExistence(timeout: 3) {
+            app.buttons["放弃更改"].tap()
+        }
+        XCTAssertTrue(titleField.waitForNonExistence(timeout: 5))
+
+        // Verify Downloaded hub and Downloaded Songs empty state match Apple Music
+        let downloadedSidebar = app.cells.containing(NSPredicate(format: "label CONTAINS %@", "已下载")).firstMatch
+        if downloadedSidebar.waitForExistence(timeout: 3) && downloadedSidebar.isHittable {
+            downloadedSidebar.tap()
+        } else {
+            app.buttons["已下载"].firstMatch.tapWhenReady()
+        }
+        let downloadedSongsCard = app.buttons["歌曲"].firstMatch
+        downloadedSongsCard.tapWhenReady()
+        XCTAssertTrue(app.staticTexts["下载音乐以供离线收听"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["已下载的音乐将在这里显示。"].exists)
+        XCTAssertFalse(app.searchFields["搜索歌曲"].exists)
+    }
 }
 
 private extension XCUIElement {
