@@ -333,6 +333,70 @@ extension NeteaseHomeDynamicFeedTests {
         XCTAssertEqual(requests.compactMap { $0.url?.path }, ["/eapi/v1/discovery/simiSong", "/eapi/v1/radio/get"])
     }
 
+    func testSimilarArtistsAutoplayResolvesArtistIDsOrFallsBackWhenSeedLacksArtistReferences() async throws {
+        try await Task { @MainActor in
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suiteName = "SimilarArtistsFallback-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let urlSession = NeteaseCapturedHandlerProtocol.session { request in
+                let path = request.url?.path ?? ""
+                if path == "/eapi/v3/song/detail" {
+                    return #"{"code":200,"songs":[{"id":101,"name":"Cloud Seed","ar":[],"al":{"id":0,"name":""},"dt":180000}]}"#
+                }
+                if path == "/eapi/v1/discovery/simiSong" {
+                    return #"{"code":200,"songs":[{"id":202,"name":"Fallback Similar","duration":180000,"artists":[{"id":9,"name":"Artist 9"}],"album":{"id":20,"name":"Album 20"}}]}"#
+                }
+                return #"{"code":500}"#
+            }
+            defer { urlSession.invalidateAndCancel() }
+
+            let client = NeteaseMusicClient(
+                transport: NeteaseAccountClient(session: urlSession, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            )
+            let homeStore = NeteaseHomeStore(client: client, directory: directory, artworkSession: self.offlineArtworkSession())
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 7, nickname: "Listener", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "fixture-session")
+            )
+            await homeStore.activate(saved, refresh: false)
+
+            let account = NeteaseAccount(
+                readSession: { saved },
+                saveSession: { _ in },
+                deleteSession: {},
+                validateCredential: { _ in saved.profile },
+                cachedAvatar: { _ in nil },
+                loadAvatar: { _ in Data() },
+                clearAvatarCache: {},
+                home: homeStore
+            )
+            await account.restoreCachedContent()
+            await account.restoreHomeCachedContent()
+            let seedSong = LibrarySongItem(
+                id: "netease:7:101",
+                title: "Cloud Seed",
+                artist: "Unknown",
+                album: "Cloud",
+                albumArtist: "Unknown",
+                trackNumber: 1,
+                artwork: .missing,
+                artistReferences: []
+            )
+            let player = NowPlayingModel(queue: [seedSong], currentIndex: 0, isPlaying: false, defaults: defaults)
+            let integration = HomeMusicIntegration(account: account, container: AppContainer(), player: player)
+            integration.connect()
+            integration.owner = "7"
+
+            let fetcher = try XCTUnwrap(player.fetchRecommendations)
+            let fetched = try await fetcher(.init(mode: .similarArtists, current: seedSong, seeds: [seedSong], replacing: false))
+            XCTAssertEqual(fetched.map(\.onlineSongID), [202],
+                           "When similarArtists seed lacks artistReferences and song detail has no artist IDs, autoplay must fall back to similar songs instead of returning []")
+        }.value
+    }
+
     func testNextSimilarRoamingSongsForSongExpandsViaSimiSongOnRelaySeedsWithoutRadioGet() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

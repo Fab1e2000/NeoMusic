@@ -1014,4 +1014,110 @@ final class SpatialAudioOutputTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(result.2), result.1, accuracy: 0.01,
                        "Route loss during auto-flushed hot pause must preserve the recorded audible pause position")
     }
+
+    func test44100SeekDuringPlaybackStaysCalibratedWithoutForwardJump() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song441 = try makeToneWAV(in: dir, name: "seek_441.wav", seconds: 8.0, channels: 2, sampleRate: 44_100, amplitude: 0.4)
+
+        let (reported, expected) = try await Task { @PlaybackAudioActor () -> (Double, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            // Advance offline 48kHz engine ~10.6s (1000 slices) so an uncalibrated 44.1kHz playerTime
+            // would jump forward by ~0.94s on seek.
+            try graph.withEngineLock {
+                for _ in 0..<1000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            let file = try AVAudioFile(forReading: song441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0.2)
+            node.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<6 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node.engineTime
+
+            // Seek while actively playing -> scheduleFrom stops playerNode and must reset isPlayingState
+            // so startEngineAndNodeIfNeeded re-anchors manualStartEngineSample.
+            let seekStartEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.seek(to: 1.5)
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<8 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            let seekEndEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 1.5 + Double(seekEndEngineSample - seekStartEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected)
+        }.value
+
+        XCTAssertEqual(reported, expected, accuracy: 0.03,
+                       "Seeking a 44.1kHz local file during playback must stay calibrated without jumping forward")
+    }
+
+    func testSequential96kHzLocalFileNodeRendersImmediatelyAfterPrior96kHzNode() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first96 = try makeToneWAV(in: dir, name: "first_96k.wav", seconds: 4.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+        let second96 = try makeToneWAV(in: dir, name: "second_96k.wav", seconds: 4.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+
+        let metrics = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            // Play first 96kHz node for ~1.1s (100 slices) so its own mixer bus advances at 96kHz.
+            let file1 = try AVAudioFile(forReading: first96)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            node1.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<100 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node1.engineTime
+            node1.stopAndClean()
+
+            // Attach and play a brand-new second 96kHz node on the same running engine.
+            // Without per-node bus clock isolation, node2 would inherit node1's 96kHz sample clock
+            // and sit completely silent for ~1.1s.
+            let file2 = try AVAudioFile(forReading: second96)
+            let node2 = try LocalFilePlaybackNode(file: file2, graph: graph, volume: 1, initialPosition: 0.2)
+            let startEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node2.play()
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<4 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let endEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node2.engineTime ?? -1
+            let expected = 0.2 + Double(endEngineSample - startEngineSample) / 48_000.0
+            node2.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(metrics.2, 0.05, "Second 96kHz Hi-Res node must render non-zero audio immediately on slice 1")
+        XCTAssertEqual(metrics.0, metrics.1, accuracy: 0.02, "Second 96kHz node clock must stay calibrated")
+    }
 }

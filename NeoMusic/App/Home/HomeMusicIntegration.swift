@@ -290,12 +290,35 @@ import SwiftUI
                 case .personalFM:
                     songs = try await home.nextRoamingSongs()
                 case .similarSongs, .similarArtists:
-                    let artists = request.mode == .similarArtists
-                    let ids = artists
-                        ? request.seeds.flatMap { $0.artistReferences.compactMap { CatalogRouteIdentity.parseArtistID($0.id) } }
-                        : request.seeds.compactMap { resolvedOnlineSongID($0, owner: owner) }
-                    songs = try await home.autoplaySimilarSongs(sourceType: artists ? .artist : .song,
-                                                                sourceIDs: ids, excluding: excluded)
+                    let seedSongIDs = request.seeds.compactMap { resolvedOnlineSongID($0, owner: owner) }
+                    if request.mode == .similarArtists {
+                        var artistIDs = request.seeds.flatMap {
+                            $0.artistReferences.compactMap { CatalogRouteIdentity.parseArtistID($0.id) }
+                        }.filter { $0 > 0 }
+                        if artistIDs.isEmpty, !seedSongIDs.isEmpty {
+                            var cachedByID: [Int64: NeteaseMusicSong] = [:]
+                            for song in home.cachedSongs { cachedByID[song.id] = song }
+                            if let music = account.music {
+                                for detail in music.details.values {
+                                    for song in detail.songs where cachedByID[song.id] == nil {
+                                        cachedByID[song.id] = song
+                                    }
+                                }
+                            }
+                            artistIDs = seedSongIDs.flatMap { cachedByID[$0]?.artists?.map(\.id) ?? [] }.filter { $0 > 0 }
+                            if artistIDs.isEmpty, let credential = home.credential {
+                                let fetched = (try? await home.client.songs(ids: Array(seedSongIDs.prefix(3)), credential: credential)) ?? []
+                                artistIDs = fetched.flatMap { $0.artists?.map(\.id) ?? [] }.filter { $0 > 0 }
+                            }
+                        }
+                        if !artistIDs.isEmpty {
+                            songs = try await home.autoplaySimilarSongs(sourceType: .artist, sourceIDs: artistIDs, excluding: excluded)
+                        } else {
+                            songs = try await home.autoplaySimilarSongs(sourceType: .song, sourceIDs: seedSongIDs, excluding: excluded)
+                        }
+                    } else {
+                        songs = try await home.autoplaySimilarSongs(sourceType: .song, sourceIDs: seedSongIDs, excluding: excluded)
+                    }
                 }
             } catch NeteaseAccountError.network(let code) {
                 throw URLError(code)

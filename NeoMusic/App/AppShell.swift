@@ -63,10 +63,6 @@ struct AppShell<Library: View>: View {
         Set([account.music?.sessionRevision, account.home?.sessionRevision,
              account.artists?.sessionRevision, account.search?.sessionID].compactMap { $0 })
     }
-    private var chromeColorScheme: ColorScheme? {
-        tabNavigations.colorScheme(for: selection)
-    }
-
     private var activePageColorScheme: ColorScheme? {
         tabNavigations.activeColorScheme(for: selection)
     }
@@ -180,7 +176,7 @@ struct AppShell<Library: View>: View {
             .modifier(ClearQueueConfirmation(player: nowPlaying, colorScheme: presentationColorScheme))
             .modifier(PlayerPopup(isPresented: $isPlayerPresented, isSuppressed: !isInitialContentReady,
                                   onClose: popupClosed,
-                                  barColorScheme: UIDevice.current.userInterfaceIdiom == .pad ? tabBarScheme : chromeColorScheme,
+                                  barColorScheme: tabBarScheme,
                                   toasts: toasts, openToastRoute: { openFromPlayer($0, nil) },
                                   onPresentationColorSchemeChange: { playerPresentationColorScheme = $0 }))
             .environment(referencePlayer)

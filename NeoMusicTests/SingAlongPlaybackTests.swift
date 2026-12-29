@@ -1160,4 +1160,48 @@ final class SingAlongPlaybackTests: XCTestCase {
         XCTAssertNotNil(stream, "probeAccompaniment must automatically retry with the new network quality instead of throwing CancellationError")
         XCTAssertGreaterThanOrEqual(requestCount.withLock { $0 }, 2)
     }
+
+    func testSingAlongInteractionDuringAutoMixWindowAdvancesToIncomingTrack() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origA = try makeWAVFile(in: dir, name: "automix_a.wav", channels: 2, seconds: 6)
+        let origB = try makeWAVFile(in: dir, name: "automix_b.wav", channels: 2, seconds: 6)
+        let accB = try makeWAVFile(in: dir, name: "automix_b_acc.wav", channels: 4, seconds: 6)
+
+        let songs = [makeSong("A"), makeSong("B")]
+        let player = makePlayer(songs: songs, persistenceURL: dir.appendingPathComponent("playback.json"))
+        defer { player.audio?.shutdown() }
+        player.isSongTransitionEnabled = true
+        player.songTransitionStyle = .autoMix
+        player.configurePlayback(resolveResource: { id in
+            PlaybackResource(url: id == "A" ? origA : origB, quality: "lossless", songID: id)
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
+        player.resolveSingAlongResource = { id, vocalLevel in
+            guard id == "B" else { return nil }
+            return PlaybackResource(url: accB, quality: "exhigh", songID: id, disablesAutoMix: true,
+                                    channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
+        }
+
+        player.play(songs, startingAt: 0, from: "Test")
+        await player.waitForResourceResolution()
+        player.preparedEntry = player.occurrences[1].id
+        let now = ProcessInfo.processInfo.systemUptime
+        let handoff = AutoMixHandoff(
+            startedAt: now,
+            outgoingFraction: 0.5,
+            incomingTimeline: PlaybackTimelineAnchor(baseElapsed: 1.2, hostTimestamp: now, rate: 1.0, duration: 6.0)
+        )
+        player.audio?.setAutoMixHandoffForTesting(handoff)
+        XCTAssertEqual(player.activeAutoMixDestination?.index, 1, "Expected AutoMix handoff window to present incoming track B")
+
+        // User taps sing-along on the displayed track B during the AutoMix window.
+        player.applySingAlongInteraction(trackID: "B", isEnabled: true, vocalLevel: 0.3)
+        await player.waitForResourceResolution()
+
+        XCTAssertEqual(player.currentIndex, 1, "Tapping sing-along on AutoMix incoming track B must advance to track B")
+        XCTAssertEqual(player.current.id, "B")
+        XCTAssertTrue(player.isSingAlongEnabled)
+        XCTAssertEqual(player.actualQuality, "exhigh")
+        XCTAssertGreaterThanOrEqual(player.elapsed, 1.0)
+    }
 }

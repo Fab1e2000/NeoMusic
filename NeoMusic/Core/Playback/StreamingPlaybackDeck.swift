@@ -804,12 +804,6 @@ final class StreamRenderGate: @unchecked Sendable {
             hasValidHostTime = true
             sliceStart = timestamp.pointee.mHostTime
         } else {
-            if timestamp.pointee.mFlags.contains(.sampleTimeValid) {
-                graph?.recordNodeSampleClock(
-                    sampleRate: sampleRate,
-                    nodeSample: AVAudioFramePosition(timestamp.pointee.mSampleTime.rounded())
-                )
-            }
             if let mapped = graph?.currentRenderSliceHostTime() {
                 hasValidHostTime = true
                 sliceStart = mapped

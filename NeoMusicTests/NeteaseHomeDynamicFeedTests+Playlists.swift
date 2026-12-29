@@ -585,6 +585,96 @@ extension NeteaseHomeDynamicFeedTests {
         XCTAssertEqual(detail.albums.map(\.title), ["Studio Album", "Best Of Collection", "Live Recording"])
     }
 
+    func testOwnPlaylistCannotBeMutatedToSubscribedAndHomeDetailTreatsItAsInLibrary() async throws {
+        try await Task { @MainActor in
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let suiteName = "NeteaseOwnPlaylistGuard-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let session = NeteaseFavoriteRouteProtocol.session(routes: [
+                "/eapi/playlist/subscribe": #"{"code":200}"#,
+                "/eapi/user/playlist": #"{"code":200,"more":false,"playlist":[]}"#
+            ])
+            defer { session.invalidateAndCancel() }
+            let client = NeteaseMusicClient(
+                transport: NeteaseAccountClient(session: session, deviceID: "FIXEDDEVICE12345678901234567890123456")
+            )
+            let musicStore = NeteaseMusicStore(client: client, directory: tempDir.appending(path: "music"), defaults: defaults)
+            let saved = NeteaseSavedSession(
+                profile: NeteaseProfile(userID: 1, nickname: "Tester", avatarURL: nil),
+                credential: try NeteaseCredential(musicU: "token", csrf: "csrf")
+            )
+            await musicStore.activate(saved, refresh: false)
+            musicStore.playlists = [
+                NeteaseMusicPlaylist(id: 901, title: "我的自建歌单", creator: "Tester", creatorID: 1,
+                                     artworkURL: nil, trackCount: 2, isFavorites: false,
+                                     isSubscribed: false, privacy: 0, specialType: 0),
+                NeteaseMusicPlaylist(id: 902, title: "收藏歌单", creator: "Other", creatorID: 2,
+                                     artworkURL: nil, trackCount: 2, isFavorites: false,
+                                     isSubscribed: true, privacy: 0, specialType: 0)
+            ]
+
+            // Attempting to subscribe an already-owned playlist must not flip isSubscribed to true.
+            try await musicStore.setPlaylistSubscribed(id: 901, subscribed: true)
+            XCTAssertEqual(musicStore.playlists.first(where: { $0.id == 901 })?.isSubscribed, false)
+
+            // Verify offersCollection semantics for owned, subscribed, uncollected, and guest items.
+            let account = NeteaseAccount(
+                readSession: { saved },
+                saveSession: { _ in },
+                deleteSession: {},
+                validateCredential: { _ in saved.profile },
+                cachedAvatar: { _ in nil },
+                loadAvatar: { _ in Data() },
+                clearAvatarCache: {},
+                music: musicStore
+            )
+            await account.restoreCachedContent()
+            musicStore.playlists = [
+                NeteaseMusicPlaylist(id: 901, title: "我的自建歌单", creator: "Tester", creatorID: 1,
+                                     artworkURL: nil, trackCount: 2, isFavorites: false,
+                                     isSubscribed: false, privacy: 0, specialType: 0),
+                NeteaseMusicPlaylist(id: 902, title: "收藏歌单", creator: "Other", creatorID: 2,
+                                     artworkURL: nil, trackCount: 2, isFavorites: false,
+                                     isSubscribed: true, privacy: 0, specialType: 0)
+            ]
+            let container = AppContainer()
+            let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults)
+            let homeIntegration = HomeMusicIntegration(account: account, container: container, player: player)
+            homeIntegration.connect()
+            homeIntegration.owner = "1"
+
+            _ = homeIntegration.destination(for: .playlist("home:playlist:901"))
+            let ownPlaceholder = try XCTUnwrap(homeIntegration.detailLibrary.playlist("home:playlist:901"))
+            XCTAssertTrue(ownPlaceholder.isInLibrary)
+            XCTAssertFalse(ownPlaceholder.isSubscribed)
+            XCTAssertFalse(ownPlaceholder.offersCollection)
+
+            _ = homeIntegration.destination(for: .playlist("home:playlist:902"))
+            let subscribedPlaceholder = try XCTUnwrap(homeIntegration.detailLibrary.playlist("home:playlist:902"))
+            XCTAssertTrue(subscribedPlaceholder.isInLibrary)
+            XCTAssertTrue(subscribedPlaceholder.isSubscribed)
+            XCTAssertFalse(subscribedPlaceholder.offersCollection)
+
+            _ = homeIntegration.destination(for: .playlist("home:playlist:999"))
+            let uncollectedPlaceholder = try XCTUnwrap(homeIntegration.detailLibrary.playlist("home:playlist:999"))
+            XCTAssertEqual(uncollectedPlaceholder.sourceOwnerID, "1")
+            XCTAssertFalse(uncollectedPlaceholder.isInLibrary)
+            XCTAssertFalse(uncollectedPlaceholder.isSubscribed)
+            XCTAssertTrue(uncollectedPlaceholder.offersCollection)
+
+            // Guest viewing an online playlist must see offersCollection == true (shows + -> login).
+            homeIntegration.owner = nil
+            _ = homeIntegration.destination(for: .playlist("home:playlist:888"))
+            let guestPlaceholder = try XCTUnwrap(homeIntegration.detailLibrary.playlist("home:playlist:888"))
+            XCTAssertNil(guestPlaceholder.sourceOwnerID)
+            XCTAssertFalse(guestPlaceholder.isInLibrary)
+            XCTAssertTrue(guestPlaceholder.offersCollection)
+        }.value
+    }
+
     private static let favoriteTestPlaylistsResponse = """
     {
         "code": 200,

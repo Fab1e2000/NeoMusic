@@ -60,7 +60,70 @@ extension AppContainer {
                 guard let song = self.visibleLibrarySong(id: id) else { return false }
                 return !self.favoriteRequiresAccount(song)
             }, audioQuality: { id in
-                guard self.player.hasCurrent, self.player.current.id == id else { return nil }
+                guard self.player.hasCurrent else { return nil }
+                if self.player.current.id != id {
+                    guard let destination = self.player.activeAutoMixDestination,
+                          self.player.occurrences[destination.index].song.id == id else { return nil }
+                    let song = self.player.occurrences[destination.index].song
+                    let prepared = self.player.preparedResourceMetadata
+                    let downloadedPath = self.songLibrary.downloadedFileID?(id)
+                    let isDownloaded = prepared?.isDownloaded == true || downloadedPath != nil
+                    if isDownloaded || !song.isOnline {
+                        let quality = prepared?.quality.flatMap(NeteaseMusicQuality.init(rawValue:))
+                        if let quality, !quality.isLosslessOrHigher {
+                            return nil
+                        }
+                        let fileURL: URL? = if let preparedURL = prepared?.url, preparedURL.isFileURL {
+                            preparedURL
+                        } else if let downloadedPath {
+                            self.runtime.root.appending(path: downloadedPath)
+                        } else if !song.isOnline {
+                            self.runtime.root.appending(path: id)
+                        } else {
+                            nil
+                        }
+                        let spec = fileURL.flatMap(AudioFileQualitySpec.inspect(url:))
+                        let fallbackFormat: String? = spec == nil ? fileURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:)) : nil
+                        if isDownloaded {
+                            let kind: PlayerAudioQuality.Kind
+                            if let spec {
+                                kind = spec.qualityKind
+                            } else if let quality {
+                                kind = quality == .hiRes ? .hiRes : .lossless
+                            } else if fallbackFormat != nil {
+                                kind = .lossless
+                            } else {
+                                return nil
+                            }
+                            return PlayerAudioQuality.losslessBadge(
+                                kind: kind,
+                                spec: spec,
+                                fallbackFormat: fallbackFormat,
+                                allowsSettings: true
+                            )
+                        }
+                        guard spec != nil || fallbackFormat != nil else { return nil }
+                        return PlayerAudioQuality.losslessBadge(
+                            kind: spec?.qualityKind ?? .lossless,
+                            spec: spec,
+                            fallbackFormat: fallbackFormat,
+                            allowsSettings: false
+                        )
+                    }
+                    guard let value = prepared?.quality,
+                          let quality = NeteaseMusicQuality(rawValue: value),
+                          quality.isLosslessOrHigher else { return nil }
+                    let spec = prepared.flatMap { $0.url.isFileURL ? AudioFileQualitySpec.inspect(url: $0.url) : nil }
+                    let fallbackFormat: String? = prepared.flatMap {
+                        AudioFileQualitySpec.losslessFormatName(for: $0.url)
+                    }
+                    return PlayerAudioQuality.losslessBadge(
+                        kind: spec?.qualityKind ?? (quality == .hiRes ? .hiRes : .lossless),
+                        spec: spec,
+                        fallbackFormat: fallbackFormat,
+                        allowsSettings: true
+                    )
+                }
                 let downloadedPath = self.songLibrary.downloadedFileID?(id)
                 let isDownloaded = self.player.displaysDownloadedQuality(fileExists: downloadedPath != nil)
                 if isDownloaded || !self.player.current.isOnline {

@@ -605,7 +605,7 @@ final class NowPlayingModel {
         select(targetIndex)
     }
 
-    func select(_ index: Int, at position: Double = 0) {
+    func select(_ index: Int, at position: Double = 0, singAlongFallbackToOriginalOnFailure: Bool = false) {
         guard occurrences.indices.contains(index) else { return }
         AppLogger.playback.notice("action.playback.select index=\(index) track=\(Self.diagnosticTrackTag(self.occurrences[index].song), privacy: .public)")
         finishReportingSession(reason: .ui)
@@ -622,7 +622,7 @@ final class NowPlayingModel {
         history.carryRecording(for: selectedEntry, to: playbackGeneration)
         lastAutoMixHandoff = nil
         updatingTime = true; elapsed = position; updatingTime = false
-        startCurrent(at: position)
+        startCurrent(at: position, singAlongFallbackToOriginalOnFailure: singAlongFallbackToOriginalOnFailure)
         updateAutoplayForCurrentTrack()
         if let continuation { replenish(continuation, false, false) }
     }
@@ -992,7 +992,15 @@ final class NowPlayingModel {
               ["mp3", "wav", "flac", "aac", "alac", "aiff", "aif", "m4a"].contains(ext) else { return nil }
         return ext == "aif" ? "AIFF" : ext.uppercased()
     }
-    @ObservationIgnored var preparedEntry: UUID? { didSet { preparedResourceMetadata = nil } }
+    @ObservationIgnored var preparedEntry: UUID? {
+        didSet {
+            preparedResourceMetadata = nil
+            if let entry = preparedEntry, isAutoMixEnabled,
+               let song = occurrences.first(where: { $0.id == entry })?.song {
+                probePreparedTrackSingAlongAvailabilityIfNeeded(for: song.id)
+            }
+        }
+    }
     @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool, isSingAlong: Bool)?
     @ObservationIgnored var configuringAudio = false
     @ObservationIgnored var lastSavedPlaybackTime = Date.distantPast
@@ -1013,6 +1021,8 @@ final class NowPlayingModel {
     @ObservationIgnored var onSingAlongFailureToast: ((String) -> Void)?
     @ObservationIgnored private var singAlongProbeTask: Task<Void, Never>?
     @ObservationIgnored private var singAlongProbingTrackID: String?
+    @ObservationIgnored private var singAlongPreparedProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var singAlongPreparedProbingTrackID: String?
 
     func isSingAlongAvailable(for trackID: String) -> Bool {
         singAlongAvailableTrackIDs.contains(trackID)
@@ -1029,7 +1039,9 @@ final class NowPlayingModel {
             let inserted = singAlongUnavailableTrackIDs.insert(trackID).inserted
             changed = removed || inserted
         }
-        if changed, hasCurrent, current.id == trackID {
+        let matchesActive = (hasCurrent && current.id == trackID)
+            || activeAutoMixDestination.map { occurrences[$0.index].song.id == trackID } == true
+        if changed, matchesActive {
             onSingAlongAvailabilityChanged?()
         }
     }
@@ -1051,6 +1063,9 @@ final class NowPlayingModel {
         singAlongProbeTask?.cancel()
         singAlongProbeTask = nil
         singAlongProbingTrackID = nil
+        singAlongPreparedProbeTask?.cancel()
+        singAlongPreparedProbeTask = nil
+        singAlongPreparedProbingTrackID = nil
         singAlongAvailableTrackIDs.removeAll()
         singAlongUnavailableTrackIDs.removeAll()
         isLoadingSingAlong = false
@@ -1059,6 +1074,28 @@ final class NowPlayingModel {
             onSingAlongUISync?(false, singAlongVocalLevel)
         }
         onSingAlongAvailabilityChanged?()
+    }
+
+    func probePreparedTrackSingAlongAvailabilityIfNeeded(for trackID: String) {
+        guard let probe = probeSingAlongAvailability else { return }
+        if singAlongAvailableTrackIDs.contains(trackID) || singAlongUnavailableTrackIDs.contains(trackID) {
+            return
+        }
+        if singAlongPreparedProbingTrackID == trackID, singAlongPreparedProbeTask != nil {
+            return
+        }
+        singAlongPreparedProbeTask?.cancel()
+        singAlongPreparedProbingTrackID = trackID
+        let owner = resolvedOnlineOwnerID
+        singAlongPreparedProbeTask = Task { @MainActor [weak self] in
+            let result = await probe(trackID)
+            guard !Task.isCancelled, let self, self.singAlongPreparedProbingTrackID == trackID else { return }
+            self.singAlongPreparedProbeTask = nil
+            self.singAlongPreparedProbingTrackID = nil
+            guard self.resolvedOnlineOwnerID == owner else { return }
+            guard let result else { return }
+            self.markSingAlongAvailability(trackID: trackID, available: result)
+        }
     }
 
     func probeCurrentTrackSingAlongAvailabilityIfNeeded() {

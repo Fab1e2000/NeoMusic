@@ -235,8 +235,20 @@ extension NowPlayingModel {
     }
 
     func applySingAlongInteraction(trackID: String, isEnabled: Bool, vocalLevel: Double) {
-        guard hasCurrent, current.id == trackID else { return }
+        guard hasCurrent else { return }
         let clamped = vocalLevel.isFinite ? min(max(vocalLevel, 0), 1) : singAlongVocalLevel
+        if current.id != trackID {
+            guard let destination = activeAutoMixDestination,
+                  occurrences[destination.index].song.id == trackID else { return }
+            let incomingElapsed = destination.timing.incomingTimeline.elapsed()
+            let limit = destination.timing.incomingTimeline.duration
+            let position = limit > 0 ? min(limit, max(0, incomingElapsed)) : max(0, incomingElapsed)
+            setSingAlongVocalLevelState(clamped)
+            setSingAlongEnabledState(isEnabled)
+            setLoadingSingAlong(isEnabled)
+            select(destination.index, at: position, singAlongFallbackToOriginalOnFailure: isEnabled)
+            return
+        }
         setSingAlongVocalLevelState(clamped)
 
         if isSingAlongEnabled && isEnabled {
@@ -912,13 +924,24 @@ extension NowPlayingModel {
         saveQueue(); updateNowPlaying()
     }
 
-    func startCurrent(at position: Double = 0) {
-        startCurrent(at: position, resetRetries: true)
+    func startCurrent(at position: Double = 0, singAlongFallbackToOriginalOnFailure: Bool = false) {
+        startCurrent(
+            at: position,
+            resetRetries: true,
+            singAlongFallbackToOriginalOnFailure: singAlongFallbackToOriginalOnFailure
+        )
     }
 
-    func startCurrent(at position: Double, resetRetries: Bool) {
+    func startCurrent(at position: Double, resetRetries: Bool, singAlongFallbackToOriginalOnFailure: Bool = false) {
         cancelPlaybackRetry(resetCount: resetRetries)
-        if resolveResource != nil { resolveCurrent(at: position, resetRetries: resetRetries); return }
+        if resolveResource != nil {
+            resolveCurrent(
+                at: position,
+                resetRetries: resetRetries,
+                singAlongFallbackToOriginalOnFailure: singAlongFallbackToOriginalOnFailure
+            )
+            return
+        }
         guard let resolveURL else { return }
         let autoplay = isPlaying
         configuringAudio = true

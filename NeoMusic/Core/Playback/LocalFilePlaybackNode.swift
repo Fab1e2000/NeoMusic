@@ -23,6 +23,7 @@
     private var lastRenderedFrame: AVAudioFramePosition = 0
     private var manualStartEngineSample: AVAudioFramePosition?
     private var playerTimeOffsetFrames: AVAudioFramePosition?
+    private var observedNodeClock: (nodeSample: AVAudioFramePosition, engineSample: AVAudioFramePosition, rate: Double, generation: UInt64)?
 
     var volume: Float = 1 {
         didSet {
@@ -54,10 +55,11 @@
             else { return nil }
             let engineSample = graph.engine.manualRenderingSampleTime
             let observedRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
-            graph.recordNodeSampleClock(
-                sampleRate: observedRate,
+            observedNodeClock = (
                 nodeSample: nodeTime.sampleTime,
-                engineSample: engineSample
+                engineSample: engineSample,
+                rate: observedRate,
+                generation: graph.clockGeneration
             )
             if let startEngineSample = manualStartEngineSample {
                 if engineSample <= startEngineSample {
@@ -230,6 +232,7 @@
 
     func attachAutoMixWhileStopped() {
         guard effects == nil, ownsEffects, graph.autoMixEnabled else { return }
+        observedNodeClock = nil
         do {
             let attached = try graph.hotAttachAutoMix(playerNode, format: file.processingFormat, volume: volume)
             effects = attached
@@ -259,6 +262,7 @@
     func takeOverAutoMixEffects(replacing source: AVAudioSourceNode) -> Bool {
         guard !ownsEffects, let effects,
               graph.promoteAutoMixAlternative(playerNode, replacing: source, effects: effects) else { return false }
+        observedNodeClock = nil
         ownsEffects = true
         return true
     }
@@ -269,6 +273,7 @@
         isPlayingState = false
         manualStartEngineSample = nil
         playerTimeOffsetFrames = nil
+        observedNodeClock = nil
         if ownsEffects { effects?.silence() }
         graph.withEngineLock {
             playerNode.stop()
@@ -291,6 +296,7 @@
             graph.withEngineLock {
                 playerNode.stop()
             }
+            isPlayingState = false
         }
         anchoredFrame = min(max(0, frame), totalFrames)
         audibleStart = preservingAudibleStart ?? (Double(anchoredFrame) / sampleRate)
@@ -358,7 +364,7 @@
                 } else {
                     playerNode.play(at: startTime)
                 }
-                if !wasPlaying, let startEngineSample {
+                if (!wasPlaying || manualStartEngineSample == nil), let startEngineSample {
                     manualStartEngineSample = startEngineSample
                     playerTimeOffsetFrames = nil
                 }
@@ -374,6 +380,34 @@
         }
     }
 
+    private func predictedNodeSampleTime(
+        forEngineSampleTime targetEngineSample: AVAudioFramePosition,
+        currentEngineSample: AVAudioFramePosition,
+        engineRate: Double
+    ) -> AVAudioFramePosition {
+        guard sampleRate.isFinite, sampleRate > 0 else { return targetEngineSample }
+        if abs(sampleRate - engineRate) < 1 {
+            return targetEngineSample
+        }
+        let generation = graph.clockGeneration
+        if let observed = observedNodeClock, observed.generation == generation {
+            let deltaEngine = targetEngineSample - observed.engineSample
+            let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (observed.rate / engineRate)).rounded())
+            return observed.nodeSample + deltaNode
+        }
+        if let nodeTime = playerNode.lastRenderTime, nodeTime.isSampleTimeValid {
+            let nodeRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
+            let deltaEngine = targetEngineSample - currentEngineSample
+            let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (nodeRate / engineRate)).rounded())
+            return nodeTime.sampleTime + deltaNode
+        }
+        // A freshly created non-48kHz input bus on AUMultiChannelMixer initializes its
+        // own sample clock at `currentEngineSample` and then advances at `sampleRate`.
+        let deltaEngine = targetEngineSample - currentEngineSample
+        let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (sampleRate / engineRate)).rounded())
+        return currentEngineSample + deltaNode
+    }
+
     private func resolveStartTime(forHostTime hostTime: UInt64?) -> (AVAudioTime?, AVAudioFramePosition?) {
         guard graph.engine.isInManualRenderingMode else {
             return (hostTime.map { AVAudioTime(hostTime: $0) }, nil)
@@ -384,16 +418,10 @@
         if let hostTime,
            let targetEngineSample = graph.engineSampleTime(forHostTime: hostTime),
            targetEngineSample > currentEngineSample {
-            let deltaEngineFrames = targetEngineSample - currentEngineSample
-            if let nodeTime = playerNode.lastRenderTime, nodeTime.isSampleTimeValid {
-                let nodeRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
-                let deltaNodeFrames = AVAudioFramePosition((Double(deltaEngineFrames) * (nodeRate / engineRate)).rounded())
-                return (AVAudioTime(sampleTime: nodeTime.sampleTime + deltaNodeFrames, atRate: nodeRate), targetEngineSample)
-            }
-            let predictedSample = graph.predictedNodeSampleTime(
+            let predictedSample = predictedNodeSampleTime(
                 forEngineSampleTime: targetEngineSample,
                 currentEngineSample: currentEngineSample,
-                nodeRate: sampleRate
+                engineRate: engineRate
             )
             return (AVAudioTime(sampleTime: predictedSample, atRate: sampleRate), targetEngineSample)
         }
@@ -401,14 +429,14 @@
         // Immediate start on an offline 48kHz engine:
         // When file sampleRate > engineRate (e.g., 88.2k/96k/192k Hi-Res), `play(at: nil)` computes
         // `startSampleTime = currentEngineSample * (sampleRate / engineRate)` which exceeds the new
-        // bus sample clock (`currentEngineSample`), causing prolonged silence. Anchoring at
-        // `currentEngineSample` guarantees slice-1 audio output while `currentManualRenderPosition()`
+        // bus sample clock (`currentEngineSample`), causing prolonged silence. Anchoring at this
+        // node's own bus clock guarantees slice-1 audio output while `currentManualRenderPosition()`
         // cancels any bus sample-clock bias for all sample rates.
         if sampleRate > engineRate {
-            let predicted = graph.predictedNodeSampleTime(
+            let predicted = predictedNodeSampleTime(
                 forEngineSampleTime: currentEngineSample,
                 currentEngineSample: currentEngineSample,
-                nodeRate: sampleRate
+                engineRate: engineRate
             )
             return (AVAudioTime(sampleTime: predicted, atRate: sampleRate), currentEngineSample)
         }

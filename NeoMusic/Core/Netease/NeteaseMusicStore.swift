@@ -720,6 +720,10 @@ final class NeteaseMusicStore {
 
     func setPlaylistSubscribed(id: Int64, subscribed: Bool) async throws {
         guard let userID else { throw NeteaseAccountError.authenticationRequired }
+        if let existing = playlists.first(where: { $0.id == id }),
+           existing.creatorID == userID || existing.isFavorites {
+            return
+        }
         let revision = generation
         guard writingPlaylistIDs.insert(id).inserted else { throw PlaylistWriteFailure.message("这张歌单正在保存，请稍后重试。") }
         defer { if generation == revision { writingPlaylistIDs.remove(id) } }
@@ -757,9 +761,14 @@ final class NeteaseMusicStore {
                 if let index = playlists.firstIndex(where: { $0.id == id }) { playlists[index] = confirmed }
                 else { playlists.append(confirmed) }
             } else if let index = playlists.firstIndex(where: { $0.id == id }) {
-                playlists[index].isSubscribed = true
+                let existing = playlists[index]
+                if existing.creatorID != userID && !existing.isFavorites {
+                    playlists[index].isSubscribed = true
+                }
             } else if var cached = details[id]?.playlist {
-                cached.isSubscribed = true
+                if cached.creatorID != userID && !cached.isFavorites {
+                    cached.isSubscribed = true
+                }
                 playlists.append(cached)
             }
         } else {

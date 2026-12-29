@@ -9,8 +9,12 @@ extension HomeMusicIntegration {
         if let owner {
             let existing = container.playlistLibrary.playlist(PlaylistRouteIdentity.accountID(owner: owner, playlistID: number))
             item.isPinned = existing?.isPinned ?? false
+        } else {
+            item.isPinned = false
         }
+        item.sourceOwnerID = owner
         item.isSubscribed = isPlaylistSubscribed(number)
+        item.isInLibrary = isPlaylistInLibrary(number)
         return item
     }
 
@@ -25,6 +29,7 @@ extension HomeMusicIntegration {
 
     func updateDetail(_ id: String, item: LibraryPlaylistItem, songs: [NeteaseMusicSong], clearError: Bool = false) {
         let item = syncedPlaylistMetadata(for: id, item: item)
+        if loaded[id] != nil { loaded[id]?.item = item }
         detailLibrary.setExternalCollection(item: item, songs: songs.map(mapSong), error: clearError ? nil : detailLibrary.onlineErrors[id])
     }
 
@@ -192,8 +197,10 @@ extension HomeMusicIntegration {
             return "播放列表"
         }(), artwork: .playlist)
         placeholder.isReadOnlyContent = true
+        placeholder.sourceOwnerID = owner
         if case .homePlaylist(let number) = routeIdentity {
             placeholder.isSubscribed = isPlaylistSubscribed(number)
+            placeholder.isInLibrary = isPlaylistInLibrary(number)
         }
         if detailLibrary.playlist(id) == nil { detailLibrary.setExternalCollection(item: placeholder, songs: []) }
         restoreCachedDetail(id)
@@ -208,8 +215,9 @@ extension HomeMusicIntegration {
             }
         })
         if case .homePlaylist = routeIdentity {
-            actions.togglePin = { [weak self] in self?.organizeSubscribedPlaylist(id, action: .pin) }
-            actions.moveToFolder = { [weak self] in self?.organizeSubscribedPlaylist(id, action: .folder) }
+            actions.canOrganize = { [weak self] in self?.canOrganizeLibraryPlaylist(id) == true }
+            actions.togglePin = { [weak self] in self?.organizeLibraryPlaylist(id, action: .pin) }
+            actions.moveToFolder = { [weak self] in self?.organizeLibraryPlaylist(id, action: .folder) }
             actions.collect = { [weak self] in self?.changeCollection(id, subscribed: true) }
         }
         var collection = container.menuActions
@@ -397,6 +405,18 @@ extension HomeMusicIntegration {
         return account.music?.playlists.contains { $0.id == id && $0.isSubscribed == true } == true
     }
 
+    private func isPlaylistInLibrary(_ id: Int64) -> Bool {
+        guard let owner, account.music?.userID.map(String.init) == owner else { return false }
+        return account.music?.playlists.contains { $0.id == id } == true
+    }
+
+    private func canOrganizeLibraryPlaylist(_ id: String) -> Bool {
+        guard let owner, case .homePlaylist(let number) = PlaylistRouteIdentity(id),
+              isPlaylistInLibrary(number) else { return false }
+        let stableID = PlaylistRouteIdentity.accountID(owner: owner, playlistID: number)
+        return container.playlistLibrary.playlist(stableID) != nil
+    }
+
     func syncCollectedPlaylists() {
         syncOpenCollectionStates()
     }
@@ -415,10 +435,10 @@ extension HomeMusicIntegration {
         }
     }
 
-    private enum SubscribedPlaylistAction { case pin, folder }
-    private func organizeSubscribedPlaylist(_ id: String, action: SubscribedPlaylistAction) {
+    private enum LibraryPlaylistAction { case pin, folder }
+    private func organizeLibraryPlaylist(_ id: String, action: LibraryPlaylistAction) {
         guard let owner, case .homePlaylist(let number) = PlaylistRouteIdentity(id),
-              isPlaylistSubscribed(number) else {
+              isPlaylistInLibrary(number) else {
             if action == .folder || LibraryNetworkAccess.allowOnlineAction() { showsLogin = true }
             return
         }

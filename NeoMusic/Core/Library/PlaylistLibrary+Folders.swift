@@ -185,5 +185,5 @@ extension PlaylistLibrary: FrontAMPlaylistSource {
 }
 
 extension LibraryPlaylistItem {
-    var offersCollection: Bool { id.hasPrefix("home:playlist:") && sourceOwnerID != nil && !isSubscribed }
+    var offersCollection: Bool { id.hasPrefix("home:playlist:") && !isInLibrary && !isSubscribed }
 }
