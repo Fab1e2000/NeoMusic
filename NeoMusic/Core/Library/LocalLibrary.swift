@@ -297,7 +297,7 @@ final class SongLibrary {
         songs = updated
         if albumMetadataChanged {
             albumIndex = LocalAlbumIndex(songs: updated.filter {
-                $0.onlineAlbumID == nil && !LibraryMetadataPlaceholder.isMissing($0.album)
+                $0.onlineAlbumID == nil && !$0.id.hasPrefix(NeteaseDownloadStore.downloadPathPrefix) && !LibraryMetadataPlaceholder.isMissing($0.album)
             })
         }
         return true

@@ -371,7 +371,7 @@ final class DownloadMusicIntegration {
                 availableSongIDs.insert(record.songID)
                 if let albumID = record.song.albumID, albumID > 0 {
                     let previous = albumsByID[albumID]
-                    if previous == nil || previous.map({ ($0.downloadedAt, $0.songID) < (record.downloadedAt, record.songID) }) == true {
+                    if previous == nil || previous.map({ (record.downloadedAt, record.songID) < ($0.downloadedAt, $0.songID) }) == true {
                         albumsByID[albumID] = record
                     }
                 }
