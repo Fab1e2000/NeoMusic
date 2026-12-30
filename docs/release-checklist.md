@@ -23,7 +23,7 @@
 
 - [ ] 大版本验收后按约定合并至 `main`，核对最终提交与 `vX.Y.Z` 标签。推送版本标签会触发[打包工作流](../.github/workflows/release.yml)并创建或更新草稿，确认发布授权后再操作。
 - [ ] 核对草稿的目标提交、发布说明、未签名 IPA 和 SHA256SUMS.txt。下载草稿附件，用随附摘要校验该次构建的 IPA，再按授权公开。区分本机构建和远端重新构建的摘要。
-- [ ] 公开后核对 GitHub Release 附件下载和[软件源工作流](../.github/workflows/sidestore.yml)，分别确认 `main` 的 `sidestore/apps.json`、[公开软件源](https://n015.top/neomusic/apps.json) 的版本、下载链接和大小，验证公开下载包的摘要。若缓存未刷新，单独报告分发状态。
+- [ ] 公开后核对 GitHub Release 附件下载，并在本机执行 `bash scripts/publish-sidestore.sh vX.Y.Z`（默认直传 `blog` 主机并校验完整性；如需完整回下公网包可加 `--verify-download`），随后在 `main` 提交并推送 `sidestore/apps.json`（并同步回 `develop`）。分别确认 `main` 的 `sidestore/apps.json`、[公开软件源](https://n015.top/neomusic/apps.json) 的版本、下载链接和大小，验证公开下载包的摘要。若缓存未刷新，单独报告分发状态。
 
 ## 交付记录
 

@@ -1,15 +1,13 @@
-# 公开的 Release 写回 SideStore / AltStore 软件源。
-# 草稿附件不能公开下载，所以创建草稿时不更新 sidestore/apps.json。
-# release 事件只读取默认分支上的工作流；这份文件需要在 main 上才会运行。
+# 手动备用：把公开的 Release 写回 SideStore / AltStore 软件源。
+# 日常发版默认在本机运行 `bash scripts/publish-sidestore.sh vX.Y.Z` 同步到 n015.top，
+# 不再由 release published 事件自动触发，避免海外 Runner 直传国内主机反复超时。
 name: SideStore source
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: 已公开的版本标签，例如 v0.3.1
+        description: 已公开的版本标签，例如 v0.4.0
         required: true
         type: string
 
@@ -79,7 +77,8 @@ jobs:
             rm -f "$payload"
             return 1
           }
-          upload put-ipa "$TAG" < "$ipa"
+          sha256=$(python3 -c 'import json,sys; d=json.load(open("sidestore/apps.json", encoding="utf-8")); v=[x for x in d["apps"][0]["versions"] if x["version"]==sys.argv[1].removeprefix("v")][0]; print(v.get("sha256",""))' "$TAG")
+          upload put-ipa "$TAG" "$sha256" < "$ipa"
           upload put-icon < NeoMusic/Resources/AccountAssets.xcassets/NeoMusicAppIcon.imageset/icon-light.png
           upload put-json < sidestore/apps.json
 
