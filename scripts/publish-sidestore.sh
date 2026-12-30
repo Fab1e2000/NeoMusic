@@ -177,10 +177,11 @@ if [[ "$REMOTE_SHA256" != "$EXPECTED_SHA256" ]]; then
   exit 1
 fi
 
-curl -fsSL "$SOURCE_URL" | python3 - "$EXPECTED_VERSION" "$EXPECTED_SIZE" "$EXPECTED_SHA256" "$DOWNLOAD_URL" <<'PY'
+curl -fsSL "$SOURCE_URL" -o "$TMP_DIR/live-apps.json"
+python3 - "$TMP_DIR/live-apps.json" "$EXPECTED_VERSION" "$EXPECTED_SIZE" "$EXPECTED_SHA256" "$DOWNLOAD_URL" <<'PY'
 import json, sys
-want_ver, want_size, want_sha, want_url = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-data = json.load(sys.stdin)
+json_path, want_ver, want_size, want_sha, want_url = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+data = json.load(open(json_path, encoding="utf-8"))
 app = data["apps"][0]
 v0 = app["versions"][0]
 assert app["version"] == want_ver, f"top version mismatch: {app['version']}"
