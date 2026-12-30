@@ -15,11 +15,11 @@ Title swipes commit playback selection on gesture release and use SwiftUI's
 interruptible spring animation to settle the selected title.
 
 LNPopupUI: https://github.com/LeoNatan/LNPopupUI
-Baseline 60853564423524c9ed15cc74c5969d3e1ca666f1, MIT.
+Baseline 4.0.6 / d289b7042cdd62984bdaf99903b83672a54fc96d, MIT.
 NeoMusic forwards optional custom-title accessibility metadata to LNPopupItem's
 public accessibilityLabel and accessibilityHint properties for the mini-player.
 LNPopupController: https://github.com/LeoNatan/LNPopupController
-Baseline 4.6.3 / fe0d1b8ce3c6464a63f0dc5e82d4c1b641adb8cc, MIT.
+Baseline 4.6.7 / 96410b2498fabf227ea494bf09963a79c505e892, MIT.
 Currently used artwork-host, binding synchronization and title gesture patches
 from NeoDizzy are applied, along with NeoMusic appearance and local bar-placement
 trait forwarding corrections. There is no external-accessory portal fork
