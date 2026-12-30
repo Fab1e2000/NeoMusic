@@ -93,4 +93,4 @@ xcrun devicectl device install app --device "$DEVICE" "$APP"
 if (( LAUNCH )); then
   xcrun devicectl device process launch --device "$DEVICE" --terminate-existing "$BUNDLE_ID"
 fi
-echo "已完成原位覆盖安装并启动 $BUNDLE_ID（本地音乐、歌单、登录态与桌面小组件共享组完整保留）。"
+echo "已完成原位覆盖安装并启动 ${BUNDLE_ID}（本地音乐、歌单、登录态与桌面小组件共享组完整保留）。"
