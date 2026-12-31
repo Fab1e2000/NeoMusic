@@ -530,6 +530,8 @@ struct PlaybackResource: Sendable {
         onStateChange?()
     }
 
+    var currentGenerationForTesting: Int { generation }
+
     func applySnapshotForTesting(_ snapshot: PlaybackBackendSnapshot) {
         apply(snapshot: snapshot)
     }

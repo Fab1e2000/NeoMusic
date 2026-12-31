@@ -201,7 +201,28 @@ extension NowPlayingModel {
         playbackRetryTask?.cancel()
         playbackRetryTask = nil
         retryingPlayback = false
+        playbackRetryConfirmedAt = nil
+        playbackRetryConfirmedElapsed = nil
         if resetCount { playbackRetryCount = 0 }
+    }
+
+    private func resetPlaybackRetryIfStabilized(at currentElapsed: Double, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard playbackRetryCount > 0 else { return }
+        if playbackRetryStabilityDuration <= 0 {
+            playbackRetryCount = 0
+            playbackRetryConfirmedAt = nil
+            playbackRetryConfirmedElapsed = nil
+            return
+        }
+        guard let confirmedAt = playbackRetryConfirmedAt,
+              let confirmedElapsed = playbackRetryConfirmedElapsed else { return }
+        let sustainedTime = now - confirmedAt
+        let advancedAudio = currentElapsed - confirmedElapsed
+        if sustainedTime >= playbackRetryStabilityDuration || advancedAudio >= playbackRetryStabilityDuration {
+            playbackRetryCount = 0
+            playbackRetryConfirmedAt = nil
+            playbackRetryConfirmedElapsed = nil
+        }
     }
 
     static func actionablePlaybackErrorMessage(for error: Error) -> String? {
@@ -806,7 +827,7 @@ extension NowPlayingModel {
             return
         }
         let stopped = isPlaying && !audio.isPlaying && !audio.isActivating
-        if abs(elapsed - audio.elapsed) > 0.0001 {
+        if abs(storedElapsed - audio.elapsed) > 0.0001 {
             updatingTime = true
             elapsed = audio.elapsed
             updatingTime = false
@@ -815,7 +836,19 @@ extension NowPlayingModel {
         let activelyAdvancing = audio.isPlaybackConfirmed && audio.isPlaying && !audio.isLoading && !resolvingResource
         if audio.isPlaybackConfirmed, !audio.isLoading, !resolvingResource, hasCurrent,
            let loadedEntry, loadedEntry == currentEntryID {
-            playbackRetryCount = 0
+            if playbackRetryCount > 0 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if playbackRetryConfirmedAt == nil {
+                    if playbackRetryStabilityDuration <= 0 {
+                        playbackRetryCount = 0
+                    } else {
+                        playbackRetryConfirmedAt = now
+                        playbackRetryConfirmedElapsed = audio.elapsed
+                    }
+                } else {
+                    resetPlaybackRetryIfStabilized(at: audio.elapsed, now: now)
+                }
+            }
             history.record(historySong(), generation: playbackGeneration,
                            entry: loadedEntry, owner: resolvedOnlineOwnerID)
             beginOrUpdateReportingSession(
@@ -828,6 +861,8 @@ extension NowPlayingModel {
                 saveQueue()
             }
         } else {
+            playbackRetryConfirmedAt = nil
+            playbackRetryConfirmedElapsed = nil
             sampleActiveReportingSession(currentElapsed: audio.elapsed, isActivelyPlaying: activelyAdvancing)
         }
         if audio.isPlaybackConfirmed, let collection = pendingCollection {
@@ -850,10 +885,13 @@ extension NowPlayingModel {
     private func handleEnginePlaybackError(_ error: String, audio: LocalPlaybackEngine) {
         pauseReportingSegment()
         let rawResumePosition = max(0, audio.elapsed)
+        resetPlaybackRetryIfStabilized(at: rawResumePosition)
+        playbackRetryConfirmedAt = nil
+        playbackRetryConfirmedElapsed = nil
         let resumePosition: Double = (audio.duration > 2 && rawResumePosition >= audio.duration - 1.5)
             ? max(0, audio.duration - 2.0)
             : rawResumePosition
-        if abs(elapsed - resumePosition) > 0.0001 {
+        if abs(storedElapsed - resumePosition) > 0.0001 {
             updatingTime = true
             elapsed = resumePosition
             updatingTime = false

@@ -318,4 +318,169 @@ extension PlayerEngineTests {
         XCTAssertEqual(try XCTUnwrap(pausedAfter.currentPlaybackTime), 3.25, accuracy: 0.12)
         XCTAssertNil(engine.error)
     }
+
+    func testEngineRetryPreservesElapsedDuringRetryDelayAndStopsAfterRapidRepeatFailures() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let song = LibrarySongItem(id: "netease:12:99", title: "Cloud Track", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 1, artwork: .missing)
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true,
+                                    playbackRetryDelays: [.milliseconds(120), .milliseconds(120)],
+                                    playbackRetryStabilityDuration: 3.0,
+                                    makeAudioEngine: { engine })
+        let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
+
+        var resolveCount = 0
+        model.configurePlayback(resolveResource: { _ in
+            resolveCount += 1
+            return PlaybackResource(url: file)
+        }, persistenceURL: state)
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.repeatMode = .off
+
+        // Start playback at 1.0s, then advance timeline to 5.0s before simulating a failure.
+        model.startCurrent(at: 1.0)
+        try await waitUntil { resolveCount == 1 && engine.isPlaybackConfirmed }
+
+        let failAt: Double = 5.0
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: engine.currentGenerationForTesting,
+            sequence: UInt64.max,
+            isLoading: false,
+            isCrossfading: false,
+            elapsed: failAt,
+            duration: 12.0,
+            playbackRate: 1.0,
+            isStreamingNetwork: true,
+            canPreloadNetwork: true,
+            failedNextURL: nil,
+            error: nil,
+            hostTimestamp: ProcessInfo.processInfo.systemUptime
+        ))
+
+        // Failure #1: during the 120ms retry delay, elapsed must stay at ~5.0s (never jump back to 1.0s).
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: engine.currentGenerationForTesting,
+            sequence: UInt64.max,
+            isLoading: false,
+            isCrossfading: false,
+            elapsed: failAt,
+            duration: 12.0,
+            playbackRate: 0,
+            isStreamingNetwork: true,
+            canPreloadNetwork: false,
+            failedNextURL: nil,
+            error: "音频解码失败（错误码 -1）",
+            hostTimestamp: ProcessInfo.processInfo.systemUptime
+        ))
+        XCTAssertTrue(model.retryingPlayback)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.liveElapsed, failAt, accuracy: 0.15, "Elapsed must not snap back to stale position during retry")
+
+        // Retry #1 confirms playback briefly, then immediately fails again (< 3s stability window).
+        try await waitUntil { resolveCount == 2 && engine.isPlaybackConfirmed }
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: engine.currentGenerationForTesting,
+            sequence: UInt64.max,
+            isLoading: false,
+            isCrossfading: false,
+            elapsed: failAt,
+            duration: 12.0,
+            playbackRate: 0,
+            isStreamingNetwork: true,
+            canPreloadNetwork: false,
+            failedNextURL: nil,
+            error: "音频解码失败（错误码 -1）",
+            hostTimestamp: ProcessInfo.processInfo.systemUptime
+        ))
+        XCTAssertTrue(model.retryingPlayback)
+        XCTAssertNil(model.errorMessage)
+
+        // Retry #2 confirms playback briefly, then immediately fails again -> retries must now exhaust without looping.
+        try await waitUntil { resolveCount == 3 && engine.isPlaybackConfirmed }
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: engine.currentGenerationForTesting,
+            sequence: UInt64.max,
+            isLoading: false,
+            isCrossfading: false,
+            elapsed: failAt,
+            duration: 12.0,
+            playbackRate: 0,
+            isStreamingNetwork: true,
+            canPreloadNetwork: false,
+            failedNextURL: nil,
+            error: "音频解码失败（错误码 -1）",
+            hostTimestamp: ProcessInfo.processInfo.systemUptime
+        ))
+        XCTAssertFalse(model.retryingPlayback)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.errorMessage, NowPlayingModel.unifiedPlaybackErrorMessage)
+        XCTAssertEqual(resolveCount, 3)
+    }
+
+    func testEngineRetryResetsCounterAfterSustainedHealthyPlayback() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let song = LibrarySongItem(id: "netease:12:100", title: "Recoverable Track", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 1, artwork: .missing)
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true,
+                                    playbackRetryDelays: [.milliseconds(20)],
+                                    playbackRetryStabilityDuration: 0.12,
+                                    makeAudioEngine: { engine })
+        let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
+
+        var resolveCount = 0
+        model.configurePlayback(resolveResource: { _ in
+            resolveCount += 1
+            return PlaybackResource(url: file)
+        }, persistenceURL: state)
+        model.restoreOnlineIdentity(ownerID: "12")
+        model.repeatMode = .off
+
+        model.startCurrent(at: 1.0)
+        try await waitUntil { resolveCount == 1 && engine.isPlaybackConfirmed }
+
+        // First transient failure consumes the single retry budget.
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: engine.currentGenerationForTesting,
+            sequence: UInt64.max,
+            isLoading: false,
+            isCrossfading: false,
+            elapsed: 2.0,
+            duration: 12.0,
+            playbackRate: 0,
+            isStreamingNetwork: true,
+            canPreloadNetwork: false,
+            failedNextURL: nil,
+            error: "音频解码失败（错误码 -1）",
+            hostTimestamp: ProcessInfo.processInfo.systemUptime
+        ))
+        try await waitUntil { resolveCount == 2 && engine.isPlaybackConfirmed }
+
+        // Wait past the stability window so the retry counter resets.
+        try await Task.sleep(for: .milliseconds(160))
+
+        // A later unrelated transient error should still get a fresh automatic retry and recover.
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: engine.currentGenerationForTesting,
+            sequence: UInt64.max,
+            isLoading: false,
+            isCrossfading: false,
+            elapsed: 2.2,
+            duration: 12.0,
+            playbackRate: 0,
+            isStreamingNetwork: true,
+            canPreloadNetwork: false,
+            failedNextURL: nil,
+            error: "音频解码失败（错误码 -1）",
+            hostTimestamp: ProcessInfo.processInfo.systemUptime
+        ))
+        try await waitUntil { resolveCount == 3 && engine.isPlaybackConfirmed }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.isPlaying)
+    }
 }

@@ -306,12 +306,14 @@ final class NowPlayingModel {
 
     static let unifiedPlaybackErrorMessage = "暂时无法播放此歌曲，请稍后重试。"
     static let defaultPlaybackRetryDelays: [Duration] = [.milliseconds(350), .milliseconds(800)]
+    static let defaultPlaybackRetryStabilityDuration: TimeInterval = 3.0
 
     @ObservationIgnored let defaults: UserDefaults
 
     init(queue: [LibrarySongItem], currentIndex: Int, isPlaying: Bool = true, elapsed: Double = 1,
          defaults: UserDefaults = .standard,
          playbackRetryDelays: [Duration] = NowPlayingModel.defaultPlaybackRetryDelays,
+         playbackRetryStabilityDuration: TimeInterval = NowPlayingModel.defaultPlaybackRetryStabilityDuration,
          makeAudioEngine: @escaping @MainActor () -> LocalPlaybackEngine = { LocalPlaybackEngine() }) {
         self.defaults = defaults
         let initialEntries = queue.map { QueueOccurrence($0) }
@@ -321,6 +323,7 @@ final class NowPlayingModel {
         self.isPlaying = isPlaying
         self.storedElapsed = elapsed
         self.playbackRetryDelays = playbackRetryDelays
+        self.playbackRetryStabilityDuration = max(0, playbackRetryStabilityDuration)
         self.makeAudioEngine = makeAudioEngine
         self._autoplayPreferred = defaults.bool(forKey: AppDefaultsKey.autoplayEnabled)
         if self._autoplayPreferred { self._repeatMode = .off }
@@ -1139,7 +1142,10 @@ final class NowPlayingModel {
     var retryingPlayback = false
     @ObservationIgnored var playbackRetryTask: Task<Void, Never>?
     @ObservationIgnored var playbackRetryCount = 0
+    @ObservationIgnored var playbackRetryConfirmedAt: TimeInterval?
+    @ObservationIgnored var playbackRetryConfirmedElapsed: Double?
     @ObservationIgnored let playbackRetryDelays: [Duration]
+    @ObservationIgnored let playbackRetryStabilityDuration: TimeInterval
     var actualQuality: String?
     @ObservationIgnored var resolveURL: ((String) -> URL?)?
     @ObservationIgnored var persistenceURL: URL?

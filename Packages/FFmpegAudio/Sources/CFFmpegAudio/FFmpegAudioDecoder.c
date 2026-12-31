@@ -14,6 +14,7 @@
 #include <math.h>
 
 #define FF_IO_BUFFER_SIZE (32 * 1024)
+#define FF_MAX_CONSECUTIVE_DECODE_ERRORS 64
 
 struct FFAudioDecoder {
     AVFormatContext *fmt_ctx;
@@ -55,6 +56,8 @@ struct FFAudioDecoder {
     bool draining_codec;
     bool draining_resampler;
     bool has_pending_packet;
+    bool has_decoded_frame;
+    int consecutive_decode_errors;
 
     atomic_int interrupted;
 };
@@ -137,6 +140,8 @@ static void close_internal(FFAudioDecoder *decoder) {
     decoder->draining_codec = false;
     decoder->draining_resampler = false;
     decoder->has_pending_packet = false;
+    decoder->has_decoded_frame = false;
+    decoder->consecutive_decode_errors = 0;
 }
 
 FFAudioDecoder *ff_audio_create(void) {
@@ -476,6 +481,7 @@ int ff_audio_seek(FFAudioDecoder *decoder, double target_seconds) {
     decoder->eof_reached = false;
     decoder->draining_codec = false;
     decoder->draining_resampler = false;
+    decoder->consecutive_decode_errors = 0;
     decoder->has_seek_target = target_seconds > 0.0;
     decoder->target_seek_seconds = target_seconds;
     decoder->current_pts_seconds = target_seconds;
@@ -529,6 +535,8 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
 
         int ret = avcodec_receive_frame(decoder->codec_ctx, decoder->frame);
         if (ret == 0) {
+            decoder->consecutive_decode_errors = 0;
+            decoder->has_decoded_frame = true;
             int frame_rate = decoder->frame->sample_rate > 0
                 ? decoder->frame->sample_rate
                 : (decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : decoder->out_sample_rate);
@@ -644,7 +652,27 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
             return FF_AUDIO_EOF;
         }
         if (ret != AVERROR(EAGAIN)) {
-            return FF_AUDIO_ERROR;
+            if (ret == AVERROR(ENOMEM)) {
+                return FF_AUDIO_ERROR;
+            }
+            if (decoder->draining_codec) {
+                int flush_status = flush_resampler_into_staging(decoder);
+                if (flush_status == FF_AUDIO_OK) {
+                    return FF_AUDIO_OK;
+                }
+                if (flush_status == FF_AUDIO_ERROR) {
+                    return FF_AUDIO_ERROR;
+                }
+                decoder->eof_reached = true;
+                return FF_AUDIO_EOF;
+            }
+            // Trailing non-audio bytes (e.g. ID3v1/APEv2 tags or zero padding appended to FLAC)
+            // can be bundled with the final valid frame and surface as AVERROR_INVALIDDATA here.
+            // Skip recoverable frame errors up to a cap and proceed to the next packet / EOF.
+            decoder->consecutive_decode_errors++;
+            if (decoder->consecutive_decode_errors > FF_MAX_CONSECUTIVE_DECODE_ERRORS) {
+                return FF_AUDIO_ERROR;
+            }
         }
 
         if (decoder->has_pending_packet) {
@@ -684,6 +712,16 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
                 if (atomic_load_explicit(&decoder->interrupted, memory_order_acquire) != 0 || ret == AVERROR_EXIT) {
                     return FF_AUDIO_INTERRUPTED;
                 }
+                // If the underlying I/O stream reached clean EOF without an I/O error
+                // (e.g. malformed trailing container bytes after valid audio), drain cleanly.
+                if (decoder->has_decoded_frame
+                    && decoder->avio_ctx
+                    && decoder->avio_ctx->eof_reached
+                    && decoder->avio_ctx->error == 0) {
+                    decoder->draining_codec = true;
+                    avcodec_send_packet(decoder->codec_ctx, NULL);
+                    break;
+                }
                 return FF_AUDIO_ERROR;
             }
             if (decoder->packet->stream_index != decoder->audio_stream_index) {
@@ -698,7 +736,11 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
             }
             av_packet_unref(decoder->packet);
             if (send_ret < 0) {
-                // Skip corrupt packet and keep decoding
+                // Skip corrupt packet and keep decoding up to a bounded cap.
+                decoder->consecutive_decode_errors++;
+                if (decoder->consecutive_decode_errors > FF_MAX_CONSECUTIVE_DECODE_ERRORS) {
+                    return FF_AUDIO_ERROR;
+                }
                 continue;
             }
             break;

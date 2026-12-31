@@ -653,6 +653,70 @@ final class FFmpegAudioTests: XCTestCase {
         XCTAssertEqual(rs, 0.75, accuracy: 0.001)
         XCTAssertEqual(player.progress, 0.5, accuracy: 0.2)
     }
+
+    func testFLACWithTrailingTagsPaddingOrCorruptFrameFinishesCleanlyWithoutError() throws {
+        let baseFLAC = try Data(contentsOf: Self.fixturesDir.appendingPathComponent("audio.flac"))
+
+        var id3v1 = Data("TAG".utf8)
+        id3v1.append(Data(repeating: UInt8(ascii: "X"), count: 125))
+
+        var apeTail = Data("APETAGEX".utf8)
+        apeTail.append(Data((0..<248).map { UInt8(($0 * 31 + 7) & 0xFF) }))
+
+        var corruptMidFLAC = baseFLAC
+        let midStart = corruptMidFLAC.count / 2
+        for i in 0..<64 where midStart + i < corruptMidFLAC.count {
+            corruptMidFLAC[midStart + i] ^= 0xFF
+        }
+
+        let cases: [(name: String, data: Data, startAt: Double, minRenderedSeconds: Double)] = [
+            ("FLAC + trailing ID3v1", baseFLAC + id3v1, 0, 5.8),
+            ("FLAC + trailing ID3v1 seek near EOF", baseFLAC + id3v1, 4.5, 1.2),
+            ("FLAC + trailing APEv2/junk", baseFLAC + apeTail, 0, 5.8),
+            ("FLAC + trailing zero padding", baseFLAC + Data(count: 4096), 0, 5.8),
+            ("FLAC with corrupt mid-stream frame", corruptMidFLAC, 0, 5.0),
+        ]
+
+        for testCase in cases {
+            let server = try LocalRangeHTTPServer(data: testCase.data)
+            defer { server.stop() }
+
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 8, startupBufferSeconds: 0.1)
+            defer { player.stop() }
+
+            let box = TestStateBox()
+            let finishedExp = expectation(description: "\(testCase.name) finishes cleanly")
+            player.onError = { err in box.error = err }
+            player.onFinished = { _ in finishedExp.fulfill() }
+
+            player.play(
+                url: server.url,
+                initialPosition: testCase.startAt,
+                startPlaying: true,
+                cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(testCase.data.count))
+            )
+
+            let eofDeadline = Date().addingTimeInterval(5.0)
+            while !player.hasReachedEOF && box.error == nil && Date() < eofDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertNil(box.error, "\(testCase.name) unexpectedly failed: \(String(describing: box.error))")
+            XCTAssertTrue(player.hasReachedEOF, "\(testCase.name) should decode to clean EOF")
+
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 2048))
+            pcm.frameLength = 2048
+            var renderedFrames = 0
+            for _ in 0..<250 {
+                if player.state == .stopped { break }
+                let before = player.bufferedDuration
+                XCTAssertEqual(player.renderExternal(inNumberFrames: 2048, ioData: pcm.mutableAudioBufferList), noErr)
+                if before > 0 { renderedFrames += 2048 }
+            }
+            wait(for: [finishedExp], timeout: 3.0)
+            XCTAssertNil(box.error, "\(testCase.name) reported error while draining")
+            XCTAssertGreaterThan(Double(renderedFrames) / 44_100.0, testCase.minRenderedSeconds, "\(testCase.name) rendered too little audio")
+        }
+    }
 }
 
 private final class SendableHeapToken: Sendable {}
