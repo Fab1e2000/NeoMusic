@@ -170,6 +170,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     private let renderControl: OpaquePointer
     private let stateLock = NSLock()
     private let decodeCondition = NSCondition()
+    private var outputHeld = false // Protected by decodeCondition.
 
     // Control-plane state protected by `stateLock` (NEVER acquired on the CoreAudio real-time thread).
     // Real-time-visible flags, state, volume, and progress are mirrored lock-free in `renderControl`.
@@ -413,6 +414,14 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         thread.start()
     }
 
+    /// The external renderer can hold its queued audio without pausing or seeking the deck.
+    public func setOutputHeld(_ held: Bool) {
+        decodeCondition.lock()
+        outputHeld = held
+        decodeCondition.broadcast()
+        decodeCondition.unlock()
+    }
+
     public func pause() {
         var shouldNotify = false
         stateLock.withLock {
@@ -510,7 +519,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             return s
         }
         src?.close()
-        signalDecodeThread()
+        setOutputHeld(false)
     }
 
     // MARK: - Real-Time Audio Render (called on Core Audio I/O thread — ZERO locks, ZERO heap allocs, ZERO dispatches)
@@ -924,10 +933,8 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     }
 
     private func waitForBufferedDrainBeforeError(sessionID: UInt64) -> Bool {
-        let flags = ff_render_control_get_flags(renderControl)
-        let wantsPlay = (flags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
         let currentState = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
-        guard wantsPlay, currentState == .playing, ringBuffer.usedFrames > 0 else {
+        guard (currentState == .playing || currentState == .paused), ringBuffer.usedFrames > 0 else {
             return isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID)
         }
 
@@ -941,8 +948,12 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
             let curFlags = ff_render_control_get_flags(renderControl)
             let curWantsPlay = (curFlags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
             let used = ringBuffer.usedFrames
-            if !curWantsPlay || used <= 0 {
-                break
+            if used <= 0 { break }
+            if outputHeld || !curWantsPlay {
+                // A held output or paused deck intentionally stops consuming PCM.
+                decodeCondition.wait()
+                lastDrainAt = ProcessInfo.processInfo.systemUptime
+                continue
             }
             let now = ProcessInfo.processInfo.systemUptime
             if used < lastUsed {

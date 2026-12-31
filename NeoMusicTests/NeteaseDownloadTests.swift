@@ -245,7 +245,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         catch { XCTAssertTrue(error is NeteaseDownloadError) }
         XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 1)
     }
-    @MainActor func testDownloadSourceSkipsNonTagLibWritableFormatsAndFallsBack() async throws {
+    @MainActor func testDownloadSourceKeepsHighestSupportedQualityRegardlessOfTagSupport() async throws {
         let fallbackClient = client([
             #"{"code":200,"data":{"id":12,"url":"https://example.com/song.m4a","level":"hires","type":"m4a","size":500}}"#,
             #"{"code":200,"data":{"id":12,"url":"https://example.com/song.ogg","level":"lossless","type":"ogg","size":400}}"#,
@@ -253,10 +253,10 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
             #"{"code":200,"data":{"id":12,"url":"https://example.com/song.mp3","level":"standard","type":"mp3","size":200}}"#
         ])
         let source = try await fallbackClient.downloadSource(id: 12, quality: .hiRes, credential: saved().credential)
-        XCTAssertEqual(source.type, "mp3")
-        XCTAssertEqual(source.quality, .standard)
-        XCTAssertEqual(source.size, 200)
-        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 4)
+        XCTAssertEqual(source.type, "m4a")
+        XCTAssertEqual(source.quality, .hiRes)
+        XCTAssertEqual(source.size, 500)
+        XCTAssertEqual(NeteaseReplySequenceProtocol.state.withLock { $0.paths.count }, 1)
 
         let wavOnlyClient = client([
             #"{"code":200,"data":{"id":12,"url":"https://example.com/song.wav","level":"standard","type":"wav","size":900}}"#

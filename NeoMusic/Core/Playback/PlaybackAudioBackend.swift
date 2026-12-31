@@ -162,7 +162,11 @@ final class PlaybackAudioBackend {
     private var outputVolumeRampTask: Task<Void, Never>?
     private var standbyEnginePauseTask: Task<Void, Never>?
     private var isFadingOutToPause = false
-    private(set) var isHoldingPausedOutput = false
+    private(set) var isHoldingPausedOutput = false {
+        didSet {
+            if oldValue != isHoldingPausedOutput { player?.setOutputHeld(isHoldingPausedOutput) }
+        }
+    }
     private var fadePausePosition: Double?
     private(set) var heldPausePosition: Double?
     private var transportFadeEpoch: UInt64 = 0

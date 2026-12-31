@@ -499,6 +499,10 @@ import Foundation
         return false
     }
 
+    func setOutputHeld(_ held: Bool) {
+        audio?.setOutputHeld(held)
+    }
+
     func pause(at position: Double? = nil) {
         let wasPlaying = wantsPlayback
         if wasPlaying, localNode == nil, finishedPosition == nil {

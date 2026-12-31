@@ -21,7 +21,7 @@ nonisolated enum DownloadedAudioTags {
         var errorDescription: String? { message }
     }
 
-    private static let tagWritableExtensions: Set<String> = ["flac", "mp3"]
+    static let tagWritableExtensions: Set<String> = ["flac", "mp3"]
 
     @concurrent static func write(_ metadata: Metadata, to url: URL) async throws {
         try Task.checkCancellation()

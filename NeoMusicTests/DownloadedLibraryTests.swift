@@ -1,6 +1,7 @@
 import FrontAMPages
 import FrontAMPlayer
 import XCTest
+import UIKit
 @testable import NeoMusic
 
 @MainActor
@@ -54,6 +55,10 @@ final class DownloadedLibraryTests: XCTestCase {
         integration.connect(into: &bridge)
         app.installOnlineBridge(bridge)
         await integration.restore()
+        XCTAssertTrue(app.catalog.downloadedAlbums.isEmpty, "Do not offer a detail page before its first track is indexed")
+        app.songLibrary.replace([song(path)])
+        app.downloads.setLocalSongs(app.songLibrary.songs)
+        await integration.publishMetadataAsync()
         let album = try XCTUnwrap(app.catalog.downloadedAlbums.first)
         XCTAssertEqual(album.id, "catalog:album:3")
         XCTAssertEqual(album.addedOrder, 0)
@@ -125,6 +130,14 @@ final class DownloadedLibraryTests: XCTestCase {
     }
 
     func testDownloadedUnmatchedCloudSongDoesNotCreatePlaceholderAlbumOrArtist() async throws {
+        try await checkUnmatchedCloudSong(tagged: false)
+    }
+
+    func testUnmatchedCloudSongKeepsRealAlbumAndArtist() async throws {
+        try await checkUnmatchedCloudSong(tagged: true)
+    }
+
+    private func checkUnmatchedCloudSong(tagged: Bool) async throws {
         struct DownloadIndex: Encodable {
             let records: [NeteaseDownloadRecord]
             let collections: [NeteaseDownloadCollection] = []
@@ -138,10 +151,10 @@ final class DownloadedLibraryTests: XCTestCase {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data([1]).write(to: file)
         // Simulate even a legacy index entry that stored albumID = 0 and "——" placeholders.
-        let cloudSong = NeteaseMusicSong(id: 88001, title: "云盘曲目", artist: "——", album: "——",
+        let cloudSong = NeteaseMusicSong(id: 88001, title: "云盘曲目", artist: tagged ? "Indie" : "——", album: tagged ? "Cloud EP" : "——",
             artworkURL: nil, duration: 120, artists: [.init(id: 0, name: "——")], albumID: 0)
         let record = NeteaseDownloadRecord(
-            metadata: .init(song: cloudSong, albumArtist: "——", trackNumber: 0, discNumber: 1),
+            metadata: .init(song: cloudSong, albumArtist: tagged ? "Indie" : "——", trackNumber: 0, discNumber: 1),
             relativePath: path, lyricsRelativePath: nil, quality: .lossless,
             downloadedAt: Date(), ownerID: 7)
         try AtomicJSONStore.write(DownloadIndex(records: [record]), to: root.appending(path: "index.json"))
@@ -159,9 +172,29 @@ final class DownloadedLibraryTests: XCTestCase {
         let scannedLocal = LibrarySongItem(id: path, title: "云盘曲目", artist: "未知艺人", album: "未归类单曲 [88001]",
             albumArtist: "未知艺人", trackNumber: 0, artwork: .missing, albumDirectory: "网易云/未归类单曲 [88001]")
         app.songLibrary.replace([scannedLocal])
+        app.downloads.setLocalSongs([scannedLocal])
         await integration.restore()
 
         XCTAssertTrue(app.catalog.downloadedAlbums.isEmpty)
+        if tagged {
+            XCTAssertEqual(app.downloadedArtists.map(\.name), ["Indie"])
+            XCTAssertEqual(app.libraryArtists.map(\.name), ["Indie"])
+            let album = try XCTUnwrap(app.downloadedAlbumItems.first)
+            XCTAssertEqual(album.title, "Cloud EP")
+            XCTAssertNotNil(app.downloadedAlbumDetail(album.id))
+            let track = try XCTUnwrap(app.songLibrary.localSong(id: path))
+            var opened: [LibraryRoute] = []
+            app.songActions(for: .album(album.id)).openAlbum(track) { opened.append($0) }
+            app.songActions(for: .album(album.id)).openArtist(track) { opened.append($0) }
+            let artist = try XCTUnwrap(app.libraryArtists.first)
+            XCTAssertEqual(opened, [.album(album.id), .libraryArtist(artist.id)])
+            opened.removeAll()
+            let downloaded = app.songActions(for: .downloadedCategory(.songs))
+            downloaded.openAlbum(track) { opened.append($0) }
+            downloaded.openArtist(track) { opened.append($0) }
+            XCTAssertEqual(opened, [.downloadedAlbum(album.id), .downloadedArtist(artist.id)])
+            return
+        }
         XCTAssertTrue(app.songLibrary.albumIndex.items.isEmpty)
         XCTAssertFalse(app.libraryArtists.contains { $0.name == "——" })
         XCTAssertFalse(app.downloadedArtists.contains { $0.name == "——" })
@@ -919,7 +952,8 @@ final class DownloadedLibraryTests: XCTestCase {
         let music = try LocalMusicScanner.prepareDirectory(documents: root)
         let localStore = root.appending(path: "Local State")
         let downloadStore = root.appending(path: "Download State")
-        try FileManager.default.createDirectory(at: localStore, withIntermediateDirectories: true)
+        // A regular file in place of the index directory makes the first import fail.
+        try Data([1]).write(to: localStore)
         try FileManager.default.createDirectory(at: downloadStore, withIntermediateDirectories: true)
 
         let rel = "网易云/New Album [30]/01-01 Track [301].wav"
@@ -961,7 +995,22 @@ final class DownloadedLibraryTests: XCTestCase {
         app.installOnlineBridge(bridge)
 
         await store.restore()
-        store.onFileCommitted?(rel)
+        let cover = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+        }
+        store.onFileCommitted?(rel, cover)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while runtime.status == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(runtime.status)
+        await integration.publishMetadataAsync()
+        XCTAssertTrue(app.downloadedAlbumItems.isEmpty)
+
+        try FileManager.default.removeItem(at: localStore)
+        try FileManager.default.createDirectory(at: localStore, withIntermediateDirectories: true)
+        let refresh = Task { await runtime.refresh() }
         await gate.waitUntilPaused()
         await integration.publishMetadataAsync()
 
@@ -969,14 +1018,23 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertTrue(app.downloadedAlbumItems.isEmpty)
 
         await gate.release()
-        for _ in 0..<40 {
-            if app.catalog.downloadedAlbums.contains(where: { $0.id == "catalog:album:30" }) { break }
+        await refresh.value
+        for _ in 0..<100 {
+            if !runtime.isScanning, app.songLibrary.localSong(id: rel)?.artworkURL != nil { break }
             try await Task.sleep(for: .milliseconds(25))
         }
         await integration.finishPendingMetadataPublication()
 
         XCTAssertEqual(app.catalog.downloadedAlbums.map(\.id), ["catalog:album:30"])
         XCTAssertEqual(app.downloadedAlbumDetail("catalog:album:30")?.songs.map(\.id), [rel])
+        let cached = try XCTUnwrap(app.songLibrary.localSong(id: rel)?.artworkURL)
+        XCTAssertEqual(try Data(contentsOf: cached), cover)
+        XCTAssertNotNil(app.catalog.downloadedAlbums.first?.albumBackdrop)
+        let reopened = AppContainer(albumDefaults: defaults, documents: root, store: localStore)
+        await reopened.runtime.restoreCachedState()
+        let restored = try XCTUnwrap(reopened.songLibrary.localSong(id: rel))
+        XCTAssertEqual(restored.artworkURL, cached)
+        XCTAssertNotNil(restored.artworkBackdrop)
         withExtendedLifetime(integration) {}
     }
 }

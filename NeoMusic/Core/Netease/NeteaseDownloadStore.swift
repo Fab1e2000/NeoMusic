@@ -38,7 +38,7 @@ final class NeteaseDownloadStore {
     @ObservationIgnored let artworkSession = URLSession(configuration: NeteaseAccountClient.sessionConfiguration())
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onProgressChanged: ((Int64) -> Void)?
-    @ObservationIgnored var onFileCommitted: ((String) -> Void)?
+    @ObservationIgnored var onFileCommitted: ((String, Data?) -> Void)?
     @ObservationIgnored var onRecordsChanged: (() -> Void)?
     /// Called with the audio/lyrics file URLs unlinked by `remove(songIDs:)` so playback can drop preloaded nodes.
     @ObservationIgnored var onFilesRemoved: (([URL]) -> Void)?

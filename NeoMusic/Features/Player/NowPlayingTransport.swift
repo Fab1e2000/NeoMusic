@@ -920,7 +920,7 @@ extension NowPlayingModel {
                       self.playbackGeneration == generation else { return }
                 self.playbackRetryTask = nil
                 self.retryingPlayback = false
-                self.startCurrent(at: resumePosition, resetRetries: false)
+                self.startCurrent(at: self.storedElapsed, resetRetries: false)
             }
             updateNowPlaying()
             return

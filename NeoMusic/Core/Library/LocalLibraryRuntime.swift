@@ -53,6 +53,7 @@ final class LocalLibraryRuntime {
     private var refreshPending = false
     @ObservationIgnored private var initialRefreshWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var pendingImports: Set<String> = []
+    @ObservationIgnored private var importArtwork: [String: Data] = [:]
     @ObservationIgnored private var importCompletions: [String: () -> Void] = [:]
     private var cacheWarning: String?
     private var hasRestoredTrackCache = false
@@ -248,6 +249,7 @@ final class LocalLibraryRuntime {
             if isScanning {
                 for path in paths { removedPathRevisions[path] = removalRevision }
             }
+            for path in paths { importArtwork[path] = nil }
             cachedTracks.removeAll { paths.contains($0.id) }
             failedIDs.subtract(paths)
         }
@@ -263,8 +265,9 @@ final class LocalLibraryRuntime {
         await importPendingFiles()
     }
 
-    func enqueueImport(_ path: String, onFinish: @escaping () -> Void) {
+    func enqueueImport(_ path: String, fallbackArtwork: Data? = nil, onFinish: @escaping () -> Void) {
         pendingImports.insert(path)
+        importArtwork[path] = fallbackArtwork
         importCompletions[path] = onFinish
         if !isScanning { Task { await self.importPendingFiles() } }
     }
@@ -283,6 +286,9 @@ final class LocalLibraryRuntime {
             let completions = importCompletions
             importCompletions.removeAll()
             let succeeded = await importBatch(paths)
+            if succeeded {
+                for path in paths where importCompletions[path] == nil { importArtwork[path] = nil }
+            }
             for (path, finish) in completions where importCompletions[path] == nil {
                 finish()
             }
@@ -326,7 +332,10 @@ final class LocalLibraryRuntime {
             let result = existing.isEmpty ? LocalScanResult() : try await scanner.scan(root: root, files: existing, artworkDirectory: artworkDirectory)
             try Task.checkCancellation()
             let purgedBeforeWrite = pathsPurgedSince(startRevision)
-            let importedTracks = purgedBeforeWrite.isEmpty ? result.tracks : result.tracks.filter { !purgedBeforeWrite.contains($0.id) }
+            var importedTracks = purgedBeforeWrite.isEmpty ? result.tracks : result.tracks.filter { !purgedBeforeWrite.contains($0.id) }
+            for i in importedTracks.indices where importedTracks[i].artworkKey == nil && importedTracks[i].artworkData == nil {
+                importedTracks[i].artworkData = importArtwork[importedTracks[i].id]
+            }
             let imported = Set(importedTracks.map(\.id))
             let absent = Set(validPaths.filter { !FileManager.default.fileExists(atPath: root.appending(path: $0).path) })
                 .union(purgedBeforeWrite)

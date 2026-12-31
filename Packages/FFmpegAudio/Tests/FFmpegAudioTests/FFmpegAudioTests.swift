@@ -772,7 +772,16 @@ final class FFmpegAudioTests: XCTestCase {
             XCTAssertEqual(player.renderExternal(inNumberFrames: 4096, ioData: pcm.mutableAudioBufferList), noErr)
             if before > 0 { renderedFrames += 4096 }
             if server.requestCount >= 2 && before > 0.5 && box.error == nil {
-                saw403WhileStillPlaying = true
+                if !saw403WhileStillPlaying && server.completedRequestCount >= 2 && renderedFrames > 7 * sampleRate {
+                    Thread.sleep(forTimeInterval: 0.07)
+                    saw403WhileStillPlaying = true
+                    player.pause()
+                    // Remain paused beyond the decoder's 350 ms stall limit.
+                    Thread.sleep(forTimeInterval: 0.5)
+                    XCTAssertEqual(player.state, .paused)
+                    XCTAssertNil(box.error)
+                    player.resume()
+                }
             }
             Thread.sleep(forTimeInterval: 0.005)
         }
@@ -781,6 +790,62 @@ final class FFmpegAudioTests: XCTestCase {
         XCTAssertNotNil(box.error)
         XCTAssertTrue(saw403WhileStillPlaying, "Mid-stream HTTP error must wait for buffered PCM to drain instead of cutting off immediately")
         XCTAssertGreaterThan(Double(renderedFrames) / Double(sampleRate), 7.5, "All ~8.7s of the first valid chunk must play before erroring")
+    }
+
+    func testTruncatedFLACCannotFinishAsACompleteTrack() throws {
+        let data = try Data(contentsOf: Self.fixturesDir.appendingPathComponent("audio.flac"))
+        let server = try LocalRangeHTTPServer(data: data.prefix(data.count / 2))
+        defer { server.stop() }
+        let player = FFmpegStreamPlayer(bufferSizeInSeconds: 8, startupBufferSeconds: 0.1)
+        defer { player.stop() }
+        let failed = expectation(description: "Incomplete FLAC reports a decode failure")
+        player.onError = { _ in failed.fulfill() }
+        player.play(url: server.url, initialPosition: 0, startPlaying: true,
+                    cacheConfig: .init(prefetchFullTrack: false))
+        wait(for: [failed], timeout: 3)
+        XCTAssertFalse(player.hasReachedEOF)
+    }
+
+    func testShortNonRangeBodyCannotReplaceKnownLength() throws {
+        let data = Data(repeating: 1, count: 65536)
+        let server = try LocalRangeHTTPServer(data: data, overrideBehavior: { _, _ in .shortBody })
+        defer { server.stop() }
+        let source = ChunkedHTTPMediaSource(url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(data.count)))
+        defer { source.close() }
+        var byte: UInt8 = 0
+        XCTAssertEqual(source.seek(offset: 32768, whence: SEEK_SET), 32768)
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), -1)
+    }
+
+    func testEmptyRangesBeforeKnownEndAreNotEOF() throws {
+        let data = Data(repeating: 1, count: 65536)
+        let server = try LocalRangeHTTPServer(data: data, overrideBehavior: { _, _ in .emptyRange })
+        defer { server.stop() }
+        let source = ChunkedHTTPMediaSource(url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(data.count)))
+        defer { source.close() }
+        XCTAssertEqual(source.seek(offset: 4096, whence: SEEK_SET), 4096)
+        var byte: UInt8 = 0
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), -1)
+    }
+
+    func testUserSeekCanReconnectAfterExhaustedNetworkRetries() throws {
+        let data = Data(repeating: 42, count: 65536)
+        let server = try LocalRangeHTTPServer(data: data, overrideBehavior: { _, start in
+            start == 0 ? .dropConnection : .normal
+        })
+        defer { server.stop() }
+        let source = ChunkedHTTPMediaSource(url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(data.count)))
+        defer { source.close() }
+        var byte: UInt8 = 0
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), -1)
+        source.interrupt(forEpoch: 1)
+        source.clearInterrupt(epoch: 1)
+        XCTAssertEqual(source.seek(offset: 4096, whence: SEEK_SET), 4096)
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), 1)
+        XCTAssertEqual(byte, 42)
     }
 
     func testTransientCellularDropRecoversAcrossFourFailuresWithoutError() throws {
@@ -838,6 +903,8 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
     enum OverrideBehavior: Sendable {
         case normal
         case status(Int)
+        case shortBody
+        case emptyRange
         case dropConnection
     }
 
@@ -919,6 +986,15 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
                 switch behavior {
                 case .normal:
                     break
+                case .shortBody:
+                    let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(header.utf8) + self.data.prefix(self.data.count / 2),
+                              completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                case .emptyRange:
+                    let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nContent-Range: bytes \(start)-\(end)/\(self.data.count)\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    return
                 case .dropConnection:
                     conn.cancel()
                     return

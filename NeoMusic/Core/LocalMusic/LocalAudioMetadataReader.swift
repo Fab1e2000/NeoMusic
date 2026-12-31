@@ -220,7 +220,7 @@ enum LocalAudioMetadataReader {
         }
     }
 
-    private static func validArtwork(_ data: Data) -> Bool {
+    static func validArtwork(_ data: Data) -> Bool {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
         return CGImageSourceGetCount(source) > 0
     }

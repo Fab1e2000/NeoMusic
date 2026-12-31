@@ -296,6 +296,13 @@ final class ChunkedHTTPMediaSource: NSObject, FFmpegMediaSource, @unchecked Send
         condition.lock()
         if epoch > interruptEpoch {
             interruptEpoch = epoch
+            // Only a new user seek can reopen a failed transfer. Keep disk and HTTP rejection errors.
+            if let error = terminalError as? URLError, error.code != .badServerResponse {
+                terminalError = nil
+                consecutiveErrors = 0
+                activeTaskEnded = false
+                lastTaskHadError = false
+            }
         }
         if !isClosed {
             isInterrupted = false
@@ -383,9 +390,12 @@ final class ChunkedHTTPMediaSource: NSObject, FFmpegMediaSource, @unchecked Send
                     if totalLength < 0 {
                         return 0
                     }
-                    // Non-Range 200 OK full body from offset 0 ended cleanly at or before `cursor`
-                    // (e.g. API `expectedByteCount` slightly exceeded actual CDN file length).
+                    // Allow small size discrepancies in API metadata, never cache a substantially short body.
                     if !supportsRange && activeTaskStart == 0 && activeTaskOffset > 0 && activeTaskOffset <= cursor {
+                        guard totalLength - activeTaskOffset <= totalLength / 100 else {
+                            terminalError = URLError(.networkConnectionLost)
+                            return -1
+                        }
                         totalLength = activeTaskOffset
                         checkFullCacheCompletionLocked()
                         return 0
@@ -394,11 +404,6 @@ final class ChunkedHTTPMediaSource: NSObject, FFmpegMediaSource, @unchecked Send
                     if activeTaskOffset <= cursor {
                         consecutiveErrors += 1
                         if consecutiveErrors >= Self.maxConsecutiveRetries {
-                            if cursor > 0 {
-                                totalLength = cursor
-                                checkFullCacheCompletionLocked()
-                                return 0
-                            }
                             terminalError = URLError(.cannotLoadFromNetwork)
                             return -1
                         }

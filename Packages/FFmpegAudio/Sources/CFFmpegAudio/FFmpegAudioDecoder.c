@@ -482,6 +482,7 @@ int ff_audio_seek(FFAudioDecoder *decoder, double target_seconds) {
     decoder->draining_codec = false;
     decoder->draining_resampler = false;
     decoder->consecutive_decode_errors = 0;
+    decoder->has_decoded_frame = false;
     decoder->has_seek_target = target_seconds > 0.0;
     decoder->target_seek_seconds = target_seconds;
     decoder->current_pts_seconds = target_seconds;
@@ -765,6 +766,15 @@ int ff_audio_read_pcm(
             return FF_AUDIO_EOF;
         }
         int status = decode_next_frame_into_staging(decoder);
+        if (status == FF_AUDIO_EOF) {
+            // Check after draining delayed frames. Bitrate estimates are unreliable for VBR and trailing tags.
+            AVStream *stream = decoder->fmt_ctx->streams[decoder->audio_stream_index];
+            if ((decoder->avio_ctx && decoder->avio_ctx->error < 0 && decoder->avio_ctx->error != AVERROR_EOF)
+                || (stream->duration > 0 && decoder->fmt_ctx->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE
+                    && decoder->duration_seconds - decoder->current_pts_seconds > 2.0)) {
+                return FF_AUDIO_ERROR;
+            }
+        }
         if (status != FF_AUDIO_OK) {
             return status;
         }

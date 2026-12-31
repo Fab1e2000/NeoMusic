@@ -53,7 +53,7 @@ jobs:
           chmod 600 ~/.ssh/neomusic
           printf '%s\n' 'n015.top ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBhZA+79dAGqkvQjrVjdZI//7h83DsTUjd89Bi+xVQjP' >> ~/.ssh/known_hosts
           ipa=$(mktemp)
-          gh release download "$TAG" --pattern 'NeoMusic-*-unsigned.ipa' --output "$ipa" --clobber
+          gh release download "$TAG" --pattern "NeoMusic-$TAG-unsigned.ipa" --output "$ipa" --clobber
           upload() {
             local payload
             payload=$(mktemp)
@@ -78,6 +78,10 @@ jobs:
             return 1
           }
           sha256=$(python3 -c 'import json,sys; d=json.load(open("sidestore/apps.json", encoding="utf-8")); v=[x for x in d["apps"][0]["versions"] if x["version"]==sys.argv[1].removeprefix("v")][0]; print(v.get("sha256",""))' "$TAG")
+          if [[ ! "$sha256" =~ ^[0-9a-f]{64}$ ]] || [[ "$(sha256sum "$ipa" | cut -d' ' -f1)" != "$sha256" ]]; then
+            echo "::error::Release 摘要缺失或与下载的 IPA 不符"
+            exit 1
+          fi
           upload put-ipa "$TAG" "$sha256" < "$ipa"
           upload put-icon < NeoMusic/Resources/AccountAssets.xcassets/NeoMusicAppIcon.imageset/icon-light.png
           upload put-json < sidestore/apps.json

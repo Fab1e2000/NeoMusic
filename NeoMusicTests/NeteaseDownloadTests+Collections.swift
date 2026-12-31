@@ -551,6 +551,13 @@ extension NeteaseDownloadTests {
         defer { withExtendedLifetime(downloads) {} }
         await downloads.restore()
 
+        let local = LibrarySongItem(id: path, title: "Track", artist: "Artist", album: "Album",
+                                    albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        app.songLibrary.replace([local])
+        app.downloads.setLocalSongs([local])
+        await downloads.publishMetadataAsync()
+        XCTAssertNotNil(app.downloadedAlbumDetail("catalog:album:3"))
+
         // Before subscribing to album 3 (the downloaded record's albumID), the real downloaded album projection must have isInLibrary == false.
         let downloaded = try XCTUnwrap(app.downloadedAlbumItems.first { $0.id == "catalog:album:3" })
         XCTAssertFalse(downloaded.isInLibrary, "Real downloaded unsubscribed album must not expose library membership")

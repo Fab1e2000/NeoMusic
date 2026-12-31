@@ -76,6 +76,15 @@ for tool in gh python3 ssh curl shasum git; do
   fi
 done
 
+check_publish_tree() {
+  if [[ "$(git branch --show-current)" != main ]] || ! git diff --quiet HEAD -- sidestore/apps.json; then
+    echo "正式同步须在 main 分支执行，且 sidestore/apps.json 不能有未提交修改。" >&2
+    exit 1
+  fi
+}
+
+if [[ "$DRY_RUN" -eq 0 ]]; then check_publish_tree; fi
+
 if [[ ! -f "$ICON_PATH" ]]; then
   echo "找不到应用图标：$ICON_PATH" >&2
   exit 1
@@ -87,17 +96,16 @@ if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
 fi
 
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/neomusic-sidestore.XXXXXX")
+LOCAL_STAGE=""
 cleanup() {
+  if [[ -n "$LOCAL_STAGE" ]]; then rm -f "$LOCAL_STAGE"; fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
 echo "==> 1. 生成并核对 ${TAG} 软件源信息"
-TARGET_JSON="$ROOT/sidestore/apps.json"
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  cp "$ROOT/sidestore/apps.json" "$TMP_DIR/apps.json"
-  TARGET_JSON="$TMP_DIR/apps.json"
-fi
+TARGET_JSON="$TMP_DIR/apps.json"
+cp "$ROOT/sidestore/apps.json" "$TARGET_JSON"
 
 python3 "$ROOT/scripts/sidestore_source.py" \
   --from-github \
@@ -146,8 +154,9 @@ if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
   exit 1
 fi
 
-if [[ -f "$TMP_DIR/SHA256SUMS.txt" ]]; then
-  (cd "$TMP_DIR" && shasum -a 256 -c SHA256SUMS.txt)
+if ! grep -Fxq "$ACTUAL_SHA256  $IPA_NAME" "$TMP_DIR/SHA256SUMS.txt"; then
+  echo "SHA256SUMS.txt 缺失或与 $IPA_NAME 不匹配" >&2
+  exit 1
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -155,6 +164,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
+check_publish_tree
 echo "==> 3. 上传安装包、图标与软件源配置到 ${BLOG_HOST} (n015.top)"
 SSH_OPTS=(-T -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=15)
 
@@ -177,28 +187,26 @@ if [[ "$REMOTE_SHA256" != "$EXPECTED_SHA256" ]]; then
   exit 1
 fi
 
-curl -fsSL "$SOURCE_URL" -o "$TMP_DIR/live-apps.json"
-python3 - "$TMP_DIR/live-apps.json" "$EXPECTED_VERSION" "$EXPECTED_SIZE" "$EXPECTED_SHA256" "$DOWNLOAD_URL" <<'PY'
-import json, sys
-json_path, want_ver, want_size, want_sha, want_url = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
-data = json.load(open(json_path, encoding="utf-8"))
-app = data["apps"][0]
-v0 = app["versions"][0]
-assert app["version"] == want_ver, f"top version mismatch: {app['version']}"
-assert app["size"] == want_size, f"top size mismatch: {app['size']}"
-assert app["downloadURL"] == want_url, f"top downloadURL mismatch: {app['downloadURL']}"
-assert v0["version"] == want_ver, f"versions[0] version mismatch: {v0['version']}"
-assert v0["size"] == want_size, f"versions[0] size mismatch: {v0['size']}"
-assert v0["sha256"] == want_sha, f"versions[0] sha256 mismatch: {v0['sha256']}"
-print(f"    公开 apps.json 校验通过：{app['version']} ({app['size']} bytes)")
-PY
+check_public_source() {
+  curl -fsSL --max-time 20 "$SOURCE_URL" -o "$TMP_DIR/live-apps.json" || return 1
+  cmp -s "$TARGET_JSON" "$TMP_DIR/live-apps.json" || return 1
+  local length
+  length=$(curl -fsSI --max-time 20 "$DOWNLOAD_URL" |
+    awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); print $2 }' | tail -n 1) || return 1
+  [[ "$length" == "$EXPECTED_SIZE" ]]
+}
 
-PUBLIC_LENGTH=$(curl -fsSI "$DOWNLOAD_URL" | awk 'BEGIN{IGNORECASE=1} /^content-length:/ {gsub("\r",""); print $2}' | tail -n 1)
-if [[ "$PUBLIC_LENGTH" != "$EXPECTED_SIZE" ]]; then
-  echo "公开链接 ${DOWNLOAD_URL} 返回的大小不一致：期望 ${EXPECTED_SIZE}，实际 ${PUBLIC_LENGTH:-<empty>}" >&2
-  exit 1
-fi
-echo "    公开下载链接响应正常（Content-Length: ${PUBLIC_LENGTH}）"
+for delay in 0 2 5 10 20; do
+  if (( delay )); then sleep "$delay"; fi
+  if check_public_source; then
+    echo "    公开软件源与上传内容一致，$IPA_NAME 大小正确。"
+    break
+  fi
+  if (( delay == 20 )); then
+    echo "服务器已上传，但公开软件源或下载大小仍未匹配，请核对缓存和分发状态。" >&2
+    exit 1
+  fi
+done
 
 if [[ "$VERIFY_DOWNLOAD" -eq 1 ]]; then
   echo "==> 5. 完整回下公开链接 IPA 校验 SHA-256"
@@ -210,6 +218,13 @@ if [[ "$VERIFY_DOWNLOAD" -eq 1 ]]; then
   fi
   echo "    公开链接完整回下校验通过：${PUBLIC_SHA256}"
 fi
+
+check_publish_tree
+LOCAL_STAGE=$(mktemp "$ROOT/sidestore/.apps.json.XXXXXX")
+cp "$TARGET_JSON" "$LOCAL_STAGE"
+chmod 644 "$LOCAL_STAGE"
+mv -f "$LOCAL_STAGE" "$ROOT/sidestore/apps.json"
+LOCAL_STAGE=""
 
 echo ""
 echo "已完成 SideStore 软件源同步（${TAG}）。"

@@ -264,6 +264,17 @@ final class NavigationTests: XCTestCase {
 
 @MainActor
 final class IPadNavigationTests: XCTestCase {
+    private func launchForSidebar(_ app: XCUIApplication) {
+        app.launch()
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        // iPadOS can restore a compact floating window without sidebar controls.
+        if window.frame.width < 600 {
+            window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02)).doubleTap()
+            XCTAssertTrue(window.waitForFrame { $0.width >= 600 })
+        }
+    }
+
     func testSidebarSettingsSurviveRotationAndReopen() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
         continueAfterFailure = false
@@ -273,7 +284,7 @@ final class IPadNavigationTests: XCTestCase {
         defer { device.orientation = original }
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
-        app.launch()
+        launchForSidebar(app)
         func openSidebarAccount() {
             let account = app.buttons["sidebar.account.open"]
             if !account.waitForExistence(timeout: 2) {
@@ -312,7 +323,7 @@ final class IPadNavigationTests: XCTestCase {
         defer { device.orientation = original }
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
-        app.launch()
+        launchForSidebar(app)
 
         // Ensure sidebar is visible
         let account = app.buttons["sidebar.account.open"]

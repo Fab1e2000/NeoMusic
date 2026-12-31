@@ -379,8 +379,9 @@ extension PlayerEngineTests {
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.liveElapsed, failAt, accuracy: 0.15, "Elapsed must not snap back to stale position during retry")
 
-        // Retry #1 confirms playback briefly, then immediately fails again (< 3s stability window).
+        model.seek(to: 8, source: .interaction)
         try await waitUntil { resolveCount == 2 && engine.isPlaybackConfirmed }
+        XCTAssertEqual(model.liveElapsed, 8, accuracy: 0.5)
         engine.applySnapshotForTesting(PlaybackBackendSnapshot(
             generation: engine.currentGenerationForTesting,
             sequence: UInt64.max,

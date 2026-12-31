@@ -61,13 +61,13 @@ final class DownloadMusicIntegration {
             store.playlistTracksRemoved(key: "local:\(playlist)", songIDs: ids)
         }
         store.onProgressChanged = { [weak self] in self?.publishProgress($0) }
-        store.onFileCommitted = { [weak self, weak store] path in
+        store.onFileCommitted = { [weak self, weak store] path, artwork in
             guard let self else { return }
             if let songID = store?.recordedSongID(at: path) {
                 self.publishedLocalSourceIDs[path] = songID
             }
             self.importingPaths.insert(path)
-            runtime.enqueueImport(path) { [weak self] in
+            runtime.enqueueImport(path, fallbackArtwork: artwork) { [weak self] in
                 guard let self else { return }
                 self.importingPaths.remove(path)
                 self.scheduleMetadataPublication(revalidateFiles: true)
@@ -445,9 +445,12 @@ final class DownloadMusicIntegration {
             guard let record = store.records[songID] else { continue }
             local[record.relativePath] = song(record, id: record.relativePath, isAvailable: true)
         }
-        let readyAlbumGroups = readySongIDs.count == plan.availableSongIDs.count
+        // A file can already be playable while the library index is still catching up.
+        let indexed = local.values.filter { container.songLibrary.localSong(id: $0.id) != nil }
+        let readyAlbumGroups = indexed.count == plan.availableSongIDs.count
             ? plan.albumGroups
-            : Self.makeAlbumGroups(from: readySongIDs.compactMap { store.records[$0] })
+            : Self.makeAlbumGroups(from: indexed.compactMap { plan.byPath[$0.id].flatMap { store.records[$0] } })
+        container.artistPreferences.registerLocalCredits(in: indexed)
         let updatedAlbums = makeDownloadedAlbums(albumGroups: readyAlbumGroups, localSongs: local)
         if container.catalog.downloadedAlbums != updatedAlbums {
             container.catalog.downloadedAlbums = updatedAlbums
@@ -469,6 +472,7 @@ final class DownloadMusicIntegration {
         let previousCatalogRevision = container.songLibrary.catalogRevision
         container.songLibrary.applyBatch(
             localMetadata: local,
+            albumDownloads: Set(indexed.lazy.filter { $0.onlineAlbumID == nil }.map(\.id)),
             externalSongs: sortedReferenced,
             externalSource: "downloads",
             forceCatalogRefresh: previousPaths != availablePaths

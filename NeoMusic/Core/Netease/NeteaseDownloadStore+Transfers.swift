@@ -219,7 +219,10 @@ extension NeteaseDownloadStore {
         if !availableFileIDs.contains(song.id) { availableFileIDs.insert(song.id) }
         set(.downloaded, for: song.id)
         AppLogger.download.notice("download.completed song_id=\(song.id) quality=\(actual.rawValue, privacy: .public)")
-        if let onFileCommitted { onFileCommitted(relative) } else { onRecordsChanged?() }
+        if let onFileCommitted {
+            let embedded = DownloadedAudioTags.tagWritableExtensions.contains(prepared.pathExtension.lowercased())
+            onFileCommitted(relative, embedded ? nil : artwork)
+        } else { onRecordsChanged?() }
     }
 
     private func optionalLyrics(_ id: Int64, credential: NeteaseCredential, revision: UUID) async -> String? {
@@ -373,7 +376,8 @@ extension NeteaseDownloadStore {
         guard let url, !Task.isCancelled else { return nil }
         let fetchURL = NeteaseArtworkURL.downloadURL(for: url)
         if let cached = await CoverArtworkCache.shared.get(fetchURL) { return cached }
-        guard let data = await optionalArtwork(fetchURL, session: session, limit: limit) else { return nil }
+        guard let data = await optionalArtwork(fetchURL, session: session, limit: limit),
+              LocalAudioMetadataReader.validArtwork(data) else { return nil }
         await CoverArtworkCache.shared.store(data, for: fetchURL)
         return data
     }

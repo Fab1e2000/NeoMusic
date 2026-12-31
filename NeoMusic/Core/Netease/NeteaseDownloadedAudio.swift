@@ -63,13 +63,15 @@ nonisolated enum NeteaseDownloadedAudio {
         guard !bytes.isEmpty else { return nil }
         var slice = bytes
         var skippedPadding = 0
-        while slice.first == 0x00, skippedPadding < 64, slice.count > 4 {
+        while true {
+            // Leading zeros can be part of the big-endian MP4 box length.
+            if slice.dropFirst(4).starts(with: "ftyp".utf8) { return "m4a" }
+            guard slice.first == 0x00, skippedPadding < 64, slice.count > 4 else { break }
             slice = slice.dropFirst()
             skippedPadding += 1
         }
         let s = slice.startIndex
         if slice.starts(with: Data("fLaC".utf8)) { return "flac" }
-        if slice.count >= 8, slice[s + 4 ..< s + 8] == Data("ftyp".utf8) { return "m4a" }
         if slice.count >= 12, slice.starts(with: Data("RIFF".utf8)),
            slice[s + 8 ..< s + 12] == Data("WAVE".utf8) { return "wav" }
         if slice.starts(with: Data("OggS".utf8)) { return "ogg" }

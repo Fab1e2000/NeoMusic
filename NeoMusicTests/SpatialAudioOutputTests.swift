@@ -970,6 +970,62 @@ final class SpatialAudioOutputTests: XCTestCase {
                        "Explicit pause(at:) position must be preserved even after spatial output auto-flushes to 0 lead")
     }
 
+    func testHeldOutputDoesNotExpireBufferedAudioAfterDecodeFailure() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // A truncated FLAC leaves several seconds of PCM in the same drain path as a failed transfer.
+        let wav = try makeToneWAV(in: dir, name: "tone.wav", seconds: 6)
+        let flac = dir.appendingPathComponent("tone.flac")
+        do {
+            let input = try AVAudioFile(forReading: wav)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: input.processingFormat,
+                                                       frameCapacity: AVAudioFrameCount(input.length)))
+            try input.read(into: buffer)
+            let output = try AVAudioFile(forWriting: flac, settings: [
+                AVFormatIDKey: kAudioFormatFLAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+                AVEncoderBitDepthHintKey: 16
+            ])
+            try output.write(from: buffer)
+        }
+        let data = try Data(contentsOf: flac)
+        let url = dir.appendingPathComponent("truncated.ogg")
+        try data.prefix(data.count / 2).write(to: url)
+        XCTAssertThrowsError(try AVAudioFile(forReading: url))
+
+        try await Task { @PlaybackAudioActor in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.stop(generation: 99, sequence: 99) }
+            backend.load(resource: PlaybackResource(url: url), next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where (backend.player.enginePlaybackTime ?? 0) < 0.15 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(backend.player.localNode)
+            backend.pause(generation: 1, sequence: 3)
+            for _ in 0..<100 where !backend.isHoldingPausedOutput {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let held = try XCTUnwrap(backend.heldPausePosition)
+            let seeks = backend.player.seekCount
+            // Longer than the 350 ms decoder stall timeout, shorter than the 3 s standby timeout.
+            try await Task.sleep(for: .milliseconds(650))
+            XCTAssertTrue(backend.isHoldingPausedOutput)
+            XCTAssertNil(backend.player.error)
+            backend.play(generation: 1, sequence: 4)
+            for _ in 0..<100 where (backend.player.currentPlaybackTime ?? 0) < held + 0.1 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertGreaterThan(backend.player.currentPlaybackTime ?? 0, held + 0.09)
+            XCTAssertEqual(backend.player.seekCount, seeks)
+            for _ in 0..<500 where backend.player.error == nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNotNil(backend.player.error, "The original error must still surface once PCM drains")
+        }.value
+    }
+
     func testRouteLossDuringAutoFlushedHotPausePreservesAudiblePosition() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

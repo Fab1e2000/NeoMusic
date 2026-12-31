@@ -1,3 +1,4 @@
+import AVFoundation
 import CommonCrypto
 import Foundation
 import XCTest
@@ -213,6 +214,25 @@ final class NeteaseDownloadedAudioTests: XCTestCase {
         do { _ = try await task.value; XCTFail("Cancelled preparation succeeded") }
         catch is CancellationError { }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    func testDownloadedM4APreservesBoxLength() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("cloud.m4a")
+        do {
+            let file = try AVAudioFile(forWriting: source, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1
+            ])
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 44100))
+            pcm.frameLength = pcm.frameCapacity
+            pcm.floatChannelData![0].initialize(repeating: 0, count: Int(pcm.frameLength))
+            try file.write(from: pcm)
+        }
+        let output = try await NeteaseDownloadedAudio.prepare(source, declaredType: "m4a", staging: root)
+        XCTAssertEqual(output.pathExtension, "m4a")
+        try await DownloadedAudioTags.write(.init(title: "Cloud", artist: "A", album: "EP",
+            albumArtist: "A", trackNumber: 1, discNumber: 1), to: output)
     }
 
     func testDownloadedWAVSkipsTagWriteAndPassesValidation() async throws {
