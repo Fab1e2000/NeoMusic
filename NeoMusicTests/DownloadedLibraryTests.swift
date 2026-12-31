@@ -773,4 +773,210 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertEqual(ObjectIdentifier(app.songLibrary.albumIndex), stableIndexID)
         withExtendedLifetime(integration) {}
     }
+
+    func testLocalImportPreservesDownloadedAlbumDetailArtistsAndNoGhostLocalCredits() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection] = []
+            let jobs: [NeteaseDownloadJob] = []
+        }
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = try LocalMusicScanner.prepareDirectory(documents: root)
+        let localStore = root.appending(path: "Local State")
+        let downloadStore = root.appending(path: "Download State")
+        try FileManager.default.createDirectory(at: localStore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: downloadStore, withIntermediateDirectories: true)
+
+        let artistA = "NeteaseArtistA-\(UUID().uuidString)"
+        let artistB = "NeteaseArtistB-\(UUID().uuidString)"
+        let rel1 = "网易云/Album A [10]/01-01 Track [101].wav"
+        let rel2 = "网易云/Album B [20]/01-01 Track [201].wav"
+        let localRel = "Imported/Local Album/01 Local.wav"
+        try PlayerTestFixtures.silentAudio(at: music.appending(path: rel1))
+        try PlayerTestFixtures.silentAudio(at: music.appending(path: rel2))
+        try PlayerTestFixtures.silentAudio(at: music.appending(path: localRel))
+
+        let record1 = NeteaseDownloadRecord(
+            metadata: .init(
+                song: .init(id: 101, title: "Song A", artist: artistA, album: "Album A", artworkURL: nil,
+                            duration: 180, artists: [.init(id: 501, name: artistA)], albumID: 10),
+                albumArtist: artistA, trackNumber: 1, discNumber: 1
+            ),
+            relativePath: rel1, lyricsRelativePath: nil, quality: .lossless,
+            downloadedAt: Date(timeIntervalSince1970: 1_700_000_100), ownerID: 7
+        )
+        let record2 = NeteaseDownloadRecord(
+            metadata: .init(
+                song: .init(id: 201, title: "Song B", artist: artistB, album: "Album B", artworkURL: nil,
+                            duration: 180, artists: [.init(id: 502, name: artistB)], albumID: 20),
+                albumArtist: artistB, trackNumber: 1, discNumber: 1
+            ),
+            relativePath: rel2, lyricsRelativePath: nil, quality: .lossless,
+            downloadedAt: Date(timeIntervalSince1970: 1_700_000_200), ownerID: 7
+        )
+        try AtomicJSONStore.write(DownloadIndex(records: [record1, record2]), to: downloadStore.appending(path: "index.json"))
+
+        let transport = NeteaseDownloadTransport(spool: downloadStore.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let store = NeteaseDownloadStore(directory: downloadStore, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(
+            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            downloads: store
+        )
+        let defaults = autoplayTestDefaults()
+        let app = AppContainer(albumDefaults: defaults, documents: root, store: localStore)
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        await integration.restore()
+        await withCheckedContinuation { continuation in
+            app.runtime.enqueueImport(rel1) { continuation.resume() }
+        }
+        await withCheckedContinuation { continuation in
+            app.runtime.enqueueImport(localRel) { continuation.resume() }
+        }
+        await integration.finishPendingMetadataPublication()
+
+        XCTAssertEqual(app.downloadedAlbumDetail("catalog:album:10")?.songs.map(\.id), [rel1])
+        XCTAssertNil(app.artistPreferences.localIdentity(for: artistA))
+
+        var detailDuringImport: CollectionDetail?
+        var song1DuringImport: LibrarySongItem?
+        var song2DuringImport: LibrarySongItem?
+        var artistsDuringImport: [LibraryArtistEntry] = []
+        var sawPublish = false
+        let originalPublished = app.runtime.onLibraryPublished
+        app.runtime.onLibraryPublished = {
+            sawPublish = true
+            detailDuringImport = app.downloadedAlbumDetail("catalog:album:10")
+            song1DuringImport = app.songLibrary.song(id: rel1)
+            song2DuringImport = app.songLibrary.song(id: rel2)
+            artistsDuringImport = app.downloadedArtists
+            originalPublished?()
+        }
+
+        await withCheckedContinuation { continuation in
+            app.runtime.enqueueImport(rel2) { continuation.resume() }
+        }
+
+        XCTAssertTrue(sawPublish)
+        XCTAssertEqual(detailDuringImport?.songs.map(\.id), [rel1])
+        XCTAssertEqual(song1DuringImport?.onlineAlbumID, 10)
+        XCTAssertEqual(song1DuringImport?.artistReferences.map(\.id), ["catalog:artist:501"])
+        XCTAssertEqual(song2DuringImport?.onlineAlbumID, 20)
+        XCTAssertEqual(song2DuringImport?.artistReferences.map(\.id), ["catalog:artist:502"])
+        XCTAssertFalse(artistsDuringImport.contains { entry in
+            if case .local = entry.id { return entry.name == artistA || entry.name == artistB }
+            return false
+        })
+        XCTAssertNil(app.artistPreferences.localIdentity(for: artistA))
+        XCTAssertNil(app.artistPreferences.localIdentity(for: artistB))
+        await integration.finishPendingMetadataPublication()
+        withExtendedLifetime(integration) {}
+    }
+
+    func testImportingDownloadDoesNotPublishPlaceholderAlbumCardBeforeImportCompletes() async throws {
+        struct DownloadIndex: Encodable {
+            let records: [NeteaseDownloadRecord]
+            let collections: [NeteaseDownloadCollection] = []
+            let jobs: [NeteaseDownloadJob] = []
+        }
+
+        actor ImportGate {
+            private var entered = false
+            private var released = false
+            private var enterWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+            func pause() async {
+                entered = true
+                enterWaiter?.resume()
+                enterWaiter = nil
+                guard !released else { return }
+                await withCheckedContinuation { releaseWaiter = $0 }
+            }
+
+            func waitUntilPaused() async {
+                guard !entered else { return }
+                await withCheckedContinuation { enterWaiter = $0 }
+            }
+
+            func release() {
+                released = true
+                releaseWaiter?.resume()
+                releaseWaiter = nil
+            }
+        }
+
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = try LocalMusicScanner.prepareDirectory(documents: root)
+        let localStore = root.appending(path: "Local State")
+        let downloadStore = root.appending(path: "Download State")
+        try FileManager.default.createDirectory(at: localStore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: downloadStore, withIntermediateDirectories: true)
+
+        let rel = "网易云/New Album [30]/01-01 Track [301].wav"
+        try PlayerTestFixtures.silentAudio(at: music.appending(path: rel))
+        let record = NeteaseDownloadRecord(
+            metadata: .init(
+                song: .init(id: 301, title: "New Song", artist: "Artist C", album: "New Album",
+                            artworkURL: nil, duration: 180, artists: [.init(id: 503, name: "Artist C")], albumID: 30),
+                albumArtist: "Artist C", trackNumber: 1, discNumber: 1
+            ),
+            relativePath: rel, lyricsRelativePath: nil, quality: .lossless,
+            downloadedAt: Date(timeIntervalSince1970: 1_700_000_300), ownerID: 7
+        )
+        try AtomicJSONStore.write(DownloadIndex(records: [record]), to: downloadStore.appending(path: "index.json"))
+
+        let gate = ImportGate()
+        let transport = NeteaseDownloadTransport(spool: downloadStore.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let store = NeteaseDownloadStore(directory: downloadStore, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(
+            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            downloads: store
+        )
+        let defaults = autoplayTestDefaults()
+        let app = AppContainer(albumDefaults: defaults, documents: root, store: localStore)
+        let runtime = LocalLibraryRuntime(
+            documents: root, store: localStore, songLibrary: app.songLibrary,
+            playlistLibrary: app.playlistLibrary, player: app.player,
+            pinnedAlbums: app.pinnedAlbums, deletedAlbums: app.deletedAlbums,
+            defaults: defaults,
+            beforeCacheWrite: { await gate.pause() },
+            onLocalSongsApplied: app.downloads.setLocalSongs
+        )
+        let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        await store.restore()
+        store.onFileCommitted?(rel)
+        await gate.waitUntilPaused()
+        await integration.publishMetadataAsync()
+
+        XCTAssertTrue(app.catalog.downloadedAlbums.isEmpty)
+        XCTAssertTrue(app.downloadedAlbumItems.isEmpty)
+
+        await gate.release()
+        for _ in 0..<40 {
+            if app.catalog.downloadedAlbums.contains(where: { $0.id == "catalog:album:30" }) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        await integration.finishPendingMetadataPublication()
+
+        XCTAssertEqual(app.catalog.downloadedAlbums.map(\.id), ["catalog:album:30"])
+        XCTAssertEqual(app.downloadedAlbumDetail("catalog:album:30")?.songs.map(\.id), [rel])
+        withExtendedLifetime(integration) {}
+    }
 }

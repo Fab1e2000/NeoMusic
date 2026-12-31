@@ -130,7 +130,10 @@ final class DownloadMusicIntegration {
         runtime.onLibraryPublished = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
         }
-        container.songLibrary.isExcludedFromLocalAlbumIndex = {
+        runtime.projectLocalSong = { [weak self] local in
+            self?.projectedDownloadedLocalSong(local) ?? local
+        }
+        container.songLibrary.isManagedDownloadSong = {
             $0.id.hasPrefix(NeteaseDownloadStore.downloadPathPrefix)
         }
         container.songLibrary.downloadedFileID = { [weak self] id in
@@ -360,7 +363,8 @@ final class DownloadMusicIntegration {
         availableSongIDs.reserveCapacity(records.count)
         var missingPaths: [String] = []
         var unavailableRecordIDs: [Int64] = []
-        var albumsByID: [Int64: NeteaseDownloadRecord] = [:]
+        var availableRecords: [NeteaseDownloadRecord] = []
+        availableRecords.reserveCapacity(records.count)
 
         for record in records.values {
             if Task.isCancelled { break }
@@ -372,20 +376,13 @@ final class DownloadMusicIntegration {
             }
             if NeteaseDownloadStore.isRegularFile(url) {
                 availableSongIDs.insert(record.songID)
-                if let albumID = record.song.albumID, albumID > 0 {
-                    let previous = albumsByID[albumID]
-                    if previous == nil || previous.map({ (record.downloadedAt, record.songID) < ($0.downloadedAt, $0.songID) }) == true {
-                        albumsByID[albumID] = record
-                    }
-                }
+                availableRecords.append(record)
             } else {
                 if !FileManager.default.fileExists(atPath: url.path) { missingPaths.append(path) }
                 unavailableRecordIDs.append(record.songID)
             }
         }
-        let albumGroups = albumsByID.keys.sorted().compactMap { id in
-            albumsByID[id].map { (albumID: id, firstRecord: $0) }
-        }
+        let albumGroups = Self.makeAlbumGroups(from: availableRecords)
         let collectionPlaylists = collections.values
             .filter { $0.kind == .playlist }
             .sorted { $0.key < $1.key }
@@ -399,6 +396,20 @@ final class DownloadMusicIntegration {
             albumGroups: albumGroups,
             collectionPlaylists: collectionPlaylists
         )
+    }
+
+    nonisolated private static func makeAlbumGroups(from records: some Sequence<NeteaseDownloadRecord>) -> [(albumID: Int64, firstRecord: NeteaseDownloadRecord)] {
+        var albumsByID: [Int64: NeteaseDownloadRecord] = [:]
+        for record in records {
+            guard let albumID = record.song.albumID, albumID > 0 else { continue }
+            let previous = albumsByID[albumID]
+            if previous == nil || previous.map({ (record.downloadedAt, record.songID) < ($0.downloadedAt, $0.songID) }) == true {
+                albumsByID[albumID] = record
+            }
+        }
+        return albumsByID.keys.sorted().compactMap { id in
+            albumsByID[id].map { (albumID: id, firstRecord: $0) }
+        }
     }
 
     private func readyAvailableSongIDs(in plan: MetadataPlan, store: NeteaseDownloadStore) -> Set<Int64> {
@@ -434,7 +445,10 @@ final class DownloadMusicIntegration {
             guard let record = store.records[songID] else { continue }
             local[record.relativePath] = song(record, id: record.relativePath, isAvailable: true)
         }
-        let updatedAlbums = makeDownloadedAlbums(albumGroups: plan.albumGroups, localSongs: local)
+        let readyAlbumGroups = readySongIDs.count == plan.availableSongIDs.count
+            ? plan.albumGroups
+            : Self.makeAlbumGroups(from: readySongIDs.compactMap { store.records[$0] })
+        let updatedAlbums = makeDownloadedAlbums(albumGroups: readyAlbumGroups, localSongs: local)
         if container.catalog.downloadedAlbums != updatedAlbums {
             container.catalog.downloadedAlbums = updatedAlbums
         }
@@ -522,8 +536,17 @@ final class DownloadMusicIntegration {
         return song(record, id: id, isAvailable: true)
     }
 
-    private func song(_ record: NeteaseDownloadRecord, id: String, isAvailable: Bool? = nil) -> LibrarySongItem {
-        let local = container.songLibrary.song(id: record.relativePath)
+    private func projectedDownloadedLocalSong(_ local: LibrarySongItem) -> LibrarySongItem? {
+        guard let store = account.downloads,
+              let songID = byPath[local.id] ?? publishedLocalSourceIDs[local.id] ?? store.recordedSongID(at: local.id),
+              let record = store.records[songID],
+              record.relativePath == local.id else { return nil }
+        return song(record, id: record.relativePath, isAvailable: true, localOverride: local)
+    }
+
+    private func song(_ record: NeteaseDownloadRecord, id: String, isAvailable: Bool? = nil,
+                      localOverride: LibrarySongItem? = nil) -> LibrarySongItem {
+        let local = localOverride ?? container.songLibrary.song(id: record.relativePath)
         let value = record.song
         let hasFile = isAvailable ?? (availablePaths[value.id] == record.relativePath)
         let owner = OnlineSongIdentity.parseOwnerAndSong(id).map { Int64($0.ownerID) } ?? account.profile?.userID

@@ -14,6 +14,7 @@ final class LocalLibraryRuntime {
     @ObservationIgnored private var offlineResolver: (@MainActor (String) -> PlaybackResource?)?
     @ObservationIgnored var onLibraryRestored: (() -> Void)?
     @ObservationIgnored var onLibraryPublished: (() -> Void)?
+    @ObservationIgnored var projectLocalSong: (@MainActor (LibrarySongItem) -> LibrarySongItem)?
 
     func configureOfflineResolver(_ resolver: @escaping @MainActor (String) -> PlaybackResource?) {
         offlineResolver = resolver
@@ -579,11 +580,12 @@ final class LocalLibraryRuntime {
                 ?? url.map(Artwork.file) ?? .missing
             let duration = UInt32(exactly: track.duration.rounded(.towardZero)) ?? 0
             let addedOrder = LibraryRecentAdditions.addedOrder(for: track.addedDate)
-            return LibrarySongItem(id: track.id, title: track.title, artist: track.artist, album: track.album,
+            let item = LibrarySongItem(id: track.id, title: track.title, artist: track.artist, album: track.album,
                 albumArtist: track.albumArtist, trackNumber: track.trackNumber, artwork: artwork,
                 albumDirectory: track.albumDirectory, discNumber: track.discNumber ?? 1, artworkData: track.artworkData, artworkURL: url,
                 artworkBackdrop: track.artworkBackdrop, duration: Int(duration), isPinned: pins.contains(track.id),
                 addedOrder: addedOrder, isFavorite: favorites.contains(track.id), year: track.year)
+            return projectLocalSong?(item) ?? item
         })
         onLocalSongsApplied(localSongs)
         onLibraryPublished?()

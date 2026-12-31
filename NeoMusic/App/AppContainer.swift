@@ -81,9 +81,13 @@ final class AppContainer {
         songLibrary: songLibrary, playlistLibrary: playlistLibrary, player: player,
         pinnedAlbums: pinnedAlbums, deletedAlbums: deletedAlbums,
         backdropPreparer: backdropPreparer,
-        onLocalSongsApplied: { [artistPreferences, downloads] in
-            artistPreferences.registerLocalCredits(in: $0)
-            downloads.setLocalSongs($0)
+        onLocalSongsApplied: { [artistPreferences, downloads, songLibrary] songs in
+            if let isManaged = songLibrary.isManagedDownloadSong {
+                artistPreferences.registerLocalCredits(in: songs.filter { !isManaged($0) })
+            } else {
+                artistPreferences.registerLocalCredits(in: songs)
+            }
+            downloads.setLocalSongs(songs)
         })
 
     private(set) lazy var referencePlayer = PlayerState(model: player)
