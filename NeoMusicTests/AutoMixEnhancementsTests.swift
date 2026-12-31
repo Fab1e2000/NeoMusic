@@ -797,4 +797,28 @@ final class AutoMixEnhancementsTests: XCTestCase {
                       "Preloaded late-arriving online cover must provide synchronous 3:4 Lock Screen artwork on track advance")
         await model.flushQueuePersistence()
     }
+
+    func testAutoMixPCMReaderToleratesTrailingID3v1EOFOnFLAC() throws {
+        let bundle = Bundle(for: AutoMixEnhancementsTests.self)
+        let fixtureURL = try XCTUnwrap(
+            bundle.url(forResource: "audio-local-tags", withExtension: "flac", subdirectory: "Fixtures/Downloads")
+                ?? bundle.url(forResource: "audio-local-tags", withExtension: "flac")
+        )
+        var flacWithID3v1 = try Data(contentsOf: fixtureURL)
+        flacWithID3v1.append(Data("TAG".utf8))
+        flacWithID3v1.append(Data(repeating: UInt8(ascii: "X"), count: 125))
+
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("automix-id3-\(UUID().uuidString).flac")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try flacWithID3v1.write(to: tempURL)
+
+        let reader = try AutoMixPCMReader(url: tempURL)
+        var window: [Float] = []
+        var totalSamples = 0
+        while try reader.nextWindow(into: &window) {
+            totalSamples += window.count
+        }
+        XCTAssertGreaterThan(totalSamples, 0)
+        XCTAssertGreaterThan(Double(totalSamples) / Double(BeatNetFeatureExtractor.sampleRate), reader.duration * 0.8)
+    }
 }

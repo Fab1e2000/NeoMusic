@@ -483,4 +483,22 @@ extension PlayerEngineTests {
         XCTAssertNil(model.errorMessage)
         XCTAssertTrue(model.isPlaying)
     }
+
+    func testLocalFileUnsupportedByAVAudioFileFallsBackToFFmpegPlayback() async throws {
+        let wavURL = try PlayerTestFixtures.silentAudio(seconds: 4)
+        let fallbackURL = FileManager.default.temporaryDirectory.appendingPathComponent("fallback-\(UUID().uuidString).ogg")
+        defer {
+            try? FileManager.default.removeItem(at: wavURL)
+            try? FileManager.default.removeItem(at: fallbackURL)
+        }
+        try FileManager.default.copyItem(at: wavURL, to: fallbackURL)
+        XCTAssertThrowsError(try AVAudioFile(forReading: fallbackURL), "Fixture extension should force AVAudioFile open failure")
+
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+        engine.load(url: fallbackURL, autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed && engine.duration > 3.0 }
+        XCTAssertNil(engine.error)
+        XCTAssertFalse(engine.isStreamingNetwork)
+    }
 }

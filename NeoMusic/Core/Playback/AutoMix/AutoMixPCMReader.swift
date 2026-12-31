@@ -25,9 +25,34 @@ nonisolated private final class ConverterInput: @unchecked Sendable {
                 status.pointee = .haveData
                 return buffer
             }
-        } catch { readError = error }
+        } catch {
+            if !Self.isRecoverableTrailingEOF(
+                error,
+                framePosition: file.framePosition,
+                endFrame: endFrame,
+                sampleRate: file.processingFormat.sampleRate,
+                chunkCapacity: AVAudioFramePosition(buffer.frameCapacity)
+            ) {
+                readError = error
+            }
+        }
         status.pointee = .endOfStream
         return nil
+    }
+
+    private static func isRecoverableTrailingEOF(
+        _ error: Error,
+        framePosition: AVAudioFramePosition,
+        endFrame: AVAudioFramePosition,
+        sampleRate: Double,
+        chunkCapacity: AVAudioFramePosition
+    ) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSOSStatusErrorDomain,
+              nsError.code == Int(kAudioFileEndOfFileError),
+              framePosition > 0 else { return false }
+        let trailingTolerance = max(chunkCapacity, AVAudioFramePosition(max(1, sampleRate) * 2.0))
+        return endFrame - framePosition <= trailingTolerance
     }
 }
 

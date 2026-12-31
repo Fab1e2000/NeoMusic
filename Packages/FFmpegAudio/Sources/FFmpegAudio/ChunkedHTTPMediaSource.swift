@@ -166,7 +166,7 @@ final class ChunkedHTTPMediaSource: NSObject, FFmpegMediaSource, @unchecked Send
     private static let maxMemoryCacheBytes: Int = 8 * 1024 * 1024
     private static let memoryHighWaterBytes: Int64 = 6 * 1024 * 1024
     private static let memoryLowWaterBytes: Int64 = 3 * 1024 * 1024
-    private static let maxConsecutiveRetries: Int = 3
+    private static let maxConsecutiveRetries: Int = 5
 
     private let url: URL
     private let headers: [String: String]
@@ -406,7 +406,7 @@ final class ChunkedHTTPMediaSource: NSObject, FFmpegMediaSource, @unchecked Send
                 }
 
                 if consecutiveErrors > 0 {
-                    let backoff = min(1.5, 0.15 * pow(2.0, Double(max(0, consecutiveErrors - 1))))
+                    let backoff = min(1.5, 0.2 * pow(2.0, Double(max(0, consecutiveErrors - 1))))
                     let backoffDeadline = Date().addingTimeInterval(backoff)
                     while !isClosed && !isInterrupted && Date() < backoffDeadline {
                         if !condition.wait(until: backoffDeadline) {

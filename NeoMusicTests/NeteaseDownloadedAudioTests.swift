@@ -214,4 +214,17 @@ final class NeteaseDownloadedAudioTests: XCTestCase {
         catch is CancellationError { }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     }
+
+    func testDownloadedWAVSkipsTagWriteAndPassesValidation() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("cloud-upload.wav"), seconds: 2)
+        let output = try await NeteaseDownloadedAudio.prepare(source, declaredType: "wav", staging: root)
+        XCTAssertEqual(output.pathExtension, "wav")
+        let metadata = DownloadedAudioTags.Metadata(
+            title: "云盘歌曲", artist: "艺人", album: "专辑", albumArtist: "艺人",
+            trackNumber: 1, discNumber: 1
+        )
+        try await DownloadedAudioTags.write(metadata, to: output)
+    }
 }

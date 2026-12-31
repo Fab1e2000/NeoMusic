@@ -212,8 +212,19 @@ import Foundation
                 await Task.yield()
                 guard !Task.isCancelled, let self, self.itemID == identity else { return }
                 self.preparation = nil
+                let file: AVAudioFile
                 do {
-                    let file = try AVAudioFile(forReading: url)
+                    file = try AVAudioFile(forReading: url)
+                } catch {
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        AppLogger.playback.notice("stream.local.fallback_ffmpeg")
+                        self.startFFmpegPlayback(url: url, identity: identity)
+                    } else {
+                        self.failPreparation(error)
+                    }
+                    return
+                }
+                do {
                     let startAt = self.initialPosition ?? 0
                     self.initialPosition = nil
                     let node = try LocalFilePlaybackNode(file: file, graph: self.graph, volume: self.volume, initialPosition: startAt)
@@ -241,74 +252,79 @@ import Foundation
         preparation = Task { [weak self] in
             guard !Task.isCancelled, let self, self.itemID == identity else { return }
             self.preparation = nil
-            let mixMode: FFmpegChannelMixMode = switch self.channelMix {
-            case .standard:
-                .stereo
-            case .fourChannelSingAlong(let initialLevel):
-                .fourChannelSingAlong(initialVocalLevel: self.pendingVocalLevel ?? initialLevel)
-            }
-            let player = FFmpegStreamPlayer(
-                bufferSizeInSeconds: 8,
-                startupBufferSeconds: Self.startupBuffer,
-                channelMixMode: mixMode
-            )
-            if let pendingVocal = self.pendingVocalLevel, self.channelMix != .standard {
-                player.vocalVolume = pendingVocal
-            }
-            let renderFormat = player.renderAudioFormat
-            let nodeFormat = AVAudioFormat(
-                standardFormatWithSampleRate: renderFormat.sampleRate,
-                channels: renderFormat.channelCount
-            ) ?? renderFormat
-            let gate = StreamRenderGate(player: player, sourceFormat: renderFormat, graph: self.graph)
-            let node = Self.makeSourceNode(gate: gate, format: renderFormat)
-            node.volume = self.volume
-            do {
-                self.streamEffects = try self.graph.attachPlaybackNode(node, format: nodeFormat, volume: self.volume)
-                if self.streamEffects != nil { node.volume = 1 }
-            } catch {
-                self.failPreparation(error)
-                return
-            }
-            self.sourceNode = node
-            self.renderGate = gate
-            self.audio = player
-            player.volume = 1
-
-            let startAt = self.initialPosition ?? 0
-            self.initialPosition = nil
-
-            player.onStateChanged = { [weak self, weak player] newState in
-                Task { @PlaybackAudioActor [weak self, weak player] in
-                    guard let self, let player, self.audio === player else { return }
-                    self.handleStateChanged(player: player, newState: newState)
-                }
-            }
-            player.onFinished = { [weak self, weak player] progress in
-                Task { @PlaybackAudioActor [weak self, weak player] in
-                    guard let self, let player, self.audio === player else { return }
-                    self.handleDidFinishPlaying(progress: progress)
-                }
-            }
-            player.onError = { [weak self, weak player] error in
-                Task { @PlaybackAudioActor [weak self, weak player] in
-                    guard let self, let player, self.audio === player else { return }
-                    self.handleUnexpectedError(error)
-                }
-            }
-
-            if self.wantsPlayback {
-                guard self.startGraph() else { return }
-                gate.activate(startHostTime: 0)
-            }
-            self.observeStandbyBuffer(player)
-            player.play(
-                url: url,
-                initialPosition: startAt,
-                startPlaying: self.wantsPlayback,
-                cacheConfig: self.streamCacheConfig ?? .init()
-            )
+            self.startFFmpegPlayback(url: url, identity: identity)
         }
+    }
+
+    private func startFFmpegPlayback(url: URL, identity: UUID?) {
+        guard self.itemID == identity else { return }
+        let mixMode: FFmpegChannelMixMode = switch self.channelMix {
+        case .standard:
+            .stereo
+        case .fourChannelSingAlong(let initialLevel):
+            .fourChannelSingAlong(initialVocalLevel: self.pendingVocalLevel ?? initialLevel)
+        }
+        let player = FFmpegStreamPlayer(
+            bufferSizeInSeconds: 8,
+            startupBufferSeconds: Self.startupBuffer,
+            channelMixMode: mixMode
+        )
+        if let pendingVocal = self.pendingVocalLevel, self.channelMix != .standard {
+            player.vocalVolume = pendingVocal
+        }
+        let renderFormat = player.renderAudioFormat
+        let nodeFormat = AVAudioFormat(
+            standardFormatWithSampleRate: renderFormat.sampleRate,
+            channels: renderFormat.channelCount
+        ) ?? renderFormat
+        let gate = StreamRenderGate(player: player, sourceFormat: renderFormat, graph: self.graph)
+        let node = Self.makeSourceNode(gate: gate, format: renderFormat)
+        node.volume = self.volume
+        do {
+            self.streamEffects = try self.graph.attachPlaybackNode(node, format: nodeFormat, volume: self.volume)
+            if self.streamEffects != nil { node.volume = 1 }
+        } catch {
+            self.failPreparation(error)
+            return
+        }
+        self.sourceNode = node
+        self.renderGate = gate
+        self.audio = player
+        player.volume = 1
+
+        let startAt = self.initialPosition ?? 0
+        self.initialPosition = nil
+
+        player.onStateChanged = { [weak self, weak player] newState in
+            Task { @PlaybackAudioActor [weak self, weak player] in
+                guard let self, let player, self.audio === player else { return }
+                self.handleStateChanged(player: player, newState: newState)
+            }
+        }
+        player.onFinished = { [weak self, weak player] progress in
+            Task { @PlaybackAudioActor [weak self, weak player] in
+                guard let self, let player, self.audio === player else { return }
+                self.handleDidFinishPlaying(progress: progress)
+            }
+        }
+        player.onError = { [weak self, weak player] error in
+            Task { @PlaybackAudioActor [weak self, weak player] in
+                guard let self, let player, self.audio === player else { return }
+                self.handleUnexpectedError(error)
+            }
+        }
+
+        if self.wantsPlayback {
+            guard self.startGraph() else { return }
+            gate.activate(startHostTime: 0)
+        }
+        self.observeStandbyBuffer(player)
+        player.play(
+            url: url,
+            initialPosition: startAt,
+            startPlaying: self.wantsPlayback,
+            cacheConfig: self.streamCacheConfig ?? .init()
+        )
     }
 
     private func observeStandbyBuffer(_ player: FFmpegStreamPlayer) {

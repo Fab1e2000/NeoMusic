@@ -21,42 +21,46 @@ nonisolated enum DownloadedAudioTags {
         var errorDescription: String? { message }
     }
 
+    private static let tagWritableExtensions: Set<String> = ["flac", "mp3"]
+
     @concurrent static func write(_ metadata: Metadata, to url: URL) async throws {
         try Task.checkCancellation()
-        var values: [String: [String]] = [:]
-        if !metadata.title.isEmpty { values["TITLE"] = [metadata.title] }
-        if !metadata.artist.isEmpty { values["ARTIST"] = [metadata.artist] }
-        if !metadata.album.isEmpty { values["ALBUM"] = [metadata.album] }
-        if !metadata.albumArtist.isEmpty { values["ALBUMARTIST"] = [metadata.albumArtist] }
-        if metadata.trackNumber > 0 { values["TRACKNUMBER"] = [String(metadata.trackNumber)] }
-        if metadata.discNumber > 0 { values["DISCNUMBER"] = [String(metadata.discNumber)] }
-        if let lyrics = metadata.lyrics, !lyrics.isEmpty { values["LYRICS"] = [lyrics] }
-        let document: [String: Any] = ["values": values]
-        var coverData: Data?
-        var coverMime: String?
-        if let image = metadata.artwork, image.count <= 20 * 1024 * 1024,
-           let source = CGImageSourceCreateWithData(image as CFData, nil),
-           CGImageSourceGetCount(source) > 0, let type = CGImageSourceGetType(source) as String?,
-           let mime = UTType(type)?.preferredMIMEType, mime.hasPrefix("image/") {
-            coverData = image
-            coverMime = mime
-        }
-        let json = String(decoding: try JSONSerialization.data(withJSONObject: document), as: UTF8.self)
-        try Task.checkCancellation()
-        _ = try url.path.withCString { path in
-            try json.withCString { data in
-                if let coverData, let coverMime {
-                    return try coverData.withUnsafeBytes { raw in
-                        try coverMime.withCString { mime in
-                            let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                            return try response(NMTagWriteBinary(path, data, ptr, coverData.count, mime))
+        if tagWritableExtensions.contains(url.pathExtension.lowercased()) {
+            var values: [String: [String]] = [:]
+            if !metadata.title.isEmpty { values["TITLE"] = [metadata.title] }
+            if !metadata.artist.isEmpty { values["ARTIST"] = [metadata.artist] }
+            if !metadata.album.isEmpty { values["ALBUM"] = [metadata.album] }
+            if !metadata.albumArtist.isEmpty { values["ALBUMARTIST"] = [metadata.albumArtist] }
+            if metadata.trackNumber > 0 { values["TRACKNUMBER"] = [String(metadata.trackNumber)] }
+            if metadata.discNumber > 0 { values["DISCNUMBER"] = [String(metadata.discNumber)] }
+            if let lyrics = metadata.lyrics, !lyrics.isEmpty { values["LYRICS"] = [lyrics] }
+            let document: [String: Any] = ["values": values]
+            var coverData: Data?
+            var coverMime: String?
+            if let image = metadata.artwork, image.count <= 20 * 1024 * 1024,
+               let source = CGImageSourceCreateWithData(image as CFData, nil),
+               CGImageSourceGetCount(source) > 0, let type = CGImageSourceGetType(source) as String?,
+               let mime = UTType(type)?.preferredMIMEType, mime.hasPrefix("image/") {
+                coverData = image
+                coverMime = mime
+            }
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: document), as: UTF8.self)
+            try Task.checkCancellation()
+            _ = try url.path.withCString { path in
+                try json.withCString { data in
+                    if let coverData, let coverMime {
+                        return try coverData.withUnsafeBytes { raw in
+                            try coverMime.withCString { mime in
+                                let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                                return try response(NMTagWriteBinary(path, data, ptr, coverData.count, mime))
+                            }
                         }
                     }
+                    return try response(NMTagWriteBinary(path, data, nil, 0, nil))
                 }
-                return try response(NMTagWriteBinary(path, data, nil, 0, nil))
             }
+            try Task.checkCancellation()
         }
-        try Task.checkCancellation()
         try await validate(url)
     }
 

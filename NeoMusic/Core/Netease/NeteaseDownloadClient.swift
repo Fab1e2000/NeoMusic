@@ -10,6 +10,7 @@ extension NeteaseMusicClient {
             let size: Int64?; let freeTrialInfo: Trial?
         }
         struct Response: Decodable { let data: Item? }
+        var fallbackSource: NeteaseDownloadSource?
         for candidate in quality.fallbacks {
             try Task.checkCancellation()
             let response: Response = try await read("/api/song/enhance/download/url/v1",
@@ -17,9 +18,18 @@ extension NeteaseMusicClient {
             guard let item = response.data, item.id == id, item.freeTrialInfo == nil,
                   let text = item.url, let url = Self.url(text), url.host != nil,
                   url.user == nil, url.password == nil,
-                  let type = item.type?.lowercased(), ["ncm", "mp3", "flac"].contains(type) else { continue }
+                  let type = item.type?.lowercased() else { continue }
             let resolvedQuality = NeteaseMusicQuality.resolveServerLevel(item.level, fileExtension: type, requested: candidate)
-            return .init(url: url, type: type, quality: resolvedQuality, size: item.size.flatMap { $0 > 0 ? $0 : nil })
+            let source = NeteaseDownloadSource(url: url, type: type, quality: resolvedQuality, size: item.size.flatMap { $0 > 0 ? $0 : nil })
+            if ["ncm", "mp3", "flac"].contains(type) {
+                return source
+            }
+            if fallbackSource == nil, ["m4a", "wav", "aac"].contains(type) {
+                fallbackSource = source
+            }
+        }
+        if let fallbackSource {
+            return fallbackSource
         }
         throw NeteaseDownloadError.unavailable
     }

@@ -844,6 +844,9 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 continue
             }
             if readStatus != FF_AUDIO_OK {
+                if !waitForBufferedDrainBeforeError(sessionID: sessionID) {
+                    continue
+                }
                 reportError(FFmpegAudioError.decodeFailed(readStatus), sessionID: sessionID)
                 return
             }
@@ -918,6 +921,42 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private func waitForBufferedDrainBeforeError(sessionID: UInt64) -> Bool {
+        let flags = ff_render_control_get_flags(renderControl)
+        let wantsPlay = (flags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
+        let currentState = FFmpegPlayerState(rawRenderState: ff_render_control_get_state(renderControl))
+        guard wantsPlay, currentState == .playing, ringBuffer.usedFrames > 0 else {
+            return isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID)
+        }
+
+        var lastUsed = ringBuffer.usedFrames
+        var lastDrainAt = ProcessInfo.processInfo.systemUptime
+        let stallTimeout: TimeInterval = 0.35
+
+        decodeCondition.lock()
+        defer { decodeCondition.unlock() }
+        while isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID) {
+            let curFlags = ff_render_control_get_flags(renderControl)
+            let curWantsPlay = (curFlags & FF_RENDER_FLAG_WANTS_PLAYING) != 0
+            let used = ringBuffer.usedFrames
+            if !curWantsPlay || used <= 0 {
+                break
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if used < lastUsed {
+                lastUsed = used
+                lastDrainAt = now
+            } else if now - lastDrainAt >= stallTimeout {
+                break
+            }
+            decodeCondition.wait(until: Date().addingTimeInterval(0.015))
+            decodeCondition.unlock()
+            drainRenderEvents(sessionID: sessionID)
+            decodeCondition.lock()
+        }
+        return isSessionActive(sessionID) && !hasPendingSeek(sessionID: sessionID)
     }
 
     private func isSessionActive(_ sessionID: UInt64) -> Bool {

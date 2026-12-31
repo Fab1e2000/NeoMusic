@@ -261,9 +261,26 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let wavOnlyClient = client([
             #"{"code":200,"data":{"id":12,"url":"https://example.com/song.wav","level":"standard","type":"wav","size":900}}"#
         ])
+        let wavSource = try await wavOnlyClient.downloadSource(id: 12, quality: .standard, credential: saved().credential)
+        XCTAssertEqual(wavSource.type, "wav")
+        XCTAssertEqual(wavSource.size, 900)
+
+        let m4aOnlyClient = client([
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.m4a","level":"lossless","type":"m4a","size":1200}}"#,
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.m4a","level":"exhigh","type":"m4a","size":1200}}"#,
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.m4a","level":"standard","type":"m4a","size":1200}}"#
+        ])
+        let m4aSource = try await m4aOnlyClient.downloadSource(id: 12, quality: .lossless, credential: saved().credential)
+        XCTAssertEqual(m4aSource.type, "m4a")
+        XCTAssertEqual(m4aSource.quality, .lossless)
+        XCTAssertEqual(m4aSource.size, 1200)
+
+        let oggOnlyClient = client([
+            #"{"code":200,"data":{"id":12,"url":"https://example.com/song.ogg","level":"standard","type":"ogg","size":400}}"#
+        ])
         do {
-            _ = try await wavOnlyClient.downloadSource(id: 12, quality: .standard, credential: saved().credential)
-            XCTFail("Expected non-TagLib-writable format to be rejected")
+            _ = try await oggOnlyClient.downloadSource(id: 12, quality: .standard, credential: saved().credential)
+            XCTFail("Expected unsupported ogg format to be rejected")
         } catch {
             XCTAssertEqual(error as? NeteaseDownloadError, .unavailable)
         }
