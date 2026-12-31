@@ -275,6 +275,36 @@ final class IPadNavigationTests: XCTestCase {
         }
     }
 
+    func testPlayerSurvivesBackground() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        device.orientation = .landscapeLeft
+        defer { device.orientation = original }
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-uiTestLocalPlayback"]
+        launchForSidebar(app)
+        let songs = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "歌曲")).firstMatch
+        if !songs.waitForExistence(timeout: 2) { app.buttons["ToggleSideBar"].tapWhenReady() }
+        songs.tapWhenReady()
+        app.buttons["library.track.PlaybackProbe.wav"].tapWhenReady()
+        app.buttons["mini.queue"].tapWhenReady()
+        let dismiss = app.buttons["player.dismiss"].firstMatch
+        dismiss.assertReady()
+        let empty = app.staticTexts["后面没有要播放的曲目了"].firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 8))
+        let frame = empty.frame
+        device.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        app.activate()
+        dismiss.assertReady()
+        XCTAssertTrue(empty.waitForExistence(timeout: 5))
+        XCTAssertEqual(empty.frame, frame)
+        dismiss.tapWhenReady()
+        app.buttons["mini.queue"].assertReady()
+    }
+
     func testSidebarSettingsSurviveRotationAndReopen() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
         continueAfterFailure = false
