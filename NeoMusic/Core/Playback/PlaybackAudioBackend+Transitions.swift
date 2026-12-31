@@ -84,6 +84,14 @@ extension PlaybackAudioBackend {
             }
             defer { finishTransfers() }
             do {
+                // Local decks open asynchronously. Reuse their duration before acquiring either analysis file.
+                if outgoing.url.isFileURL { try await self?.player.waitUntilReady() }
+                if next.url.isFileURL { try await self?.incoming.waitUntilReady() }
+                guard !Task.isCancelled, self?.planID == id else { return }
+                if (self?.player.playbackDuration ?? 0) > AutoMixPCMReader.maxAnalysisDuration ||
+                    (self?.incoming.playbackDuration ?? 0) > AutoMixPCMReader.maxAnalysisDuration {
+                    throw AutoMixAnalysisError.trackTooLong
+                }
                 let nextFile = try await next.autoMixSource?.acquire(gate)
                 try Task.checkCancellation()
                 let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire(gate) }
@@ -118,6 +126,11 @@ extension PlaybackAudioBackend {
                 self.emitSnapshot(force: true)
             } catch {
                 guard !Task.isCancelled, let self, self.planID == id else { return }
+                if case AutoMixAnalysisError.trackTooLong = error {
+                    self.autoMixStatus = "长音频使用常规衔接。"
+                    self.emitSnapshot(force: true)
+                    return
+                }
                 AppLogger.failure(AppLogger.playback, "automix.plan", error: error)
                 self.autoMixStatus = "本次规划不可用，使用常规衔接。"
                 self.emitSnapshot(force: true)

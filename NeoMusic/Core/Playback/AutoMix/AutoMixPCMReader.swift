@@ -57,6 +57,10 @@ nonisolated private final class ConverterInput: @unchecked Sendable {
 }
 
 nonisolated final class AutoMixPCMReader {
+    // Two tracks can be analyzed concurrently. Limit each mono Float32 buffer to ~76 MiB.
+    static let maxAnalysisDuration: TimeInterval = 15 * 60
+    private static let maxAnalysisSamples = Int(maxAnalysisDuration * AutoMixBeatSpectrogram.sampleRate)
+
     let duration: TimeInterval
     private let converter: AVAudioConverter
     private let input: ConverterInput
@@ -126,11 +130,15 @@ nonisolated final class AutoMixPCMReader {
             throw AutoMixAnalysisError.invalidAudioBuffer
         }
         let duration = Double(file.length) / source.sampleRate
+        let expectedSamples = ceil(duration * targetSampleRate)
+        guard duration <= maxAnalysisDuration, expectedSamples <= Double(maxAnalysisSamples) else {
+            throw AutoMixAnalysisError.trackTooLong
+        }
         converter.downmix = true
         let input = ConverterInput(file: file, buffer: inputBuffer)
 
         var samples: [Float] = []
-        samples.reserveCapacity(Int(ceil(duration * targetSampleRate)) + 1024)
+        samples.reserveCapacity(min(Int(expectedSamples) + 1024, maxAnalysisSamples))
         var ended = false
         while !ended {
             try Task.checkCancellation()
@@ -145,6 +153,7 @@ nonisolated final class AutoMixPCMReader {
             ended = status == .endOfStream
             let count = Int(output.frameLength)
             if count > 0 {
+                guard count <= maxAnalysisSamples - samples.count else { throw AutoMixAnalysisError.trackTooLong }
                 samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
             } else if !ended {
                 break

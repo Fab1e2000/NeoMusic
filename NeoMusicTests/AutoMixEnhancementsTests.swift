@@ -500,6 +500,47 @@ final class AutoMixEnhancementsTests: XCTestCase {
     }
 
     @MainActor
+    func testLongAudioSkipsAutoMixOnEitherDeckAndResumesForNormalSongs() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let short = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("short.wav"), seconds: 5)
+        let long = root.appendingPathComponent("long.wav")
+        // Write a second at a time so the fixture itself never allocates a full track.
+        do {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000))
+            buffer.frameLength = buffer.frameCapacity
+            buffer.floatChannelData![0].initialize(repeating: 0, count: Int(buffer.frameLength))
+            let file = try AVAudioFile(forWriting: long, settings: format.settings)
+            for _ in 0...900 { try file.write(from: buffer) }
+        }
+        XCTAssertThrowsError(try AutoMixPCMReader.readFullMono(url: long)) { error in
+            XCTAssertEqual(error as? AutoMixAnalysisError, .trackTooLong)
+        }
+        XCTAssertEqual(try AutoMixPCMReader.readFullMono(url: short).duration, 5, accuracy: 0.01)
+
+        let backend = PlaybackAudioBackend { _, current, _, next, _ in
+            XCTAssertEqual(current, short)
+            XCTAssertEqual(next, short)
+            return .init(kind: .fallback, outgoingStartTime: 3, incomingStartTime: 0, duration: 2,
+                         outgoingEndPlaybackRate: 1, incomingStartPlaybackRate: 1)
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = true
+        for (first, second, expected) in [(long, short, "长音频"), (short, short, "交叉淡化"),
+                                          (short, long, "长音频"), (short, short, "交叉淡化")] {
+            engine.load(url: first, nextURL: second, songID: "first", nextSongID: "second")
+            for _ in 0..<100 where engine.autoMixStatus?.contains(expected) != true {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(engine.autoMixStatus?.contains(expected) == true, engine.autoMixStatus ?? "nil")
+            XCTAssertNil(engine.error)
+            XCTAssertTrue(engine.autoMixEnabled)
+        }
+    }
+
+    @MainActor
     func testAutoMixSkipsSelfRepeatAndSameSongTransitions() async throws {
         actor PlanCounter {
             var count = 0

@@ -221,7 +221,7 @@ nonisolated struct AnalyzedSong: Codable, Sendable {
 }
 
 nonisolated enum AutoMixAnalysisError: Error {
-    case modelMissing, invalidModelOutput, invalidAudioBuffer, unsupportedFile, noPlan, graphUnavailable
+    case modelMissing, invalidModelOutput, invalidAudioBuffer, unsupportedFile, trackTooLong, noPlan, graphUnavailable
 }
 
 nonisolated private final class SendableMLModel: @unchecked Sendable {
