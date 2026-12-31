@@ -658,110 +658,10 @@ extension LyricsDocument {
     }
 
     private static func creditRowIndices(in tokens: [ParsedLineTokens]) -> Set<Int> {
-        let timedIndices = tokens.indices.filter {
-            let token = tokens[$0]
-            return !token.metadataOnly && !token.times.isEmpty && !token.remainder.isEmpty
-        }
-        guard !timedIndices.isEmpty else { return [] }
-        var credits = Set<Int>()
-        for index in timedIndices {
-            if isCreditText(tokens[index].remainder, strictOnly: false) {
-                credits.insert(index)
-            } else {
-                break
-            }
-        }
-        for index in timedIndices.reversed() {
-            if isCreditText(tokens[index].remainder, strictOnly: false) {
-                credits.insert(index)
-            } else {
-                break
-            }
-        }
-        for index in timedIndices where !credits.contains(index) {
-            if isCreditText(tokens[index].remainder, strictOnly: true) {
-                credits.insert(index)
-            }
-        }
-        return credits
+        let rows = tokens.indices.filter { !tokens[$0].metadataOnly && !tokens[$0].times.isEmpty }
+        let hidden = hiddenLyricRows(rows.map { tokens[$0].remainder })
+        return Set(hidden.map { rows[$0] })
     }
-
-    private static func isCreditText(_ rawText: String, strictOnly: Bool) -> Bool {
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        let lower = text.lowercased()
-        if creditCopyrightMarkers.contains(where: { lower.contains($0) }) { return true }
-        guard let (rolePart, valuePart) = splitCreditRoleAndValue(text), !valuePart.isEmpty else { return false }
-        let normalizedRole = rolePart.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedRole.isEmpty else { return false }
-        if isRecognizedCreditRole(normalizedRole, strictOnly: strictOnly) { return true }
-        let separators = CharacterSet(charactersIn: "/／、&+·,，")
-        let parts = normalizedRole
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard parts.count >= 2 else { return false }
-        return parts.allSatisfy { isRecognizedCreditRole($0, strictOnly: strictOnly) }
-    }
-
-    private static func splitCreditRoleAndValue(_ text: String) -> (role: String, value: String)? {
-        if let index = text.firstIndex(where: { $0 == "：" || $0 == ":" }) {
-            let role = String(text[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = String(text[text.index(after: index)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !role.isEmpty, role.count <= 28 { return (role, value) }
-        }
-        if let range = text.range(of: " by ", options: .caseInsensitive) {
-            let role = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !role.isEmpty, role.count <= 28 { return (role, value) }
-        }
-        return nil
-    }
-
-    private static func isRecognizedCreditRole(_ role: String, strictOnly: Bool) -> Bool {
-        if strictCreditRoles.contains(role) { return true }
-        return !strictOnly && edgeCreditRoles.contains(role)
-    }
-
-    private static let creditCopyrightMarkers: [String] = [
-        "未经著作权人许可", "未经许可", "未经授权", "不得翻唱", "不得以任何方式",
-        "本歌曲来自", "版权所有", "版权归", "纯音乐，请欣赏", "此歌曲为没有填词的纯音乐",
-        "all rights reserved"
-    ]
-
-    private static let strictCreditRoles: Set<String> = [
-        "作词", "作曲", "编曲", "词曲", "作词人", "作曲人", "编曲人",
-        "制作人", "制作", "联合制作人", "执行制作人", "配唱制作人", "音乐制作", "音乐制作人",
-        "监制", "执行监制", "总监制", "音乐总监", "艺术总监", "制作统筹", "艺人统筹", "项目统筹", "统筹",
-        "出品", "出品人", "出品方", "发行", "发行方", "企划", "总策划", "策划", "文案", "宣发", "宣传", "营销", "推广",
-        "录音", "录音师", "录音室", "录音棚", "人声录音", "人声录音师", "人声录音室",
-        "混音", "混音师", "混音室", "混音棚", "混音工程", "混音工程师",
-        "母带", "母带师", "母带处理", "母带工程", "母带工程师", "母带后期", "母带后期处理",
-        "和声", "和声编写", "和声演唱", "和声设计", "合声", "合声编写", "伴唱", "配唱",
-        "人声编辑", "音频编辑", "修音", "声乐指导",
-        "弦乐", "弦乐编写", "弦乐监制", "弦乐团", "管弦乐", "管乐", "铜管",
-        "吉他", "电吉他", "木吉他", "箱琴", "贝斯", "电贝斯", "鼓", "架子鼓", "打击乐",
-        "钢琴", "键盘", "合成器", "大提琴", "小提琴", "中提琴", "低音提琴",
-        "视觉", "视觉设计", "封面", "封面设计", "平面设计", "美工",
-        "版权", "词曲版权", "版权运营", "鸣谢", "特别鸣谢",
-        "翻译", "歌词翻译", "歌词制作", "滚动歌词", "lrc", "lrc制作", "op", "sp", "op/sp",
-        "lyrics", "lyric", "lyricist", "words",
-        "composer", "composed", "composition", "music",
-        "arranger", "arranged", "arrangement",
-        "producer", "produced", "executive producer", "co-producer", "vocal producer",
-        "mix", "mixed", "mixing", "mixing engineer",
-        "master", "mastered", "mastering", "mastering engineer",
-        "recording", "recorded", "recording engineer", "recording studio", "studio",
-        "vocals", "vocal", "backing vocals", "background vocals", "chorus",
-        "written", "writer", "songwriter",
-        "copyright", "publisher", "publishing", "label", "distributor"
-    ]
-
-    private static let edgeCreditRoles: Set<String> = [
-        "词", "曲", "编", "唱", "演唱", "原唱", "翻唱", "歌手", "艺人",
-        "歌名", "歌曲", "专辑", "合音", "主唱",
-        "singer", "artist", "song", "album", "title", "by"
-    ]
 
     // Empty spans between two timestamps encode a rest, not a longer sung word.
     // Supports standard A2 enhanced LRC forms: optional opening tag (using line start)
@@ -1253,16 +1153,19 @@ extension LyricsDocument {
         // When LRC uses compressed multi-timestamp rows, merges multiple YRC phrases into one line,
         // or carries a drifted/corrupted line clock alongside a complete official YRC stream,
         // prefer the unified standalone YRC timeline (with ytlrc translation) over a split hybrid clock.
-        let yrcCoversMostOfSong = fallbackEntries.count >= 4
-            && fallbackEntries.count * 10 >= originalSungCount * 9
+        // Count sung rows on both clocks. Keep all original YRC spans for standalone rendering.
+        let yrcTexts = fallbackEntries.map { $0.spans.map(\.text).joined() }
+        let yrcSungCount = yrcTexts.count - hiddenLyricRows(yrcTexts).count
+        let yrcCoversMostOfSong = yrcSungCount >= 4
+            && yrcSungCount * 10 >= originalSungCount * 9
         let hybridClockIsUnreliable = yrcCoversMostOfSong && (
-            matchedLines < min(fallbackEntries.count, originalSungCount)
+            matchedLines < min(yrcSungCount, originalSungCount)
                 || hasDuplicateOriginalTimestamp
                 || hasOutOfOrderTimestamp
                 || maxMatchedDriftMS > maxReliableHybridDriftMS
         )
         let isStructurallyIncompatible = matchedLines == 0
-            || (fallbackEntries.count >= 4 && matchedLines * 2 < fallbackEntries.count)
+            || (yrcSungCount >= 4 && matchedLines * 2 < yrcSungCount)
         if !fallbackEntries.isEmpty && (isStructurallyIncompatible || hybridClockIsUnreliable) {
             let preserved = isStructurallyIncompatible ? [] : unmatchedSungEntries
             let fallback = buildStandaloneFallback(

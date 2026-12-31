@@ -119,6 +119,10 @@ extension LyricsDocument {
 }
 
 extension LyricsDocument {
+    nonisolated static func hiddenLyricRows(_ texts: [String]) -> Set<Int> {
+        LyricsCreditFilter.creditLineIndices(inTexts: texts)
+    }
+
     var playerLyrics: PlayerLyrics {
         PlayerLyrics(lines: lines.map {
             PlayerLyricLine(id: $0.id, time: $0.time, text: $0.text, translation: $0.translation)

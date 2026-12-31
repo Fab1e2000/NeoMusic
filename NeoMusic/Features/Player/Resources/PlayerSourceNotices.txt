@@ -51,3 +51,13 @@ solver (https://github.com/pushkine, MIT). Combined with NeoMusic's GNU GPL v3.0
 code as permitted by Section 13 of both GNU GPL v3.0 and GNU AGPL v3.0. Full
 MelismaKit NOTICE and GNU AGPL v3.0 license text accompany this application in
 ThirdPartyLicenses.txt.
+
+NeriPlayer — lyric credit and notice filtering (GPL-3.0)
+Upstream: https://github.com/cwuom/NeriPlayer/tree/8b6764d71682d5d51554f07d2380915e7720ffc9/modules/lyrics
+Authors: cwuom and NeriPlayer contributors
+Sources: src/main/java/moe/ouom/neriplayer/lyrics/parser/LyricCreditFilter.kt
+         src/test/java/moe/ouom/neriplayer/lyrics/parser/LyricCreditFilterTest.kt
+Modified 2026-12-31. FrontAMPlayer adapts the Kotlin rules, dictionaries,
+regular expressions and regression cases to Swift. Filtering uses original
+row indices and additionally recognizes NetEase JSON metadata. NeoMusic
+uses the same rules during timing alignment. See GPL-3.0.txt.

@@ -4,6 +4,51 @@ import UIKit
 @testable import NeoMusic
 
 final class TimedLyricsTests: XCTestCase {
+    // Adapted 2026-12-31 from NeriPlayer LyricCreditFilterTest.kt (GPL-3.0).
+    func testCreditFilteringAcrossTimedFormatsKeepsOriginalLines() {
+        let documents = [
+            LyricsDocument.parse("[00:00.00]<00:00.00>作词：<00:00.50>甲\n[00:05.00]<00:05.00>正<00:05.50>文"),
+            LyricsDocument.parse(LyricsDocument.augment("", yrc: """
+            [0,1000](0,500,0)录音工程(500,500,0)：甲
+            [1000,1000](1000,500,0)混音工程(1500,500,0)：乙
+            [5000,1000](5000,500,0)正(5500,500,0)文
+            """)),
+            LyricsDocument.parseTTML("""
+            <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+            <p begin="0s" end="1s"><span begin="0s" end="1s">作词：甲</span></p>
+            <p begin="5s" end="6s"><span begin="5s" end="6s">正文</span></p>
+            </div></body></tt>
+            """)
+        ]
+        for document in documents {
+            let lines = document.playerLyrics.lines
+            XCTAssertTrue(lines.contains { $0.text.contains("：") })
+            let hidden = LyricsDocument.hiddenLyricRows(lines.map(\.text))
+            XCTAssertEqual(lines.indices.filter { !hidden.contains($0) }.map { lines[$0].text }, ["正文"])
+        }
+    }
+
+    func testCompoundAndUnknownCreditsDoNotChangeClockSelection() {
+        let original = """
+        [00:00.00]标题 - 歌手
+        [00:00.00]录音工程：甲
+        [00:00.00]声音顾问：乙
+        [00:00.00]混音工程：丙
+        [00:05.00]正文
+        [00:08.00]尾句
+        """
+        let yrc = """
+        [0,1000](0,1000,0)录音工程：甲
+        [1000,1000](1000,1000,0)声音顾问：乙
+        [2000,1000](2000,1000,0)混音工程：丙
+        [5000,1000](5000,500,0)正(5500,500,0)文
+        [8000,1000](8000,500,0)尾(8500,500,0)句
+        """
+        let result = LyricsDocument.augmentWithClock(original, yrc: yrc)
+        XCTAssertEqual(result.clock, .originalLRC)
+        XCTAssertTrue(result.text.contains("标题 - 歌手"))
+    }
+
     func testYRCThroughDownloadAndPlayer() throws {
         let original = "[00:01.00]春风\n[00:02.00]无时间"
         let yrc = "[1010,950](1010,210,0)春(1500,460,0)风"
