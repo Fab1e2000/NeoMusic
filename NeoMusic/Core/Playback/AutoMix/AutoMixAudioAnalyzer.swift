@@ -1,4 +1,5 @@
-// Adapted from MeloX (GPL-3.0). See AutoMixNotices.txt.
+// Core ML Beat This! + Open-Unmix audio analysis for NeoMusic AutoMix.
+// Musical key estimation adapted from MeloX (GPL-3.0); beat/vocal tracking adapted from BitChord (GPL-3.0). See AutoMixNotices.txt.
 import CoreML
 import Foundation
 
@@ -6,6 +7,26 @@ nonisolated struct AutoMixSpectralProfile: Sendable {
     let low: Float
     let mid: Float
     let high: Float
+}
+
+nonisolated struct AutoMixBeatSide: Codable, Equatable, Sendable {
+    let beats: [TimeInterval]
+    let downbeats: [TimeInterval]
+    let bpm: Double
+    let confidence: Double
+}
+
+nonisolated struct AutoMixCurveWindow: Codable, Equatable, Sendable {
+    let startTime: TimeInterval
+    let frameRate: Double
+    let values: [Float]
+
+    var endTime: TimeInterval { startTime + Double(values.count) / frameRate }
+}
+
+nonisolated struct AutoMixEnergySample: Codable, Equatable, Sendable {
+    let time: TimeInterval
+    let energy: Double
 }
 
 nonisolated struct AutoMixMusicalKey: Codable, Equatable, Sendable {
@@ -30,6 +51,22 @@ nonisolated struct AutoMixMusicalKey: Codable, Equatable, Sendable {
         let ringDistance = min(step, 12 - step)
         let modeDistance = isMajor == other.isMajor ? 0 : 1
         return ringDistance + modeDistance
+    }
+
+    /// BitChord Camelot compatibility score: 3 same key, 2.5 neighbor or relative, 1 two steps, 0 clash.
+    func camelotScore(to other: AutoMixMusicalKey) -> Double {
+        let a = camelotNumber
+        let b = other.camelotNumber
+        let dist = min((a - b + 12) % 12, (b - a + 12) % 12)
+        if isMajor == other.isMajor {
+            switch dist {
+            case 0: return 3.0
+            case 1: return 2.5
+            case 2: return 1.0
+            default: return 0.0
+            }
+        }
+        return dist == 0 ? 2.5 : 0.0
     }
 
     static func estimate(from chroma: [Double]) -> AutoMixMusicalKey? {
@@ -57,7 +94,7 @@ nonisolated struct AutoMixMusicalKey: Codable, Equatable, Sendable {
             }
         }
 
-        guard bestCorrelation.isFinite, bestCorrelation > 0.35 else { return nil }
+        guard bestCorrelation.isFinite, bestCorrelation > 0.25 else { return nil }
         return AutoMixMusicalKey(
             pitchClass: bestPitchClass,
             isMajor: bestIsMajor,
@@ -105,6 +142,13 @@ nonisolated struct AutoMixTrackAnalysis: Codable, Equatable, Sendable {
     let modelBeatActivations: [Float]
     let modelDownbeatActivations: [Float]
     var musicalKey: AutoMixMusicalKey? = nil
+    var headBeats: AutoMixBeatSide? = nil
+    var tailBeats: AutoMixBeatSide? = nil
+    var vocalWindows: [AutoMixCurveWindow] = []
+    var levelWindows: [AutoMixCurveWindow] = []
+    var energyCurve: [AutoMixEnergySample] = []
+    var introEndTime: TimeInterval = 0
+    var outroStartTime: TimeInterval = 0
 
     func energy(at absoluteTime: TimeInterval) -> Float { value(in: normalizedEnergy, at: absoluteTime) }
 
@@ -187,55 +231,449 @@ nonisolated private final class SendableMLModel: @unchecked Sendable {
 
 actor AutoMixAudioAnalyzer {
     static let shared = AutoMixAudioAnalyzer()
-    private var model: SendableMLModel?
+    private var beatModel: SendableMLModel?
+    private var vocalModel: SendableMLModel?
 
     static func analyzeLocalFile(_ url: URL) async throws -> AnalyzedSong {
-        let box = try await shared.loadModel()
-        return try await analyzeConcurrently(url, box: box)
+        let beatBox = try await shared.loadBeatModel()
+        let vocalBox = try? await shared.loadVocalModel()
+        return try await analyzeConcurrently(url, beatBox: beatBox, vocalBox: vocalBox)
     }
 
     @concurrent
-    private static func analyzeConcurrently(_ url: URL, box: SendableMLModel) async throws -> AnalyzedSong {
-        let model = box.model
-        let reader = try AutoMixPCMReader(url: url)
-        let featureExtractor = try BeatNetFeatureExtractor()
-        let expectedCount = BeatNetFeatureExtractor.frameCount * BeatNetFeatureExtractor.featureCount
-        let inputArray = try MLMultiArray(
-            shape: [
-                1, NSNumber(value: BeatNetFeatureExtractor.frameCount),
-                NSNumber(value: BeatNetFeatureExtractor.featureCount),
-            ], dataType: .float32)
-        let inputPointer = inputArray.dataPointer.bindMemory(to: Float.self, capacity: expectedCount)
-        let provider = try MLDictionaryFeatureProvider(dictionary: ["features": inputArray])
-
-        var sampleBuffer: [Float] = []
-        sampleBuffer.reserveCapacity(BeatNetFeatureExtractor.sampleRate * Int(BeatNetFeatureExtractor.windowDuration))
-        var segments: [AutoMixTrackAnalysis] = []
-        var trackChroma = [Double](repeating: 0, count: 12)
-        while try reader.nextWindow(into: &sampleBuffer) {
-            try Task.checkCancellation()
-            let start = Double(segments.count) * BeatNetFeatureExtractor.windowDuration
-            let features = try featureExtractor.extract(from: sampleBuffer, intoFeatureBuffer: inputPointer)
-            guard features.validFrameCount > 0 else { break }
-            if features.chromaTotals.count == 12 {
-                for i in 0..<12 { trackChroma[i] += features.chromaTotals[i] }
-            }
-            try Task.checkCancellation()
-            let (beats, downbeats) = try activations(from: model, provider: provider)
-            segments.append(BeatNetTemporalDecoder.decode(
-                beatActivations: beats, downbeatActivations: downbeats,
-                energy: features.normalizedEnergy, loudnessDecibels: features.loudnessDecibels,
-                lowFrequencyRatios: features.lowFrequencyRatios, midFrequencyRatios: features.midFrequencyRatios,
-                highFrequencyRatios: features.highFrequencyRatios, spectralNovelty: features.spectralNovelty,
-                regionStart: start, validFrameCount: features.validFrameCount))
-        }
-        guard !segments.isEmpty else { throw AutoMixAnalysisError.invalidAudioBuffer }
+    private static func analyzeConcurrently(
+        _ url: URL,
+        beatBox: SendableMLModel,
+        vocalBox: SendableMLModel?
+    ) async throws -> AnalyzedSong {
         try Task.checkCancellation()
-        var merged = mergeFullTrackSegments(segments, duration: reader.duration)
-        merged.musicalKey = AutoMixMusicalKey.estimate(from: trackChroma)
-        return AnalyzedSong(duration: reader.duration, track: merged)
+        let (mono22k, duration) = try AutoMixPCMReader.readFullMono(url: url, targetSampleRate: AutoMixBeatSpectrogram.sampleRate)
+        try Task.checkCancellation()
+
+        // 1. Beat This! over opening 60s and closing 60s
+        let beatWindowSec = 60.0
+        let beatWindowSamples = Int(beatWindowSec * AutoMixBeatSpectrogram.sampleRate)
+        let headSlice = Array(mono22k.prefix(min(mono22k.count, beatWindowSamples)))
+        let headBeats = try runBeatThis(model: beatBox.model, mono22k: headSlice, offsetSeconds: 0.0)
+        try Task.checkCancellation()
+
+        let tailStartSec = max(0.0, duration - beatWindowSec)
+        let tailStartIdx = min(mono22k.count, Int(tailStartSec * AutoMixBeatSpectrogram.sampleRate))
+        let tailBeats: AutoMixBeatSide?
+        if tailStartIdx == 0 {
+            tailBeats = headBeats
+        } else {
+            let tailSlice = Array(mono22k[tailStartIdx...])
+            tailBeats = try runBeatThis(model: beatBox.model, mono22k: tailSlice, offsetSeconds: tailStartSec)
+        }
+        try Task.checkCancellation()
+
+        // 2. Open-Unmix vocals over opening 44s (2x22s) and closing 66s (3x22s)
+        var vocalWindows: [AutoMixCurveWindow] = []
+        if let vocalBox {
+            let vWinSec = 22.0
+            var ranges: [(Double, Double)] = []
+            for s in [0.0, 22.0] where s < duration - 2.0 {
+                ranges.append((s, min(duration, s + vWinSec)))
+            }
+            for k in [3, 2, 1] {
+                let s = max(0.0, duration - Double(k) * vWinSec)
+                let e = min(duration, s + vWinSec)
+                if e - s > 2.0 && !ranges.contains(where: { abs($0.0 - s) < 1.0 }) {
+                    ranges.append((s, e))
+                }
+            }
+            ranges.sort { $0.0 < $1.0 }
+            for (rs, re) in ranges {
+                try Task.checkCancellation()
+                if let (left, right) = try? AutoMixPCMReader.readStereoWindow(
+                    url: url, startSeconds: rs, durationSeconds: re - rs,
+                    targetSampleRate: AutoMixVocalSpectrogram.sampleRate
+                ), let curve = try runVocalModel(model: vocalBox.model, left: left, right: right) {
+                    vocalWindows.append(AutoMixCurveWindow(
+                        startTime: rs,
+                        frameRate: AutoMixVocalSpectrogram.frameRate,
+                        values: curve
+                    ))
+                }
+            }
+        }
+        try Task.checkCancellation()
+
+        // 3. Whole-track 10 Hz level curve, 50 Hz loudness/energy curves, 240-pt energyCurve, intro/outro, and key
+        let levelWindow = computeLevelWindow(mono22k: mono22k, sampleRate: AutoMixBeatSpectrogram.sampleRate)
+        let (loudness50Hz, energy50Hz) = compute50HzCurves(mono22k: mono22k, sampleRate: AutoMixBeatSpectrogram.sampleRate)
+        let (energyCurve, introEndTime, outroStartTime) = computeEnergyStructure(mono22k: mono22k, duration: duration)
+        let musicalKey = AutoMixChromaExtractor.estimateKey(mono22k: mono22k)
+
+        let primary = tailBeats ?? headBeats
+        let bpm = primary?.bpm ?? 0
+        let confidence = primary?.confidence ?? 0
+        let beats = mergeSideTimes(head: headBeats?.beats ?? [], tail: tailBeats?.beats ?? [])
+        let downbeats = mergeSideTimes(head: headBeats?.downbeats ?? [], tail: tailBeats?.downbeats ?? [])
+
+        let track = AutoMixTrackAnalysis(
+            bpm: bpm,
+            confidence: confidence,
+            beats: beats,
+            downbeats: downbeats,
+            regionStart: 0,
+            normalizedEnergy: energy50Hz,
+            loudnessDecibels: loudness50Hz,
+            lowFrequencyRatios: [],
+            midFrequencyRatios: [],
+            highFrequencyRatios: [],
+            spectralNovelty: [],
+            modelBeatActivations: [],
+            modelDownbeatActivations: [],
+            musicalKey: musicalKey,
+            headBeats: headBeats,
+            tailBeats: tailBeats,
+            vocalWindows: vocalWindows,
+            levelWindows: levelWindow.map { [$0] } ?? [],
+            energyCurve: energyCurve,
+            introEndTime: introEndTime,
+            outroStartTime: outroStartTime
+        )
+        return AnalyzedSong(duration: duration, track: track)
     }
 
+    // MARK: - Core ML Model Loading
+
+    private func loadBeatModel() throws -> SendableMLModel {
+        if let beatModel { return beatModel }
+        guard let url = Bundle.main.url(forResource: "BeatThis", withExtension: "mlmodelc") else {
+            throw AutoMixAnalysisError.modelMissing
+        }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        let loaded = SendableMLModel(try MLModel(contentsOf: url, configuration: config))
+        beatModel = loaded
+        return loaded
+    }
+
+    private func loadVocalModel() throws -> SendableMLModel {
+        if let vocalModel { return vocalModel }
+        guard let url = Bundle.main.url(forResource: "VocalsUMXHQ", withExtension: "mlmodelc") else {
+            throw AutoMixAnalysisError.modelMissing
+        }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        let loaded = SendableMLModel(try MLModel(contentsOf: url, configuration: config))
+        vocalModel = loaded
+        return loaded
+    }
+
+    // MARK: - Beat This! Inference & Peak Picking
+
+    private static func runBeatThis(
+        model: MLModel,
+        mono22k: [Float],
+        offsetSeconds: TimeInterval
+    ) throws -> AutoMixBeatSide? {
+        guard let spec = AutoMixBeatSpectrogram.compute(mono22k: mono22k), spec.frames > 0 else { return nil }
+        let chunkFrames = AutoMixBeatSpectrogram.chunkFrames
+        let border = AutoMixBeatSpectrogram.borderFrames
+        let mels = AutoMixBeatSpectrogram.melCount
+        let stride = chunkFrames - 2 * border
+
+        var beatLogits = [Float](repeating: -10, count: spec.frames)
+        var downbeatLogits = [Float](repeating: -10, count: spec.frames)
+
+        let inputArray = try MLMultiArray(
+            shape: [1, NSNumber(value: chunkFrames), NSNumber(value: mels)],
+            dataType: .float32
+        )
+        let inputPtr = inputArray.dataPointer.bindMemory(to: Float.self, capacity: chunkFrames * mels)
+        let provider = try MLDictionaryFeatureProvider(dictionary: ["input_spectrogram": inputArray])
+
+        var start = 0
+        while start < spec.frames {
+            try Task.checkCancellation()
+            let length = min(chunkFrames, spec.frames - start)
+            if length <= 2 * border && start > 0 { break }
+
+            inputPtr.initialize(repeating: 0, count: chunkFrames * mels)
+            spec.values.withUnsafeBufferPointer { buf in
+                inputPtr.update(from: buf.baseAddress! + start * mels, count: length * mels)
+            }
+
+            let prediction = try model.prediction(from: provider)
+            guard let beatArr = prediction.featureValue(for: "beat")?.multiArrayValue,
+                  let downbeatArr = prediction.featureValue(for: "downbeat")?.multiArrayValue else {
+                throw AutoMixAnalysisError.invalidModelOutput
+            }
+
+            let keepFrom = start == 0 ? 0 : border
+            let keepTo = (start + length >= spec.frames) ? length : (length - border)
+            let bValues = read1DMultiArray(beatArr, count: length)
+            let dValues = read1DMultiArray(downbeatArr, count: length)
+            for idx in keepFrom..<keepTo {
+                let target = start + idx
+                if target < spec.frames {
+                    beatLogits[target] = bValues[idx]
+                    downbeatLogits[target] = dValues[idx]
+                }
+            }
+            if start + length >= spec.frames { break }
+            start += stride
+        }
+
+        let fps = AutoMixBeatSpectrogram.frameRate
+        let beatFrames = pickPeaks(beatLogits)
+        let beats = beatFrames.map { $0 / fps + offsetSeconds }
+        guard beats.count >= 8 else { return nil }
+        let bpm = tempoFromBeats(beats)
+        guard bpm > 0 else { return nil }
+
+        let rawDownbeats = pickPeaks(downbeatLogits).map { $0 / fps + offsetSeconds }
+        var downbeatSet: [TimeInterval] = []
+        for t in rawDownbeats {
+            if let snapped = beats.min(by: { abs($0 - t) < abs($1 - t) }) {
+                if !downbeatSet.contains(where: { abs($0 - snapped) < 1e-6 }) {
+                    downbeatSet.append(snapped)
+                }
+            }
+        }
+        downbeatSet.sort()
+
+        let peakLogits = beatFrames.map { frame -> Double in
+            let idx = min(max(Int(frame.rounded()), 0), beatLogits.count - 1)
+            return Double(beatLogits[idx])
+        }
+        let confidence = gridConfidence(beats: beats, peakLogits: peakLogits)
+        return AutoMixBeatSide(beats: beats, downbeats: downbeatSet, bpm: bpm, confidence: confidence)
+    }
+
+    private static func read1DMultiArray(_ array: MLMultiArray, count: Int) -> [Float] {
+        let n = min(count, array.count)
+        var out = [Float](repeating: 0, count: n)
+        switch array.dataType {
+        case .float32:
+            let ptr = array.dataPointer.bindMemory(to: Float.self, capacity: array.count)
+            for i in 0..<n { out[i] = ptr[i] }
+        case .float16:
+            let ptr = array.dataPointer.bindMemory(to: Float16.self, capacity: array.count)
+            for i in 0..<n { out[i] = Float(ptr[i]) }
+        case .double:
+            let ptr = array.dataPointer.bindMemory(to: Double.self, capacity: array.count)
+            for i in 0..<n { out[i] = Float(ptr[i]) }
+        default:
+            for i in 0..<n { out[i] = array[i].floatValue }
+        }
+        return out
+    }
+
+    nonisolated static func pickPeaks(_ logits: [Float]) -> [Double] {
+        let half = 3
+        let n = logits.count
+        var peaks: [Int] = []
+        for i in 0..<n {
+            let v = logits[i]
+            if v <= 0 { continue }
+            var isMax = true
+            let lo = max(0, i - half)
+            let hi = min(n - 1, i + half)
+            for j in lo...hi where logits[j] > v {
+                isMax = false
+                break
+            }
+            if isMax { peaks.append(i) }
+        }
+        var deduped: [Int] = []
+        var idx = 0
+        while idx < peaks.count {
+            var mean = Double(peaks[idx])
+            var count = 1
+            while idx + 1 < peaks.count && Double(peaks[idx + 1]) - mean <= 1.0 {
+                idx += 1
+                count += 1
+                mean += (Double(peaks[idx]) - mean) / Double(count)
+            }
+            deduped.append(Int(mean.rounded()))
+            idx += 1
+        }
+        return deduped.map { frame in
+            guard frame > 0, frame + 1 < n else { return Double(frame) }
+            let left = Double(logits[frame - 1])
+            let centre = Double(logits[frame])
+            let right = Double(logits[frame + 1])
+            let denom = left - 2 * centre + right
+            guard abs(denom) > 1e-9 else { return Double(frame) }
+            let delta = min(max(0.5 * (left - right) / denom, -0.5), 0.5)
+            return Double(frame) + delta
+        }
+    }
+
+    nonisolated static func tempoFromBeats(_ beats: [Double]) -> Double {
+        guard beats.count >= 8 else { return 0 }
+        let gaps = zip(beats, beats.dropFirst()).map { $1 - $0 }
+        let rough = median(gaps)
+        guard rough > 0 else { return 0 }
+        let kept = gaps.filter { abs($0 - rough) <= rough * 0.2 }
+        let interval = median(kept.count >= 4 ? kept : gaps)
+        guard interval > 0 else { return 0 }
+        let bpm = 60.0 / interval
+        return (40.0...220.0).contains(bpm) ? bpm : 0
+    }
+
+    nonisolated static func gridConfidence(beats: [Double], peakLogits: [Double]) -> Double {
+        guard beats.count >= 8 else { return 0 }
+        let gaps = zip(beats, beats.dropFirst()).map { $1 - $0 }
+        let interval = median(gaps)
+        guard interval > 0 else { return 0 }
+        let regular = Double(gaps.filter { abs($0 - interval) <= interval * 0.1 }.count) / Double(gaps.count)
+        let strength = 1.0 / (1.0 + exp(-(median(peakLogits) - 0.5)))
+        return min(max(0.35 + 0.4 * regular + 0.25 * strength, 0), 0.95)
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    // MARK: - Open-Unmix Vocal Inference
+
+    private static func runVocalModel(model: MLModel, left: [Float], right: [Float]) throws -> [Float]? {
+        let bins = AutoMixVocalSpectrogram.bins
+        let frames = AutoMixVocalSpectrogram.fixedFrames
+        let total = 2 * bins * frames
+        let inputArray = try MLMultiArray(
+            shape: [1, 2, NSNumber(value: bins), NSNumber(value: frames)],
+            dataType: .float32
+        )
+        let inputPtr = inputArray.dataPointer.bindMemory(to: Float.self, capacity: total)
+        guard let usableFrames = AutoMixVocalSpectrogram.compute(left: left, right: right, into: inputPtr) else {
+            return nil
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: ["mix_magnitude": inputArray])
+        let prediction = try model.prediction(from: provider)
+        guard let targetArr = prediction.featureValue(for: "target_magnitude")?.multiArrayValue else {
+            throw AutoMixAnalysisError.invalidModelOutput
+        }
+        if targetArr.dataType == .float32 {
+            let targetPtr = targetArr.dataPointer.bindMemory(to: Float.self, capacity: total)
+            return AutoMixVocalSpectrogram.reduceBandCurve(mix: inputPtr, target: targetPtr, usableFrames: usableFrames)
+        } else {
+            var targetFloat = [Float](repeating: 0, count: total)
+            if targetArr.dataType == .float16 {
+                let src = targetArr.dataPointer.bindMemory(to: Float16.self, capacity: total)
+                for i in 0..<total { targetFloat[i] = Float(src[i]) }
+            } else {
+                for i in 0..<total { targetFloat[i] = targetArr[i].floatValue }
+            }
+            return targetFloat.withUnsafeBufferPointer { tBuf in
+                AutoMixVocalSpectrogram.reduceBandCurve(mix: inputPtr, target: tBuf.baseAddress!, usableFrames: usableFrames)
+            }
+        }
+    }
+
+    // MARK: - Level, Loudness & Energy Structure
+
+    nonisolated static func levelFromRms(_ rms: Double) -> Float {
+        if rms <= 1e-3 { return 0 }
+        return Float(min(max((20.0 * log10(rms) + 60.0) / 60.0, 0), 1))
+    }
+
+    private static func computeLevelWindow(mono22k: [Float], sampleRate: Double) -> AutoMixCurveWindow? {
+        let fps = 10.0
+        let step = max(1, Int((sampleRate / fps).rounded()))
+        let count = mono22k.count / step
+        guard count > 0 else { return nil }
+        var vals = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let base = i * step
+            var sumSq = 0.0
+            for j in 0..<step {
+                let s = Double(mono22k[base + j])
+                sumSq += s * s
+            }
+            vals[i] = levelFromRms(sqrt(sumSq / Double(step)))
+        }
+        return AutoMixCurveWindow(startTime: 0, frameRate: fps, values: vals)
+    }
+
+    private static func compute50HzCurves(mono22k: [Float], sampleRate: Double) -> (loudness: [Float], energy: [Float]) {
+        let fps = 50.0
+        let step = max(1, Int((sampleRate / fps).rounded()))
+        let count = mono22k.count / step
+        guard count > 0 else { return ([], []) }
+        var rms = [Float](repeating: 0, count: count)
+        var peak: Float = 1e-6
+        for i in 0..<count {
+            let base = i * step
+            var sumSq: Float = 0
+            for j in 0..<step {
+                let s = mono22k[base + j]
+                sumSq += s * s
+            }
+            let r = sqrt(sumSq / Float(step))
+            rms[i] = r
+            if r > peak { peak = r }
+        }
+        var loudness = [Float](repeating: -120, count: count)
+        var energy = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let r = rms[i]
+            loudness[i] = r > 1e-6 ? max(-120, 20 * log10f(r)) : -120
+            energy[i] = min(max(r / peak, 0), 1)
+        }
+        return (loudness, energy)
+    }
+
+    private static func computeEnergyStructure(
+        mono22k: [Float],
+        duration: TimeInterval
+    ) -> (curve: [AutoMixEnergySample], introEnd: TimeInterval, outroStart: TimeInterval) {
+        let nPts = 240
+        let segLen = max(1, mono22k.count / nPts)
+        let sr = AutoMixBeatSpectrogram.sampleRate
+        var curve: [AutoMixEnergySample] = []
+        curve.reserveCapacity(nPts)
+        var peak = 0.0
+        for i in 0..<nPts {
+            let start = i * segLen
+            let end = min(mono22k.count, start + segLen)
+            if start >= end { break }
+            var sumSq = 0.0
+            for j in start..<end {
+                let s = Double(mono22k[j])
+                sumSq += s * s
+            }
+            let r = sqrt(sumSq / Double(end - start))
+            if r > peak { peak = r }
+            curve.append(AutoMixEnergySample(time: (Double(start) + Double(end - start) * 0.5) / sr, energy: r))
+        }
+        let refPeak = peak > 0 ? peak : 1.0
+        var introEnd: TimeInterval = 0
+        for sample in curve {
+            if sample.time > duration * 0.35 { break }
+            if sample.energy >= refPeak * 0.55 {
+                introEnd = sample.time
+                break
+            }
+        }
+        var outroStart: TimeInterval = duration
+        for sample in curve.reversed() {
+            if sample.time < duration * 0.75 { break }
+            if sample.energy >= refPeak * 0.55 {
+                outroStart = sample.time
+                break
+            }
+        }
+        return (curve, introEnd, outroStart)
+    }
+
+    private static func mergeSideTimes(head: [TimeInterval], tail: [TimeInterval]) -> [TimeInterval] {
+        var combined = head
+        for t in tail where !combined.contains(where: { abs($0 - t) < 0.05 }) {
+            combined.append(t)
+        }
+        return combined.sorted()
+    }
+
+    /// Kept for compatibility with tests verifying segment BPM folding.
     nonisolated static func foldSegmentBPM(_ bpm: Double, toAnchor anchor: Double) -> Double {
         guard bpm > 0, anchor > 0 else { return bpm }
         var best = bpm
@@ -250,276 +688,5 @@ actor AutoMixAudioAnalyzer {
             }
         }
         return best
-    }
-
-    private static func mergeFullTrackSegments(_ segments: [AutoMixTrackAnalysis], duration: TimeInterval)
-        -> AutoMixTrackAnalysis
-    {
-        let framesPerSecond = 50.0
-        let frameCount = max(Int(ceil(max(duration, 0.02) * framesPerSecond)), 1)
-        var energy = Array(repeating: Float.zero, count: frameCount)
-        var loudnessDecibels = Array(repeating: Float(-120), count: frameCount)
-        var lowFrequencyRatios = energy
-        var midFrequencyRatios = energy
-        var highFrequencyRatios = energy
-        var spectralNovelty = energy
-        var modelBeatActivations = energy
-        var modelDownbeatActivations = energy
-        var beats: [TimeInterval] = []
-        var downbeats: [TimeInterval] = []
-        var bpmWeightedSum = 0.0
-        var bpmWeight = 0.0
-        var confidenceWeightedSum = 0.0
-        var confidenceWeight = 0.0
-
-        var dominantBPM = segments.first?.bpm ?? 120
-        var dominantWeight = -1.0
-        for segment in segments where segment.bpm > 0 {
-            let segmentEnd = min(segment.regionStart + BeatNetFeatureExtractor.windowDuration, duration)
-            let coveredDuration = max(segmentEnd - segment.regionStart, 0)
-            let confidence = min(max(segment.confidence, 0), 1)
-            let weight = coveredDuration * (0.25 + confidence * 0.75)
-            if weight > dominantWeight {
-                dominantWeight = weight
-                dominantBPM = segment.bpm
-            }
-        }
-
-        for segment in segments {
-            let startFrame = Int((segment.regionStart * framesPerSecond).rounded())
-            copy(segment.normalizedEnergy, into: &energy, at: startFrame)
-            copy(segment.loudnessDecibels, into: &loudnessDecibels, at: startFrame)
-            copy(segment.lowFrequencyRatios, into: &lowFrequencyRatios, at: startFrame)
-            copy(segment.midFrequencyRatios, into: &midFrequencyRatios, at: startFrame)
-            copy(segment.highFrequencyRatios, into: &highFrequencyRatios, at: startFrame)
-            copy(segment.spectralNovelty, into: &spectralNovelty, at: startFrame)
-            copy(segment.modelBeatActivations, into: &modelBeatActivations, at: startFrame)
-            copy(segment.modelDownbeatActivations, into: &modelDownbeatActivations, at: startFrame)
-            let segmentEnd = min(segment.regionStart + BeatNetFeatureExtractor.windowDuration, duration)
-            for beat in segment.beats where beat >= segment.regionStart && beat < segmentEnd {
-                beats.append(beat)
-            }
-            for downbeat in segment.downbeats where downbeat >= segment.regionStart && downbeat < segmentEnd {
-                downbeats.append(downbeat)
-            }
-
-            let coveredDuration = max(segmentEnd - segment.regionStart, 0)
-            let confidence = min(max(segment.confidence, 0), 1)
-            let localBPMWeight = coveredDuration * (0.25 + confidence * 0.75)
-            let alignedBPM = foldSegmentBPM(segment.bpm, toAnchor: dominantBPM)
-            bpmWeightedSum += alignedBPM * localBPMWeight
-            bpmWeight += localBPMWeight
-            confidenceWeightedSum += confidence * coveredDuration
-            confidenceWeight += coveredDuration
-        }
-
-        return AutoMixTrackAnalysis(
-            bpm: bpmWeight > 0 ? bpmWeightedSum / bpmWeight : dominantBPM,
-            confidence: confidenceWeight > 0
-                ? confidenceWeightedSum / confidenceWeight : segments.first?.confidence ?? 0,
-            beats: beats, downbeats: downbeats, regionStart: 0, normalizedEnergy: energy,
-            loudnessDecibels: loudnessDecibels, lowFrequencyRatios: lowFrequencyRatios,
-            midFrequencyRatios: midFrequencyRatios, highFrequencyRatios: highFrequencyRatios,
-            spectralNovelty: spectralNovelty, modelBeatActivations: modelBeatActivations,
-            modelDownbeatActivations: modelDownbeatActivations)
-    }
-
-    private static func copy(_ source: [Float], into destination: inout [Float], at startIndex: Int) {
-        guard startIndex >= 0, startIndex < destination.count else { return }
-        let count = min(source.count, destination.count - startIndex)
-        guard count > 0 else { return }
-        destination.replaceSubrange(startIndex..<(startIndex + count), with: source.prefix(count))
-    }
-
-    private func loadModel() throws -> SendableMLModel {
-        if let model { return model }
-        guard let modelURL = Bundle.main.url(forResource: "BeatNetBDA", withExtension: "mlmodelc") else {
-            throw AutoMixAnalysisError.modelMissing
-        }
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuOnly
-        let loadedModel = SendableMLModel(try MLModel(contentsOf: modelURL, configuration: configuration))
-        model = loadedModel
-        return loadedModel
-    }
-
-    private static func activations(from model: MLModel, provider: MLFeatureProvider) throws -> (
-        beats: [Float], downbeats: [Float]
-    ) {
-        try Task.checkCancellation()
-        let prediction = try model.prediction(from: provider)
-        let frameCount = BeatNetFeatureExtractor.frameCount
-        guard let output = prediction.featureValue(for: "activations")?.multiArrayValue,
-            output.shape.count == 3,
-            output.shape[0].intValue == 1,
-            output.shape[1].intValue == frameCount,
-            output.shape[2].intValue == 2
-        else { throw AutoMixAnalysisError.invalidModelOutput }
-
-        let frameStride = output.strides[1].intValue
-        let channelStride = output.strides[2].intValue
-        var beats = [Float](repeating: 0, count: frameCount)
-        var downbeats = [Float](repeating: 0, count: frameCount)
-
-        switch output.dataType {
-        case .float32:
-            let ptr = output.dataPointer.assumingMemoryBound(to: Float.self)
-            for frame in 0..<frameCount {
-                let base = frame * frameStride
-                beats[frame] = ptr[base]
-                downbeats[frame] = ptr[base + channelStride]
-            }
-        case .float16:
-            let ptr = output.dataPointer.assumingMemoryBound(to: Float16.self)
-            for frame in 0..<frameCount {
-                let base = frame * frameStride
-                beats[frame] = Float(ptr[base])
-                downbeats[frame] = Float(ptr[base + channelStride])
-            }
-        case .double:
-            let ptr = output.dataPointer.assumingMemoryBound(to: Double.self)
-            for frame in 0..<frameCount {
-                let base = frame * frameStride
-                beats[frame] = Float(ptr[base])
-                downbeats[frame] = Float(ptr[base + channelStride])
-            }
-        default:
-            for frame in 0..<frameCount {
-                beats[frame] = output[[0, NSNumber(value: frame), 0]].floatValue
-                downbeats[frame] = output[[0, NSNumber(value: frame), 1]].floatValue
-            }
-        }
-        return (beats, downbeats)
-    }
-
-}
-
-nonisolated private enum BeatNetTemporalDecoder {
-    private static let framesPerSecond = 50.0
-
-    static func decode(
-        beatActivations: [Float], downbeatActivations: [Float], energy: [Float], loudnessDecibels: [Float],
-        lowFrequencyRatios: [Float], midFrequencyRatios: [Float], highFrequencyRatios: [Float],
-        spectralNovelty: [Float], regionStart: TimeInterval, validFrameCount: Int? = nil
-    ) -> AutoMixTrackAnalysis {
-        let activeCount = min(max(validFrameCount ?? beatActivations.count, 1), min(beatActivations.count, downbeatActivations.count))
-        let activeBeats = Array(beatActivations.prefix(activeCount))
-        let activeDownbeats = Array(downbeatActivations.prefix(activeCount))
-
-        let lagRange = 12...55
-        let correlationScores = BeatNetFeatureExtractor.autocorrelationScores(
-            values: activeBeats, lagRange: lagRange)
-        var bestLag = lagRange.lowerBound
-        var bestScore: Float = -.infinity
-        for (offset, score) in correlationScores.enumerated() where score > bestScore {
-            bestScore = score
-            bestLag = lagRange.lowerBound + offset
-        }
-        bestLag = correctedLag(bestLag, scores: correlationScores, lagRange: lagRange)
-
-        let phase = strongestPhase(values: activeBeats, period: bestLag)
-        let beatFrames = refinedBeatFrames(values: activeBeats, phase: phase, period: bestLag)
-        let downbeatPhase = strongestDownbeatPhase(values: activeDownbeats, beatFrames: beatFrames)
-        let downbeatFrames = beatFrames.enumerated().compactMap { index, frame in
-            index % 4 == downbeatPhase ? frame : nil
-        }
-        let confidence = confidence(
-            beatActivations: activeBeats, downbeatActivations: activeDownbeats, beatFrames: beatFrames,
-            downbeatFrames: downbeatFrames, correlationScore: bestScore)
-        return AutoMixTrackAnalysis(
-            bpm: framesPerSecond * 60 / Double(bestLag), confidence: confidence,
-            beats: beatFrames.map { regionStart + Double($0) / framesPerSecond },
-            downbeats: downbeatFrames.map { regionStart + Double($0) / framesPerSecond }, regionStart: regionStart,
-            normalizedEnergy: Array(energy.prefix(activeCount)),
-            loudnessDecibels: Array(loudnessDecibels.prefix(activeCount)),
-            lowFrequencyRatios: Array(lowFrequencyRatios.prefix(activeCount)),
-            midFrequencyRatios: Array(midFrequencyRatios.prefix(activeCount)),
-            highFrequencyRatios: Array(highFrequencyRatios.prefix(activeCount)),
-            spectralNovelty: Array(spectralNovelty.prefix(activeCount)),
-            modelBeatActivations: activeBeats,
-            modelDownbeatActivations: activeDownbeats)
-    }
-
-    private static func correctedLag(_ lag: Int, scores: [Float], lagRange: ClosedRange<Int>) -> Int {
-        let bpm = framesPerSecond * 60 / Double(lag)
-        if bpm > 180 {
-            let slowerLag = lag * 2
-            if lagRange.contains(slowerLag),
-                score(for: slowerLag, scores: scores, lagRange: lagRange) >= score(
-                    for: lag, scores: scores, lagRange: lagRange) * 0.86
-            {
-                return slowerLag
-            }
-        } else if bpm < 75 {
-            let fasterLag = lag / 2
-            if lagRange.contains(fasterLag),
-                score(for: fasterLag, scores: scores, lagRange: lagRange) >= score(
-                    for: lag, scores: scores, lagRange: lagRange) * 0.9
-            {
-                return fasterLag
-            }
-        }
-        return lag
-    }
-
-    private static func score(for lag: Int, scores: [Float], lagRange: ClosedRange<Int>) -> Float {
-        scores[lag - lagRange.lowerBound]
-    }
-
-    private static func strongestPhase(values: [Float], period: Int) -> Int {
-        var bestPhase = 0
-        var bestScore: Float = -.infinity
-        for phase in 0..<period {
-            var score: Float = 0
-            var frame = phase
-            while frame < values.count {
-                score += values[frame]
-                frame += period
-            }
-            if score > bestScore {
-                bestScore = score
-                bestPhase = phase
-            }
-        }
-        return bestPhase
-    }
-
-    private static func refinedBeatFrames(values: [Float], phase: Int, period: Int) -> [Int] {
-        var frames: [Int] = []
-        var nominalFrame = phase
-        while nominalFrame < values.count {
-            let lowerBound = max(nominalFrame - 2, 0)
-            let upperBound = min(nominalFrame + 2, values.count - 1)
-            let range = lowerBound...upperBound
-            if let frame = range.max(by: { values[$0] < values[$1] }), frames.last != frame { frames.append(frame) }
-            nominalFrame += period
-        }
-        return frames
-    }
-
-    private static func strongestDownbeatPhase(values: [Float], beatFrames: [Int]) -> Int {
-        guard !beatFrames.isEmpty else { return 0 }
-        return (0..<4).max { left, right in
-            let leftScore = stride(from: left, to: beatFrames.count, by: 4).reduce(Float.zero) {
-                $0 + values[beatFrames[$1]]
-            }
-            let rightScore = stride(from: right, to: beatFrames.count, by: 4).reduce(Float.zero) {
-                $0 + values[beatFrames[$1]]
-            }
-            return leftScore < rightScore
-        } ?? 0
-    }
-
-    private static func confidence(
-        beatActivations: [Float], downbeatActivations: [Float], beatFrames: [Int], downbeatFrames: [Int],
-        correlationScore: Float
-    ) -> Double {
-        let background = beatActivations.reduce(0, +) / Float(max(beatActivations.count, 1))
-        let beatMean = beatFrames.reduce(Float.zero) { $0 + beatActivations[$1] } / Float(max(beatFrames.count, 1))
-        let downbeatMean =
-            downbeatFrames.reduce(Float.zero) { $0 + downbeatActivations[$1] } / Float(max(downbeatFrames.count, 1))
-        let contrast = max((beatMean - background) / max(1 - background, 0.01), 0)
-        let value = contrast * 0.5 + max(correlationScore, 0) * 0.35 + downbeatMean * 0.15
-        return Double(min(max(value, 0), 1))
     }
 }

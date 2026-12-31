@@ -196,7 +196,13 @@ final class PlaybackAudioBackend {
             async let b = AutoMixAnalysisCache.shared.song(id: incoming.id, url: incoming.url, lease: incoming.lease)
             let (outgoingSong, incomingSong) = try await (a, b)
             try Task.checkCancellation()
-            return try AutoMixTransitionPlanner.plan(from: outgoingSong, to: incomingSong, threshold: threshold)
+            return try AutoMixTransitionPlanner.plan(
+                from: outgoingSong,
+                to: incomingSong,
+                threshold: threshold,
+                outgoingID: outgoing.id,
+                incomingID: incoming.id
+            )
         }
     }
 
@@ -1588,6 +1594,7 @@ final class PlaybackAudioBackend {
         flushPendingPauseIfNeeded()
         graph.autoMixEnabled = enabled
         crossfadeEnabled = enabled ? false : requestedCrossfadeEnabled
+        discardAutoMix()
         cancelFade()
         // If an imminent gapless handoff has already started or the outgoing track already ended,
         // complete or preserve that handoff before reconfiguring the audio graph so the ended deck
@@ -1599,7 +1606,6 @@ final class PlaybackAudioBackend {
                 cancelGapless()
             }
         }
-        discardAutoMix()
         if enabled {
             let playerNeeds = player.itemID != nil && player.needsAutoMixAttachment
             let incomingNeeds = incoming.itemID != nil && incoming.needsAutoMixAttachment

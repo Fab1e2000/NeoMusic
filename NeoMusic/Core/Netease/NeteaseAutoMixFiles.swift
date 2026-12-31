@@ -3,7 +3,7 @@ import Foundation
 
 @MainActor
 final class NeteaseAutoMixFiles {
-    static let analysisDirectoryName = "BeatNet-4934cc9-v3"
+    static let analysisDirectoryName = "BitChord-BeatThis-v1"
     private static let fileLimit: Int64 = 96 * 1024 * 1024
     private static let totalLimit: Int64 = 256 * 1024 * 1024
     private static let lifetime: TimeInterval = 24 * 60 * 60

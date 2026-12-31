@@ -6,8 +6,8 @@ nonisolated private final class ConverterInput: @unchecked Sendable {
     let endFrame: AVAudioFramePosition
     var readError: Error?
 
-    init(file: AVAudioFile, buffer: AVAudioPCMBuffer) {
-        endFrame = file.length
+    init(file: AVAudioFile, buffer: AVAudioPCMBuffer, endFrame: AVAudioFramePosition? = nil) {
+        self.endFrame = min(endFrame ?? file.length, file.length)
         self.file = file
         self.buffer = buffer
     }
@@ -29,7 +29,7 @@ nonisolated private final class ConverterInput: @unchecked Sendable {
             if !Self.isRecoverableTrailingEOF(
                 error,
                 framePosition: file.framePosition,
-                endFrame: endFrame,
+                endFrame: file.length,
                 sampleRate: file.processingFormat.sampleRate,
                 chunkCapacity: AVAudioFramePosition(buffer.frameCapacity)
             ) {
@@ -40,7 +40,7 @@ nonisolated private final class ConverterInput: @unchecked Sendable {
         return nil
     }
 
-    private static func isRecoverableTrailingEOF(
+    static func isRecoverableTrailingEOF(
         _ error: Error,
         framePosition: AVAudioFramePosition,
         endFrame: AVAudioFramePosition,
@@ -111,5 +111,102 @@ nonisolated final class AutoMixPCMReader {
             samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(block.frameLength)))
         }
         return !samples.isEmpty
+    }
+
+    /// Reads the entire track as mono Float32 PCM at `targetSampleRate` (default 22,050 Hz for Beat This!).
+    static func readFullMono(url: URL, targetSampleRate: Double = AutoMixBeatSpectrogram.sampleRate) throws -> (samples: [Float], duration: TimeInterval) {
+        guard url.isFileURL else { throw AutoMixAnalysisError.unsupportedFile }
+        let file = try AVAudioFile(forReading: url)
+        let source = file.processingFormat
+        guard source.sampleRate > 0, file.length > 0,
+              let mono = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 1),
+              let converter = AVAudioConverter(from: source, to: mono),
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 8820),
+              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8820) else {
+            throw AutoMixAnalysisError.invalidAudioBuffer
+        }
+        let duration = Double(file.length) / source.sampleRate
+        converter.downmix = true
+        let input = ConverterInput(file: file, buffer: inputBuffer)
+
+        var samples: [Float] = []
+        samples.reserveCapacity(Int(ceil(duration * targetSampleRate)) + 1024)
+        var ended = false
+        while !ended {
+            try Task.checkCancellation()
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { count, status in
+                input.read(count, status)
+            }
+            if let error = input.readError ?? error { throw error }
+            guard status != .error, let channel = output.floatChannelData?[0] else {
+                throw AutoMixAnalysisError.invalidAudioBuffer
+            }
+            ended = status == .endOfStream
+            let count = Int(output.frameLength)
+            if count > 0 {
+                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
+            } else if !ended {
+                break
+            }
+        }
+        guard !samples.isEmpty else { throw AutoMixAnalysisError.invalidAudioBuffer }
+        return (samples, duration)
+    }
+
+    /// Reads a stereo time range at `targetSampleRate` (44,100 Hz for Open-Unmix vocals).
+    static func readStereoWindow(
+        url: URL,
+        startSeconds: TimeInterval,
+        durationSeconds: TimeInterval,
+        targetSampleRate: Double = AutoMixVocalSpectrogram.sampleRate
+    ) throws -> (left: [Float], right: [Float]) {
+        guard url.isFileURL else { throw AutoMixAnalysisError.unsupportedFile }
+        let file = try AVAudioFile(forReading: url)
+        let source = file.processingFormat
+        guard source.sampleRate > 0, file.length > 0,
+              let stereo = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 2),
+              let converter = AVAudioConverter(from: source, to: stereo),
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 8192),
+              let output = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 8192) else {
+            throw AutoMixAnalysisError.invalidAudioBuffer
+        }
+        let startFrame = max(0, min(file.length, AVAudioFramePosition(floor(startSeconds * source.sampleRate))))
+        let endFrame = max(startFrame, min(file.length, AVAudioFramePosition(ceil((startSeconds + durationSeconds) * source.sampleRate))))
+        guard endFrame > startFrame else { return ([], []) }
+        file.framePosition = startFrame
+        let input = ConverterInput(file: file, buffer: inputBuffer, endFrame: endFrame)
+
+        let expected = Int(ceil(durationSeconds * targetSampleRate)) + 1024
+        var left: [Float] = []
+        var right: [Float] = []
+        left.reserveCapacity(expected)
+        right.reserveCapacity(expected)
+
+        var ended = false
+        while !ended {
+            try Task.checkCancellation()
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { count, status in
+                input.read(count, status)
+            }
+            if let error = input.readError ?? error { throw error }
+            guard status != .error, let channels = output.floatChannelData else {
+                throw AutoMixAnalysisError.invalidAudioBuffer
+            }
+            ended = status == .endOfStream
+            let count = Int(output.frameLength)
+            if count > 0 {
+                left.append(contentsOf: UnsafeBufferPointer(start: channels[0], count: count))
+                if output.format.channelCount >= 2 {
+                    right.append(contentsOf: UnsafeBufferPointer(start: channels[1], count: count))
+                } else {
+                    right.append(contentsOf: UnsafeBufferPointer(start: channels[0], count: count))
+                }
+            } else if !ended {
+                break
+            }
+        }
+        return (left, right)
     }
 }

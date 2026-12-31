@@ -26,8 +26,8 @@ struct MusicQualitySettingsPage: View {
                         .accessibilityIdentifier("playback.songTransitionStyle")
                         if model.songTransitionStyle == .autoMix {
                             Picker("对拍门槛", selection: $model.autoMixThreshold) {
-                                Text("标准（0.42）").tag(AutoMixThreshold.standard)
-                                Text("宽松（0.20）").tag(AutoMixThreshold.relaxed)
+                                Text("标准").tag(AutoMixThreshold.standard)
+                                Text("宽松").tag(AutoMixThreshold.relaxed)
                             }
                             .accessibilityIdentifier("playback.autoMixThreshold")
                         } else {

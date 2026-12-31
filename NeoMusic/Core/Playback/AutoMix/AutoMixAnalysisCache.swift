@@ -23,6 +23,13 @@ actor AutoMixAnalysisCache {
         let modelBeatActivations: Data
         let modelDownbeatActivations: Data
         var musicalKey: AutoMixMusicalKey? = nil
+        var headBeats: AutoMixBeatSide? = nil
+        var tailBeats: AutoMixBeatSide? = nil
+        var vocalWindows: [AutoMixCurveWindow]? = nil
+        var levelWindows: [AutoMixCurveWindow]? = nil
+        var energyCurve: [AutoMixEnergySample]? = nil
+        var introEndTime: TimeInterval? = nil
+        var outroStartTime: TimeInterval? = nil
 
         init(_ track: AutoMixTrackAnalysis) {
             bpm = track.bpm
@@ -39,6 +46,13 @@ actor AutoMixAnalysisCache {
             modelBeatActivations = Self.pack(track.modelBeatActivations)
             modelDownbeatActivations = Self.pack(track.modelDownbeatActivations)
             musicalKey = track.musicalKey
+            headBeats = track.headBeats
+            tailBeats = track.tailBeats
+            vocalWindows = track.vocalWindows
+            levelWindows = track.levelWindows
+            energyCurve = track.energyCurve
+            introEndTime = track.introEndTime
+            outroStartTime = track.outroStartTime
         }
 
         func unpack() -> AutoMixTrackAnalysis {
@@ -55,7 +69,14 @@ actor AutoMixAnalysisCache {
                 spectralNovelty: Self.unpack(spectralNovelty, as: Float.self),
                 modelBeatActivations: Self.unpack(modelBeatActivations, as: Float.self),
                 modelDownbeatActivations: Self.unpack(modelDownbeatActivations, as: Float.self),
-                musicalKey: musicalKey)
+                musicalKey: musicalKey,
+                headBeats: headBeats,
+                tailBeats: tailBeats,
+                vocalWindows: vocalWindows ?? [],
+                levelWindows: levelWindows ?? [],
+                energyCurve: energyCurve ?? [],
+                introEndTime: introEndTime ?? 0,
+                outroStartTime: outroStartTime ?? 0)
         }
 
         private static func pack<T>(_ values: [T]) -> Data {
@@ -110,7 +131,7 @@ actor AutoMixAnalysisCache {
     }()
     private let decoder = PropertyListDecoder()
 
-    init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BeatNet-4934cc9-v3"),
+    init(directory: URL = URL.cachesDirectory.appendingPathComponent("AutoMix/BitChord-BeatThis-v1"),
          onlineByteLimit: Int64 = 32 * 1024 * 1024, onlineEntryLimit: Int = 128,
          localByteLimit: Int64 = 32 * 1024 * 1024, localEntryLimit: Int = 128,
          analyze: @escaping @Sendable (URL) async throws -> AnalyzedSong = AutoMixAudioAnalyzer.analyzeLocalFile) {

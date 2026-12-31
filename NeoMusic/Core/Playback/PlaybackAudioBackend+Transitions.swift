@@ -92,7 +92,7 @@ extension PlaybackAudioBackend {
                 let plan = try await makePlan(
                     AnalysisInput(id: a, url: currentFile?.url ?? outgoing.url, lease: currentFile),
                     AnalysisInput(id: b, url: nextFile?.url ?? next.url, lease: nextFile), threshold)
-                guard !Task.isCancelled, let self, self.planID == id, !self.isCrossfading, !self.isGaplessArmed else { return }
+                guard !Task.isCancelled, let self, self.graph.autoMixEnabled, self.planID == id, !self.isCrossfading, !self.isGaplessArmed else { return }
                 if let elapsed = self.player.enginePlaybackTime ?? self.player.currentPlaybackTime, elapsed >= plan.outgoingStartTime {
                     self.autoMixStatus = "准备完成时已过切入点，使用常规衔接。"
                     self.emitSnapshot(force: true)
@@ -108,7 +108,13 @@ extension PlaybackAudioBackend {
                 self.planAccess = access
                 self.transition = plan
                 let seconds = plan.duration.formatted(.number.precision(.fractionLength(0...1)))
-                self.autoMixStatus = plan.kind == .smart ? "已准备好对拍，重叠 " + seconds + " 秒。" : "未找到合适的对拍点，将交叉淡化 " + seconds + " 秒。"
+                if plan.styleID == .seam {
+                    self.autoMixStatus = "已准备好「\(plan.localizedStyleName)」。"
+                } else if plan.kind == .smart {
+                    self.autoMixStatus = "已准备好「\(plan.localizedStyleName)」，重叠 " + seconds + " 秒。"
+                } else {
+                    self.autoMixStatus = "未找到合适的对拍点，将交叉淡化 " + seconds + " 秒。"
+                }
                 self.emitSnapshot(force: true)
             } catch {
                 guard !Task.isCancelled, let self, self.planID == id else { return }
@@ -128,6 +134,13 @@ extension PlaybackAudioBackend {
     }
 
     func updateAutoMix(elapsed: Double?, duration: Double?) -> Bool {
+        guard graph.autoMixEnabled else {
+            if transition != nil || mixStartHostTime != nil {
+                cancelFade()
+                discardAutoMix()
+            }
+            return false
+        }
         guard isPlaying, let plan = transition, let elapsed else { return false }
         guard planAccess.allSatisfy(\.isValid) else {
             cancelFade()
@@ -155,13 +168,16 @@ extension PlaybackAudioBackend {
             }
             mixStartHostTime = start
             player.effects?.prepareForTransition(plan, deck: .outgoing)
+            incomingEffects.prepareForTransition(plan, deck: .incoming)
             incomingEffects.apply(plan, deck: .incoming, progress: 0)
             let latencyCompensation = max(0, incomingEffects.latency - (player.effects?.latency ?? 0))
             let latencyTicks = AVAudioTime.hostTime(forSeconds: latencyCompensation)
+            let delayTicks = plan.inStartDelay > 0.005 ? AVAudioTime.hostTime(forSeconds: plan.inStartDelay) : 0
+            let targetIncomingStart = start &+ delayTicks
             let nowHostTime = mach_absolute_time()
-            let scheduledStart = (start > latencyTicks && (start - latencyTicks) > nowHostTime)
-                ? (start - latencyTicks)
-                : start
+            let scheduledStart = (targetIncomingStart > latencyTicks && (targetIncomingStart - latencyTicks) > nowHostTime)
+                ? (targetIncomingStart - latencyTicks)
+                : targetIncomingStart
             incoming.volume = 1
             let started: Bool
             if incoming.autoMixFile != nil {
@@ -203,7 +219,7 @@ extension PlaybackAudioBackend {
             outgoingEffects?.apply(plan, deck: .outgoing, progress: progress)
             incomingEffects?.apply(plan, deck: .incoming, progress: progress)
             if mixHandoff == nil, let outgoingEffects, let incomingEffects,
-               incomingEffects.output.outputVolume > outgoingEffects.output.outputVolume,
+               incomingEffects.effectiveAudibleGain > outgoingEffects.effectiveAudibleGain,
                let handoff = captureAutoMixHandoff(at: ProcessInfo.processInfo.systemUptime) {
                 mixHandoff = handoff
                 emitSnapshot(force: true)

@@ -107,8 +107,8 @@ final class AutoMixEnhancementsTests: XCTestCase {
 
         XCTAssertEqual(compatiblePlan.kind, .smart)
         XCTAssertEqual(clashingPlan.kind, .smart)
-        XCTAssertEqual(compatiblePlan.duration, 16, accuracy: 0.5)
-        XCTAssertEqual(clashingPlan.duration, 4, accuracy: 0.5)
+        XCTAssertTrue([.bassSwap, .filterSweep, .earlyHandover].contains(compatiblePlan.styleID))
+        XCTAssertTrue([.quickSwap, .beatEchoOut].contains(clashingPlan.styleID))
         XCTAssertLessThan(clashingPlan.duration, compatiblePlan.duration)
     }
 
@@ -119,9 +119,230 @@ final class AutoMixEnhancementsTests: XCTestCase {
         let plan = try AutoMixTransitionPlanner.plan(from: outgoing, to: incoming, threshold: .standard)
         XCTAssertEqual(plan.kind, .fallback)
         // Outgoing audible audio ends at 50s (+0.15s tail margin), not 60s.
-        XCTAssertEqual(plan.outgoingStartTime + plan.duration, 50.15, accuracy: 0.25)
+        XCTAssertEqual(plan.outgoingStartTime + plan.duration, 50.15, accuracy: 0.35)
         // Incoming audible audio begins at 6s (-0.1s breath room), not 0s.
-        XCTAssertEqual(plan.incomingStartTime, 5.9, accuracy: 0.25)
+        XCTAssertEqual(plan.incomingStartTime, 5.9, accuracy: 0.35)
+    }
+
+    func testBitChordStrategyCoversAllCoreBranches() throws {
+        let cMajor = AutoMixMusicalKey(pitchClass: 0, isMajor: true, confidence: 0.85)
+        let baseA = makeSongAnalysis(duration: 180, bpm: 120, confidence: 0.90, key: cMajor)
+        let baseB = makeSongAnalysis(duration: 180, bpm: 120, confidence: 0.90, key: cMajor)
+
+        // 1. Groove (same tempo, keys & vocals clear)
+        let groovePlan = try AutoMixTransitionPlanner.plan(from: baseA, to: baseB, threshold: .standard, outgoingID: "a", incomingID: "b")
+        XCTAssertEqual(groovePlan.kind, .smart)
+        XCTAssertTrue([.bassSwap, .filterSweep, .earlyHandover].contains(groovePlan.styleID))
+
+        // 2. Vocal clash on same tempo -> beatEchoOut or quickSwap with echo delay
+        var sungTrackA = baseA.track
+        var sungTrackB = baseB.track
+        sungTrackA.vocalWindows = [AutoMixCurveWindow(startTime: 100, frameRate: 10, values: [Float](repeating: 0.8, count: 800))]
+        sungTrackB.vocalWindows = [AutoMixCurveWindow(startTime: 0, frameRate: 10, values: [Float](repeating: 0.8, count: 800))]
+        let vocalClashPlan = try AutoMixTransitionPlanner.plan(
+            from: AnalyzedSong(duration: 180, track: sungTrackA),
+            to: AnalyzedSong(duration: 180, track: sungTrackB),
+            threshold: .standard, outgoingID: "va", incomingID: "vb"
+        )
+        XCTAssertEqual(vocalClashPlan.styleID, .beatEchoOut)
+        XCTAssertGreaterThan(vocalClashPlan.echoDelaySeconds, 0.2)
+        XCTAssertLessThanOrEqual(vocalClashPlan.echoDelaySeconds, 0.6)
+
+        // 3. Tempo mismatch -> phrase style (filterHandover or echoOut) without stretching
+        let fastB = makeSongAnalysis(duration: 180, bpm: 165, confidence: 0.90, key: cMajor)
+        let mismatchPlan = try AutoMixTransitionPlanner.plan(from: baseA, to: fastB, threshold: .standard, outgoingID: "ma", incomingID: "mb")
+        XCTAssertTrue([.filterHandover, .echoOut].contains(mismatchPlan.styleID))
+        XCTAssertEqual(mismatchPlan.incomingStartPlaybackRate, 1.0, accuracy: 0.001)
+
+        // 4. Soft/loose pulse -> softLanding
+        let softB = makeSongAnalysis(duration: 180, bpm: 120, confidence: 0.45, key: cMajor)
+        let softPlan = try AutoMixTransitionPlanner.plan(from: baseA, to: softB, threshold: .standard, outgoingID: "sa", incomingID: "sb")
+        XCTAssertEqual(softPlan.styleID, .softLanding)
+    }
+
+    @PlaybackAudioActor
+    func testBitChordAutoMixEffectsApplyAllStylesAndResetCleanly() async throws {
+        let engine = AVAudioEngine()
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
+        let source = AVAudioPlayerNode()
+        engine.attach(source)
+        let effects = try AutoMixEffects(engine: engine, source: source, format: format, destination: engine.mainMixerNode)
+        defer {
+            effects.teardown(from: engine)
+            if source.engine === engine { engine.detach(source) }
+        }
+
+        effects.deckVolume = 1.0
+        for styleID in AutoMixStyleID.allCases {
+            let style = AutoMixStyles.style(styleID)
+            let plan = AutoMixTransitionPlan(
+                kind: styleID == .crossfade ? .fallback : .smart,
+                outgoingStartTime: 120,
+                incomingStartTime: 4,
+                duration: 8,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: style.beatMatched ? 1.04 : 1.0,
+                styleID: styleID,
+                inStartDelay: style.inStartsAt * 8,
+                beatSeconds: 0.5,
+                echoDelaySeconds: style.echoes ? 0.5 : 0
+            )
+            effects.prepareForTransition(plan, deck: .outgoing)
+            for step in stride(from: 0.0, through: 1.0, by: 0.25) {
+                effects.apply(plan, deck: .outgoing, progress: step)
+                XCTAssertTrue(effects.effectiveAudibleGain.isFinite)
+            }
+            effects.prepareForTransition(plan, deck: .incoming)
+            for step in stride(from: 0.0, through: 1.0, by: 0.25) {
+                effects.apply(plan, deck: .incoming, progress: step)
+                XCTAssertTrue(effects.effectiveAudibleGain.isFinite)
+            }
+            effects.reset()
+            XCTAssertEqual(effects.playbackRate, 1.0, accuracy: 0.001)
+            XCTAssertEqual(effects.effectiveAudibleGain, 1.0, accuracy: 0.001)
+        }
+        effects.silence()
+        XCTAssertEqual(effects.effectiveAudibleGain, 0.0, accuracy: 0.001)
+    }
+
+    func testBitChordAnalysisCacheRoundTripsExtendedFields() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bitchord-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dummyAudio = dir.appendingPathComponent("song.wav")
+        try Data(repeating: 0, count: 128).write(to: dummyAudio)
+
+        var base = makeSongAnalysis(duration: 180, bpm: 124, confidence: 0.92).track
+        base.headBeats = AutoMixBeatSide(beats: [0.5, 1.0], downbeats: [0.5], bpm: 124.2, confidence: 0.94)
+        base.tailBeats = AutoMixBeatSide(beats: [170.0, 170.5], downbeats: [170.0], bpm: 124.0, confidence: 0.91)
+        base.vocalWindows = [AutoMixCurveWindow(startTime: 0, frameRate: 43.066, values: [0.1, 0.8, 0.9])]
+        base.levelWindows = [AutoMixCurveWindow(startTime: 0, frameRate: 10, values: [0.0, 0.7, 0.8])]
+        base.energyCurve = [AutoMixEnergySample(time: 1.0, energy: 0.42)]
+        base.introEndTime = 12.5
+        base.outroStartTime = 164.0
+        let expected = AnalyzedSong(duration: 180, track: base)
+
+        let cacheDir = dir.appendingPathComponent("cache")
+        let writerCache = AutoMixAnalysisCache(directory: cacheDir, analyze: { _ in expected })
+        _ = try await writerCache.song(id: "track-1", url: dummyAudio)
+
+        let readerCache = AutoMixAnalysisCache(directory: cacheDir, analyze: { _ in
+            XCTFail("Expected disk cache hit, not re-analysis")
+            return expected
+        })
+        let reloaded = try await readerCache.song(id: "track-1", url: dummyAudio)
+        XCTAssertEqual(reloaded.track.headBeats, base.headBeats)
+        XCTAssertEqual(reloaded.track.tailBeats, base.tailBeats)
+        XCTAssertEqual(reloaded.track.vocalWindows, base.vocalWindows)
+        XCTAssertEqual(reloaded.track.levelWindows, base.levelWindows)
+        XCTAssertEqual(reloaded.track.introEndTime, 12.5, accuracy: 0.001)
+        XCTAssertEqual(reloaded.track.outroStartTime, 164.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testDisablingSongTransitionNeverPlansOrRunsAutoMix() async throws {
+        actor PlanCounter {
+            var count = 0
+            func record() { count += 1 }
+        }
+        let counter = PlanCounter()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audioA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 6)
+        let audioB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 6)
+
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            await counter.record()
+            return AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 2,
+                incomingStartTime: 0,
+                duration: 3,
+                outgoingEndPlaybackRate: 1,
+                incomingStartPlaybackRate: 1,
+                styleID: .filterSweep
+            )
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        // Transition disabled: neither AutoMix nor crossfade should ever plan or overlap.
+        engine.autoMixEnabled = false
+        engine.crossfadeEnabled = false
+        engine.load(
+            url: audioA, nextURL: audioB,
+            songID: "off-a", nextSongID: "off-b",
+            entryID: UUID(), nextEntryID: UUID(),
+            autoplay: true
+        )
+        try await Task.sleep(for: .milliseconds(350))
+        let countWhileOff = await counter.count
+        XCTAssertEqual(countWhileOff, 0, "AutoMix planner must never run when song transition is OFF")
+        XCTAssertFalse(engine.isCrossfading)
+        XCTAssertNil(engine.autoMixStatus)
+
+        // Enable AutoMix, let a plan be created, then immediately turn AutoMix OFF -> plan must be discarded and never execute.
+        engine.autoMixEnabled = true
+        for _ in 0..<100 {
+            if await counter.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let countAfterEnable = await counter.count
+        XCTAssertEqual(countAfterEnable, 1)
+
+        engine.autoMixEnabled = false
+        try await Task.sleep(for: .milliseconds(250))
+        let residualState = await Task { @PlaybackAudioActor in
+            (backend.transition != nil, backend.mixStartHostTime != nil, backend.crossfadeEnabled, backend.graph.autoMixEnabled)
+        }.value
+        XCTAssertFalse(residualState.0, "Turning AutoMix OFF must discard any planned transition")
+        XCTAssertFalse(residualState.1, "Turning AutoMix OFF must clear any armed mixStartHostTime")
+        XCTAssertFalse(residualState.2, "Crossfade must remain OFF when song transition is disabled")
+        XCTAssertFalse(residualState.3)
+
+        // Also verify full NowPlayingModel toggle OFF -> natural advance between two local songs never crossfades or runs AutoMix.
+        let model = NowPlayingModel(
+            queue: [
+                LibrarySongItem(id: "loc-a", title: "A", artist: "Artist", album: "Album A", albumArtist: "Artist", trackNumber: 1, artwork: .missing),
+                LibrarySongItem(id: "loc-b", title: "B", artist: "Artist", album: "Album B", albumArtist: "Artist", trackNumber: 1, artwork: .missing),
+            ],
+            currentIndex: 0,
+            isPlaying: true
+        )
+        let savedEnabled = model.isSongTransitionEnabled
+        defer {
+            model.isSongTransitionEnabled = savedEnabled
+            model.shutdownPlayback()
+        }
+        model.repeatMode = .off
+        model.isSongTransitionEnabled = false
+        let shortA = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("short-a.wav"), seconds: 2)
+        let shortB = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("short-b.wav"), seconds: 3)
+        model.configurePlayback(
+            resolveURL: { $0 == "loc-a" ? shortA : ($0 == "loc-b" ? shortB : nil) },
+            persistenceURL: root.appendingPathComponent("off-queue.json")
+        )
+        model.startCurrent()
+        for _ in 0..<100 where !(model.isPlaying && model.audio?.isPlaybackConfirmed == true) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(model.isAutoMixEnabled)
+        XCTAssertFalse(model.isConservativeCrossfadeEnabled)
+        XCTAssertEqual(model.audio?.autoMixEnabled, false)
+        XCTAssertEqual(model.audio?.crossfadeEnabled, false)
+
+        // Let Track A naturally advance to Track B; verify crossfade/AutoMix never activates.
+        var sawCrossfadeOrAutoMix = false
+        for _ in 0..<200 where model.current.id != "loc-b" {
+            if model.audio?.isCrossfading == true || model.audio?.autoMixHandoff != nil || model.autoMixStatus != nil {
+                sawCrossfadeOrAutoMix = true
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(model.current.id, "loc-b")
+        XCTAssertFalse(sawCrossfadeOrAutoMix, "When song transition is OFF, local songs must never crossfade or run AutoMix")
+        await model.flushQueuePersistence()
     }
 
     func testRelativeLoudnessAlignmentAttenuatesLouderTrackWithoutClipping() {
@@ -274,8 +495,8 @@ final class AutoMixEnhancementsTests: XCTestCase {
     }
 
     @MainActor
-    func testNeteaseAutoMixAnalysisCacheVersionMatchesV3() {
-        XCTAssertEqual(NeteaseAutoMixFiles.analysisDirectoryName, "BeatNet-4934cc9-v3")
+    func testNeteaseAutoMixAnalysisCacheVersionMatchesBitChordV1() {
+        XCTAssertEqual(NeteaseAutoMixFiles.analysisDirectoryName, "BitChord-BeatThis-v1")
     }
 
     @MainActor

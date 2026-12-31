@@ -24,6 +24,7 @@
     private var manualStartEngineSample: AVAudioFramePosition?
     private var playerTimeOffsetFrames: AVAudioFramePosition?
     private var usesExplicitScheduledStart = false
+    private var ignoreLastRenderTimeAfterPitchReset = false
     private var observedNodeClock: (nodeSample: AVAudioFramePosition, engineSample: AVAudioFramePosition, rate: Double, generation: UInt64)?
 
     var volume: Float = 1 {
@@ -55,7 +56,8 @@
     }
 
     private func snapshotObservedClockLocked() {
-        guard graph.engine.isInManualRenderingMode,
+        guard !ignoreLastRenderTimeAfterPitchReset,
+              graph.engine.isInManualRenderingMode,
               let nodeTime = playerNode.lastRenderTime,
               nodeTime.isSampleTimeValid else { return }
         let engineSample = graph.engine.manualRenderingSampleTime
@@ -86,6 +88,10 @@
               let playerTime = playerNode.playerTime(forNodeTime: nodeTime)
         else { return nil }
         let engineSample = graph.engine.manualRenderingSampleTime
+        if ignoreLastRenderTimeAfterPitchReset, let startSample = manualStartEngineSample, engineSample <= startSample {
+            return (anchoredFrame, engineSample)
+        }
+        ignoreLastRenderTimeAfterPitchReset = false
         let observedRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
         observedNodeClock = (
             nodeSample: nodeTime.sampleTime,
@@ -96,6 +102,9 @@
         // Do not calibrate or report forward progress while the node has not reached
         // its scheduled start time (`playerTime.sampleTime < 0` outputs silence).
         guard playerTime.sampleTime >= 0 else {
+            if !usesExplicitScheduledStart {
+                manualStartEngineSample = engineSample
+            }
             return (anchoredFrame, engineSample)
         }
         if !usesExplicitScheduledStart, let startEngineSample = manualStartEngineSample {
@@ -355,6 +364,11 @@
             graph.withEngineLock {
                 snapshotObservedClockLocked()
                 playerNode.stop()
+                if let effects {
+                    effects.resetPitchClock()
+                    observedNodeClock = nil
+                    ignoreLastRenderTimeAfterPitchReset = true
+                }
             }
             isPlayingState = false
         }
@@ -455,7 +469,7 @@
             ? AVAudioFramePosition(SharedAudioGraph.manualRenderSliceFrames)
             : 0
         let generation = graph.clockGeneration
-        if let nodeTime = playerNode.lastRenderTime, nodeTime.isSampleTimeValid {
+        if !ignoreLastRenderTimeAfterPitchReset, let nodeTime = playerNode.lastRenderTime, nodeTime.isSampleTimeValid {
             let nodeRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
             // `lastRenderTime.sampleTime` is the start of the most recent 512-frame render slice,
             // while `currentEngineSample` is the end of that slice; compensate by +1 slice for future starts.
@@ -477,7 +491,9 @@
         // Anchoring to `min(currentEngineSample, scaledCurrent)` prevents scheduling tens of
         // seconds into the future and producing prolonged silence.
         let scaledCurrent = AVAudioFramePosition((Double(currentEngineSample) * (sampleRate / engineRate)).rounded())
-        let baseNodeSample = min(currentEngineSample, scaledCurrent)
+        let baseNodeSample = effects != nil
+            ? currentEngineSample
+            : min(currentEngineSample, scaledCurrent)
         let deltaEngine = targetEngineSample - currentEngineSample
         let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (sampleRate / engineRate) * rateScale).rounded())
         return baseNodeSample + deltaNode
@@ -508,7 +524,7 @@
         // bus sample clock (`currentEngineSample`), causing prolonged silence. Anchoring at this
         // node's own bus clock guarantees slice-1 audio output while `currentManualRenderPosition()`
         // cancels any bus sample-clock bias for all sample rates.
-        if sampleRate > engineRate {
+        if sampleRate > engineRate || (effects != nil && abs(sampleRate - engineRate) >= 1) {
             let predicted = predictedNodeSampleTime(
                 forEngineSampleTime: currentEngineSample,
                 currentEngineSample: currentEngineSample,

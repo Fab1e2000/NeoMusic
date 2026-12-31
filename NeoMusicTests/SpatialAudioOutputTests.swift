@@ -1396,4 +1396,318 @@ final class SpatialAudioOutputTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(finalVolume, 0.99,
                                     "Resuming after toggling AutoMix during pause fade must restore full outputVolume")
     }
+
+    func test44100AutoMixFutureStartOnRunningEngineDoesNotJumpClockAhead() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let trackA = try makeToneWAV(in: dir, name: "am_future_a_441.wav", seconds: 40.0, channels: 2, sampleRate: 44_100, amplitude: 0.4)
+        let trackB = try makeToneWAV(in: dir, name: "am_future_b_441.wav", seconds: 10.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+
+        let (beforeStartTime, beforeStartPeak, afterStartTime, afterStartPeak) = try await Task { @PlaybackAudioActor () -> (Double, Float, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            // Advance the 48kHz manual rendering engine ~32 seconds with an active 44.1kHz AutoMix track on slot 0,
+            // so `currentEngineSample` (~1.54M) and `scaledCurrent` (~1.41M) diverge by ~2.9 seconds.
+            let fileA = try AVAudioFile(forReading: trackA)
+            let nodeA = try LocalFilePlaybackNode(file: fileA, graph: graph, volume: 1, initialPosition: 0)
+            nodeA.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<3000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            // Silence slot 0 and flush mixer/limiter tail so peak measurements reflect slot 1 cleanly.
+            nodeA.volume = 0
+            nodeA.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            // Establish spatial anchor so hostTime -> targetEngineSample maps +0.5s into the future.
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let fileB = try AVAudioFile(forReading: trackB)
+            let nodeB = try LocalFilePlaybackNode(file: fileB, graph: graph, volume: 1, initialPosition: 0.48)
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            nodeB.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            // Render ~0.1s (10 slices) well before +0.5s: must remain silent and stay near 0.48s (not +2.9s ahead).
+            var earlyPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            earlyPeak = max(earlyPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let earlyTime = nodeB.engineTime ?? -1
+
+            // Render past +0.5s (~0.55s more = 52 slices): must output audio and report ~0.63s (not +3.5s).
+            var latePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            latePeak = max(latePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let lateTime = nodeB.engineTime ?? -1
+            nodeB.stopAndClean()
+            nodeA.stopAndClean()
+            return (earlyTime, earlyPeak, lateTime, latePeak)
+        }.value
+
+        XCTAssertLessThan(beforeStartPeak, 0.02,
+                          "44.1kHz AutoMix incoming track must stay silent before its scheduled future start time")
+        XCTAssertEqual(beforeStartTime, 0.48, accuracy: 0.01,
+                       "44.1kHz AutoMix incoming track must not jump seconds ahead on an active 48kHz engine")
+        XCTAssertGreaterThan(afterStartPeak, 0.05,
+                             "44.1kHz AutoMix incoming track must output audio once its scheduled start passes")
+        XCTAssertEqual(afterStartTime, 0.64, accuracy: 0.15,
+                       "44.1kHz AutoMix incoming track clock must stay aligned with actual audio after scheduled start")
+    }
+
+    func test44100SeekAfterAutoMixPitchStretchRendersImmediatelyWithoutClockDesync() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song441 = try makeToneWAV(in: dir, name: "am_seek_441.wav", seconds: 30.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+
+        let (reported, expected, peak) = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let file = try AVAudioFile(forReading: song441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0)
+            let effects = try XCTUnwrap(node.effects)
+
+            // Simulate a 14-second tempo-stretched AutoMix transition (pitch.rate = 0.85 -> 1.0)
+            // followed by AutoMix promotion reset (pitch.rate = 1, pitch.bypass = true).
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 10,
+                incomingStartTime: 0,
+                duration: 14,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 0.85,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .bassSwap,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+            effects.prepareForTransition(plan, deck: .incoming)
+            effects.apply(plan, deck: .incoming, progress: 0.5)
+            node.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1300 { // ~13.9s at rate 0.85 -> accumulates ~2.1s pitch clock drift
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            effects.reset()
+            try graph.withEngineLock {
+                for _ in 0..<50 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node.engineTime
+
+            // Now seek (e.g., tapping a lyric line after AutoMix promoted the track).
+            let seekStartEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.seek(to: 5.0)
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<12 { // ~128ms
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let seekEndEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 5.0 + Double(seekEndEngineSample - seekStartEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(peak, 0.05,
+                             "Seeking a 44.1kHz track after AutoMix pitch stretching must output audio immediately instead of stalling in silence")
+        XCTAssertEqual(reported, expected, accuracy: 0.04,
+                       "Seeking a 44.1kHz track after AutoMix pitch stretching must stay synced to the target position without lyrics/clock drift")
+    }
+
+    func testReusedAutoMixSlotAfterPitchStretchDoesNotDriftNextTrack() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song1 = try makeToneWAV(in: dir, name: "am_reuse_1.wav", seconds: 25.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+        let song2 = try makeToneWAV(in: dir, name: "am_reuse_2.wav", seconds: 25.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+
+        let (reported, expected, peak) = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            // Song 1 uses slot 0 with pitch.rate = 0.85 for ~14s, then releases the slot.
+            let file1 = try AVAudioFile(forReading: song1)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            let effects1 = try XCTUnwrap(node1.effects)
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 10,
+                incomingStartTime: 0,
+                duration: 14,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 0.85,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .bassSwap,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+            effects1.prepareForTransition(plan, deck: .incoming)
+            effects1.apply(plan, deck: .incoming, progress: 0.5)
+            node1.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1300 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            node1.stopAndClean()
+
+            // Song 2 reuses slot 0 and starts playing from 2.0s.
+            let file2 = try AVAudioFile(forReading: song2)
+            let node2 = try LocalFilePlaybackNode(file: file2, graph: graph, volume: 1, initialPosition: 2.0)
+            let startEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node2.play()
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let endEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node2.engineTime ?? -1
+            let expected = 2.0 + Double(endEngineSample - startEngineSample) / 48_000.0
+            node2.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(peak, 0.05,
+                             "A new 44.1kHz track reusing a pitch-stretched AutoMix slot must render audio immediately")
+        XCTAssertEqual(reported, expected, accuracy: 0.04,
+                       "A new 44.1kHz track reusing a pitch-stretched AutoMix slot must not inherit prior pitch clock drift")
+    }
+
+    func test44100SeekAfterFastAutoMixPitchStretchRendersImmediatelyWithoutSilence() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song441 = try makeToneWAV(in: dir, name: "am_seek_fast_441.wav", seconds: 30.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+
+        let (reported, expected, peak) = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let file = try AVAudioFile(forReading: song441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0)
+            let effects = try XCTUnwrap(node.effects)
+
+            // Speed-up AutoMix (pitch.rate = 1.15) pushes pre-reset lastRenderTime ahead of engineSample.
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 10,
+                incomingStartTime: 0,
+                duration: 14,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 1.15,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .bassSwap,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+            effects.prepareForTransition(plan, deck: .incoming)
+            effects.apply(plan, deck: .incoming, progress: 0.5)
+            node.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1300 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            effects.reset()
+            try graph.withEngineLock {
+                for _ in 0..<50 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node.engineTime
+
+            let seekStartEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.seek(to: 5.0)
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let seekEndEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 5.0 + Double(seekEndEngineSample - seekStartEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(peak, 0.05,
+                             "Seeking a 44.1kHz track after a fast (rate > 1) AutoMix must render immediately without stalling on stale lastRenderTime")
+        XCTAssertEqual(reported, expected, accuracy: 0.04,
+                       "Seeking a 44.1kHz track after a fast (rate > 1) AutoMix must keep lyrics/clock synced to the target position")
+    }
 }

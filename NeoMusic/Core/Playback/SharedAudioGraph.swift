@@ -242,20 +242,37 @@
         guard let stereo = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
             throw AutoMixAnalysisError.graphUnavailable
         }
-        try withDynamicGraphMutation {
-            let destination = try autoMixDestination(format: stereo)
-            for _ in slots.count..<2 {
-                let inlet = AVAudioMixerNode()
-                engine.attach(inlet)
-                do {
-                    let effects = try AutoMixEffects(engine: engine, source: inlet, format: stereo, destination: destination)
-                    slots.append(Slot(inlet: inlet, effects: effects))
-                } catch {
-                    engine.detach(inlet)
-                    throw error
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            withEngineLock { engine.stop() }
+            renderState.invalidateClockGeneration()
+        }
+        do {
+            try withEngineLock {
+                let destination = try autoMixDestination(format: stereo)
+                for _ in slots.count..<2 {
+                    let inlet = AVAudioMixerNode()
+                    engine.attach(inlet)
+                    do {
+                        let effects = try AutoMixEffects(engine: engine, source: inlet, format: stereo, destination: destination)
+                        slots.append(Slot(inlet: inlet, effects: effects))
+                    } catch {
+                        engine.detach(inlet)
+                        throw error
+                    }
                 }
+                currentAutoMixSampleRate = sampleRate
+                if wasRunning { engine.prepare() }
             }
-            currentAutoMixSampleRate = sampleRate
+        } catch {
+            if wasRunning {
+                do { try withEngineLock { try startEngine(engine) } }
+                catch { AppLogger.failure(AppLogger.playback, "automix.graph_resume", error: error) }
+            }
+            throw error
+        }
+        if wasRunning {
+            try withEngineLock { try startEngine(engine) }
         }
     }
 
@@ -309,7 +326,9 @@
         }
         slots[index].player = player
         slots[index].format = format
-        slots[index].effects.prepareForReuse(volume: volume)
+        withEngineLock {
+            slots[index].effects.prepareForReuse(volume: volume)
+        }
         return slots[index].effects
     }
 
@@ -354,6 +373,7 @@
             throw AutoMixAnalysisError.graphUnavailable
         }
         try withEngineLock {
+            effects.resetPitchClock()
             engine.attach(player)
             do { try Self.connectNode(player, to: slot.inlet, format: format, on: engine) }
             catch {
@@ -376,6 +396,9 @@
     func releaseAutoMix(_ player: AVAudioNode) {
         guard let index = slots.firstIndex(where: { $0.player === player }) else { return }
         slots[index].effects.silence()
+        withEngineLock {
+            slots[index].effects.resetPitchClock()
+        }
         slots[index].player = nil
         slots[index].format = nil
     }
