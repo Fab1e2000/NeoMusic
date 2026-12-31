@@ -288,17 +288,32 @@ final class SongLibrary {
     @ObservationIgnored private(set) var catalogRevision = 0
     @ObservationIgnored var downloadedFileID: (@MainActor (String) -> String?)?
     @ObservationIgnored var downloadedFavoriteAction: (@MainActor (LibrarySongItem, Bool) -> Bool)?
+    @ObservationIgnored var isExcludedFromLocalAlbumIndex: (@MainActor (LibrarySongItem) -> Bool)? {
+        didSet {
+            guard !songs.isEmpty else { return }
+            albumIndex = LocalAlbumIndex(songs: localAlbumSongs(in: songs))
+        }
+    }
 
     func refreshDownloadPresentation() { rebuildCatalog() }
 
+    private func localAlbumSongs(in items: [LibrarySongItem]) -> [LibrarySongItem] {
+        let excluded = isExcludedFromLocalAlbumIndex
+        return items.filter {
+            $0.onlineAlbumID == nil
+                && !(excluded?($0) ?? false)
+                && !LibraryMetadataPlaceholder.isMissing($0.album)
+        }
+    }
+
     private func setLocalSongs(_ updated: [LibrarySongItem]) -> Bool {
         guard songs != updated else { return false }
-        let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(songs, updated)
+        let previousLocalAlbumSongs = localAlbumSongs(in: songs)
+        let updatedLocalAlbumSongs = localAlbumSongs(in: updated)
+        let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(previousLocalAlbumSongs, updatedLocalAlbumSongs)
         songs = updated
         if albumMetadataChanged {
-            albumIndex = LocalAlbumIndex(songs: updated.filter {
-                $0.onlineAlbumID == nil && !LibraryMetadataPlaceholder.isMissing($0.album)
-            })
+            albumIndex = LocalAlbumIndex(songs: updatedLocalAlbumSongs)
         }
         return true
     }
