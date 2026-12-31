@@ -683,4 +683,94 @@ final class DownloadedLibraryTests: XCTestCase {
         XCTAssertEqual(LocalLibrary.favoriteRows(online: [], favorites: [local, other],
                                                  downloadedSongID: downloadedSongID).map(\.id), [local.id, other.id])
     }
+
+    func testPrepareMetadataPlanKeepsEarliestDownloadedTrackPerAlbum() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+        func makeRecord(songID: Int64, albumID: Int64, album: String, downloadedAt: Date) throws -> NeteaseDownloadRecord {
+            let path = "网易云/\(album) [\(albumID)]/01-01 Track [\(songID)].flac"
+            let file = music.appending(path: path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: file)
+            let song = NeteaseMusicSong(id: songID, title: "Track \(songID)", artist: "Artist", album: album,
+                                        artworkURL: nil, duration: 180, albumID: albumID)
+            return NeteaseDownloadRecord(
+                metadata: .init(song: song, albumArtist: "Artist", trackNumber: 1, discNumber: 1),
+                relativePath: path, lyricsRelativePath: nil, quality: .lossless,
+                downloadedAt: downloadedAt, ownerID: 7
+            )
+        }
+
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+        let t3 = Date(timeIntervalSince1970: 1_700_000_300)
+        let album1First = try makeRecord(songID: 101, albumID: 10, album: "Album A", downloadedAt: t1)
+        let album1TieLaterID = try makeRecord(songID: 105, albumID: 10, album: "Album A", downloadedAt: t1)
+        let album2First = try makeRecord(songID: 201, albumID: 20, album: "Album B", downloadedAt: t2)
+        let album1Later = try makeRecord(songID: 102, albumID: 10, album: "Album A", downloadedAt: t3)
+
+        let plan = DownloadMusicIntegration.prepareMetadataPlan(
+            records: [
+                album1First.songID: album1First,
+                album1TieLaterID.songID: album1TieLaterID,
+                album2First.songID: album2First,
+                album1Later.songID: album1Later,
+            ],
+            collections: [:],
+            musicDirectory: music
+        )
+
+        let byAlbum = Dictionary(uniqueKeysWithValues: plan.albumGroups.map { ($0.albumID, $0.firstRecord) })
+        XCTAssertEqual(byAlbum[10]?.songID, 101)
+        XCTAssertEqual(byAlbum[10]?.downloadedAt, t1)
+        XCTAssertEqual(byAlbum[20]?.songID, 201)
+        XCTAssertEqual(byAlbum[20]?.downloadedAt, t2)
+    }
+
+    func testDownloadedFilesDoNotCreateTransientLocalAlbumBeforeMetadataPublication() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let music = AppStoragePaths.musicDirectory(in: root)
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let account = NeteaseAccount(readSession: { nil }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, downloads: store)
+        let app = AppContainer()
+        let integration = DownloadMusicIntegration(account: account, container: app)
+        var bridge = OnlineBridge()
+        integration.connect(into: &bridge)
+        app.installOnlineBridge(bridge)
+
+        let genuineLocal = LibrarySongItem(
+            id: "Imported/Local Album/01 Track.flac",
+            title: "Local Track",
+            artist: "Local Artist",
+            album: "Local Album",
+            albumArtist: "Local Artist",
+            trackNumber: 1,
+            artwork: .missing,
+            albumDirectory: "Imported/Local Album"
+        )
+        app.songLibrary.replace([genuineLocal])
+        XCTAssertEqual(app.songLibrary.albumIndex.items.map(\.title), ["Local Album"])
+        let stableIndexID = ObjectIdentifier(app.songLibrary.albumIndex)
+
+        let transientDownload = LibrarySongItem(
+            id: "网易云/Album A [10]/01-01 Track [101].flac",
+            title: "Downloaded Track",
+            artist: "Artist A",
+            album: "Album A",
+            albumArtist: "Artist A",
+            trackNumber: 1,
+            artwork: .missing,
+            albumDirectory: "网易云/Album A [10]"
+        )
+        app.songLibrary.replace([genuineLocal, transientDownload])
+
+        XCTAssertEqual(app.songLibrary.albumIndex.items.map(\.title), ["Local Album"])
+        XCTAssertEqual(ObjectIdentifier(app.songLibrary.albumIndex), stableIndexID)
+        withExtendedLifetime(integration) {}
+    }
 }

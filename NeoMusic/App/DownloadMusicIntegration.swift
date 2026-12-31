@@ -130,6 +130,9 @@ final class DownloadMusicIntegration {
         runtime.onLibraryPublished = { [weak self] in
             self?.scheduleMetadataPublication(removeMissingFiles: true)
         }
+        container.songLibrary.isExcludedFromLocalAlbumIndex = {
+            $0.id.hasPrefix(NeteaseDownloadStore.downloadPathPrefix)
+        }
         container.songLibrary.downloadedFileID = { [weak self] id in
             guard let self else { return nil }
             if let songID = self.songID(id) { return self.availablePaths[songID] }
