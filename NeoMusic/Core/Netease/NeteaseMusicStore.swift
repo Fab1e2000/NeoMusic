@@ -143,6 +143,9 @@ final class NeteaseMusicStore {
     @ObservationIgnored var lyricCache: [Int64: NeteaseMusicLyrics] = [:]
     @ObservationIgnored var accompanimentCache: [Int64: AccompanimentProbeResult] = [:]
     @ObservationIgnored var accompanimentProbeTasks: [AccompanimentCacheKey: AccompanimentProbeInFlight] = [:]
+    // Rollback point for new sessions. Queued events keep their original format.
+    static let usesDesktopReports = true
+    @ObservationIgnored var playbackRetryTask: Task<Void, Never>?
     @ObservationIgnored var playbackReportChain: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var nonCellularMonitor: NWPathMonitor?
@@ -319,6 +322,8 @@ final class NeteaseMusicStore {
         pendingLikes.removeAll()
         favoriteRevisions.removeAll()
         favoriteWriteRevision = 0
+        playbackRetryTask?.cancel()
+        playbackRetryTask = nil
         if let reportTask = playbackReportChain {
             pending.insert(reportTask)
             playbackReportChain = nil

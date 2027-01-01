@@ -119,8 +119,8 @@ final class NeteaseAccountClientTests: XCTestCase, @unchecked Sendable {
             .makeRequest(credential: credential, path: "/api/feedback/weblog", profile: .clientLog)
         XCTAssertEqual(clientLogRequest.url?.absoluteString, "https://clientlog.music.163.com/eapi/feedback/weblog")
         let clientLogHeader = try eapiHeader(of: clientLogRequest)
-        XCTAssertEqual(clientLogHeader["os"], "osx")
-        XCTAssertEqual(clientLogHeader["appver"], "3.1.17.204416")
+        XCTAssertEqual(clientLogHeader["os"], "pc")
+        XCTAssertEqual(clientLogHeader["appver"], NeteaseClientLog.version)
     }
 
     func testPersistedDeviceIDRemainsStableAcrossClientInstances() throws {

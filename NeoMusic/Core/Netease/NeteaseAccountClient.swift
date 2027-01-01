@@ -152,11 +152,11 @@ final class NeteaseAccountClient: Sendable {
             cookies = values
             userAgent = "NeteaseMusic/9.6.05.260923162310(9006005);Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Build/AP2A)"
         } else if usesDesktopProfile {
-            let clientOS = profile == .clientLog ? "osx" : "pc"
+            let isLog = profile == .clientLog
             header = [
-                "os": clientOS,
-                "appver": "3.1.17.204416",
-                "osver": "Microsoft-Windows-10-Professional-build-19045-64bit",
+                "os": "pc",
+                "appver": isLog ? NeteaseClientLog.version : "3.1.17.204416",
+                "osver": NeteaseClientLog.osVersion,
                 "channel": "netease",
                 "versioncode": "140",
                 "mobilename": "",
@@ -168,7 +168,7 @@ final class NeteaseAccountClient: Sendable {
             ]
             if let credential { header["MUSIC_U"] = credential.musicU }
             cookies = header
-            userAgent = "NeteaseMusic \(iosAppVersion)/5038 (iPhone; iOS 16.2; zh_CN)"
+            userAgent = isLog ? NeteaseClientLog.userAgent : "NeteaseMusic \(iosAppVersion)/5038 (iPhone; iOS 16.2; zh_CN)"
         } else {
             header = [
                 "os": "ios",
@@ -395,6 +395,38 @@ final class NeteaseAccountClient: Sendable {
             throw NeteaseAccountError.emptyResponse(http.statusCode)
         }
         return data
+    }
+
+    @concurrent func uploadPlaybackLog(_ entry: NeteasePendingPlaybackReport, credential: NeteaseCredential) async throws {
+        guard let url = URL(string: "https://clientlog3.music.163.com/api/clientlog/encrypt/upload?multiupload=true") else {
+            throw NeteaseAccountError.requestEncoding
+        }
+        let (storage, cookie) = sessionCookies.snapshot(for: credential, url: url)
+        let profile = [
+            "os": "pc", "osver": NeteaseClientLog.osVersion, "appver": NeteaseClientLog.version,
+            "deviceId": deviceID, "mode": "NeoMusic", "channel": "netease",
+            "MUSIC_U": credential.musicU, "__csrf": credential.csrf ?? ""
+        ]
+        let meta = try JSONSerialization.data(withJSONObject: profile, options: .sortedKeys)
+        let payload = try NeteaseClientLog.encode(meta: meta, record: NeteaseClientLog.record(entry))
+        let file = entry.uploadName
+        let boundary = UUID().uuidString
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(file)\"\r\nContent-Type: multipart/form-data\r\n\r\n".utf8)
+        body.append(payload)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.httpBody = body
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue(NeteaseClientLog.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://music.163.com/di", forHTTPHeaderField: "Referer")
+        request.setValue(Self.cookieHeader(fields: profile, sessionCookie: cookie), forHTTPHeaderField: "Cookie")
+        let prepared = PreparedRequest(request: request, authenticated: true, cookieStorage: storage, sessionCookie: cookie)
+        let (data, response) = try await dataWithTLSRetry(for: prepared, enabled: false)
+        guard let http = response as? HTTPURLResponse else { throw NeteaseAccountError.invalidResponse }
+        guard http.statusCode == 200 else { throw NeteaseAccountError.http(http.statusCode) }
+        try NeteaseClientLog.validate(data, file: file)
     }
 
     private func dataWithTLSRetry(for prepared: PreparedRequest, enabled: Bool) async throws -> (Data, URLResponse) {

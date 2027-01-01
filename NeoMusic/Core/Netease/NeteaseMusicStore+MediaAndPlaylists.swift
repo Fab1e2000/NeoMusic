@@ -390,65 +390,44 @@ extension NeteaseMusicStore {
         return resolved
     }
 
-    func recordPlaybackStart(ownerID: String, songID: Int64, sourceID: Int64?) {
-        guard !isOffline, songID > 0, let userID, String(userID) == ownerID, let credential else { return }
-        enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
-            try await client.reportPlaybackStart(songID: songID, sourceID: sourceID, credential: activeCredential)
+    func recordPlaybackStart(ownerID: String, songID: Int64, sourceID: Int64?,
+                             sourceType: NeteasePlaybackReportSource, totalSeconds: Int,
+                             downloaded: Bool, quality: String?) {
+        guard songID > 0, let userID, String(userID) == ownerID, let credential else { return }
+        if Self.usesDesktopReports {
+            let now = Date()
+            let start = NeteasePendingPlaybackReport(
+                id: UUID(), ownerID: userID, songID: songID, sourceID: sourceID, sourceType: sourceType,
+                seconds: 0, endReason: .interrupt, downloaded: downloaded, wifi: !isCellular,
+                recordedAt: now, desktop: true, totalSeconds: totalSeconds, quality: quality
+            )
+            playbackReports.append(start, now: now)
+            flushPendingPlaybackReports()
+        } else if !isOffline {
+            enqueuePlaybackReport(ownerID: ownerID, credential: credential) { [client] activeCredential in
+                try await client.reportPlaybackStart(songID: songID, sourceID: sourceID, credential: activeCredential)
+            }
         }
     }
 
     func recordPlaybackDuration(
-        ownerID: String,
-        songID: Int64,
-        sourceID: Int64?,
-        sourceType: NeteasePlaybackReportSource = .list,
-        seconds: Int,
-        endReason: NeteasePlaybackReportEndReason = .playend,
-        downloaded: Bool = false,
-        recordedAt: Date = Date()
+        ownerID: String, songID: Int64, sourceID: Int64?, sourceType: NeteasePlaybackReportSource = .list,
+        seconds: Int, endReason: NeteasePlaybackReportEndReason = .playend,
+        downloaded: Bool = false, totalSeconds: Int? = nil, quality: String? = nil,
+        recordedAt: Date = Date(), draft: Bool = false
     ) {
         guard songID > 0, seconds > 0, let userID, String(userID) == ownerID, credential != nil else { return }
         let entry = NeteasePendingPlaybackReport(
-            id: UUID(),
-            ownerID: userID,
-            songID: songID,
-            sourceID: sourceID,
-            sourceType: sourceType,
-            seconds: seconds,
-            endReason: endReason,
-            downloaded: downloaded,
-            wifi: !isCellular,
-            recordedAt: recordedAt
+            id: UUID(), ownerID: userID, songID: songID, sourceID: sourceID, sourceType: sourceType,
+            seconds: seconds, endReason: endReason, downloaded: downloaded, wifi: !isCellular,
+            recordedAt: recordedAt, desktop: Self.usesDesktopReports, totalSeconds: totalSeconds, quality: quality
         )
-        playbackReports.append(entry, now: recordedAt)
-        if !isOffline {
-            flushPendingPlaybackReports(now: recordedAt)
+        if draft {
+            playbackReports.saveDraft(entry, ownerID: userID, now: recordedAt)
+        } else {
+            playbackReports.append(entry, now: recordedAt)
+            flushPendingPlaybackReports()
         }
-    }
-
-    func savePlaybackReportDraft(
-        ownerID: String,
-        songID: Int64,
-        sourceID: Int64?,
-        sourceType: NeteasePlaybackReportSource,
-        seconds: Int,
-        downloaded: Bool,
-        recordedAt: Date = Date()
-    ) {
-        guard songID > 0, seconds > 0, let userID, String(userID) == ownerID, credential != nil else { return }
-        let draft = NeteasePendingPlaybackReport(
-            id: UUID(),
-            ownerID: userID,
-            songID: songID,
-            sourceID: sourceID,
-            sourceType: sourceType,
-            seconds: seconds,
-            endReason: .interrupt,
-            downloaded: downloaded,
-            wifi: !isCellular,
-            recordedAt: recordedAt
-        )
-        playbackReports.saveDraft(draft, ownerID: userID, now: recordedAt)
     }
 
     func clearPlaybackReportDraft() {
@@ -456,74 +435,73 @@ extension NeteaseMusicStore {
         playbackReports.saveDraft(nil, ownerID: userID)
     }
 
-    func flushPendingPlaybackReports(promoteDraft: Bool = false, now: Date = Date()) {
+    func flushPendingPlaybackReports(promoteDraft: Bool = false, now: Date = Date(),
+                                     whileCurrent: @escaping @MainActor () -> Bool = { true }) {
         guard !isOffline, let userID, let credential else { return }
         let revision = generation
         let previous = playbackReportChain
         let task = sessionScope.task { [self] in
             await previous?.value
-            guard !Task.isCancelled, generation == revision, !isOffline,
+            guard !Task.isCancelled, generation == revision, !isOffline, whileCurrent(),
                   self.userID == userID, self.credential == credential else { return }
-            let entries = playbackReports.loadForFlush(ownerID: userID, promoteDraft: promoteDraft, now: now)
-            for entry in entries {
-                guard !Task.isCancelled, generation == revision, !isOffline,
-                      self.userID == userID, self.credential == credential else { break }
-                do {
-                    try await client.reportPlaybackDuration(
-                        songID: entry.songID,
-                        sourceID: entry.sourceID,
-                        sourceType: entry.sourceType,
-                        seconds: entry.seconds,
-                        endReason: entry.endReason,
-                        downloaded: entry.downloaded,
-                        wifi: entry.wifi,
-                        credential: credential
-                    )
-                    playbackReports.remove(id: entry.id, ownerID: userID)
-                } catch {
-                    AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
-                    if Self.shouldDropFailedPlaybackReport(after: error) {
-                        playbackReports.remove(id: entry.id, ownerID: userID)
-                        continue
-                    }
-                    break
-                }
+            await drainPlaybackReports(owner: userID, credential: credential, promoteDraft: promoteDraft, now: now) {
+                self.generation == revision && whileCurrent()
             }
         }
         playbackReportChain = task
     }
 
     func flushPendingPlaybackReportsBeforeLogout(whileCurrent: @escaping @MainActor () -> Bool) async {
-        guard !isOffline, let userID, let credential else { return }
-        let entries = playbackReports.loadForFlush(ownerID: userID, promoteDraft: true)
-        guard !entries.isEmpty else { return }
-        if let pending = playbackReportChain {
-            await pending.value
-        }
         guard whileCurrent(), !Task.isCancelled, !isOffline else { return }
-        let remaining = playbackReports.loadForFlush(ownerID: userID, promoteDraft: false)
-        for entry in remaining {
-            guard whileCurrent(), !Task.isCancelled, !isOffline else { break }
+        // Logout shares the same queue as retry timers and network changes.
+        flushPendingPlaybackReports(promoteDraft: true, whileCurrent: whileCurrent)
+        await playbackReportChain?.value
+    }
+
+    private func drainPlaybackReports(owner: Int64, credential: NeteaseCredential, promoteDraft: Bool,
+                                      now: Date, whileCurrent: @MainActor () -> Bool) async {
+        let entries = playbackReports.loadForFlush(ownerID: owner, promoteDraft: promoteDraft, now: now)
+        for entry in entries {
+            guard whileCurrent(), !Task.isCancelled, !isOffline, userID == owner, self.credential == credential else { return }
+            let current = max(Date(), now)
+            if let retry = entry.retryAt, retry > current {
+                schedulePlaybackRetry(after: retry.timeIntervalSince(current))
+                return
+            }
+            if !entry.isFresh(at: current) {
+                playbackReports.remove(id: entry.id, ownerID: owner, status: .expired)
+                continue
+            }
             do {
-                try await client.reportPlaybackDuration(
-                    songID: entry.songID,
-                    sourceID: entry.sourceID,
-                    sourceType: entry.sourceType,
-                    seconds: entry.seconds,
-                    endReason: entry.endReason,
-                    downloaded: entry.downloaded,
-                    wifi: entry.wifi,
-                    credential: credential
-                )
-                playbackReports.remove(id: entry.id, ownerID: userID)
+                if entry.desktop == true {
+                    try await client.transport.uploadPlaybackLog(entry, credential: credential)
+                } else {
+                    try await client.reportPlaybackDuration(
+                        songID: entry.songID, sourceID: entry.sourceID, sourceType: entry.sourceType,
+                        seconds: entry.seconds, endReason: entry.endReason, downloaded: entry.downloaded,
+                        wifi: entry.wifi, credential: credential
+                    )
+                }
+                playbackReports.remove(id: entry.id, ownerID: owner)
             } catch {
+                guard !Task.isCancelled, whileCurrent() else { return }
                 AppLogger.failure(AppLogger.playback, "netease.playback.report", error: error)
                 if Self.shouldDropFailedPlaybackReport(after: error) {
-                    playbackReports.remove(id: entry.id, ownerID: userID)
+                    playbackReports.remove(id: entry.id, ownerID: owner, status: .rejected)
                     continue
                 }
-                break
+                let delay = playbackReports.backOff(entry, now: Date())
+                schedulePlaybackRetry(after: delay)
+                return
             }
+        }
+    }
+
+    private func schedulePlaybackRetry(after delay: TimeInterval) {
+        playbackRetryTask?.cancel()
+        playbackRetryTask = sessionScope.task { [weak self] in
+            do { try await Task.sleep(for: .seconds(min(960, max(1, delay)))) } catch { return }
+            self?.flushPendingPlaybackReports()
         }
     }
 

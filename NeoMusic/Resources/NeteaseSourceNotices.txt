@@ -85,3 +85,7 @@ https://github.com/amll-dev/amll-ttml-db
 NeoMusic parses TTML documents locally with its own Foundation XMLParser
 implementation (LyricsTTMLParser.swift) and sends no requests for local-only
 audio files.
+
+The NCBL v3 client-log format and single-record interoperability test vector
+follow NeriPlayer pull request 865 (NeteaseClientLogCipherTest).
+https://github.com/cwuom/NeriPlayer/pull/865

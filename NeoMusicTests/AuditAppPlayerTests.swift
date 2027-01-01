@@ -375,6 +375,52 @@ final class AuditAppPlayerTests: XCTestCase {
         XCTAssertEqual(events.last?.playedSeconds, 180)
     }
 
+    func testHandoffSettlesPreviousTimelineAndDoesNotCountIncomingOffset() throws {
+        let model = NowPlayingModel(queue: [makeSong("a")], currentIndex: 0, isPlaying: true, elapsed: 0)
+        var events: [NowPlayingModel.PlaybackReportingEvent] = []
+        model.configureReporting(StubPlaybackReportingObserver(onFinished: { events.append($0) }))
+        let entry = try XCTUnwrap(model.currentEntryID)
+        model.noteReportingTrackLoad(position: 0, uptime: 0)
+        model.beginOrUpdateReportingSession(entry: entry, currentElapsed: 176, uptime: 176)
+        model.finishReportingSession(reason: .playend, finalElapsed: 180, uptime: 180)
+        model.noteReportingTrackLoad(position: 18, uptime: 180)
+        model.beginOrUpdateReportingSession(entry: entry, currentElapsed: 22, uptime: 184)
+        model.finishReportingSession(reason: .ui, finalElapsed: 53, uptime: 215)
+        XCTAssertEqual(events.map(\.playedSeconds), [180, 35])
+    }
+
+    func testReportHandoffsForVeryShortAndLongTracksAfterSeekAndPauses() throws {
+        for length in [2, 10800] {
+            let song = LibrarySongItem(id: "track", title: "Track", artist: "", album: "",
+                                       albumArtist: "", trackNumber: 0, artwork: .missing, duration: length)
+            let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true, elapsed: 0)
+            var events: [NowPlayingModel.PlaybackReportingEvent] = []
+            model.configureReporting(StubPlaybackReportingObserver(onFinished: { events.append($0) }))
+            let entry = try XCTUnwrap(model.currentEntryID)
+            model.noteReportingTrackLoad(position: 0, uptime: 0)
+            model.beginOrUpdateReportingSession(entry: entry, currentElapsed: 0, uptime: 0)
+            let offset = Double(length - 2)
+            if offset > 0 {
+                model.recordReportingSeek(to: offset, uptime: 0)
+                model.sampleActiveReportingSession(currentElapsed: offset, isActivelyPlaying: true, uptime: 0)
+            }
+            for time in [0.0, 60.0] {
+                model.sampleActiveReportingSession(currentElapsed: offset, isActivelyPlaying: false, uptime: time)
+                model.sampleActiveReportingSession(currentElapsed: offset, isActivelyPlaying: true, uptime: time + 60)
+            }
+            model.finishReportingSession(reason: .playend, finalElapsed: Double(length), uptime: 122)
+            XCTAssertEqual(events.map(\.playedSeconds), [2])
+        }
+    }
+
+    func testStreamCacheIsNotAnExplicitDownload() throws {
+        let model = NowPlayingModel(queue: [makeSong("a")], currentIndex: 0, isPlaying: true, elapsed: 0)
+        model.loadedResourceURL = URL(fileURLWithPath: "/StreamCache/a")
+        model.isPlayingDownloadedResource = false
+        model.beginOrUpdateReportingSession(entry: try XCTUnwrap(model.currentEntryID), currentElapsed: 0)
+        XCTAssertFalse(try XCTUnwrap(model.activeReportingSession).isDownloaded)
+    }
+
     func testBackgroundDraftSnapshotsOnlyWhenPausedAndMergesOnResume() throws {
         let model = NowPlayingModel(queue: [makeSong("a")], currentIndex: 0, isPlaying: true, elapsed: 0)
         var drafts: [NowPlayingModel.PlaybackReportingEvent?] = []
@@ -395,6 +441,7 @@ final class AuditAppPlayerTests: XCTestCase {
         // Pausing and backgrounding snapshots a draft without finishing the session.
         model.isPlaying = false
         model.pauseReportingSegment(uptime: 50)
+        XCTAssertEqual(drafts.count, 1, "A lock-screen pause must persist before the next scene change")
         model.snapshotReportingDraftForBackground(uptime: 50)
         XCTAssertEqual(drafts.count, 1)
         XCTAssertEqual(drafts.last??.endReason, .interrupt)

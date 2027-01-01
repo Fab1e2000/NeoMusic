@@ -53,8 +53,8 @@ struct AppPlaybackReportingCoordinator: PlaybackReportingObserving {
         }
     }
 
-    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?) {
-        onlineLibrary?.recordPlaybackConfirmed(song: song, collection: collection)
+    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?, downloaded: Bool, quality: String?) {
+        onlineLibrary?.recordPlaybackConfirmed(song: song, collection: collection, downloaded: downloaded, quality: quality)
     }
 
     func playbackDidFinish(_ event: NowPlayingModel.PlaybackReportingEvent) {

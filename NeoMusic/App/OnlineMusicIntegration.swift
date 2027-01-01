@@ -300,10 +300,12 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
         )
     }
 
-    func recordPlaybackConfirmed(song: LibrarySongItem, collection: PlaybackCollectionReference?) {
+    func recordPlaybackConfirmed(song: LibrarySongItem, collection: PlaybackCollectionReference?, downloaded: Bool, quality: String?) {
         guard let music = account.music,
               let target = Self.resolveReportingTarget(song, collection: collection, account: account, container: container) else { return }
-        music.recordPlaybackStart(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID)
+        music.recordPlaybackStart(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID,
+                                  sourceType: target.sourceType, totalSeconds: song.duration,
+                                  downloaded: downloaded, quality: quality)
     }
 
     func recordPlaybackFinished(_ event: NowPlayingModel.PlaybackReportingEvent) {
@@ -316,7 +318,8 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
             sourceType: target.sourceType,
             seconds: event.playedSeconds,
             endReason: Self.neteaseEndReason(event.endReason),
-            downloaded: event.isDownloaded
+            downloaded: event.isDownloaded,
+            totalSeconds: event.song.duration, quality: event.quality
         )
     }
 
@@ -330,13 +333,15 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
             music.clearPlaybackReportDraft()
             return
         }
-        music.savePlaybackReportDraft(
+        music.recordPlaybackDuration(
             ownerID: target.ownerID,
             songID: target.songID,
             sourceID: target.sourceID,
             sourceType: target.sourceType,
             seconds: event.playedSeconds,
-            downloaded: event.isDownloaded
+            endReason: .interrupt,
+            downloaded: event.isDownloaded,
+            totalSeconds: event.song.duration, quality: event.quality, draft: true
         )
     }
 

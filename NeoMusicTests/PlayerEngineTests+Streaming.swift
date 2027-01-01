@@ -592,7 +592,7 @@ extension PlayerEngineTests {
         defer { engine.shutdown() }
         engine.autoMixEnabled = true
         var advanced = false
-        engine.onAdvancedResource = { resource, handoff in
+        engine.onAdvancedResource = { resource, handoff, _ in
             XCTAssertEqual(resource?.songID, "2")
             XCTAssertNotNil(handoff)
             advanced = true

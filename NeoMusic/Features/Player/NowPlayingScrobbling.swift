@@ -3,7 +3,7 @@ import Foundation
 @MainActor
 protocol PlaybackReportingObserving {
     func playbackDidStartCollection(_ collection: PlaybackCollectionReference)
-    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?)
+    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?, downloaded: Bool, quality: String?)
     func playbackDidFinish(_ event: NowPlayingModel.PlaybackReportingEvent)
     func playbackReportingDraftDidChange(_ event: NowPlayingModel.PlaybackReportingEvent?)
 }
@@ -59,13 +59,14 @@ extension NowPlayingModel {
         if session.isSegmentActive {
             accumulateContinuousDelta(
                 into: &session,
-                observedElapsed: max(0, liveElapsed),
+                observedElapsed: max(0, audio?.elapsed ?? liveElapsed),
                 uptime: uptime
             )
             session.isSegmentActive = false
         }
         session.lastSampleUptime = uptime
         activeReportingSession = session
+        if !isPlaying { snapshotReportingDraftForBackground(uptime: uptime) }
     }
 
     func beginOrUpdateReportingSession(
@@ -88,7 +89,7 @@ extension NowPlayingModel {
         let reportedSong = historySong()
         let baselineElapsed = reportingLoadPosition
         let baselineUptime = min(reportingLoadUptime, uptime)
-        let isDownloaded = loadedResourceURL?.isFileURL == true
+        let isDownloaded = isPlayingDownloadedResource
         let effectiveCollection: PlaybackCollectionReference? =
             (currentEntryWasUserQueued || recommendedEntries.contains(entry)) ? nil : activeCollection
         var session = ActiveReportingSession(
@@ -97,6 +98,7 @@ extension NowPlayingModel {
             song: reportedSong,
             collection: effectiveCollection,
             isDownloaded: isDownloaded,
+            quality: actualQuality,
             accumulatedSeconds: 0,
             lastObservedElapsed: baselineElapsed,
             lastSampleUptime: baselineUptime,
@@ -112,7 +114,7 @@ extension NowPlayingModel {
         }
         activeReportingSession = session
         clearReportingDraftIfNeeded()
-        reportingObserver?.playbackDidConfirm(song: reportedSong, collection: effectiveCollection)
+        reportingObserver?.playbackDidConfirm(song: reportedSong, collection: effectiveCollection, downloaded: isDownloaded, quality: actualQuality)
     }
 
     func sampleActiveReportingSession(
@@ -160,6 +162,7 @@ extension NowPlayingModel {
             session.lastSampleUptime = uptime
         }
         activeReportingSession = session
+        if !isActivelyPlaying && !isPlaying { snapshotReportingDraftForBackground(uptime: uptime) }
     }
 
     func snapshotReportingDraftForBackground(
@@ -177,7 +180,7 @@ extension NowPlayingModel {
         if matchesCurrent, session.isSegmentActive, session.awaitingSeekTarget == nil {
             accumulateContinuousDelta(
                 into: &session,
-                observedElapsed: max(0, liveElapsed),
+                observedElapsed: max(0, audio?.elapsed ?? liveElapsed),
                 uptime: uptime
             )
             session.isSegmentActive = false
@@ -190,18 +193,21 @@ extension NowPlayingModel {
             clearReportingDraftIfNeeded()
             return
         }
+        guard !hasPublishedReportingDraft else { return }
         hasPublishedReportingDraft = true
         reportingObserver?.playbackReportingDraftDidChange(PlaybackReportingEvent(
             song: session.song,
             collection: session.collection,
             playedSeconds: playedSeconds,
             endReason: .interrupt,
-            isDownloaded: session.isDownloaded
+            isDownloaded: session.isDownloaded,
+            quality: session.quality
         ))
     }
 
     func finishReportingSession(
         reason: PlaybackReportingEndReason,
+        finalElapsed: Double? = nil,
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         clearReportingDraftIfNeeded()
@@ -211,7 +217,7 @@ extension NowPlayingModel {
         if matchesCurrent, session.isSegmentActive, session.awaitingSeekTarget == nil {
             accumulateContinuousDelta(
                 into: &session,
-                observedElapsed: max(0, liveElapsed),
+                observedElapsed: max(0, finalElapsed ?? liveElapsed),
                 uptime: uptime
             )
         }
@@ -232,7 +238,8 @@ extension NowPlayingModel {
             collection: session.collection,
             playedSeconds: playedSeconds,
             endReason: reason,
-            isDownloaded: session.isDownloaded
+            isDownloaded: session.isDownloaded,
+            quality: session.quality
         ))
     }
 

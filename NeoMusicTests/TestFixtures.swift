@@ -319,7 +319,7 @@ struct StubPlaybackReportingObserver: PlaybackReportingObserving {
     var onDraftChanged: (NowPlayingModel.PlaybackReportingEvent?) -> Void = { _ in }
 
     func playbackDidStartCollection(_ collection: PlaybackCollectionReference) { onCollectionStarted(collection) }
-    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?) { onConfirmed(song, collection) }
+    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?, downloaded: Bool, quality: String?) { onConfirmed(song, collection) }
     func playbackDidFinish(_ event: NowPlayingModel.PlaybackReportingEvent) { onFinished(event) }
     func playbackReportingDraftDidChange(_ event: NowPlayingModel.PlaybackReportingEvent?) { onDraftChanged(event) }
 }

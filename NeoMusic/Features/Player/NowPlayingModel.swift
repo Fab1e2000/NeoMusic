@@ -243,6 +243,7 @@ final class NowPlayingModel {
         let playedSeconds: Int
         let endReason: PlaybackReportingEndReason
         let isDownloaded: Bool
+        var quality: String? = nil
         var completed: Bool { endReason == .playend }
     }
 
@@ -296,6 +297,7 @@ final class NowPlayingModel {
         let song: LibrarySongItem
         let collection: PlaybackCollectionReference?
         let isDownloaded: Bool
+        var quality: String? = nil
         var accumulatedSeconds: Double
         var lastObservedElapsed: Double
         var lastSampleUptime: TimeInterval

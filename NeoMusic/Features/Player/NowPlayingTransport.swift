@@ -735,8 +735,8 @@ extension NowPlayingModel {
         syncSongTransitionToAudio()
         engine.onStateChange = { [weak self] in self?.syncTransport() }
         engine.onTimeChange = { [weak self] in self?.syncTransport(publishNowPlaying: false) }
-        engine.onAdvancedResource = { [weak self] advancedResource, handoff in
-            self?.handleEngineAdvanced(resource: advancedResource, handoff: handoff)
+        engine.onAdvancedResource = { [weak self] advancedResource, handoff, outgoingElapsed in
+            self?.handleEngineAdvanced(resource: advancedResource, handoff: handoff, outgoingElapsed: outgoingElapsed)
         }
         engine.onFinished = { [weak self] in
             guard let self else { return }
@@ -762,7 +762,7 @@ extension NowPlayingModel {
         return engine
     }
 
-    func handleEngineAdvanced(resource advancedResource: PlaybackResource?, handoff: AutoMixHandoff?) {
+    func handleEngineAdvanced(resource advancedResource: PlaybackResource?, handoff: AutoMixHandoff?, outgoingElapsed: Double? = nil) {
         let intendedNextIndex = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? $0 : nil }
         let intendedNextEntry = intendedNextIndex.map { occurrences[$0].id }
         let promotedEntry: UUID?
@@ -770,7 +770,7 @@ extension NowPlayingModel {
             let matchesPrepared = preparedEntry == resourceEntry
             let matchesIntended = intendedNextEntry == resourceEntry
             guard matchesPrepared || matchesIntended else {
-                finishReportingSession(reason: .playend)
+                finishReportingSession(reason: .playend, finalElapsed: outgoingElapsed)
                 preparedEntry = nil
                 requestedNext = nil
                 if let intendedNextIndex {
@@ -801,7 +801,7 @@ extension NowPlayingModel {
             resourceTask = nil
             resolvingResource = false
         }
-        finishReportingSession(reason: .playend)
+        finishReportingSession(reason: .playend, finalElapsed: outgoingElapsed)
         let outgoing = current
         let metadata = preparedResourceMetadata
         preparedEntry = nil
@@ -811,7 +811,8 @@ extension NowPlayingModel {
         playbackGeneration &+= 1
         lastAutoMixHandoff = handoff.map { (outgoing, $0, playbackGeneration) }
         history.carryRecording(for: entry, to: playbackGeneration)
-        noteReportingTrackLoad(position: 0)
+        // The overlap was counted on the outgoing timeline. Skip the incoming intro offset.
+        noteReportingTrackLoad(position: audio?.elapsed ?? 0)
         loadedEntry = entry
         let promotedURL = advancedResource?.url ?? metadata?.url
         loadedResourceURL = promotedURL

@@ -159,7 +159,7 @@ struct PlaybackResource: Sendable {
     @ObservationIgnored private var routeSwitchResyncTask: Task<Void, Never>?
     @ObservationIgnored private var vocalCommandSequence: UInt64 = 0
     @ObservationIgnored var onAdvanced: ((AutoMixHandoff?) -> Void)?
-    @ObservationIgnored var onAdvancedResource: ((PlaybackResource?, AutoMixHandoff?) -> Void)?
+    @ObservationIgnored var onAdvancedResource: ((PlaybackResource?, AutoMixHandoff?, Double) -> Void)?
     @ObservationIgnored var onFinished: (() -> Void)?
     @ObservationIgnored var onStateChange: (() -> Void)?
     @ObservationIgnored var onTimeChange: (() -> Void)?
@@ -564,9 +564,10 @@ struct PlaybackResource: Sendable {
         let rate = snapshot.sequence >= commandSequence && playRequested && isPlaying && !isLoading && error == nil ? snapshot.playbackRate : 0
         isPlaybackConfirmed = rate > 0
         let handoff = rate > 0 && autoMixEnabled ? snapshot.autoMixHandoff : nil
+        let outgoingElapsed = timelineAnchor.elapsed(at: snapshot.hostTimestamp)
         updateAnchor(baseElapsed: resolvedElapsed, rate: rate, duration: duration, hostTimestamp: snapshot.hostTimestamp)
         let transportSequenceBeforeAdvance = transportSequence
-        onAdvancedResource?(snapshot.advancedResource, handoff)
+        onAdvancedResource?(snapshot.advancedResource, handoff, outgoingElapsed)
         onAdvanced?(handoff)
         if snapshot.promotedAlreadyEnded {
             if generation == nextGeneration, playRequested, transportSequence == transportSequenceBeforeAdvance {
@@ -695,6 +696,7 @@ struct PlaybackResource: Sendable {
               !resource.url.isFileURL || FileManager.default.fileExists(atPath: resource.url.path) else {
             return false
         }
+        let outgoingElapsed = timelineAnchor.elapsed()
         let continuing = playRequested
         let expectedGen = generation
         generation += 1
@@ -724,7 +726,7 @@ struct PlaybackResource: Sendable {
             isPlaying = false
             continuePlayback()
         }
-        onAdvancedResource?(resource, nil)
+        onAdvancedResource?(resource, nil, outgoingElapsed)
         onAdvanced?(nil)
         return true
     }
