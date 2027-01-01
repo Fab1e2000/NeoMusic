@@ -671,4 +671,241 @@ import XCTest
         let prepared = await engine.debugBackendState(prepared: true)
         XCTAssertNil(prepared.itemID)
     }
+
+    // MARK: - Phase 3b: Playback Sub-State Machine Value-Type & Mid-Transition Invariants
+
+    func testPlaybackSubStateMachineValueTypeInvariants() async {
+        // 1. OutputHoldState mutual exclusion, pause-position preservation, epoch invalidation & task cleanup.
+        var hold = OutputHoldState()
+        XCTAssertTrue(hold.isIdle)
+        XCTAssertFalse(hold.isFadingOutToPause)
+        XCTAssertFalse(hold.isHoldingPausedOutput)
+
+        var fadeInTask: Task<Void, Never>?
+        var fadeInEpoch: UInt64 = 0
+        hold.beginFadeIn { epoch in
+            fadeInEpoch = epoch
+            let task = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+            fadeInTask = task
+            return task
+        }
+        XCTAssertEqual(hold.phase, .fadingIn(epoch: fadeInEpoch))
+        XCTAssertTrue(hold.matchesFadeEpoch(fadeInEpoch))
+        XCTAssertNil(hold.reportedPausePosition)
+
+        var fadeOutTask: Task<Void, Never>?
+        var fadeOutEpoch: UInt64 = 0
+        hold.beginFadeOutToPause(pausePosition: 12.5) { epoch in
+            fadeOutEpoch = epoch
+            let task = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+            fadeOutTask = task
+            return task
+        }
+        XCTAssertTrue(fadeInTask?.isCancelled == true, "Starting pause fade must cancel prior fade-in task")
+        XCTAssertFalse(hold.matchesFadeEpoch(fadeInEpoch))
+        XCTAssertTrue(hold.isFadingOutToPause)
+        XCTAssertFalse(hold.isHoldingPausedOutput)
+        XCTAssertEqual(hold.reportedPausePosition, 12.5)
+
+        // Repeated pause fade preserves the original fadePausePosition instead of drifting.
+        hold.beginFadeOutToPause(pausePosition: 14.0) { _ in
+            Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+        }
+        XCTAssertTrue(fadeOutTask?.isCancelled == true)
+        XCTAssertEqual(hold.fadePausePosition, 12.5)
+
+        let standbyTask = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+        hold.enterHeldPause(position: 12.75, standbyTask: standbyTask)
+        XCTAssertFalse(hold.isFadingOutToPause)
+        XCTAssertTrue(hold.isHoldingPausedOutput)
+        XCTAssertEqual(hold.heldPausePosition, 12.75)
+        XCTAssertEqual(hold.reportedPausePosition, 12.75)
+
+        let released = hold.releaseHeldPause()
+        XCTAssertTrue(released.wasHolding)
+        XCTAssertEqual(released.position, 12.75)
+        XCTAssertTrue(standbyTask.isCancelled)
+        XCTAssertTrue(hold.isIdle)
+        XCTAssertNil(hold.reportedPausePosition)
+
+        let warmTask = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+        hold.enterWarmStandby(standbyTask: warmTask)
+        XCTAssertEqual(hold.phase, .warmStandby)
+        let priorPhase = hold.resetToIdle()
+        XCTAssertEqual(priorPhase, .warmStandby)
+        XCTAssertTrue(warmTask.isCancelled)
+        XCTAssertTrue(hold.isIdle)
+        XCTAssertFalse(hold.hasActiveTasks)
+
+        // 2. TransitionPhase mutual exclusion across AutoMix, Crossfade, and Gapless.
+        var phase = TransitionPhase.idle
+        XCTAssertTrue(phase.isIdle)
+        XCTAssertFalse(phase.isCrossfading)
+        XCTAssertFalse(phase.isGaplessArmed)
+
+        let planID = UUID()
+        let wrongPlanID = UUID()
+        let planningTask = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+        phase.beginAutoMixPlanning(id: planID, task: planningTask)
+        XCTAssertTrue(phase.isAutoMixPlanning)
+        XCTAssertTrue(phase.hasAutoMixState)
+        XCTAssertFalse(phase.matchesPlanningID(wrongPlanID))
+
+        let plan = AutoMixTransitionPlan(
+            kind: .smart,
+            outgoingStartTime: 10,
+            incomingStartTime: 2,
+            duration: 4,
+            outgoingEndPlaybackRate: 1.05,
+            incomingStartPlaybackRate: 0.95
+        )
+        XCTAssertFalse(phase.completeAutoMixPlanning(id: wrongPlanID, plan: plan, access: []))
+        XCTAssertTrue(phase.completeAutoMixPlanning(id: planID, plan: plan, access: []))
+        XCTAssertNotNil(phase.autoMixPlan)
+        XCTAssertNil(phase.mixStartHostTime)
+        XCTAssertFalse(phase.isCrossfading)
+
+        XCTAssertNotNil(phase.armAutoMix(startHostTime: 42_000))
+        XCTAssertTrue(phase.isAutoMixArmed)
+        XCTAssertFalse(phase.isCrossfading)
+        XCTAssertEqual(phase.mixStartHostTime, 42_000)
+
+        phase.enterAutoMixCrossfading()
+        XCTAssertTrue(phase.isAutoMixCrossfading)
+        XCTAssertTrue(phase.isCrossfading)
+        let handoff = AutoMixHandoff(
+            startedAt: 1.0,
+            outgoingFraction: 0.5,
+            incomingTimeline: PlaybackTimelineAnchor(baseElapsed: 2.0, hostTimestamp: 1.0, rate: 0.95, duration: 10.0)
+        )
+        phase.setAutoMixHandoff(handoff)
+        XCTAssertEqual(phase.mixHandoff, handoff)
+        let recovery = phase.recordAutoMixRecoveryIfNeeded(hostTime: 50_000, progress: 0.6)
+        XCTAssertEqual(recovery, AutoMixRecoveryState(hostTime: 50_000, progress: 0.6))
+
+        // Arming Gapless while planning cancels the planning task and leaves only Gapless active.
+        let planningTask2 = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+        phase.beginAutoMixPlanning(id: UUID(), task: planningTask2)
+        phase.armGapless(startHostTime: 88_000)
+        XCTAssertTrue(planningTask2.isCancelled)
+        XCTAssertTrue(phase.isGaplessArmed)
+        XCTAssertEqual(phase.gaplessStart, 88_000)
+        XCTAssertFalse(phase.gaplessOutgoingEnded)
+        XCTAssertNil(phase.autoMixPlan)
+        XCTAssertFalse(phase.isCrossfading)
+        phase.markGaplessOutgoingEnded()
+        XCTAssertTrue(phase.gaplessOutgoingEnded)
+        // resetAutoMixToIdle must NOT clobber an armed Gapless handoff.
+        XCTAssertNil(phase.resetAutoMixToIdle())
+        XCTAssertTrue(phase.isGaplessArmed)
+
+        phase.beginCrossfade(startElapsed: 5.5)
+        XCTAssertTrue(phase.isStandardCrossfading)
+        XCTAssertTrue(phase.isCrossfading)
+        XCTAssertEqual(phase.fadeStart, 5.5)
+        XCTAssertFalse(phase.isGaplessArmed)
+        _ = phase.resetToIdle()
+        XCTAssertTrue(phase.isIdle)
+        XCTAssertNil(phase.fadeStart)
+        XCTAssertNil(phase.mixHandoff)
+
+        // 3. DeckReplacementState single-candidate invariant, abort tracking, and vocal restore cancellation.
+        await Task { @PlaybackAudioActor in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let deckA = StreamingPlaybackDeck(graph: graph)
+            let deckB = StreamingPlaybackDeck(graph: graph)
+            defer { deckA.clear(); deckB.clear() }
+
+            var replacement = DeckReplacementState()
+            XCTAssertTrue(replacement.isIdle)
+            XCTAssertNil(replacement.begin(candidate: deckA, expectedGeneration: 1, isCrossfading: true))
+            XCTAssertTrue(replacement.isActiveCandidate(deckA))
+            XCTAssertFalse(replacement.commit(candidate: deckB))
+
+            let displaced = replacement.begin(candidate: deckB, expectedGeneration: 1, isCrossfading: true)
+            XCTAssertTrue(displaced === deckA, "Beginning a new replacement must displace the previous candidate")
+            XCTAssertTrue(replacement.isActiveCandidate(deckB))
+
+            let invalidated = replacement.invalidate(byTransport: true)
+            XCTAssertTrue(invalidated === deckB)
+            XCTAssertTrue(replacement.isIdle)
+            XCTAssertEqual(replacement.lastAbortReason, .interruptedByTransport)
+
+            let vocalTask = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+            replacement.startVocalRestore(vocalTask)
+            XCTAssertTrue(replacement.hasActiveVocalRestore)
+            _ = replacement.begin(candidate: deckA, expectedGeneration: 2, isCrossfading: false)
+            let cleared = replacement.reset()
+            XCTAssertTrue(cleared === deckA)
+            XCTAssertTrue(vocalTask.isCancelled)
+            XCTAssertTrue(replacement.isIdle)
+            XCTAssertFalse(replacement.hasActiveVocalRestore)
+            XCTAssertEqual(replacement.lastAbortReason, .none)
+        }.value
+    }
+
+    func testMidCrossfadePauseResumeAndSeekReturnBackendSubStatesToCleanIdle() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("xf_a.wav"), seconds: 6)
+        let second = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("xf_b.wav"), seconds: 6)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Float, Float, Float) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.setCrossfadeEnabled(true, sequence: 1)
+            backend.setCrossfadeDuration(2.0, sequence: 2)
+            backend.load(
+                resource: PlaybackResource(url: first, quality: "lossless", songID: "xf-a"),
+                next: PlaybackResource(url: second, quality: "lossless", songID: "xf-b"),
+                position: 3.6,
+                generation: 1,
+                sequence: 3
+            )
+            backend.play(generation: 1, sequence: 4)
+            try await backend.player.waitUntilReady()
+            try await backend.incoming.waitUntilReady()
+
+            for _ in 0..<150 where !backend.transitionPhase.isStandardCrossfading {
+                backend.updateFade(elapsed: backend.player.currentPlaybackTime, duration: 6.0)
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let enteredCrossfade = backend.transitionPhase.isStandardCrossfading
+
+            // Smooth pause mid-crossfade -> quick resume -> seek must converge all sub-states cleanly.
+            backend.pause(generation: 1, sequence: 5)
+            try await Task.sleep(for: .milliseconds(12))
+            backend.play(generation: 1, sequence: 6)
+            for _ in 0..<60 where !backend.outputHoldState.isIdle {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            backend.seek(to: 1.0, generation: 1, sequence: 7)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<60 where !backend.outputHoldState.isIdle {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            return (
+                enteredCrossfade,
+                backend.transitionPhase.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.deckReplacementState.isIdle,
+                backend.player.volume,
+                backend.incoming.volume,
+                backend.graph.outputVolume
+            )
+        }.value
+
+        XCTAssertTrue(result.0, "Expected backend to enter .crossfading before pause/resume/seek interruption")
+        XCTAssertTrue(result.1, "TransitionPhase must return to idle after mid-crossfade seek")
+        XCTAssertTrue(result.2, "OutputHoldState must settle back to idle after pause/resume/seek")
+        XCTAssertTrue(result.3, "DeckReplacementState must remain idle")
+        XCTAssertEqual(result.4, 1.0, accuracy: 0.001, "Outgoing deck volume must restore to 1.0")
+        XCTAssertEqual(result.5, 0.0, accuracy: 0.001, "Incoming deck volume must reset to 0.0")
+        XCTAssertGreaterThanOrEqual(result.6, 0.99, "Output volume must be fully restored after mid-crossfade resume")
+    }
 }

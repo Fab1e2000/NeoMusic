@@ -1217,4 +1217,104 @@ final class SingAlongPlaybackTests: XCTestCase {
         XCTAssertEqual(player.actualQuality, "exhigh")
         XCTAssertGreaterThanOrEqual(player.elapsed, 1.0)
     }
+
+    // MARK: - Phase 3b: Sing-Along Replacement Sub-State Invariants
+
+    func testSingAlongToggleAndMidReplacementSeekReturnAllBackendSubStatesToIdle() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let orig = try makeWAVFile(in: dir, name: "substate_orig.wav", channels: 2, seconds: 6)
+        let acc = try makeWAVFile(in: dir, name: "substate_acc.wav", channels: 4, seconds: 6)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(
+            resource: PlaybackResource(url: orig, quality: "lossless", songID: "sub-a"),
+            next: nil,
+            position: 0.2,
+            autoplay: true
+        )
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+
+        // 1. Complete sing-along replacement and confirm all sub-states return to clean idle.
+        let accResource = PlaybackResource(
+            url: acc,
+            quality: "exhigh",
+            songID: "sub-a",
+            disablesAutoMix: true,
+            channelMix: .fourChannelSingAlong(initialVocalLevel: 0.25)
+        )
+        try await engine.replaceResource(accResource, fadesTransition: true, shouldResume: { true })
+
+        let afterEnter = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Float, Bool) in
+            (
+                backend.deckReplacementState.isIdle,
+                backend.transitionPhase.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.player.volume,
+                backend.currentResource?.isSingAlong == true
+            )
+        }.value
+        XCTAssertTrue(afterEnter.0, "DeckReplacementState must return to idle after sing-along commit")
+        XCTAssertTrue(afterEnter.1, "TransitionPhase must be idle after sing-along commit")
+        XCTAssertTrue(afterEnter.2, "OutputHoldState must be idle after sing-along commit")
+        XCTAssertEqual(afterEnter.3, 1.0, accuracy: 0.001)
+        XCTAssertTrue(afterEnter.4)
+
+        // 2. Mid-replacement seek while exiting sing-along must leave no active candidate or leaked flags.
+        let origResource = PlaybackResource(url: orig, quality: "lossless", songID: "sub-a")
+        let exitResult = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Float) in
+            let replaceTask = Task { @PlaybackAudioActor in
+                try await backend.replaceResource(
+                    resource: origResource,
+                    expectedGeneration: 2,
+                    nextGeneration: 3,
+                    sequence: 99,
+                    fallbackElapsed: 0.5,
+                    fadesTransition: true,
+                    onSwapped: { _ in true }
+                )
+            }
+            for _ in 0..<200 where !backend.deckReplacementState.isActive {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+            let sawActive = backend.deckReplacementState.isActive
+            backend.seek(to: 2.0, generation: 2, sequence: 100)
+            _ = try? await replaceTask.value
+            return (
+                sawActive,
+                backend.deckReplacementState.isIdle,
+                backend.transitionPhase.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.player.volume
+            )
+        }.value
+        XCTAssertTrue(exitResult.0, "Expected replacement candidate to be active before mid-replacement seek")
+        XCTAssertTrue(exitResult.1, "DeckReplacementState must return to idle after mid-replacement seek")
+        XCTAssertTrue(exitResult.2, "TransitionPhase must remain idle after mid-replacement seek")
+        XCTAssertTrue(exitResult.3, "OutputHoldState must remain idle after mid-replacement seek")
+        XCTAssertEqual(exitResult.4, 1.0, accuracy: 0.001)
+
+        // 3. Starting full-vocal restore and stopping clears active vocal restore task cleanly.
+        let afterStop = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool) in
+            backend.restoreFullVocalOnActiveStream(vocalSequence: 101)
+            let hadRestore = backend.deckReplacementState.hasActiveVocalRestore
+            backend.stop(generation: 2, sequence: 102)
+            return (
+                hadRestore,
+                !backend.deckReplacementState.hasActiveVocalRestore,
+                backend.deckReplacementState.isIdle && backend.transitionPhase.isIdle && backend.outputHoldState.isIdle,
+                backend.lastReplacementAbortReason == .none
+            )
+        }.value
+        XCTAssertTrue(afterStop.0, "Expected active vocal restore task before stop")
+        XCTAssertTrue(afterStop.1, "Stopping playback must cancel and clear vocal restore task")
+        XCTAssertTrue(afterStop.2, "Stopping playback must reset all three sub-state machines to idle")
+        XCTAssertTrue(afterStop.3, "Stopping playback must reset lastReplacementAbortReason to .none")
+    }
 }

@@ -1167,4 +1167,187 @@ extension AutoMixEnhancementsTests {
             to: next, threshold: .standard)
         XCTAssertEqual(plan.incomingStartTime, next.track.leadingAudibleTime(), accuracy: 0.2)
     }
+
+    // MARK: - Phase 3b: AutoMix Tempo-Stretch Timeline Anchor & Mid-Transition Sub-State Invariants
+
+    @MainActor
+    func testAutoMixTempoStretchTransitionWindowUpdatesPlaybackRateAndHandoffTimelineAnchor() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("stretch_a.wav"), seconds: 8)
+        let b = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("stretch_b.wav"), seconds: 8)
+
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 1.4,
+                incomingStartTime: 0.5,
+                duration: 2.2,
+                outgoingEndPlaybackRate: 1.06,
+                incomingStartPlaybackRate: 0.94,
+                styleID: .bassSwap
+            )
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        var advanced = false
+        engine.onAdvanced = { _ in advanced = true }
+        engine.autoMixEnabled = true
+        engine.load(url: a, nextURL: b, songID: "stretch-a", nextSongID: "stretch-b", autoplay: true)
+
+        var observedStretchedOutgoingRate: Double?
+        var observedHandoffRate: Double?
+        var observedHandoffElapsedDelta: Double?
+
+        for _ in 0..<350 where !advanced {
+            let probe = await Task { @PlaybackAudioActor () -> (Bool, Double, Double?, Double?) in
+                let isAutoMixFade = backend.transitionPhase.isAutoMixCrossfading
+                let outgoingRate = backend.effectivePlaybackRate(at: backend.player.currentPlaybackTime)
+                var handoffRate: Double?
+                var handoffDelta: Double?
+                if let handoff = backend.transitionPhase.mixHandoff,
+                   let incomingNow = backend.incoming.currentPlaybackTime {
+                    handoffRate = handoff.incomingTimeline.rate
+                    let projected = handoff.incomingTimeline.elapsed(at: ProcessInfo.processInfo.systemUptime)
+                    handoffDelta = abs(projected - incomingNow)
+                }
+                return (isAutoMixFade, outgoingRate, handoffRate, handoffDelta)
+            }.value
+            if probe.0 {
+                if probe.1 > 1.005 {
+                    observedStretchedOutgoingRate = max(observedStretchedOutgoingRate ?? 0, probe.1)
+                }
+                if let hr = probe.2, observedHandoffRate == nil {
+                    observedHandoffRate = hr
+                    observedHandoffElapsedDelta = probe.3
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(advanced, "Tempo-stretched AutoMix transition must complete handoff to incoming track")
+        let peakOutgoingRate = try XCTUnwrap(observedStretchedOutgoingRate,
+                                             "Outgoing effectivePlaybackRate must track tempo-stretch (>1.0) during AutoMix crossfade")
+        XCTAssertGreaterThan(peakOutgoingRate, 1.01)
+        XCTAssertLessThanOrEqual(peakOutgoingRate, 1.07)
+
+        let capturedHandoffRate = try XCTUnwrap(observedHandoffRate,
+                                                "AutoMix handoff must capture incoming timeline anchor during tempo-stretched blend")
+        XCTAssertLessThan(capturedHandoffRate, 0.995,
+                          "Incoming handoff timeline anchor rate must reflect beat-locked tempo stretch (<1.0) instead of hardcoded 1.0")
+        XCTAssertGreaterThanOrEqual(capturedHandoffRate, 0.92)
+        if let delta = observedHandoffElapsedDelta {
+            XCTAssertLessThan(delta, 0.25, "Incoming timeline anchor projection must stay aligned with incoming deck time")
+        }
+
+        let postHandoff = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Double) in
+            (
+                backend.transitionPhase.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.deckReplacementState.isIdle,
+                backend.player.effects?.playbackRate ?? 1.0
+            )
+        }.value
+        XCTAssertTrue(postHandoff.0, "TransitionPhase must return to idle after AutoMix handoff")
+        XCTAssertTrue(postHandoff.1, "OutputHoldState must remain idle after AutoMix handoff")
+        XCTAssertTrue(postHandoff.2, "DeckReplacementState must remain idle after AutoMix handoff")
+        XCTAssertEqual(postHandoff.3, 1.0, accuracy: 0.01, "Promoted incoming deck must settle back to 1.0x rate")
+    }
+
+    @MainActor
+    func testMidAutoMixInterruptionsReturnAllBackendSubStatesToIdleInvariants() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("int_a.wav"), seconds: 10)
+        let b = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("int_b.wav"), seconds: 10)
+
+        // Case 1: Mid-AutoMix seek clears active AutoMix phase and leaves all sub-states clean.
+        do {
+            let backend = PlaybackAudioBackend { _, _, _, _, _ in
+                AutoMixTransitionPlan(
+                    kind: .smart,
+                    outgoingStartTime: 1.5,
+                    incomingStartTime: 1.0,
+                    duration: 4.0,
+                    outgoingEndPlaybackRate: 1.04,
+                    incomingStartPlaybackRate: 0.96
+                )
+            }
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+            engine.autoMixEnabled = true
+            engine.load(url: a, nextURL: b, songID: "int-a", nextSongID: "int-b", autoplay: true)
+
+            var enteredCrossfade = false
+            for _ in 0..<220 {
+                enteredCrossfade = await Task { @PlaybackAudioActor in backend.transitionPhase.isAutoMixCrossfading }.value
+                if enteredCrossfade { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(enteredCrossfade, "Expected backend to enter .autoMixCrossfading before seek interruption")
+
+            let afterSeek = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Float, Float) in
+                backend.seek(to: 0.5, generation: 1, sequence: 99)
+                return (
+                    !backend.transitionPhase.isCrossfading && backend.transitionPhase.mixStartHostTime == nil && backend.transitionPhase.mixHandoff == nil,
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle,
+                    backend.player.effects?.playbackRate == 1.0,
+                    backend.player.volume,
+                    backend.incoming.volume
+                )
+            }.value
+            XCTAssertTrue(afterSeek.0, "Seeking mid-AutoMix must clear active crossfade, host start time, and handoff")
+            XCTAssertTrue(afterSeek.1, "OutputHoldState must be idle after mid-AutoMix seek")
+            XCTAssertTrue(afterSeek.2, "DeckReplacementState must be idle after mid-AutoMix seek")
+            XCTAssertTrue(afterSeek.3, "Outgoing AutoMix effects rate must reset to 1.0 after mid-AutoMix seek")
+            XCTAssertEqual(afterSeek.4, 1.0, accuracy: 0.001)
+            XCTAssertEqual(afterSeek.5, 0.0, accuracy: 0.001)
+        }
+
+        // Case 2: Mid-AutoMix disable returns TransitionPhase, OutputHoldState, and DeckReplacementState to idle.
+        do {
+            let backend = PlaybackAudioBackend { _, _, _, _, _ in
+                AutoMixTransitionPlan(
+                    kind: .smart,
+                    outgoingStartTime: 1.5,
+                    incomingStartTime: 2.0,
+                    duration: 4.0,
+                    outgoingEndPlaybackRate: 1.04,
+                    incomingStartPlaybackRate: 0.96
+                )
+            }
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+            engine.autoMixEnabled = true
+            engine.load(url: a, nextURL: b, songID: "dis-a", nextSongID: "dis-b", autoplay: true)
+
+            var enteredCrossfade = false
+            for _ in 0..<220 {
+                enteredCrossfade = await Task { @PlaybackAudioActor in backend.transitionPhase.isAutoMixCrossfading }.value
+                if enteredCrossfade { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(enteredCrossfade, "Expected backend to enter .autoMixCrossfading before disabling AutoMix")
+
+            let afterDisable = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Double?, Float, Float) in
+                backend.setAutoMixEnabled(false, sequence: 100)
+                return (
+                    backend.transitionPhase.isIdle,
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle,
+                    backend.incoming.currentPlaybackTime,
+                    backend.player.volume,
+                    backend.incoming.volume
+                )
+            }.value
+            XCTAssertTrue(afterDisable.0, "Disabling AutoMix mid-crossfade must return TransitionPhase to idle")
+            XCTAssertTrue(afterDisable.1, "Disabling AutoMix mid-crossfade must leave OutputHoldState idle")
+            XCTAssertTrue(afterDisable.2, "Disabling AutoMix mid-crossfade must leave DeckReplacementState idle")
+            XCTAssertEqual(try XCTUnwrap(afterDisable.3), 0, accuracy: 0.01, "Incoming deck must rewind to 0")
+            XCTAssertEqual(afterDisable.4, 1.0, accuracy: 0.001)
+            XCTAssertEqual(afterDisable.5, 0.0, accuracy: 0.001)
+        }
+    }
 }

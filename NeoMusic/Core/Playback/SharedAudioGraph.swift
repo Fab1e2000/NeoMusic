@@ -121,6 +121,13 @@
         try renderState.lock.withLock(body)
     }
 
+    private func withLockedEngine<T>(_ body: (AVAudioEngine) throws -> T) rethrows -> T {
+        let engine = self.engine
+        return try renderState.lock.withLock {
+            try body(engine)
+        }
+    }
+
     var bufferedLeadSeconds: Double {
         spatialOutput.bufferedLeadSeconds
     }
@@ -190,6 +197,13 @@
     }
 
     private func teardownAutoMixChain() {
+        guard let engine = configuredEngine else {
+            slots.removeAll()
+            mixBus = nil
+            limiterNode = nil
+            currentAutoMixSampleRate = nil
+            return
+        }
         withEngineLock {
             for slot in slots {
                 slot.effects.teardown(from: engine)
@@ -214,6 +228,7 @@
     }
 
     private func withDynamicGraphMutation<T>(_ body: () throws -> T) throws -> T {
+        let engine = self.engine
         do {
             return try withEngineLock { try body() }
         } catch {
@@ -373,7 +388,7 @@
         guard let slot = slots.first(where: { $0.player != nil && $0.effects === effects }) else {
             throw AutoMixAnalysisError.graphUnavailable
         }
-        try withEngineLock {
+        try withLockedEngine { engine in
             effects.resetPitchClock()
             engine.attach(player)
             do { try Self.connectNode(player, to: slot.inlet, format: format, on: engine) }
@@ -470,7 +485,7 @@
     }
 
     func attachPlaybackNode(_ node: AVAudioNode, format: AVAudioFormat, volume: Float) throws -> AutoMixEffects? {
-        withEngineLock { engine.attach(node) }
+        withLockedEngine { $0.attach(node) }
         if autoMixEnabled {
             do {
                 return try connectAutoMix(node, format: format, volume: volume)
@@ -479,7 +494,7 @@
             }
         }
         do {
-            try withEngineLock {
+            try withLockedEngine { engine in
                 try connectPlaybackNode(engine, node, engine.mainMixerNode, format)
                 if !engine.isRunning { engine.prepare() }
             }
@@ -491,6 +506,7 @@
     }
 
     func detach(_ node: AVAudioNode) {
+        guard let engine = configuredEngine else { return }
         withEngineLock {
             guard node.engine === engine else { return }
             engine.disconnectNodeOutput(node)
@@ -568,6 +584,7 @@
 
     func pause(drainTail: Bool = false) {
         spatialOutput.pause(withTailDrain: drainTail)
+        guard let engine = configuredEngine else { return }
         withEngineLock {
             if engine.isRunning {
                 engine.pause()
@@ -585,9 +602,11 @@
 
     func stopForReconfiguration() {
         spatialOutput.stop()
-        withEngineLock {
-            if engine.isRunning {
-                engine.stop()
+        if let engine = configuredEngine {
+            withEngineLock {
+                if engine.isRunning {
+                    engine.stop()
+                }
             }
         }
         renderState.invalidateClockGeneration()
@@ -596,14 +615,16 @@
 
     func stop() {
         spatialOutput.stop()
-        withEngineLock {
-            if engine.isRunning {
-                engine.stop()
+        if let engine = configuredEngine {
+            withEngineLock {
+                if engine.isRunning {
+                    engine.stop()
+                }
             }
-        }
-        invalidateOutputTap()
-        withEngineLock {
-            engine.reset()
+            invalidateOutputTap()
+            withEngineLock {
+                engine.reset()
+            }
         }
         renderState.invalidateClockGeneration()
     }

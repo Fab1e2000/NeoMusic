@@ -2236,4 +2236,266 @@ extension SpatialAudioOutputTests {
         XCTAssertEqual(singMetrics.4, Double(6 * 512) / SharedAudioGraph.renderSampleRate, accuracy: 0.02,
                        "4-channel sing-along clock must advance 1:1 at 48 kHz")
     }
+
+    // MARK: - Phase 3b: SharedAudioGraph Deadlock Fix & Playback Sub-State Boundary Tests
+
+    func testAttachPlaybackNodeOnUninitializedSharedAudioGraphNeverDeadlocks() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let wav = try makeToneWAV(in: dir, name: "fresh_graph_attach.wav", seconds: 2.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+
+        // 1. Fresh SharedAudioGraph lifecycle methods (detach/pause/stopForReconfiguration/stop) must not deadlock
+        //    even when `graph.engine` was never materialized beforehand.
+        let bareLifecycleOK = await Task { @PlaybackAudioActor () -> Bool in
+            let graph = SharedAudioGraph()
+            let orphan = AVAudioPlayerNode()
+            graph.detach(orphan)
+            graph.pause()
+            graph.stopForReconfiguration()
+            graph.stop()
+            return true
+        }.value
+        XCTAssertTrue(bareLifecycleOK)
+
+        // 2. Direct `attachPlaybackNode` on a brand-new SharedAudioGraph (where `configuredEngine == nil`)
+        //    must materialize the engine without re-entering `renderState.lock`.
+        let directAttach = try await Task { @PlaybackAudioActor () -> (Bool, Float) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+            let node = AVAudioPlayerNode()
+            _ = try graph.attachPlaybackNode(node, format: format, volume: 1.0)
+            let attached = node.engine === graph.engine
+
+            let file = try AVAudioFile(forReading: wav)
+            try graph.ensureEngineRunning()
+            node.scheduleFile(file, at: nil, completionHandler: nil)
+            node.play()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<8 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            graph.detach(node)
+            return (attached, peak)
+        }.value
+        XCTAssertTrue(directAttach.0, "attachPlaybackNode must attach to the lazily materialized engine without deadlocking")
+        XCTAssertGreaterThan(directAttach.1, 0.1, "Attached node on a freshly materialized graph must render audible PCM")
+
+        // 3. Bare StreamingPlaybackDeck.load(...) on a brand-new SharedAudioGraph without pre-touching `graph.engine`.
+        let deckLoaded = try await Task { @PlaybackAudioActor () -> Bool in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let deck = StreamingPlaybackDeck(graph: graph)
+            defer { deck.clear() }
+            deck.load(url: wav, position: 0)
+            try await deck.waitUntilReady()
+            return deck.localNode != nil && deck.error == nil
+        }.value
+        XCTAssertTrue(deckLoaded, "StreamingPlaybackDeck.load on an uninitialized SharedAudioGraph must never deadlock")
+    }
+
+    func testRouteChangeDuringGaplessArmedWindowConvergesCleanlyWithoutLeakedState() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "gapless_route_a.wav", seconds: 2.0, channels: 2, sampleRate: 48_000, amplitude: 0.35)
+        let songB = try makeToneWAV(in: dir, name: "gapless_route_b.wav", seconds: 3.0, channels: 2, sampleRate: 48_000, amplitude: 0.35)
+
+        // Case 1: Live route configuration change while Gapless is armed must clear stale Gapless scheduling,
+        //         keep all sub-states consistent, and still advance cleanly to track B without stalling.
+        let liveRouteResult = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Bool, String?) in
+            let backend = PlaybackAudioBackend()
+            let advancedToB = Mutex(false)
+            backend.bootstrap(
+                onSnapshot: { _ in },
+                onAdvanced: { _, _, snapshot in
+                    if snapshot.advancedResource?.songID == "gap-b" {
+                        advancedToB.withLock { $0 = true }
+                    }
+                },
+                onFinished: { _, _ in }
+            )
+            defer { backend.shutdown() }
+
+            backend.load(
+                resource: PlaybackResource(url: songA, quality: "lossless", songID: "gap-a"),
+                next: PlaybackResource(url: songB, quality: "lossless", songID: "gap-b", prefersGaplessTransition: true),
+                position: 0.4,
+                generation: 1,
+                sequence: 1
+            )
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            try await backend.incoming.waitUntilReady()
+
+            for _ in 0..<200 where !backend.transitionPhase.isGaplessArmed {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let sawGaplessArmed = backend.transitionPhase.isGaplessArmed
+            let armedStartBefore = backend.transitionPhase.gaplessStart
+            let clockGenBefore = backend.graph.clockGeneration
+            guard sawGaplessArmed, armedStartBefore != nil else {
+                return (false, false, false, false, false, nil)
+            }
+
+            // Inject configuration change right inside the armed Gapless window.
+            backend.graph.engine.stop()
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: backend.graph.engine)
+            for _ in 0..<100 where backend.graph.clockGeneration == clockGenBefore {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let clearedStaleArm = backend.graph.clockGeneration != clockGenBefore
+                && backend.transitionPhase.gaplessStart != armedStartBefore
+            let holdIdleAfterRouteChange = backend.outputHoldState.isIdle
+            let replacementIdleAfterRouteChange = backend.deckReplacementState.isIdle
+
+            // Playback must continue recovering and cleanly hand off to track B.
+            for _ in 0..<250 where !advancedToB.withLock({ $0 }) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return (
+                sawGaplessArmed,
+                clearedStaleArm && backend.transitionPhase.isIdle,
+                holdIdleAfterRouteChange && backend.outputHoldState.isIdle,
+                replacementIdleAfterRouteChange && backend.deckReplacementState.isIdle,
+                advancedToB.withLock { $0 },
+                backend.currentResource?.songID
+            )
+        }.value
+
+        XCTAssertTrue(liveRouteResult.0, "Expected backend to enter .gaplessArmed before injecting route change")
+        XCTAssertTrue(liveRouteResult.1, "Route configuration change must clear stale Gapless armed state")
+        XCTAssertTrue(liveRouteResult.2, "OutputHoldState must remain idle after route configuration change")
+        XCTAssertTrue(liveRouteResult.3, "DeckReplacementState must remain idle after route configuration change")
+        XCTAssertTrue(liveRouteResult.4, "Playback must still advance cleanly to track B after route recovery during Gapless window")
+        XCTAssertEqual(liveRouteResult.5, "gap-b")
+
+        // Case 2: Route-loss suppression during an active Gapless armed window converges all sub-states to idle.
+        let routeLossResult = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Bool) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.load(
+                resource: PlaybackResource(url: songA, quality: "lossless", songID: "gap-loss-a"),
+                next: PlaybackResource(url: songB, quality: "lossless", songID: "gap-loss-b", prefersGaplessTransition: true),
+                position: 0.4,
+                generation: 1,
+                sequence: 1
+            )
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            try await backend.incoming.waitUntilReady()
+
+            for _ in 0..<200 where !backend.transitionPhase.isGaplessArmed {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let sawArmed = backend.transitionPhase.isGaplessArmed
+            backend.suppressPlaybackForUnavailableRoute()
+            for _ in 0..<100 where backend.isPlaying || backend.transitionPhase.isGaplessArmed {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return (
+                sawArmed,
+                !backend.isPlaying,
+                backend.transitionPhase.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.deckReplacementState.isIdle
+            )
+        }.value
+
+        XCTAssertTrue(routeLossResult.0, "Expected Gapless armed state before route-loss suppression")
+        XCTAssertTrue(routeLossResult.1, "Route-loss suppression must pause playback")
+        XCTAssertTrue(routeLossResult.2, "TransitionPhase must return to idle on route loss")
+        XCTAssertTrue(routeLossResult.3, "OutputHoldState must return to idle on route loss")
+        XCTAssertTrue(routeLossResult.4, "DeckReplacementState must return to idle on route loss")
+    }
+
+    func testRouteChangeDuringSingAlongReplaceResourceWindowConvergesCleanlyWithoutLeakedCandidate() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let orig = try makeToneWAV(in: dir, name: "route_sing_orig.wav", seconds: 6.0, channels: 2, sampleRate: 48_000, amplitude: 0.35)
+        let acc = try makeToneWAV(in: dir, name: "route_sing_acc.wav", seconds: 6.0, channels: 4, sampleRate: 48_000, amplitude: 0.35)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, PlaybackAudioBackend.ReplacementAbortReason, Bool, Bool, Bool, Float, Bool) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.load(
+                resource: PlaybackResource(url: orig, quality: "lossless", songID: "sing-route"),
+                next: nil,
+                position: 0.2,
+                generation: 1,
+                sequence: 1
+            )
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            try await Task.sleep(for: .milliseconds(80))
+
+            let accResource = PlaybackResource(
+                url: acc,
+                quality: "exhigh",
+                songID: "sing-route",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.25)
+            )
+            let replaceTask = Task { @PlaybackAudioActor in
+                try await backend.replaceResource(
+                    resource: accResource,
+                    expectedGeneration: 1,
+                    nextGeneration: 2,
+                    sequence: 2,
+                    fallbackElapsed: 0.2,
+                    fadesTransition: true,
+                    onSwapped: { _ in true }
+                )
+            }
+
+            // Wait until `replaceResource` installs the active replacement candidate, then fire a route change.
+            for _ in 0..<200 where !backend.deckReplacementState.isActive {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let sawActiveCandidate = backend.deckReplacementState.isActive
+            backend.graph.engine.stop()
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: backend.graph.engine)
+
+            var threwCancellation = false
+            do {
+                _ = try await replaceTask.value
+            } catch is CancellationError {
+                threwCancellation = true
+            }
+
+            // Allow configuration-change recovery handler to settle.
+            for _ in 0..<50 where backend.deckReplacementState.isActive {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            return (
+                sawActiveCandidate && threwCancellation,
+                backend.lastReplacementAbortReason,
+                backend.deckReplacementState.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.transitionPhase.isIdle,
+                backend.player.volume,
+                backend.isPlaying && backend.player.error == nil
+            )
+        }.value
+
+        XCTAssertTrue(result.0, "Route configuration change during active replaceResource must cleanly cancel replacement")
+        XCTAssertEqual(result.1, .interruptedByTransport, "Route change interruption should allow clean transport retry")
+        XCTAssertTrue(result.2, "DeckReplacementState must return to idle with no leaked candidate deck")
+        XCTAssertTrue(result.3, "OutputHoldState must remain idle after route-interrupted replacement")
+        XCTAssertTrue(result.4, "TransitionPhase must remain idle after route-interrupted replacement")
+        XCTAssertEqual(result.5, 1.0, accuracy: 0.001, "Outgoing deck volume must be restored to 1.0")
+        XCTAssertTrue(result.6, "Original playing deck must remain healthy after route-interrupted replacement")
+    }
 }
