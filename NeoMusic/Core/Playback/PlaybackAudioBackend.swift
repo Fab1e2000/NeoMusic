@@ -628,6 +628,7 @@ final class PlaybackAudioBackend {
     var lastAnchorElapsed: Double = 0
     private var lastAnchorTimestamp: TimeInterval = 0
     private var lastAnchorRate: Double = 0
+    private var lastHandoffIncomingTimeline: PlaybackTimelineAnchor?
     private var monitorTask: Task<Void, Never>?
     private(set) var outputHoldState = OutputHoldState() {
         didSet {
@@ -958,13 +959,15 @@ final class PlaybackAudioBackend {
         transportPlayStateEpoch &+= 1
         deckReplacementState.cancelVocalRestore()
         invalidateReplacement()
+        let heldPausePosition = outputHoldState.reportedPausePosition
         cancelOutputFadeAndStandby(restoreVolume: false)
         latestSequence = max(latestSequence, sequence)
         setRouteLossSuppressed(false)
         let savedResource = currentResource
         let savedPrepared = preparedResource
-        let rawPosition = player?.currentPlaybackTime ?? requestedStartPosition
+        let rawPosition = heldPausePosition ?? player?.currentPlaybackTime ?? requestedStartPosition
         let savedPosition = rawPosition.isFinite ? max(0, rawPosition) : 0
+        lastHandoffIncomingTimeline = nil
 
         isPlaying = false
         stopMonitor()
@@ -2041,6 +2044,22 @@ final class PlaybackAudioBackend {
                 needsPublish = true
             }
         }
+        if mixHandoff == nil {
+            lastHandoffIncomingTimeline = nil
+        } else if !needsPublish, isPlaying, let incomingTimeline = incomingAutoMixTimeline(at: now) {
+            if let published = lastHandoffIncomingTimeline {
+                let incomingRateChanged = (incomingTimeline.rate == 0) != (published.rate == 0)
+                    || (abs(incomingTimeline.rate - published.rate) > 0.015 && (now - published.hostTimestamp) >= 0.2)
+                    || abs(incomingTimeline.rate - published.rate) > 0.08
+                let predictedIncoming = published.elapsed(at: now)
+                let incomingDrift = abs(incomingTimeline.baseElapsed - predictedIncoming)
+                if incomingRateChanged || incomingDrift > 0.08 {
+                    needsPublish = true
+                }
+            } else {
+                needsPublish = true
+            }
+        }
         if needsPublish {
             emitSnapshot(force: true)
         }
@@ -2165,6 +2184,7 @@ final class PlaybackAudioBackend {
         if activeHandoff != nil, let timeline = incomingAutoMixTimeline(at: now) {
             activeHandoff?.incomingTimeline = timeline
         }
+        lastHandoffIncomingTimeline = activeHandoff?.incomingTimeline
         return PlaybackBackendSnapshot(
             generation: generation,
             sequence: latestSequence,

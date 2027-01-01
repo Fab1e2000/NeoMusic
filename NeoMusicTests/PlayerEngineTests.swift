@@ -908,4 +908,276 @@ import XCTest
         XCTAssertEqual(result.5, 0.0, accuracy: 0.001, "Incoming deck volume must reset to 0.0")
         XCTAssertGreaterThanOrEqual(result.6, 0.99, "Output volume must be fully restored after mid-crossfade resume")
     }
+
+    func testMediaServicesWereResetRecoversAllSubStatesGraphAndSingAlongVocalLevel() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent("MediaReset-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func writePCM(name: String, seconds: Double, channels: UInt16, sampleRate: UInt32) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            let frames = Int((seconds * Double(sampleRate)).rounded())
+            let blockAlign = Int(channels) * 2
+            let byteRate = sampleRate * UInt32(blockAlign)
+            let dataBytes = UInt32(frames * blockAlign)
+            var data = Data(capacity: 44 + Int(dataBytes))
+            data.append(Data("RIFF".utf8))
+            var chunkSize = UInt32(36 + dataBytes).littleEndian
+            data.append(Data(bytes: &chunkSize, count: 4))
+            data.append(Data("WAVEfmt ".utf8))
+            var fmtSize = UInt32(16).littleEndian
+            data.append(Data(bytes: &fmtSize, count: 4))
+            var audioFormat = UInt16(1).littleEndian
+            data.append(Data(bytes: &audioFormat, count: 2))
+            var ch = channels.littleEndian
+            data.append(Data(bytes: &ch, count: 2))
+            var sr = sampleRate.littleEndian
+            data.append(Data(bytes: &sr, count: 4))
+            var br = byteRate.littleEndian
+            data.append(Data(bytes: &br, count: 4))
+            var ba = UInt16(blockAlign).littleEndian
+            data.append(Data(bytes: &ba, count: 2))
+            var bps = UInt16(16).littleEndian
+            data.append(Data(bytes: &bps, count: 2))
+            data.append(Data("data".utf8))
+            var ds = dataBytes.littleEndian
+            data.append(Data(bytes: &ds, count: 4))
+            var samples = [Int16](repeating: 0, count: frames * Int(channels))
+            for frame in 0..<frames {
+                let phase = 2.0 * Double.pi * 440.0 * Double(frame) / Double(sampleRate)
+                let sample = Int16(max(-32767, min(32767, (sin(phase) * 0.3 * 32767.0).rounded()))).littleEndian
+                for channel in 0..<Int(channels) {
+                    samples[frame * Int(channels) + channel] = sample
+                }
+            }
+            samples.withUnsafeBytes { data.append(contentsOf: $0) }
+            try data.write(to: url)
+            return url
+        }
+
+        let singAlong4ch = try writePCM(name: "sing_4ch.wav", seconds: 8.0, channels: 4, sampleRate: 48_000)
+        let stereoA = try writePCM(name: "stereo_a.wav", seconds: 8.0, channels: 2, sampleRate: 48_000)
+        let stereoB = try writePCM(name: "stereo_b.wav", seconds: 8.0, channels: 2, sampleRate: 48_000)
+
+        // Case 1: Backend rebuildAfterMediaServicesReset during active 4-channel sing-along playback
+        // with custom vocal level, active replaceResource candidate, and prepared next track.
+        do {
+            let result = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Float?, String?, String?, Double?, Double?) in
+                let backend = PlaybackAudioBackend()
+                backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+                defer { backend.shutdown() }
+
+                let singResource = PlaybackResource(
+                    url: singAlong4ch,
+                    quality: "exhigh",
+                    songID: "sing-reset",
+                    disablesAutoMix: true,
+                    channelMix: .fourChannelSingAlong(initialVocalLevel: 0.4)
+                )
+                let nextResource = PlaybackResource(
+                    url: stereoB,
+                    quality: "lossless",
+                    songID: "next-reset",
+                    prefersGaplessTransition: true
+                )
+                backend.load(resource: singResource, next: nextResource, position: 0.8, generation: 1, sequence: 1)
+                backend.setSingAlongVocalLevel(0.18, vocalSequence: 1)
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                try await backend.incoming.waitUntilReady()
+                try await Task.sleep(for: .milliseconds(100))
+
+                let oldGraphID = ObjectIdentifier(backend.graph)
+                let oldPlayerID = ObjectIdentifier(backend.player)
+
+                let replaceTask = Task { @PlaybackAudioActor in
+                    try await backend.replaceResource(
+                        resource: PlaybackResource(url: stereoA, quality: "lossless", songID: "sing-reset"),
+                        expectedGeneration: 1,
+                        nextGeneration: 2,
+                        sequence: 3,
+                        fallbackElapsed: 0.8,
+                        fadesTransition: true,
+                        onSwapped: { _ in true }
+                    )
+                }
+                for _ in 0..<200 where !backend.deckReplacementState.isActive {
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                let sawActiveCandidate = backend.deckReplacementState.isActive
+
+                backend.rebuildAfterMediaServicesReset(sequence: 4)
+
+                var replaceCancelled = false
+                do {
+                    _ = try await replaceTask.value
+                } catch is CancellationError {
+                    replaceCancelled = true
+                }
+
+                let rebuiltGraph = ObjectIdentifier(backend.graph) != oldGraphID
+                let rebuiltPlayer = ObjectIdentifier(backend.player) != oldPlayerID
+                let subStatesIdle = backend.outputHoldState.isIdle
+                    && backend.transitionPhase.isIdle
+                    && backend.deckReplacementState.isIdle
+                    && !backend.deckReplacementState.hasActiveVocalRestore
+
+                try await backend.player.waitUntilReady()
+                let restoredVocalLevel = backend.player.activeVocalLevel
+                let currentSongID = backend.currentResource?.songID
+                let preparedSongID = backend.preparedResource?.songID
+
+                // Resuming playback on the freshly rebuilt graph must advance cleanly without errors.
+                backend.play(generation: 1, sequence: 5)
+                let posAfterResume = backend.player.currentPlaybackTime
+                try await Task.sleep(for: .milliseconds(220))
+                let posLater = backend.player.currentPlaybackTime
+                let healthyPlayback = backend.isPlaying && backend.player.error == nil
+
+                return (
+                    sawActiveCandidate,
+                    replaceCancelled,
+                    rebuiltGraph,
+                    rebuiltPlayer,
+                    subStatesIdle,
+                    healthyPlayback,
+                    backend.player.isLoading == false,
+                    restoredVocalLevel,
+                    currentSongID,
+                    preparedSongID,
+                    posAfterResume,
+                    posLater
+                )
+            }.value
+
+            XCTAssertTrue(result.0, "Expected active replaceResource candidate before media services reset")
+            XCTAssertTrue(result.1, "Media services reset must cancel in-flight replaceResource cleanly")
+            XCTAssertTrue(result.2, "rebuildAfterMediaServicesReset must replace SharedAudioGraph")
+            XCTAssertTrue(result.3, "rebuildAfterMediaServicesReset must rebuild StreamingPlaybackDeck instances")
+            XCTAssertTrue(result.4, "All 3 sub-state machines (OutputHoldState, TransitionPhase, DeckReplacementState) must be idle after reset")
+            XCTAssertEqual(try XCTUnwrap(result.7), 0.18, accuracy: 0.001, "Sing-along currentVocalLevel must be restored onto the rebuilt deck")
+            XCTAssertEqual(result.8, "sing-reset", "Current sing-along resource must be preserved across reset")
+            XCTAssertEqual(result.9, "next-reset", "Prepared next resource must be restored across reset")
+            XCTAssertTrue(result.5 && result.6, "Playback on rebuilt graph must resume cleanly without error or stuck loading")
+            let resumed = try XCTUnwrap(result.10)
+            let later = try XCTUnwrap(result.11)
+            XCTAssertGreaterThan(resumed, 0.5, "Rebuilt deck must resume near saved playback position")
+            XCTAssertGreaterThan(later, resumed + 0.05, "Rebuilt deck clock must advance smoothly after resume")
+        }
+
+        // Case 2: End-to-end LocalPlaybackEngine receiving AVAudioSession.mediaServicesWereResetNotification
+        // during an active AutoMix crossfade must rebuild the graph, clear stale handoff/transition state,
+        // and automatically resume playback cleanly.
+        do {
+            let backend = PlaybackAudioBackend { _, _, _, _, _ in
+                AutoMixTransitionPlan(
+                    kind: .smart,
+                    outgoingStartTime: 1.0,
+                    incomingStartTime: 0.5,
+                    duration: 4.0,
+                    outgoingEndPlaybackRate: 1.0,
+                    incomingStartPlaybackRate: 0.94,
+                    styleID: .bassSwap
+                )
+            }
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+
+            engine.autoMixEnabled = true
+            engine.load(url: stereoA, nextURL: stereoB, songID: "am-reset-a", nextSongID: "am-reset-b", autoplay: true)
+
+            var enteredCrossfade = false
+            for _ in 0..<250 {
+                enteredCrossfade = await Task { @PlaybackAudioActor in
+                    backend.transitionPhase.isAutoMixCrossfading
+                        && (backend.player.currentPlaybackTime ?? 0) >= 1.15
+                }.value
+                if enteredCrossfade { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(enteredCrossfade, "Expected active AutoMix crossfade past outgoingStartTime before posting mediaServicesWereResetNotification")
+
+            let oldGraphID = await Task { @PlaybackAudioActor in ObjectIdentifier(backend.graph) }.value
+            NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+
+            var recovered = false
+            for _ in 0..<200 {
+                let currentGraphID = await Task { @PlaybackAudioActor in ObjectIdentifier(backend.graph) }.value
+                if currentGraphID != oldGraphID, engine.isPlaying, engine.isPlaybackConfirmed, !engine.isLoading {
+                    recovered = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(recovered, "LocalPlaybackEngine must rebuild graph and automatically resume after mediaServicesWereResetNotification")
+            XCTAssertNil(engine.error)
+            XCTAssertNil(engine.autoMixHandoff, "Stale autoMixHandoff must be cleared on media services reset")
+            XCTAssertFalse(engine.isCrossfading)
+
+            let elapsedBefore = engine.elapsed
+            try await Task.sleep(for: .milliseconds(220))
+            XCTAssertGreaterThan(engine.elapsed, elapsedBefore + 0.05, "Recovered playback must continue advancing elapsed time")
+
+            let subStates = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool) in
+                (
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle,
+                    !backend.transitionPhase.isCrossfading
+                )
+            }.value
+            XCTAssertTrue(subStates.0, "OutputHoldState must be idle after media services reset recovery")
+            XCTAssertTrue(subStates.1, "DeckReplacementState must be idle after media services reset recovery")
+            XCTAssertTrue(subStates.2, "Stale AutoMix crossfade must be cleared after media services reset")
+        }
+
+        // Case 3: Paused LocalPlaybackEngine during OutputHoldState receiving mediaServicesWereResetNotification
+        // must stay paused (not stuck or auto-resumed), clear OutputHoldState, rebuild graph, and allow clean play().
+        do {
+            let backend = PlaybackAudioBackend()
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+
+            engine.load(url: stereoA, autoplay: true)
+            for _ in 0..<150 where !engine.isPlaybackConfirmed {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(engine.isPlaybackConfirmed)
+
+            engine.pause()
+            try await Task.sleep(for: .milliseconds(10))
+            let oldGraphID = await Task { @PlaybackAudioActor in ObjectIdentifier(backend.graph) }.value
+
+            NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+            for _ in 0..<150 {
+                let rebuilt = await Task { @PlaybackAudioActor in
+                    ObjectIdentifier(backend.graph) != oldGraphID && backend.outputHoldState.isIdle
+                }.value
+                if rebuilt { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+
+            let pausedSubStates = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, Bool) in
+                (
+                    ObjectIdentifier(backend.graph) != oldGraphID,
+                    !backend.isPlaying,
+                    backend.outputHoldState.isIdle,
+                    backend.transitionPhase.isIdle,
+                    backend.deckReplacementState.isIdle
+                )
+            }.value
+            XCTAssertTrue(pausedSubStates.0, "Graph must rebuild when reset occurs while paused/held")
+            XCTAssertTrue(pausedSubStates.1, "Paused engine must stay paused after media services reset")
+            XCTAssertTrue(pausedSubStates.2, "OutputHoldState must clear to idle on reset")
+            XCTAssertTrue(pausedSubStates.3, "TransitionPhase must be idle on reset")
+            XCTAssertTrue(pausedSubStates.4, "DeckReplacementState must be idle on reset")
+            XCTAssertFalse(engine.isPlaying)
+
+            engine.play()
+            for _ in 0..<150 where !engine.isPlaybackConfirmed {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(engine.isPlaying && engine.isPlaybackConfirmed, "Manual play() after paused media services reset must succeed cleanly")
+            XCTAssertNil(engine.error)
+        }
+    }
 }

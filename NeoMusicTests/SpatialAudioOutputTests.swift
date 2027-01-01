@@ -2498,4 +2498,416 @@ extension SpatialAudioOutputTests {
         XCTAssertEqual(result.5, 1.0, accuracy: 0.001, "Outgoing deck volume must be restored to 1.0")
         XCTAssertTrue(result.6, "Original playing deck must remain healthy after route-interrupted replacement")
     }
+
+    func testMixedDeckCrossSampleRateGaplessHandoffBetweenHTTPStreamAndHiResLocal() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stream48kFile = try makeToneWAV(
+            in: dir,
+            name: "mixed_gapless_stream_48k.wav",
+            seconds: 2.2,
+            channels: 2,
+            sampleRate: 48_000,
+            frequency: 440,
+            amplitude: 0.35
+        )
+        let local96kFile = try makeToneWAV(
+            in: dir,
+            name: "mixed_gapless_local_96k.wav",
+            seconds: 2.4,
+            channels: 2,
+            sampleRate: 96_000,
+            frequency: 660,
+            amplitude: 0.35
+        )
+
+        // Direction 1: 48 kHz FFmpeg HTTP stream -> 96 kHz LocalFilePlaybackNode
+        // Exercises the explicit mixed-deck Gapless guard (`player.localNode == nil && incoming.localNode != nil`).
+        do {
+            let (server, base) = try await serveAudio(stream48kFile)
+            defer { server.cancel() }
+            let streamURL = base.appendingPathComponent("stream48k.wav")
+
+            let result = try await Task { @PlaybackAudioActor () -> (Bool, Double, Bool, Bool, String?, Double?, Double?, Double?, Double?, Bool, Bool, Bool) in
+                let backend = PlaybackAudioBackend()
+                let advancedSongID = Mutex<String?>(nil)
+                let advancedElapsed = Mutex<Double?>(nil)
+                backend.bootstrap(
+                    onSnapshot: { _ in },
+                    onAdvanced: { _, _, snapshot in
+                        advancedSongID.withLock { $0 = snapshot.advancedResource?.songID }
+                        advancedElapsed.withLock { $0 = snapshot.elapsed }
+                    },
+                    onFinished: { _, _ in }
+                )
+                defer { backend.shutdown() }
+
+                backend.load(
+                    resource: PlaybackResource(url: streamURL, quality: "exhigh", songID: "stream-48k"),
+                    next: PlaybackResource(url: local96kFile, quality: "hires", songID: "local-96k", prefersGaplessTransition: true),
+                    position: 0.5,
+                    generation: 1,
+                    sequence: 1
+                )
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                try await backend.incoming.waitUntilReady()
+
+                let isMixedPair = backend.player.localNode == nil
+                    && backend.player.streamRenderSampleRate == 48_000
+                    && backend.incoming.localNode?.sampleRate == 96_000
+
+                var sawGaplessArmed = false
+                var maxOutgoingTimeBeforeAdvance: Double = 0
+                for _ in 0..<260 where advancedSongID.withLock({ $0 }) == nil {
+                    if backend.transitionPhase.isGaplessArmed {
+                        sawGaplessArmed = true
+                    }
+                    if let t = backend.player.enginePlaybackTime ?? backend.player.currentPlaybackTime {
+                        maxOutgoingTimeBeforeAdvance = max(maxOutgoingTimeBeforeAdvance, t)
+                    }
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+
+                let promotedSampleRate = backend.player.localNode?.sampleRate
+                let engineStart = backend.player.enginePlaybackTime
+                try await Task.sleep(for: .milliseconds(750))
+                let engineLater = backend.player.enginePlaybackTime
+                let audibleLater = backend.player.currentPlaybackTime
+                let healthyAfterPromote = backend.isPlaying && backend.player.error == nil
+
+                return (
+                    isMixedPair,
+                    maxOutgoingTimeBeforeAdvance,
+                    sawGaplessArmed,
+                    healthyAfterPromote,
+                    advancedSongID.withLock { $0 },
+                    promotedSampleRate,
+                    engineStart,
+                    engineLater,
+                    audibleLater,
+                    backend.transitionPhase.isIdle,
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle
+                )
+            }.value
+
+            XCTAssertTrue(result.0, "Expected 48 kHz FFmpeg HTTP stream outgoing paired with 96 kHz LocalFilePlaybackNode incoming")
+            XCTAssertTrue(result.2, "Mixed-deck 48 kHz stream -> 96 kHz local Gapless must arm .gaplessArmed from exactEndHostTime")
+            XCTAssertGreaterThan(result.1, 1.8, "Outgoing 48 kHz HTTP stream must not cut off early before reaching EOF")
+            XCTAssertEqual(result.4, "local-96k", "Must advance cleanly to 96 kHz local track")
+            XCTAssertEqual(result.5, 96_000, "Promoted deck must be the 96 kHz LocalFilePlaybackNode")
+            XCTAssertTrue(result.3, "Promoted 96 kHz local deck must continue playing cleanly without error")
+            let engineStart = try XCTUnwrap(result.6)
+            let engineLater = try XCTUnwrap(result.7)
+            let audibleLater = try XCTUnwrap(result.8)
+            XCTAssertLessThan(engineStart, 0.6, "Promoted 96 kHz local deck must start near track beginning without clock jump")
+            XCTAssertGreaterThan(engineLater, engineStart + 0.4, "Promoted 96 kHz local render clock must advance smoothly after handoff")
+            XCTAssertGreaterThan(audibleLater, 0.12, "Promoted 96 kHz local audible clock must clear spatial output lead and advance smoothly")
+            XCTAssertTrue(result.9, "TransitionPhase must return to idle after mixed-deck Gapless handoff")
+            XCTAssertTrue(result.10, "OutputHoldState must remain idle")
+            XCTAssertTrue(result.11, "DeckReplacementState must remain idle")
+        }
+
+        // Direction 2: 96 kHz LocalFilePlaybackNode -> 48 kHz FFmpeg HTTP stream
+        do {
+            let (server, base) = try await serveAudio(stream48kFile)
+            defer { server.cancel() }
+            let streamURL = base.appendingPathComponent("next48k.wav")
+
+            let result = try await Task { @PlaybackAudioActor () -> (Bool, Double, Bool, Bool, String?, Bool, Double?, Double?, Double?, Bool, Bool, Bool) in
+                let backend = PlaybackAudioBackend()
+                let advancedSongID = Mutex<String?>(nil)
+                backend.bootstrap(
+                    onSnapshot: { _ in },
+                    onAdvanced: { _, _, snapshot in
+                        advancedSongID.withLock { $0 = snapshot.advancedResource?.songID }
+                    },
+                    onFinished: { _, _ in }
+                )
+                defer { backend.shutdown() }
+
+                backend.load(
+                    resource: PlaybackResource(url: local96kFile, quality: "hires", songID: "local-96k"),
+                    next: PlaybackResource(url: streamURL, quality: "exhigh", songID: "stream-48k", prefersGaplessTransition: true),
+                    position: 0.7,
+                    generation: 1,
+                    sequence: 1
+                )
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                try await backend.incoming.waitUntilReady()
+
+                let isMixedPair = backend.player.localNode?.sampleRate == 96_000
+                    && backend.incoming.localNode == nil
+                    && backend.incoming.streamRenderSampleRate == 48_000
+
+                var sawGaplessArmed = false
+                var maxOutgoingTimeBeforeAdvance: Double = 0
+                for _ in 0..<260 where advancedSongID.withLock({ $0 }) == nil {
+                    if backend.transitionPhase.isGaplessArmed {
+                        sawGaplessArmed = true
+                    }
+                    if let t = backend.player.enginePlaybackTime ?? backend.player.currentPlaybackTime {
+                        maxOutgoingTimeBeforeAdvance = max(maxOutgoingTimeBeforeAdvance, t)
+                    }
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+
+                let promotedIsStream48k = backend.player.localNode == nil
+                    && backend.player.streamRenderSampleRate == 48_000
+                let engineStart = backend.player.enginePlaybackTime
+                try await Task.sleep(for: .milliseconds(750))
+                let engineLater = backend.player.enginePlaybackTime
+                let audibleLater = backend.player.currentPlaybackTime
+                let healthyAfterPromote = backend.isPlaying && backend.player.error == nil
+
+                return (
+                    isMixedPair,
+                    maxOutgoingTimeBeforeAdvance,
+                    sawGaplessArmed,
+                    healthyAfterPromote,
+                    advancedSongID.withLock { $0 },
+                    promotedIsStream48k,
+                    engineStart,
+                    engineLater,
+                    audibleLater,
+                    backend.transitionPhase.isIdle,
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle
+                )
+            }.value
+
+            XCTAssertTrue(result.0, "Expected 96 kHz LocalFilePlaybackNode outgoing paired with 48 kHz FFmpeg HTTP stream incoming")
+            XCTAssertTrue(result.2, "Mixed-deck 96 kHz local -> 48 kHz stream Gapless must arm .gaplessArmed from 96 kHz exactEndHostTime")
+            XCTAssertGreaterThan(result.1, 2.0, "Outgoing 96 kHz local track must play through to EOF before handoff")
+            XCTAssertEqual(result.4, "stream-48k", "Must advance cleanly to 48 kHz HTTP stream")
+            XCTAssertTrue(result.5, "Promoted deck must be the 48 kHz FFmpeg stream deck")
+            XCTAssertTrue(result.3, "Promoted 48 kHz stream deck must continue playing cleanly without error")
+            let engineStart = try XCTUnwrap(result.6)
+            let engineLater = try XCTUnwrap(result.7)
+            let audibleLater = try XCTUnwrap(result.8)
+            XCTAssertLessThan(engineStart, 0.6, "Promoted 48 kHz stream deck must start near track beginning")
+            XCTAssertGreaterThan(engineLater, engineStart + 0.4, "Promoted 48 kHz stream render clock must advance smoothly after handoff")
+            XCTAssertGreaterThan(audibleLater, 0.12, "Promoted 48 kHz stream audible clock must clear spatial output lead and advance smoothly")
+            XCTAssertTrue(result.9, "TransitionPhase must return to idle after mixed-deck Gapless handoff")
+            XCTAssertTrue(result.10, "OutputHoldState must remain idle")
+            XCTAssertTrue(result.11, "DeckReplacementState must remain idle")
+        }
+    }
+
+    func testMixedDeckCrossSampleRateAutoMixHandoffBetweenHTTPStreamAndHiResLocal() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stream48kFile = try makeToneWAV(
+            in: dir,
+            name: "mixed_am_stream_48k.wav",
+            seconds: 6.0,
+            channels: 2,
+            sampleRate: 48_000,
+            frequency: 440,
+            amplitude: 0.35
+        )
+        let local96kFile = try makeToneWAV(
+            in: dir,
+            name: "mixed_am_local_96k.wav",
+            seconds: 6.0,
+            channels: 2,
+            sampleRate: 96_000,
+            frequency: 660,
+            amplitude: 0.35
+        )
+
+        // Direction 1: 48 kHz FFmpeg HTTP stream -> 96 kHz LocalFilePlaybackNode AutoMix
+        do {
+            let (server, base) = try await serveAudio(stream48kFile)
+            defer { server.cancel() }
+            let streamURL = base.appendingPathComponent("am_stream48k.wav")
+            let streamSource = AutoMixRemoteSource(version: "v1") {
+                AutoMixFileLease(url: stream48kFile, version: "v1", analysisDirectory: dir, access: AutoMixFileAccess(), release: {})
+            }
+
+            let result = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, String?, Double?, Double?, Double?, Double, Bool, Bool, Bool) in
+                let graph = SharedAudioGraph()
+                graph.autoMixEnabled = true
+                let backend = PlaybackAudioBackend(graph: graph) { _, _, _, _, _ in
+                    AutoMixTransitionPlan(
+                        kind: .smart,
+                        outgoingStartTime: 1.4,
+                        incomingStartTime: 0.6,
+                        duration: 1.6,
+                        outgoingEndPlaybackRate: 1.0,
+                        incomingStartPlaybackRate: 0.94,
+                        styleID: .bassSwap
+                    )
+                }
+                let advancedSongID = Mutex<String?>(nil)
+                backend.bootstrap(
+                    onSnapshot: { _ in },
+                    onAdvanced: { _, _, snapshot in
+                        advancedSongID.withLock { $0 = snapshot.advancedResource?.songID }
+                    },
+                    onFinished: { _, _ in }
+                )
+                defer { backend.shutdown() }
+
+                backend.load(
+                    resource: PlaybackResource(url: streamURL, quality: "exhigh", songID: "am-stream-48k", autoMixSource: streamSource),
+                    next: PlaybackResource(url: local96kFile, quality: "hires", songID: "am-local-96k"),
+                    position: 0.2,
+                    generation: 1,
+                    sequence: 1
+                )
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                try await backend.incoming.waitUntilReady()
+
+                let isMixedPair = backend.player.localNode == nil
+                    && backend.player.streamRenderSampleRate == 48_000
+                    && backend.incoming.localNode?.sampleRate == 96_000
+
+                var sawArmed = false
+                var sawCrossfading = false
+                var sawHandoff = false
+                for _ in 0..<320 where advancedSongID.withLock({ $0 }) == nil {
+                    if backend.transitionPhase.mixStartHostTime != nil { sawArmed = true }
+                    if backend.transitionPhase.isAutoMixCrossfading { sawCrossfading = true }
+                    if backend.transitionPhase.mixHandoff != nil { sawHandoff = true }
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+
+                let promotedSampleRate = backend.player.localNode?.sampleRate
+                let postStart = backend.player.currentPlaybackTime
+                try await Task.sleep(for: .milliseconds(160))
+                let postLater = backend.player.currentPlaybackTime
+                let promotedRate = backend.player.effects?.playbackRate ?? 1.0
+
+                return (
+                    isMixedPair,
+                    sawArmed,
+                    sawCrossfading,
+                    sawHandoff,
+                    advancedSongID.withLock { $0 },
+                    promotedSampleRate,
+                    postStart,
+                    postLater,
+                    promotedRate,
+                    backend.transitionPhase.isIdle,
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle
+                )
+            }.value
+
+            XCTAssertTrue(result.0, "Expected 48 kHz HTTP stream outgoing paired with 96 kHz LocalFilePlaybackNode incoming")
+            XCTAssertTrue(result.1, "48 kHz HTTP stream must arm AutoMix via hostTime(forPlaybackTime:)")
+            XCTAssertTrue(result.2, "Mixed-deck AutoMix must enter .autoMixCrossfading")
+            XCTAssertTrue(result.3, "Mixed-deck AutoMix must capture handoff during crossfade")
+            XCTAssertEqual(result.4, "am-local-96k", "AutoMix must advance cleanly to 96 kHz local track")
+            XCTAssertEqual(result.5, 96_000, "Promoted deck must remain 96 kHz LocalFilePlaybackNode")
+            let postStart = try XCTUnwrap(result.6)
+            let postLater = try XCTUnwrap(result.7)
+            XCTAssertGreaterThan(postStart, 1.5, "Promoted 96 kHz local deck must continue from post-blend position (incomingStartTime + blend)")
+            XCTAssertGreaterThan(postLater, postStart + 0.05, "Promoted 96 kHz local deck must keep advancing cleanly")
+            XCTAssertEqual(result.8, 1.0, accuracy: 0.01, "Promoted incoming deck must settle back to 1.0x rate")
+            XCTAssertTrue(result.9, "TransitionPhase must return to idle")
+            XCTAssertTrue(result.10, "OutputHoldState must remain idle")
+            XCTAssertTrue(result.11, "DeckReplacementState must remain idle")
+        }
+
+        // Direction 2: 96 kHz LocalFilePlaybackNode -> 48 kHz FFmpeg HTTP stream (staged 48 kHz AutoMix lease)
+        do {
+            let (server, base) = try await serveAudio(stream48kFile)
+            defer { server.cancel() }
+            let streamURL = base.appendingPathComponent("am_next_stream48k.wav")
+            let streamSource = AutoMixRemoteSource(version: "v2") {
+                AutoMixFileLease(url: stream48kFile, version: "v2", analysisDirectory: dir, access: AutoMixFileAccess(), release: {})
+            }
+
+            let result = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Bool, String?, Double?, Double?, Double?, Double, Bool, Bool, Bool) in
+                let graph = SharedAudioGraph()
+                graph.autoMixEnabled = true
+                let backend = PlaybackAudioBackend(graph: graph) { _, _, _, _, _ in
+                    AutoMixTransitionPlan(
+                        kind: .smart,
+                        outgoingStartTime: 1.4,
+                        incomingStartTime: 0.5,
+                        duration: 1.6,
+                        outgoingEndPlaybackRate: 1.0,
+                        incomingStartPlaybackRate: 0.94,
+                        styleID: .bassSwap
+                    )
+                }
+                let advancedSongID = Mutex<String?>(nil)
+                backend.bootstrap(
+                    onSnapshot: { _ in },
+                    onAdvanced: { _, _, snapshot in
+                        advancedSongID.withLock { $0 = snapshot.advancedResource?.songID }
+                    },
+                    onFinished: { _, _ in }
+                )
+                defer { backend.shutdown() }
+
+                backend.load(
+                    resource: PlaybackResource(url: local96kFile, quality: "hires", songID: "am-local-96k"),
+                    next: PlaybackResource(url: streamURL, quality: "exhigh", songID: "am-stream-48k", autoMixSource: streamSource),
+                    position: 0.2,
+                    generation: 1,
+                    sequence: 1
+                )
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                try await backend.incoming.waitUntilReady()
+
+                let isMixedPair = backend.player.localNode?.sampleRate == 96_000
+                    && backend.incoming.localNode == nil
+                    && backend.incoming.streamRenderSampleRate == 48_000
+
+                var sawArmed = false
+                var sawCrossfading = false
+                var sawHandoff = false
+                for _ in 0..<320 where advancedSongID.withLock({ $0 }) == nil {
+                    if backend.transitionPhase.mixStartHostTime != nil { sawArmed = true }
+                    if backend.transitionPhase.isAutoMixCrossfading { sawCrossfading = true }
+                    if backend.transitionPhase.mixHandoff != nil { sawHandoff = true }
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+
+                let promotedSampleRate = backend.player.localNode?.sampleRate
+                let postStart = backend.player.currentPlaybackTime
+                try await Task.sleep(for: .milliseconds(160))
+                let postLater = backend.player.currentPlaybackTime
+                let promotedRate = backend.player.effects?.playbackRate ?? 1.0
+
+                return (
+                    isMixedPair,
+                    sawArmed,
+                    sawCrossfading,
+                    sawHandoff,
+                    advancedSongID.withLock { $0 },
+                    promotedSampleRate,
+                    postStart,
+                    postLater,
+                    promotedRate,
+                    backend.transitionPhase.isIdle,
+                    backend.outputHoldState.isIdle,
+                    backend.deckReplacementState.isIdle
+                )
+            }.value
+
+            XCTAssertTrue(result.0, "Expected 96 kHz LocalFilePlaybackNode outgoing paired with 48 kHz FFmpeg HTTP stream incoming")
+            XCTAssertTrue(result.1, "96 kHz local deck must arm AutoMix for staged 48 kHz HTTP stream")
+            XCTAssertTrue(result.2, "Mixed-deck 96 kHz local -> staged 48 kHz stream AutoMix must enter .autoMixCrossfading")
+            XCTAssertTrue(result.3, "Mixed-deck AutoMix must capture handoff during crossfade")
+            XCTAssertEqual(result.4, "am-stream-48k", "AutoMix must advance cleanly to staged 48 kHz track")
+            XCTAssertEqual(result.5, 48_000, "Committed staged AutoMix file must play back at 48 kHz")
+            let postStart = try XCTUnwrap(result.6)
+            let postLater = try XCTUnwrap(result.7)
+            XCTAssertGreaterThan(postStart, 1.4, "Promoted staged 48 kHz deck must continue from post-blend position")
+            XCTAssertGreaterThan(postLater, postStart + 0.05, "Promoted staged 48 kHz deck must continue advancing cleanly")
+            XCTAssertEqual(result.8, 1.0, accuracy: 0.01)
+            XCTAssertTrue(result.9, "TransitionPhase must return to idle")
+            XCTAssertTrue(result.10, "OutputHoldState must remain idle")
+            XCTAssertTrue(result.11, "DeckReplacementState must remain idle")
+        }
+    }
 }

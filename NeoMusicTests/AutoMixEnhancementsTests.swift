@@ -1350,4 +1350,105 @@ extension AutoMixEnhancementsTests {
             XCTAssertEqual(afterDisable.5, 0.0, accuracy: 0.001)
         }
     }
+
+    @MainActor
+    func testAutoMixTempoStretchIncomingHandoffTimelineRefreshesRateWhenOutgoingIsUnstretched() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("handoff_ramp_a.wav"), seconds: 10)
+        let b = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("handoff_ramp_b.wav"), seconds: 10)
+
+        // Real AutoMixTransitionPlanner plans keep outgoingEndPlaybackRate == 1.0 while incoming
+        // starts tempo-stretched (e.g. 0.88x) and glides back to 1.0x across the final 22% of the blend.
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 1.2,
+                incomingStartTime: 0.5,
+                duration: 3.6,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 0.88,
+                styleID: .bassSwap
+            )
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        var advanced = false
+        var publishedHandoffTimelines: [PlaybackTimelineAnchor] = []
+        let recordHandoff: @MainActor () -> Void = {
+            if let timeline = engine.autoMixHandoff?.incomingTimeline,
+               publishedHandoffTimelines.last != timeline {
+                publishedHandoffTimelines.append(timeline)
+            }
+        }
+        engine.onStateChange = recordHandoff
+        engine.onTimeChange = recordHandoff
+        engine.onAdvanced = { _ in advanced = true }
+        engine.autoMixEnabled = true
+        engine.load(url: a, nextURL: b, songID: "ramp-a", nextSongID: "ramp-b", autoplay: true)
+
+        var maxProjectionDrift: Double = 0
+        for _ in 0..<400 where !advanced {
+            recordHandoff()
+            if let timeline = engine.autoMixHandoff?.incomingTimeline {
+                let incomingNow = await Task { @PlaybackAudioActor () -> Double? in
+                    guard backend.transitionPhase.isAutoMixCrossfading else { return nil }
+                    return backend.incoming.currentPlaybackTime
+                }.value
+                if let incomingNow {
+                    let projected = timeline.elapsed(at: ProcessInfo.processInfo.systemUptime)
+                    maxProjectionDrift = max(maxProjectionDrift, abs(projected - incomingNow))
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(advanced, "Tempo-stretched AutoMix blend must complete handoff to incoming track")
+        let initialTimeline = try XCTUnwrap(
+            publishedHandoffTimelines.first,
+            "Engine must publish autoMixHandoff.incomingTimeline once incoming becomes dominant"
+        )
+        let peakRate = publishedHandoffTimelines.map(\.rate).max() ?? initialTimeline.rate
+        let distinctRates = Set(publishedHandoffTimelines.map { ($0.rate * 100).rounded() })
+
+        XCTAssertLessThan(
+            initialTimeline.rate,
+            0.91,
+            "Initial handoff incomingTimeline.rate must reflect capture-time stretch (~0.88x)"
+        )
+        XCTAssertGreaterThan(
+            peakRate,
+            0.94,
+            "Published engine.autoMixHandoff.incomingTimeline.rate must refresh upward during incoming tempo glide even when outgoing stays at 1.0x"
+        )
+        XCTAssertGreaterThan(
+            peakRate - initialTimeline.rate,
+            0.05,
+            "Incoming handoff timeline rate must not stay frozen at capture rate across the second half of the blend"
+        )
+        XCTAssertGreaterThanOrEqual(
+            distinctRates.count,
+            2,
+            "Expected multiple refreshed incomingTimeline anchors as incoming rate ramps toward 1.0x"
+        )
+        XCTAssertLessThan(
+            maxProjectionDrift,
+            0.25,
+            "Refreshed incomingTimeline projection must remain aligned with incoming deck time"
+        )
+
+        let postHandoff = await Task { @PlaybackAudioActor () -> (Bool, Bool, Bool, Double) in
+            (
+                backend.transitionPhase.isIdle,
+                backend.outputHoldState.isIdle,
+                backend.deckReplacementState.isIdle,
+                backend.player.effects?.playbackRate ?? 1.0
+            )
+        }.value
+        XCTAssertTrue(postHandoff.0, "TransitionPhase must return to idle after handoff")
+        XCTAssertTrue(postHandoff.1, "OutputHoldState must remain idle after handoff")
+        XCTAssertTrue(postHandoff.2, "DeckReplacementState must remain idle after handoff")
+        XCTAssertEqual(postHandoff.3, 1.0, accuracy: 0.01)
+    }
 }
