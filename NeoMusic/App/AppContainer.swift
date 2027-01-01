@@ -23,7 +23,7 @@ final class AppContainer {
 
     let catalog = LibraryCatalog()
     let songLibrary = SongLibrary(songs: [])
-    let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, elapsed: 0)
+    let player: NowPlayingModel
     let playlistLibrary = PlaylistLibrary(playlists: [
         LibraryPlaylistItem(id: "favorites", title: "喜爱歌曲", artwork: .favorites,
                             isPinned: true, isSystem: true)
@@ -57,7 +57,9 @@ final class AppContainer {
     init(albumDefaults: UserDefaults = .standard,
          documents: URL = .documentsDirectory,
          store: URL = AppStoragePaths.library,
+         player: NowPlayingModel = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, elapsed: 0),
          backdropPreparer: AlbumArtworkBackdropPreparer = .shared) {
+        self.player = player
         self.documentsDirectory = documents
         self.libraryStoreDirectory = store
         self.backdropPreparer = backdropPreparer

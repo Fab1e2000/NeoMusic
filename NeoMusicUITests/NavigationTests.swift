@@ -189,6 +189,60 @@ final class NavigationTests: XCTestCase {
         mini.assertReady()
     }
 
+    func testAutoMixLyricsAfterQueueReturn() throws {
+        let app = try launch(["-uiTestLocalPlayback", "-uiTestAutoMix", "-playback.songTransitionEnabled", "YES",
+                              "-playback.songTransitionStyle", "autoMix"])
+        app.tabBars.buttons["资料库"].tapWhenReady()
+        app.buttons["歌曲"].tapWhenReady()
+        app.buttons["library.track.PlaybackProbe.wav"].tapWhenReady()
+        app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "迷你播放器")).firstMatch.tapWhenReady()
+        let queue = app.buttons["继续播放"].firstMatch
+        queue.tapWhenReady()
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["AutoMix 智能衔接"].firstMatch.isSelected)
+        XCTAssertTrue(app.staticTexts["QueueDestination"].firstMatch.waitForExistence(timeout: 5))
+
+        // Issue #32. A title change can precede promotion. Wait past the six-second
+        // overlap from 0:30 at 1.15x, while the original 60-second file would still be playing.
+        let progress = app.otherElements["播放进度"].firstMatch
+        let promoted = NSPredicate(format: "value MATCHES %@", "0:(3[7-9]|4[0-9])，共 1:30")
+        XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: promoted, object: progress)],
+                                        timeout: 32), .completed)
+        XCTAssertTrue(queue.isSelected)
+        app.buttons["歌词"].firstMatch.tapWhenReady()
+
+        // Read the highlighted row before pausing can resynchronize the lyric clock.
+        // Bracket the accessibility query because playback continues between snapshots.
+        func elapsedSeconds() throws -> Int {
+            let value = try XCTUnwrap(progress.value as? String)
+            XCTAssertTrue(value.hasPrefix("0:") && value.hasSuffix("1:30"), value)
+            return try XCTUnwrap(Int(value.dropFirst(2).prefix(2)))
+        }
+        let highlighted = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Destination ' AND selected == YES")).firstMatch
+        let before = try elapsedSeconds()
+        let liveLine = try XCTUnwrap(Int(highlighted.label.dropFirst("Destination ".count)))
+        let after = try elapsedSeconds()
+        XCTAssertGreaterThanOrEqual(before, 37)
+        XCTAssertLessThan(liveLine, after + 2) // Allow the lyric animation to lead by a fraction of a second.
+        XCTAssertGreaterThan(liveLine + 4, before)
+
+        // With playback paused, the highlight must match the exact four-second LRC interval.
+        let playPause = app.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@",
+                                                         ["暂停", "播放"], "mini.playPause")).firstMatch
+        XCTAssertTrue(playPause.wait(for: \.label, toEqual: "暂停", timeout: 5))
+        playPause.tapWhenReady()
+        XCTAssertTrue(playPause.wait(for: \.label, toEqual: "播放", timeout: 5))
+        let seconds = try elapsedSeconds()
+        XCTAssertGreaterThanOrEqual(seconds, after)
+        let line = seconds - seconds % 4
+        let current = app.buttons["Destination \(line)"].firstMatch
+        XCTAssertTrue(current.wait(for: \.isSelected, toEqual: true, timeout: 5), "Paused at \(seconds)s")
+        playPause.tapWhenReady()
+        let next = app.buttons["Destination \(line + 4)"].firstMatch
+        XCTAssertTrue(next.wait(for: \.isSelected, toEqual: true, timeout: 7))
+        XCTAssertFalse(current.isSelected)
+    }
+
     func testPhoneRotationPreservesLyricsAndQueueState() throws {
         let device = XCUIDevice.shared
         defer { device.orientation = .portrait }

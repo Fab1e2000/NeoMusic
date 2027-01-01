@@ -13,6 +13,7 @@ enum DebugLaunchRouter {
     #if targetEnvironment(simulator)
     static func playbackTestContainer() -> AppContainer? {
         guard ProcessInfo.processInfo.arguments.contains("-uiTestLocalPlayback") else { return nil }
+        let autoMix = ProcessInfo.processInfo.arguments.contains("-uiTestAutoMix")
         let root = URL.temporaryDirectory.appending(path: "NeoMusicPlaybackUITest")
         let documents = root.appending(path: "Documents")
         let music = AppStoragePaths.musicDirectory(in: documents)
@@ -21,13 +22,23 @@ enum DebugLaunchRouter {
                 try FileManager.default.removeItem(at: root)
             }
             try FileManager.default.createDirectory(at: music, withIntermediateDirectories: true)
-            let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000)!
+            let format = AVAudioFormat(standardFormatWithSampleRate: autoMix ? 44100 : 16000, channels: 1)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate))!
             buffer.frameLength = buffer.frameCapacity
             buffer.floatChannelData![0].initialize(repeating: 0, count: Int(buffer.frameLength))
             let file = try AVAudioFile(forWriting: music.appending(path: "PlaybackProbe.wav"), settings: format.settings)
             for _ in 0..<60 { try file.write(from: buffer) }
             file.close()
+            if autoMix {
+                let next = try AVAudioFile(forWriting: music.appending(path: "QueueDestination.wav"), settings: format.settings)
+                for _ in 0..<90 { try next.write(from: buffer) }
+                next.close()
+                let lines = stride(from: 0, to: 90, by: 4).map {
+                    String(format: "[%02d:%02d.00]Destination %d", $0 / 60, $0 % 60, $0)
+                }
+                try lines.joined(separator: "\n").write(to: music.appending(path: "QueueDestination.lrc"),
+                                                       atomically: true, encoding: .utf8)
+            }
             let original = (0..<10).map { String(format: "[00:%02d.00]Player preview %d", $0 * 6, $0) }.joined(separator: "\n")
             let translation = (0..<10).map { String(format: "[00:%02d.00]播放器预览 %d", $0 * 6, $0) }.joined(separator: "\n")
             let lyrics = LyricsDocument.storedText(original: original, translation: translation)
@@ -44,6 +55,18 @@ enum DebugLaunchRouter {
             }
         } catch {
             fatalError("Cannot prepare playback UI test: \(error)")
+        }
+        if autoMix {
+            // Fix only the plan. Both decks, pitch processing, promotion and lyrics use the real playback path.
+            let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, elapsed: 0) {
+                let backend = PlaybackAudioBackend { _, _, _, _, _ in
+                    AutoMixTransitionPlan(kind: .smart, outgoingStartTime: 16, incomingStartTime: 30,
+                                          duration: 6, outgoingEndPlaybackRate: 1, incomingStartPlaybackRate: 1.15,
+                                          styleID: .quickSwap)
+                }
+                return LocalPlaybackEngine(backend: backend)
+            }
+            return AppContainer(documents: documents, store: root.appending(path: "Library"), player: player)
         }
         let container = AppContainer(documents: documents, store: root.appending(path: "Library"))
         if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong") {
