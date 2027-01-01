@@ -29,6 +29,16 @@ extension XCTestCase {
         return url
     }
 
+    // Write a second at a time so the fixture itself never allocates a full track.
+    static func writeLongAudio(at long: URL) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000))
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData![0].initialize(repeating: 0, count: Int(buffer.frameLength))
+        let file = try AVAudioFile(forWriting: long, settings: format.settings)
+        for _ in 0...900 { try file.write(from: buffer) }
+    }
+
     static func owner(tracks: [PlayerTrack]) -> NowPlayingModel {
         NowPlayingModel(queue: tracks.map {
             LibrarySongItem(id: $0.id, title: $0.title, artist: $0.artists, album: $0.albumTitle,

@@ -84,12 +84,15 @@ extension PlaybackAudioBackend {
             }
             defer { finishTransfers() }
             do {
-                // Local decks open asynchronously. Reuse their duration before acquiring either analysis file.
-                if outgoing.url.isFileURL { try await self?.player.waitUntilReady() }
-                if next.url.isFileURL { try await self?.incoming.waitUntilReady() }
+                // Remote duration becomes available only after the decoder opens the stream.
+                try await self?.player.waitUntilReady()
+                try await self?.incoming.waitUntilReady()
                 guard !Task.isCancelled, self?.planID == id else { return }
-                if (self?.player.playbackDuration ?? 0) > AutoMixPCMReader.maxAnalysisDuration ||
-                    (self?.incoming.playbackDuration ?? 0) > AutoMixPCMReader.maxAnalysisDuration {
+                guard let currentDuration = self?.player.playbackDuration,
+                      let nextDuration = self?.incoming.playbackDuration else {
+                    throw AutoMixAnalysisError.noPlan
+                }
+                if max(currentDuration, nextDuration) > AutoMixPCMReader.maxAnalysisDuration {
                     throw AutoMixAnalysisError.trackTooLong
                 }
                 let nextFile = try await next.autoMixSource?.acquire(gate)

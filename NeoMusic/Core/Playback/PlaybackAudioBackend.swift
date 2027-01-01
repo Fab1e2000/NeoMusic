@@ -1594,8 +1594,9 @@ final class PlaybackAudioBackend {
         flushPendingPauseIfNeeded()
         graph.autoMixEnabled = enabled
         crossfadeEnabled = enabled ? false : requestedCrossfadeEnabled
-        discardAutoMix()
+        // Rewind an armed local deck while its scheduled start is still known.
         cancelFade()
+        discardAutoMix()
         // If an imminent gapless handoff has already started or the outgoing track already ended,
         // complete or preserve that handoff before reconfiguring the audio graph so the ended deck
         // is never left stranded with no completion callback.

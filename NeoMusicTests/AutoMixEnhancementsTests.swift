@@ -505,15 +505,7 @@ final class AutoMixEnhancementsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let short = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("short.wav"), seconds: 5)
         let long = root.appendingPathComponent("long.wav")
-        // Write a second at a time so the fixture itself never allocates a full track.
-        do {
-            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
-            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000))
-            buffer.frameLength = buffer.frameCapacity
-            buffer.floatChannelData![0].initialize(repeating: 0, count: Int(buffer.frameLength))
-            let file = try AVAudioFile(forWriting: long, settings: format.settings)
-            for _ in 0...900 { try file.write(from: buffer) }
-        }
+        try PlayerTestFixtures.writeLongAudio(at: long)
         XCTAssertThrowsError(try AutoMixPCMReader.readFullMono(url: long)) { error in
             XCTAssertEqual(error as? AutoMixAnalysisError, .trackTooLong)
         }
@@ -1082,5 +1074,95 @@ final class AutoMixEnhancementsTests: XCTestCase {
         }
         XCTAssertGreaterThan(totalSamples, 0)
         XCTAssertGreaterThan(Double(totalSamples) / Double(BeatNetFeatureExtractor.sampleRate), reader.duration * 0.8)
+    }
+}
+
+extension AutoMixEnhancementsTests {
+    @MainActor func testDisablingArmedAutoMixRewindsIncomingBeforeFade() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 8)
+        let b = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("b.wav"), seconds: 12)
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            .init(
+                kind: .smart, outgoingStartTime: 2, incomingStartTime: 4, duration: 3, outgoingEndPlaybackRate: 1,
+                incomingStartPlaybackRate: 1)
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = true
+        engine.load(url: a, nextURL: b, songID: "a", nextSongID: "b", autoplay: true)
+        for _ in 0..<180 {
+            let pos = await Task { @PlaybackAudioActor () -> Double? in
+                guard backend.mixStartHostTime != nil, !backend.isCrossfading else { return nil }
+                backend.setAutoMixEnabled(false, sequence: 100)
+                return backend.incoming.currentPlaybackTime
+            }.value
+            if let pos {
+                XCTAssertEqual(pos, 0, accuracy: 0.01)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("never armed")
+    }
+
+    func testBundledAutoMixModelsProduceVocalWindows() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("a.wav"), seconds: 8)
+        let result = try await AutoMixAudioAnalyzer.analyzeLocalFile(a)
+        XCTAssertFalse(result.track.vocalWindows.isEmpty)
+    }
+}
+
+extension AutoMixEnhancementsTests {
+    private func songWithOptionalTailBeats(duration: Double, beatStart: Double? = nil, silence: Int = 0) -> AnalyzedSong
+    {
+        let beats = beatStart.map { Array(stride(from: $0, to: duration, by: 0.5)) } ?? []
+        let bars = beatStart.map { Array(stride(from: $0, to: duration, by: 2.0)) } ?? []
+        let side = AutoMixBeatSide(beats: beats, downbeats: bars, bpm: 120, confidence: 0.98)
+        let loudness =
+            [Float](repeating: -120, count: silence * 50)
+            + [Float](repeating: -12, count: (Int(duration) - silence) * 50)
+        return .init(
+            duration: duration,
+            track: .init(
+                bpm: beats.isEmpty ? 0 : 120, confidence: beats.isEmpty ? 0 : 0.98,
+                beats: beats, downbeats: bars, regionStart: 0,
+                normalizedEnergy: [], loudnessDecibels: loudness, lowFrequencyRatios: [],
+                midFrequencyRatios: [], highFrequencyRatios: [], spectralNovelty: [],
+                modelBeatActivations: [], modelDownbeatActivations: [],
+                tailBeats: beats.isEmpty ? nil : side))
+    }
+
+    func testIncomingTailBeatsNeverAnchorTheIntro() throws {
+        let plan = try AutoMixTransitionPlanner.plan(
+            from: makeSongAnalysis(duration: 180),
+            to: songWithOptionalTailBeats(duration: 300, beatStart: 241), threshold: .standard)
+        XCTAssertEqual(plan.kind, .fallback)
+        XCTAssertEqual(plan.incomingStartTime, 0)
+    }
+
+    func testAutoMixOverlapFitsShortIncomingTrack() throws {
+        for next in [
+            songWithOptionalTailBeats(duration: 5), makeSongAnalysis(duration: 5),
+            makeSongAnalysis(duration: 18, bpm: 100), makeSongAnalysis(duration: 24, bpm: 100),
+            songWithOptionalTailBeats(duration: 12, silence: 10)
+        ] {
+            let plan = try AutoMixTransitionPlanner.plan(
+                from: makeSongAnalysis(duration: 180),
+                to: next, threshold: .standard)
+            let input = (plan.duration - plan.inStartDelay) * max(1, plan.incomingStartPlaybackRate)
+            XCTAssertLessThanOrEqual(plan.incomingStartTime + input, next.duration - 0.5)
+        }
+    }
+
+    func testNoBeatFallbackTrimsLeadingSilence() throws {
+        let next = songWithOptionalTailBeats(duration: 180, silence: 10)
+        let plan = try AutoMixTransitionPlanner.plan(
+            from: makeSongAnalysis(duration: 180),
+            to: next, threshold: .standard)
+        XCTAssertEqual(plan.incomingStartTime, next.track.leadingAudibleTime(), accuracy: 0.2)
     }
 }

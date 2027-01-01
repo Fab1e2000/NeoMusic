@@ -503,3 +503,39 @@ extension PlayerEngineTests {
         XCTAssertFalse(engine.isStreamingNetwork)
     }
 }
+
+extension PlayerEngineTests {
+    @MainActor func testOnlineLongTrackSkipsAnalysisTransfer() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let short = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("short.wav"), seconds: 25)
+        let long = root.appendingPathComponent("long.wav")
+        try PlayerTestFixtures.writeLongAudio(at: long)
+        let (server, base) = try await serveAudio(long)
+        defer { server.cancel() }
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = true
+        engine.load(url: short, songID: "short", autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed && engine.canPreloadNetwork }
+        let called = Mutex(false)
+        let src = AutoMixRemoteSource(version: "test") { _ in
+            called.withLock { $0 = true }
+            throw CancellationError()
+        }
+        engine.prepareNext(
+            resource: PlaybackResource(url: base.appendingPathComponent("song.wav"), songID: "long", autoMixSource: src)
+        )
+        try await waitUntil { engine.autoMixStatus?.contains("长音频") == true || called.withLock { $0 } }
+        XCTAssertFalse(called.withLock { $0 })
+        XCTAssertTrue(engine.autoMixStatus?.contains("长音频") == true)
+
+        let (shortServer, shortBase) = try await serveAudio(short)
+        defer { shortServer.cancel() }
+        engine.prepareNext(
+            resource: PlaybackResource(url: shortBase.appendingPathComponent("song.wav"), songID: "normal", autoMixSource: src)
+        )
+        try await waitUntil { called.withLock { $0 } }
+    }
+}

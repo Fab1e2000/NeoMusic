@@ -90,8 +90,10 @@ nonisolated enum AutoMixTransitionPlanner {
         let into = incoming.track
         guard outgoing.duration > 1, incoming.duration > 1 else { throw AutoMixAnalysisError.noPlan }
 
-        let outUsable = out.bpm.isFinite && out.bpm > 0 && (!out.beats.isEmpty || out.tailBeats != nil)
-        let inUsable = into.bpm.isFinite && into.bpm > 0 && (!into.beats.isEmpty || into.headBeats != nil)
+        let outBeats = transitionGrid(out, outgoing: true)
+        let inBeats = transitionGrid(into, outgoing: false)
+        let outUsable = outBeats != nil
+        let inUsable = inBeats != nil
         let haveAnalysis = outUsable && inUsable
 
         let outDur = outgoing.duration
@@ -101,17 +103,18 @@ nonisolated enum AutoMixTransitionPlanner {
             (outUsable ? soundEnd(out, duration: outDur) : nil)
                 ?? out.trailingAudibleTime(duration: outDur)
         )
-        let inStart = inUsable
-            ? max(0.0, soundStart(into) ?? into.leadingAudibleTime())
-            : 0.0
+        // Silence detection does not require a beat grid. Leave room for playback after handoff.
+        let audibleStart = inUsable ? soundStart(into) : nil
+        let inStart = min(inDur - 1, audibleStart ?? into.leadingAudibleTime())
+        let availableInput = inDur - inStart - 0.5
 
         let lastPart = min(lastPartShare * outDur, max(0.0, audibleEnd - endGuardSec))
         let earliest = lastPart
         let fadeCap = min(fadeCapSec, fadeCapShare * outDur)
         let runwaySec = max(0.0, audibleEnd - endGuardSec - earliest)
 
-        let outGrid = usableGrid(out, outgoing: true, minConfidence: threshold.value)
-        let inGrid = haveAnalysis ? usableGrid(into, outgoing: false, minConfidence: threshold.value) : nil
+        let outGrid = outBeats.flatMap { $0.confidence >= threshold.value ? $0 : nil }
+        let inGrid = inBeats.flatMap { $0.confidence >= threshold.value ? $0 : nil }
 
         var rate = 1.0
         var beatLocked = false
@@ -165,11 +168,10 @@ nonisolated enum AutoMixTransitionPlanner {
         if decision.style.id == AutoMixStyleID.seam {
             let dur = decision.style.seconds ?? 0.08
             let mixOut = max(earliest, audibleEnd - dur)
-            let mixIn = clampMixIn(inStart, into: into, blendInputSec: dur, duration: inDur)
             return buildPlan(
                 style: decision.style, decision: decision,
                 outgoing: out, incoming: into,
-                mixOut: mixOut, mixIn: mixIn, duration: dur,
+                mixOut: mixOut, mixIn: inStart, duration: dur,
                 rate: 1.0, beatSec: nil, kind: .fallback
             )
         }
@@ -181,7 +183,9 @@ nonisolated enum AutoMixTransitionPlanner {
             if style.beatMatched {
                 cap = min(cap, effectiveBlendBars(requested: cap, fromConf: outGrid.confidence, toConf: inGrid?.confidence ?? 0.0))
             }
-            var bars = barSteps.first(where: { $0 <= cap }) ?? 0
+            // Bound source consumption even during the final glide back to normal speed.
+            let inputPerBar = outGrid.barSec * (1 - style.inStartsAt) * (style.beatMatched ? max(1, rate) : 1)
+            var bars = barSteps.first { $0 <= cap && Double($0) * inputPerBar <= availableInput } ?? 0
             var blendIn = Double(bars) * outGrid.barSec
 
             let anchor = naturalExit(out, grid: outGrid, audibleEnd: audibleEnd, blendIn: blendIn, lastPart: lastPart)
@@ -198,9 +202,9 @@ nonisolated enum AutoMixTransitionPlanner {
                 exits = bars > 0 ? [x] : []
             }
 
-            if bars > 0, !exits.isEmpty {
+            if bars >= style.minBars, !exits.isEmpty {
                 let durationSec = blendIn
-                let inSpan = style.beatMatched ? (durationSec * rate) : (durationSec * (1.0 - style.inStartsAt))
+                let inSpan = Double(bars) * inputPerBar
                 let inAnchor: Double
                 let entries: [Double]
                 if style.beatMatched, let inGrid {
@@ -251,7 +255,7 @@ nonisolated enum AutoMixTransitionPlanner {
                 return buildPlan(
                     style: style, decision: decision,
                     outgoing: out, incoming: into,
-                    mixOut: bestX, mixIn: mixIn, duration: durationSec,
+                    mixOut: bestX, mixIn: max(inStart, mixIn), duration: durationSec,
                     rate: style.beatMatched ? rate : 1.0,
                     beatSec: outGrid.beatSec,
                     kind: .smart
@@ -263,13 +267,12 @@ nonisolated enum AutoMixTransitionPlanner {
 
         // 3. Off-grid styles (crossfade / soft-landing)
         let style = decision.style.onGrid ? AutoMixStyles.style(.crossfade) : decision.style
-        let durationSec = max(0.5, min(style.seconds ?? 8.0, fadeCap, max(0.5, runwaySec)))
+        let durationSec = max(0.5, min(style.seconds ?? 8.0, fadeCap, runwaySec, availableInput))
         let mixOut = max(0.0, audibleEnd - (style.id == AutoMixStyleID.crossfade ? 0.0 : endGuardSec) - durationSec)
-        let mixIn = clampMixIn(inStart, into: into, blendInputSec: durationSec, duration: inDur)
         return buildPlan(
             style: style, decision: decision,
             outgoing: out, incoming: into,
-            mixOut: mixOut, mixIn: mixIn, duration: durationSec,
+            mixOut: mixOut, mixIn: inStart, duration: durationSec,
             rate: 1.0, beatSec: nil,
             kind: style.id == AutoMixStyleID.softLanding ? .smart : .fallback
         )
@@ -337,19 +340,21 @@ nonisolated enum AutoMixTransitionPlanner {
     }
 
     private static func gridOf(_ side: AutoMixBeatSide?) -> MixGrid? {
-        guard let side, side.bpm > 0, let db = side.downbeats.first ?? side.beats.first else { return nil }
+        guard let side, side.bpm.isFinite, side.bpm > 0, let db = side.downbeats.first ?? side.beats.first else { return nil }
         return MixGrid(beatSec: 60.0 / side.bpm, downbeatSec: db, bpm: side.bpm, confidence: mapConfidence(side.confidence))
     }
 
     private static func wholeGrid(_ a: AutoMixTrackAnalysis) -> MixGrid? {
-        guard a.bpm > 0, let db = a.downbeats.first ?? a.beats.first else { return nil }
+        guard a.bpm.isFinite, a.bpm > 0, let db = a.downbeats.first ?? a.beats.first else { return nil }
         return MixGrid(beatSec: 60.0 / a.bpm, downbeatSec: db, bpm: a.bpm, confidence: mapConfidence(a.confidence))
     }
 
-    private static func usableGrid(_ a: AutoMixTrackAnalysis, outgoing: Bool, minConfidence: Double) -> MixGrid? {
-        let g = gridOf(outgoing ? a.tailBeats : a.headBeats) ?? wholeGrid(a)
-        guard let g, g.confidence >= minConfidence else { return nil }
-        return g
+    private static func transitionGrid(_ track: AutoMixTrackAnalysis, outgoing: Bool) -> MixGrid? {
+        // The merged timeline may contain only the opposite end of the song.
+        if track.headBeats != nil || track.tailBeats != nil {
+            return gridOf(outgoing ? track.tailBeats : track.headBeats)
+        }
+        return wholeGrid(track)
     }
 
     private static func silenceFloor(_ a: AutoMixTrackAnalysis) -> Float? {
