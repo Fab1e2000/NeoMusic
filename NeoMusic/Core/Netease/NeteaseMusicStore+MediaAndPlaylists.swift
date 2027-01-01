@@ -182,38 +182,27 @@ extension NeteaseMusicStore {
         streamCache.makeStreamCacheConfiguration(owner: owner, songID: songID, stream: stream, isCellular: isImmediateCellular)
     }
 
-    func autoMixSource(owner: Int64, songID: Int64, stream: NeteaseMusicStream) -> AutoMixRemoteSource? {
-        guard NeteaseAutoMixFiles.supports(stream) else { return nil }
-        let revision = generation
+    func playbackAttachments(owner: Int64, songID: Int64, stream: NeteaseMusicStream, autoMixEnabled: Bool)
+        -> (cache: OnlineStreamCachePlan, source: AutoMixRemoteSource?) {
+        guard userID == owner, NeteaseAutoMixFiles.supports(stream),
+              streamCache.limit.isEnabled || (autoMixEnabled && stream.byteCount != nil),
+              !isImmediateCellular || (streamCache.limit.isEnabled && streamCache.allowsCellular) else {
+            return (streamCacheConfiguration(owner: owner, songID: songID, stream: stream), nil)
+        }
         let access = autoMixFiles.sessionAccess
-        return AutoMixRemoteSource(version: stream.contentVersion) { [weak self] gate in
-            guard let self else { throw CancellationError() }
-            return try await self.acquireAutoMixFile(owner: owner, songID: songID, stream: stream,
-                                                     revision: revision, access: access, gate: gate)
+        let completion = OnlineTrackCompletion { [weak autoMixFiles] url, result in
+            autoMixFiles?.pin(url, owner: owner, stream: stream, access: access, completion: result)
         }
-    }
-
-    private func acquireAutoMixFile(owner: Int64, songID: Int64, stream: NeteaseMusicStream, revision: UUID,
-                                    access: AutoMixFileAccess, gate: AutoMixTransferGate) async throws -> AutoMixFileLease {
-        guard userID == owner, sessionScope.isCurrent(revision) else { throw CancellationError() }
-        return try await run { [self] credential in
-            do {
-                return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: stream,
-                                                      access: access, gate: gate)
-            } catch let error where Self.isExpiredAutoMixURL(error) {
-                guard let version = stream.contentVersion, await gate.isAllowed,
-                      sessionScope.isCurrent(revision), !Task.isCancelled else { throw error }
-                let renewed = try await client.stream(id: songID, quality: stream.quality, credential: credential)
-                guard renewed.contentVersion == version, sessionScope.isCurrent(revision) else { throw error }
-                return try await autoMixFiles.acquire(owner: owner, songID: songID, stream: renewed,
-                                                      access: access, gate: gate)
-            }
+        let cache = streamCache.makeStreamCacheConfiguration(
+            owner: owner, songID: songID, stream: stream, isCellular: isImmediateCellular, share: completion
+        )
+        let source = AutoMixRemoteSource(version: stream.contentVersion) {
+            guard access.isValid else { throw CancellationError() }
+            let lease = try await completion.wait()
+            guard access.isValid else { throw CancellationError() }
+            return lease
         }
-    }
-
-    private static func isExpiredAutoMixURL(_ error: any Error) -> Bool {
-        guard let failure = error as? NeteaseAutoMixFileError else { return false }
-        return failure == .expired
+        return (cache, source)
     }
 
     func lyrics(songID: Int64) async throws -> NeteaseMusicLyrics {

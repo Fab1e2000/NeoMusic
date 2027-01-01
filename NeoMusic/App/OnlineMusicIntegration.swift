@@ -132,7 +132,7 @@ final class OnlineLibraryIntegration {
         container.runtime.onLibraryRestored = { [weak self] in
             self?.publish()
         }
-        container.runtime.configureOnlineResolver { [weak music] id in
+        container.runtime.configureOnlineResolver { [weak music, weak container] id in
             guard let music, let parts = OnlineSongIdentity.parse(id), music.userID == parts.owner else {
                 throw NeteaseAccountError.authenticationRequired
             }
@@ -141,10 +141,10 @@ final class OnlineLibraryIntegration {
                 return PlaybackResource(url: cached, quality: stream.quality.rawValue, songID: id,
                                         fileExtension: stream.fileExtension)
             }
-            let cacheConfig = music.streamCacheConfiguration(owner: parts.owner, songID: parts.song, stream: stream)
+            let attachments = music.playbackAttachments(owner: parts.owner, songID: parts.song, stream: stream,
+                                                        autoMixEnabled: container?.player.isAutoMixEnabled == true)
             return PlaybackResource(url: stream.url, expiresAt: stream.expiresAt, quality: stream.quality.rawValue,
-                                    autoMixSource: music.autoMixSource(owner: parts.owner, songID: parts.song, stream: stream),
-                                    streamCache: cacheConfig,
+                                    autoMixSource: attachments.source, streamCache: attachments.cache,
                                     fileExtension: stream.fileExtension)
         }
         container.player.probeSingAlongAvailability = { [weak music, weak container] id in

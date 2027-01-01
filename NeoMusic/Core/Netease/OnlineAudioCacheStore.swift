@@ -70,6 +70,7 @@ final class OnlineAudioCacheStore {
             guard limit != oldValue else { return }
             defaults.set(limit.rawValue, forKey: AppDefaultsKey.onlineAudioCacheLimitMB)
             if !limit.isEnabled {
+                invalidatePending()
                 scheduleDisableClear()
             } else {
                 schedulePrune()
@@ -92,6 +93,15 @@ final class OnlineAudioCacheStore {
     @ObservationIgnored private var currentOwner: Int64?
     @ObservationIgnored private var pruneTask: Task<Void, Never>?
     @ObservationIgnored private var storageTask: Task<Void, Never>?
+
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private let pending = NSHashTable<OnlineTrackCompletion>.weakObjects()
+
+    private func invalidatePending() {
+        generation = UUID()
+        for completion in pending.allObjects { completion.finish(.failure(CancellationError())) }
+        pending.removeAllObjects()
+    }
 
     init(directory: URL, defaults: UserDefaults = .standard) {
         self.root = Self.canonicalFileURL(directory)
@@ -127,6 +137,7 @@ final class OnlineAudioCacheStore {
     }
 
     func open(owner: Int64) {
+        invalidatePending()
         currentOwner = owner
         let openedAt = Date()
         let root = self.root
@@ -148,12 +159,14 @@ final class OnlineAudioCacheStore {
     }
 
     func revoke() {
+        invalidatePending()
         pruneTask?.cancel()
         pruneTask = nil
     }
 
     func remove(owner: Int64) {
         if currentOwner == owner {
+            invalidatePending()
             currentOwner = nil
         }
         let accountDir = accountDirectory(owner)
@@ -196,9 +209,11 @@ final class OnlineAudioCacheStore {
         owner: Int64,
         songID: Int64,
         stream: NeteaseMusicStream,
-        isCellular: Bool
+        isCellular: Bool,
+        share: OnlineTrackCompletion? = nil
     ) -> OnlineStreamCachePlan {
-        guard limit.isEnabled, let ext = Self.fileExtension(for: stream) else {
+        let temporary = !limit.isEnabled && !isCellular && share != nil
+        guard limit.isEnabled || temporary, let ext = Self.fileExtension(for: stream) else {
             return OnlineStreamCachePlan(
                 partialFileURL: nil,
                 prefetchFullTrack: false,
@@ -207,7 +222,7 @@ final class OnlineAudioCacheStore {
             )
         }
 
-        let maxBytes = min(limit.byteLimit, Self.maxSingleFileBytes)
+        let maxBytes = temporary ? NeteaseAutoMixFiles.fileLimit : min(limit.byteLimit, Self.maxSingleFileBytes)
         if let expected = stream.byteCount, expected > maxBytes {
             return OnlineStreamCachePlan(
                 partialFileURL: nil,
@@ -217,6 +232,8 @@ final class OnlineAudioCacheStore {
             )
         }
 
+        let revision = generation
+        if let share { pending.add(share) }
         let prefetch = !isCellular || allowsCellular
         let partialDir = accountDirectory(owner).appendingPathComponent("Partial", isDirectory: true)
         let makePartialURL: @Sendable () -> URL = {
@@ -232,15 +249,29 @@ final class OnlineAudioCacheStore {
             makePartialFileURL: makePartialURL,
             prefetchFullTrack: prefetch,
             expectedByteCount: expectedBytes,
-            onComplete: { [weak self] completedPartialURL, size in
-                Task { @MainActor [weak self] in
-                    guard let self, self.currentOwner == owner, self.limit.isEnabled else {
+            onComplete: { [weak self, weak share] completedPartialURL, size in
+                Task { @MainActor [weak self, weak share] in
+                    guard let self, self.currentOwner == owner, self.generation == revision else {
                         try? FileManager.default.removeItem(at: completedPartialURL)
+                        share?.finish(.failure(CancellationError()))
                         return
                     }
-                    self.enqueueStorage { [weak self] in
-                        guard let self, self.currentOwner == owner, self.limit.isEnabled else {
+                    self.enqueueStorage { [weak self, weak share] in
+                        guard let self, self.currentOwner == owner, self.generation == revision else {
                             try? FileManager.default.removeItem(at: completedPartialURL)
+                            share?.finish(.failure(CancellationError()))
+                            return
+                        }
+                        if temporary {
+                            defer { try? FileManager.default.removeItem(at: completedPartialURL) }
+                            guard let share else { return }
+                            let valid = await Self.validate(completedPartialURL, expectedBytes: expectedBytes,
+                                expectedChecksum: expectedChecksum, maxSingleFileBytes: maxBytes, reportedSize: size)
+                            guard valid, self.generation == revision else {
+                                share.finish(.failure(OnlineTrackCompletion.Failure.incomplete))
+                                return
+                            }
+                            share.publish(completedPartialURL)
                             return
                         }
                         let effectiveLimit = self.limit.byteLimit
@@ -254,6 +285,13 @@ final class OnlineAudioCacheStore {
                             byteLimit: min(byteLimit, effectiveLimit),
                             reportedSize: size
                         )
+                        if let share, self.generation == revision {
+                            if result != nil {
+                                share.publish(destination)
+                            } else {
+                                share.finish(.failure(OnlineTrackCompletion.Failure.incomplete))
+                            }
+                        }
                         if let result {
                             Self.notifyInvalidatedFiles(result.removed)
                             if self.currentOwner == owner {
@@ -285,6 +323,7 @@ final class OnlineAudioCacheStore {
     }
 
     func clearCache() async {
+        invalidatePending()
         pruneTask?.cancel()
         pruneTask = nil
         let wasClearing = isClearing
@@ -454,24 +493,9 @@ final class OnlineAudioCacheStore {
         let manager = FileManager.default
         guard manager.fileExists(atPath: partialURL.path) else { return nil }
         defer { try? manager.removeItem(at: partialURL) }
+        guard await validate(partialURL, expectedBytes: expectedBytes, expectedChecksum: expectedChecksum,
+                             maxSingleFileBytes: maxSingleFileBytes, reportedSize: reportedSize) else { return nil }
         do {
-            let values = try partialURL.resourceValues(forKeys: [.fileSizeKey])
-            let actualSize = Int64(values.fileSize ?? 0)
-            guard actualSize > 0, actualSize <= maxSingleFileBytes else {
-                return nil
-            }
-            if reportedSize > 0, actualSize != reportedSize {
-                return nil
-            }
-            if let expectedBytes, expectedBytes > 0, actualSize != expectedBytes {
-                return nil
-            }
-            if let expectedChecksum {
-                let digest = try md5Digest(of: partialURL)
-                guard digest == expectedChecksum else {
-                    return nil
-                }
-            }
             try manager.createDirectory(at: audioDir, withIntermediateDirectories: true)
             let stagedURL = audioDir.appendingPathComponent(".\(UUID().uuidString).tmp")
             defer { try? manager.removeItem(at: stagedURL) }
@@ -485,6 +509,33 @@ final class OnlineAudioCacheStore {
             return await pruneDirectory(audioDir, byteLimit: byteLimit, preserving: destination)
         } catch {
             return nil
+        }
+    }
+
+    @concurrent
+    private static func validate(_ partialURL: URL, expectedBytes: Int64?, expectedChecksum: String?,
+                                 maxSingleFileBytes: Int64, reportedSize: Int64) async -> Bool {
+        do {
+            let values = try partialURL.resourceValues(forKeys: [.fileSizeKey])
+            let actualSize = Int64(values.fileSize ?? 0)
+            guard actualSize > 0, actualSize <= maxSingleFileBytes else {
+                return false
+            }
+            if reportedSize > 0, actualSize != reportedSize {
+                return false
+            }
+            if let expectedBytes, expectedBytes > 0, actualSize != expectedBytes {
+                return false
+            }
+            if let expectedChecksum {
+                let digest = try md5Digest(of: partialURL)
+                guard digest == expectedChecksum else {
+                    return false
+                }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 

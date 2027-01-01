@@ -116,7 +116,14 @@ final class OfflineTestURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @MainActor extension XCTestCase {
-    func serveAudio(_ file: URL, statusOverride: String? = nil, beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
+    func serveAudio(_ file: URL, statusOverride: String? = nil,
+                    beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
+        async throws -> (NWListener, URL) {
+        try await serveAudio(file, statusOverride: statusOverride, onFullResponse: nil, beforeAudio: beforeAudio)
+    }
+
+    func serveAudio(_ file: URL, statusOverride: String? = nil,
+                    onFullResponse: (@Sendable () -> Void)?, beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
         async throws -> (NWListener, URL) {
         let audio = try Data(contentsOf: file)
         let queue = DispatchQueue(label: "test.delayed-audio")
@@ -137,6 +144,7 @@ final class OfflineTestURLProtocol: URLProtocol, @unchecked Sendable {
                 let partial = rangeHeader != nil && start >= 0 && start <= end
                 let probe = partial && start == 0 && end == 1
                 let body = partial ? Data(audio[start...end]) : audio
+                if body.count == audio.count { onFullResponse?() }
                 let status = statusOverride ?? (partial ? "206 Partial Content" : "200 OK")
                 let range = partial ? "Content-Range: bytes \(start)-\(end)/\(audio.count)\r\n" : ""
                 let header = "HTTP/1.1 \(status)\r\n\(range)Content-Type: audio/wav\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"

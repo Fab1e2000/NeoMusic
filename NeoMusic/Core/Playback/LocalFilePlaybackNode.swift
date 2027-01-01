@@ -9,7 +9,7 @@
     private let playerNode = AVAudioPlayerNode()
     private var ownsEffects: Bool
     private(set) var effects: AutoMixEffects?
-    private let sampleRate: Double
+    let sampleRate: Double
     private let totalFrames: AVAudioFramePosition
 
     private var anchoredFrame: AVAudioFramePosition = 0
@@ -107,7 +107,8 @@
             }
             return (anchoredFrame, engineSample)
         }
-        if !usesExplicitScheduledStart, let startEngineSample = manualStartEngineSample {
+        let calibratesInitialOffset = !usesExplicitScheduledStart || effects != nil
+        if calibratesInitialOffset, let startEngineSample = manualStartEngineSample {
             if engineSample <= startEngineSample {
                 return (anchoredFrame, engineSample)
             }
@@ -121,9 +122,9 @@
                 playerTimeOffsetFrames = playerTime.sampleTime - expectedPlayerFrames
             }
         }
-        let calibratedPlayerFrames = usesExplicitScheduledStart
-            ? playerTime.sampleTime
-            : (playerTime.sampleTime - (playerTimeOffsetFrames ?? 0))
+        let calibratedPlayerFrames = calibratesInitialOffset
+            ? (playerTime.sampleTime - (playerTimeOffsetFrames ?? 0))
+            : playerTime.sampleTime
         guard calibratedPlayerFrames >= 0 else { return (anchoredFrame, engineSample) }
         let clampedAdvance = min(totalFrames - anchoredFrame, calibratedPlayerFrames)
         return (anchoredFrame + clampedAdvance, engineSample)
@@ -433,6 +434,11 @@
             let started = try graph.ensureEngineRunning()
             let wasPlaying = isPlayingState
             try graph.withEngineLock {
+                if !wasPlaying, let effects {
+                    effects.resetPitchClock()
+                    ignoreLastRenderTimeAfterPitchReset = true
+                    observedNodeClock = nil
+                }
                 snapshotObservedClockLocked()
                 let (startTime, startEngineSample, isExplicitFutureStart) = resolveStartTime(forHostTime: hostTime)
                 if #available(iOS 27.0, *) {

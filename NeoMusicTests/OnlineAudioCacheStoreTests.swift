@@ -162,7 +162,8 @@ final class OnlineAudioCacheStoreTests: XCTestCase {
 
         wifiConfig.onComplete?(partialURL, Int64(payload.count))
 
-        for _ in 0..<40 where store.cachedFileURL(owner: owner, songID: 99, stream: stream) == nil {
+        // The atomic rename precedes pruning and publication of usage on the main actor.
+        for _ in 0..<40 where store.cachedBytes != Int64(payload.count) {
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTAssertNotNil(store.cachedFileURL(owner: owner, songID: 99, stream: stream))

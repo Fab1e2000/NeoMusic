@@ -82,7 +82,8 @@ extension PlayerEngineTests {
         let file = try PlayerTestFixtures.silentAudio(seconds: 8)
         defer { try? FileManager.default.removeItem(at: file) }
         let graph = SharedAudioGraph(startEngine: { _ in throw CocoaError(.featureUnsupported) })
-        let engine = LocalPlaybackEngine(backend: PlaybackAudioBackend(graph: graph), activateSession: { true })
+        let backend = PlaybackAudioBackend(graph: graph)
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
         let song = LibrarySongItem(id: "failure", title: "Failure", artist: "", album: "", albumArtist: "",
                                    trackNumber: 1, artwork: .missing)
         let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true,
@@ -98,6 +99,7 @@ extension PlayerEngineTests {
         XCTAssertEqual(engine.timelineAnchor.rate, 0)
         XCTAssertEqual(engine.elapsed, 2, accuracy: 0.05)
         XCTAssertEqual(model.errorMessage, NowPlayingModel.unifiedPlaybackErrorMessage)
+        XCTAssertTrue(backend.graph === graph)
         model.occurrences.append(.init(song))
         model.currentIndex = 1
         XCTAssertTrue(model.playbackHistory.isEmpty)
@@ -520,7 +522,7 @@ extension PlayerEngineTests {
         engine.load(url: short, songID: "short", autoplay: true)
         try await waitUntil { engine.isPlaybackConfirmed && engine.canPreloadNetwork }
         let called = Mutex(false)
-        let src = AutoMixRemoteSource(version: "test") { _ in
+        let src = AutoMixRemoteSource(version: "test") {
             called.withLock { $0 = true }
             throw CancellationError()
         }
@@ -537,5 +539,125 @@ extension PlayerEngineTests {
             resource: PlaybackResource(url: shortBase.appendingPathComponent("song.wav"), songID: "normal", autoMixSource: src)
         )
         try await waitUntil { called.withLock { $0 } }
+    }
+}
+
+extension PlayerEngineTests {
+    func testOnlineAutoMixSharesPlaybackTransfers() async throws {
+        try await checkSharedPlayback(temporary: false)
+    }
+
+    func testOnlineAutoMixPromotesTemporaryFile() async throws {
+        try await checkSharedPlayback(temporary: true)
+    }
+
+    private func checkSharedPlayback(temporary: Bool) async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseMusicStore(directory: root, defaults: autoplayTestDefaults())
+        await store.activate(NeteaseSavedSession(profile: NeteaseProfile(userID: 1, nickname: "Test", avatarURL: nil),
+                                                 credential: try NeteaseCredential(musicU: "fixture")), refresh: false)
+        store.streamCache.allowsCellular = true
+        if temporary {
+            store.streamCache.limit = .disabled
+            await store.streamCache.refreshUsage()
+        }
+        let file = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("audio.wav"), seconds: 25)
+        let nextFile = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("next.wav"), seconds: 18)
+        let payloads = try [Data(contentsOf: file), Data(contentsOf: nextFile)]
+        let counts = Mutex([0, 0])
+        func resource(_ id: Int, _ base: URL) -> PlaybackResource {
+            store.updateNetworkType(isCellular: false)
+            let stream = NeteaseMusicStream(url: base.appendingPathComponent("song.wav"),
+                                             expiresAt: Date().addingTimeInterval(300), quality: .lossless,
+                                             fileExtension: "wav", byteCount: Int64(payloads[id - 1].count))
+            let (cache, source) = store.playbackAttachments(owner: 1, songID: Int64(id), stream: stream,
+                                                           autoMixEnabled: true)
+            return PlaybackResource(url: stream.url, songID: String(id), autoMixSource: source, streamCache: cache)
+        }
+        let (first, a) = try await serveAudio(file, onFullResponse: { counts.withLock { $0[0] += 1 } })
+        defer { first.cancel() }
+        let (second, b) = try await serveAudio(nextFile, onFullResponse: { counts.withLock { $0[1] += 1 } })
+        defer { second.cancel() }
+        let analyzed = Mutex(false)
+        let backend = PlaybackAudioBackend { _, outgoing, _, incoming, _ in
+            XCTAssertEqual(try Data(contentsOf: outgoing), payloads[0])
+            XCTAssertEqual(try Data(contentsOf: incoming), payloads[1])
+            analyzed.withLock { $0 = true }
+            guard temporary else { throw AutoMixAnalysisError.noPlan }
+            return AutoMixTransitionPlan(kind: .smart, outgoingStartTime: 3, incomingStartTime: 1,
+                                         duration: 2, outgoingEndPlaybackRate: 1, incomingStartPlaybackRate: 1)
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = true
+        var advanced = false
+        engine.onAdvancedResource = { resource, handoff in
+            XCTAssertEqual(resource?.songID, "2")
+            XCTAssertNotNil(handoff)
+            advanced = true
+        }
+        engine.load(resource: resource(1, a), autoplay: true)
+        try await waitUntil { engine.isPlaybackConfirmed && engine.canPreloadNetwork }
+        engine.prepareNext(resource: resource(2, b))
+        try await waitUntil { analyzed.withLock { $0 } }
+        if temporary {
+            try await waitUntil({ advanced }, seconds: 9)
+            XCTAssertEqual(store.streamCache.cachedBytes, 0)
+        } else {
+            try await waitUntil { engine.autoMixStatus?.contains("常规衔接") == true }
+        }
+        XCTAssertEqual(counts.withLock { $0 }, [1, 1])
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+        XCTAssertNil(engine.error)
+    }
+}
+
+extension PlayerEngineTests {
+    func testRetryReplacesUninitializedAudioGraph() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await checkUninitializedAudioGraph(url: file)
+    }
+
+    func testStreamingRetryReplacesUninitializedAudioGraph() async throws {
+        let file = try PlayerTestFixtures.silentAudio(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (server, base) = try await serveAudio(file)
+        defer { server.cancel() }
+        try await checkUninitializedAudioGraph(url: base.appendingPathComponent("song.wav"))
+    }
+
+    private func checkUninitializedAudioGraph(url: URL) async throws {
+        let failedEngine = Mutex<ObjectIdentifier?>(nil)
+        let graph = SharedAudioGraph(startEngine: { engine in
+            let broken = failedEngine.withLock { first in
+                if first == nil { first = ObjectIdentifier(engine) }
+                return first == ObjectIdentifier(engine)
+            }
+            if broken { throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_Uninitialized)) }
+            try engine.start()
+        })
+        let backend = PlaybackAudioBackend(graph: graph)
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        let song = LibrarySongItem(id: "route", title: "Route", artist: "", album: "", albumArtist: "",
+                                   trackNumber: 1, artwork: .missing)
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: true,
+                                    defaults: autoplayTestDefaults(), playbackRetryDelays: [.milliseconds(10), .milliseconds(10)],
+                                    makeAudioEngine: { engine })
+        let state = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { model.shutdownPlayback(); try? FileManager.default.removeItem(at: state) }
+        model.isAutoMixEnabled = true
+        model.configurePlayback(resolveResource: { id in
+            PlaybackResource(url: url, songID: id)
+        }, persistenceURL: state)
+        model.startCurrent(at: 2)
+        try await waitUntil { engine.isPlaybackConfirmed || model.errorMessage != nil }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+        XCTAssertGreaterThanOrEqual(engine.elapsed, 1.95)
+        XCTAssertFalse(backend.graph === graph)
+        let enabled = await Task { @PlaybackAudioActor in backend.graph.autoMixEnabled }.value
+        XCTAssertTrue(enabled)
     }
 }

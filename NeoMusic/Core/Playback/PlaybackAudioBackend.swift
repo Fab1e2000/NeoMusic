@@ -130,7 +130,6 @@ final class PlaybackAudioBackend {
     var threshold: AutoMixThreshold = .standard
     var currentResource: PlaybackResource?
     var planID: UUID?
-    var transferGate: AutoMixTransferGate?
     var planAccess: [AutoMixFileAccess] = []
     var mixRecovery: (hostTime: UInt64, progress: Double)?
     var planning: Task<Void, Never>?
@@ -468,6 +467,23 @@ final class PlaybackAudioBackend {
         emitSnapshot(force: true)
     }
 
+    private func rebuildClearedGraph() {
+        if let engineConfigurationObserver {
+            NotificationCenter.default.removeObserver(engineConfigurationObserver)
+            self.engineConfigurationObserver = nil
+        }
+        graph.stop()
+        graph.spatialOutput.recoveryStartedHandler = nil
+
+        let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: graph.autoMixEnabled)
+        replaceGraph(rebuiltGraph)
+
+        self.player = StreamingPlaybackDeck(graph: graph)
+        self.incoming = StreamingPlaybackDeck(graph: graph)
+        bindPlayer()
+        observeEngineConfigurationChanges()
+    }
+
     func rebuildAfterMediaServicesReset(sequence: UInt64) {
         transportPlayStateEpoch &+= 1
         invalidateReplacement()
@@ -480,7 +496,6 @@ final class PlaybackAudioBackend {
         let savedPrepared = preparedResource
         let rawPosition = player?.currentPlaybackTime ?? requestedStartPosition
         let savedPosition = rawPosition.isFinite ? max(0, rawPosition) : 0
-        let savedAutoMixEnabled = graph.autoMixEnabled
 
         isPlaying = false
         stopMonitor()
@@ -491,20 +506,7 @@ final class PlaybackAudioBackend {
             player.clear()
             incoming.clear()
         }
-        if let engineConfigurationObserver {
-            NotificationCenter.default.removeObserver(engineConfigurationObserver)
-            self.engineConfigurationObserver = nil
-        }
-        graph.stop()
-        graph.spatialOutput.recoveryStartedHandler = nil
-
-        let rebuiltGraph = graph.makeRebuiltGraph(autoMixEnabled: savedAutoMixEnabled)
-        replaceGraph(rebuiltGraph)
-
-        self.player = StreamingPlaybackDeck(graph: graph)
-        self.incoming = StreamingPlaybackDeck(graph: graph)
-        bindPlayer()
-        observeEngineConfigurationChanges()
+        rebuildClearedGraph()
 
         if let savedResource {
             currentResource = savedResource
@@ -989,9 +991,17 @@ final class PlaybackAudioBackend {
         // clear stops the nodes. Pausing first would publish an intermediate
         // position from the outgoing item under the new generation.
         let hadItem = player.itemID != nil || incoming.itemID != nil
+        // A route change can leave an audio unit unusable across engine.stop/reset.
+        // Replace both decks only after transport has stopped, before the existing retry.
+        let uninitialized = (player.error as NSError?)?.code == Int(kAudioUnitErr_Uninitialized)
         player.clear()
         incoming.clear()
-        if hadItem || graph.engine.isRunning { graph.stop() }
+        if uninitialized && !resetGeneration {
+            AppLogger.playback.notice("playback.graph.rebuild reason=uninitialized_audio_unit")
+            rebuildClearedGraph()
+        } else if hadItem || graph.engine.isRunning {
+            graph.stop()
+        }
         preparedResource = nil
         fadeStart = nil
         isCrossfading = false
@@ -1153,9 +1163,11 @@ final class PlaybackAudioBackend {
 
         var usedAlignmentFallback = false
         if shouldCrossfade && isPlaying && graph.engine.isRunning {
-            // Wait up to one ~48ms render cycle for a newly attached local node to observe
+            // Wait up to one ~48ms render cycle for a direct-to-mixer local node to observe
             // its real CoreAudio mixer bus clock (`lastRenderTime`) before computing handoff.
-            if let localNode = candidate.localNode, !localNode.hasObservedManualRenderClock {
+            // Nodes routed through AutoMixEffects reset their pitch clock at `play(atHostTime:)`,
+            // so waiting beforehand only consumes lookahead without producing a valid render time.
+            if let localNode = candidate.localNode, localNode.effects == nil, !localNode.hasObservedManualRenderClock {
                 let clockDeadline = ContinuousClock.now + .milliseconds(75)
                 while !localNode.hasObservedManualRenderClock && ContinuousClock.now < clockDeadline {
                     try await Task.sleep(for: .milliseconds(5))
@@ -1518,7 +1530,6 @@ final class PlaybackAudioBackend {
     }
 
     private func stopMonitor() {
-        transferGate?.setAllowed(false)
         monitorTask?.cancel()
         monitorTask = nil
     }
@@ -1544,7 +1555,6 @@ final class PlaybackAudioBackend {
         }
         let now = ProcessInfo.processInfo.systemUptime
         let networkHeadroom = canPreloadNetwork
-        publishTransferPermission(headroom: networkHeadroom)
 
         let rate = effectivePlaybackRate(at: elapsed)
         let rateChangedSignificantly = (rate == 0) != (lastAnchorRate == 0)
@@ -1584,7 +1594,6 @@ final class PlaybackAudioBackend {
                 return .milliseconds(40)
             }
         }
-        if transferGate != nil { return .milliseconds(150) }
         return .milliseconds(250)
     }
 
@@ -1679,7 +1688,6 @@ final class PlaybackAudioBackend {
             lastAnchorTimestamp = now
         }
         lastCanPreloadNetwork = canPreloadNetwork
-        publishTransferPermission(headroom: lastCanPreloadNetwork)
         var activeHandoff = mixHandoff
         if activeHandoff != nil, let timeline = incomingAutoMixTimeline(at: now) {
             activeHandoff?.incomingTimeline = timeline

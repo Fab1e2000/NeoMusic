@@ -72,7 +72,7 @@ import Foundation
         guard !isLoading else { return nil }
         if let finishedPosition { return finishedPosition }
         // Decoder state can change before the renderer drains or stops.
-        guard wantsPlayback else { return audio?.progress }
+        guard wantsPlayback else { return audio.map { max(currentSeekAnchor, $0.progress) } }
         let (raw, lead): (Double?, Double) = graph.withEngineLock {
             (audio?.progress, graph.bufferedLeadSeconds)
         }
@@ -344,6 +344,7 @@ import Foundation
         audio?.onBufferedDurationChanged = nil
         isLoading = false
         audio?.volume = 1
+        AppLogger.playback.notice("stream.standby.ready elapsed_ms=\((ProcessInfo.processInfo.systemUptime - self.operationStarted) * 1000) buffered_s=\(self.audio?.bufferedDuration ?? 0)")
         finishReadiness(.success(()))
         onChange?()
     }
@@ -637,6 +638,7 @@ import Foundation
     }
 
     var autoMixDuration: Double? { stagedNode?.duration ?? localNode?.duration }
+    var autoMixSampleRate: Double? { stagedNode?.sampleRate ?? localNode?.sampleRate }
 
     func clear() {
         preparation?.cancel(); preparation = nil

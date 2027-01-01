@@ -1,83 +1,156 @@
-import Synchronization
 import XCTest
 @testable import NeoMusic
 
 @MainActor
 final class OnlineAutoMixTransferTests: XCTestCase {
-    private func transfer(status: String? = nil, size: Int64? = nil, limit: Int64 = 64,
-                          expectedError: NeteaseAutoMixFileError? = nil) async throws {
-        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let source = directory.appendingPathComponent("source")
-        let destination = directory.appendingPathComponent("download")
-        let bytes = Data(repeating: 42, count: 32)
-        try bytes.write(to: source)
-        let (server, url) = try await serveAudio(source, statusOverride: status, beforeAudio: { $0() })
-        defer { server.cancel() }
-        let transfer = NeteaseAutoMixTransfer(destination: destination, expectedBytes: size, limit: limit,
-                                              access: AutoMixFileAccess(), expiresAt: Date().addingTimeInterval(5))
+    func testTimeoutDoesNotFailOtherConsumers() async throws {
+        let completion = OnlineTrackCompletion { _, _ in XCTFail("Unexpected publish") }
         do {
-            try await transfer.fetch(url, gate: AutoMixTransferGate(initial: true))
-            XCTAssertNil(expectedError)
-            XCTAssertEqual(try Data(contentsOf: destination), bytes)
-        } catch let error as NeteaseAutoMixFileError {
-            XCTAssertEqual(error, expectedError)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
-        }
+            _ = try await completion.wait(timeout: .zero)
+            XCTFail("Unfinished data reached the analyzer")
+        } catch OnlineTrackCompletion.Failure.timeout {}
+        let lease = AutoMixFileLease(url: .temporaryDirectory, version: "v", analysisDirectory: .temporaryDirectory,
+                                     access: AutoMixFileAccess(), release: {})
+        completion.finish(.success(lease))
+        let late = try await completion.wait()
+        XCTAssertTrue(late === lease)
+    }
+}
+
+extension OnlineAutoMixTransferTests {
+    private func makeStore() async throws -> NeteaseMusicStore {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = NeteaseMusicStore(directory: root, defaults: autoplayTestDefaults())
+        await store.activate(NeteaseSavedSession(profile: NeteaseProfile(userID: 1, nickname: "Test", avatarURL: nil),
+                                                 credential: try NeteaseCredential(musicU: "fixture")), refresh: false)
+        await store.streamCache.refreshUsage()
+        store.updateNetworkType(isCellular: false)
+        return store
     }
 
-    func testOnlyCompleteResponsesReachDestination() async throws {
-        try await transfer(size: 32)
-        try await transfer(size: 33, expectedError: .incomplete)
-        try await transfer(limit: 16, expectedError: .oversized)
-        try await transfer(status: "206 Partial Content", expectedError: .invalidResponse)
-        try await transfer(status: "403 Forbidden", expectedError: .expired)
-        try await transfer(status: "410 Gone", expectedError: .expired)
+    private func stream(checksum: String? = nil) -> NeteaseMusicStream {
+        NeteaseMusicStream(url: URL(string: "https://example.invalid/song.flac")!,
+                           expiresAt: Date().addingTimeInterval(300), quality: .lossless,
+                           fileExtension: "flac", byteCount: 3, checksum: checksum)
     }
 
-    func testCancelAfterRequestStartsDoesNotPublishPartialFile() async throws {
-        let source = try PlayerTestFixtures.silentAudio()
-        let destination = source.appendingPathExtension("download")
-        defer {
-            try? FileManager.default.removeItem(at: source)
-            try? FileManager.default.removeItem(at: destination)
-        }
-        let started = expectation(description: "Server received the request")
-        let response = Mutex<(@Sendable () -> Void)?>(nil)
-        let (server, url) = try await serveAudio(source) { send in
-            response.withLock { $0 = send }
-            started.fulfill()
-        }
-        defer {
-            let send = response.withLock { $0 }
-            send?()
-            server.cancel()
-        }
-        let transfer = NeteaseAutoMixTransfer(destination: destination, expectedBytes: nil, limit: 1_000_000,
-                                              access: AutoMixFileAccess(), expiresAt: Date().addingTimeInterval(5))
-        let request = Task { try await transfer.fetch(url, gate: AutoMixTransferGate(initial: true)) }
-        await fulfillment(of: [started], timeout: 3)
-        request.cancel()
+    @discardableResult
+    private func complete(_ cache: OnlineStreamCachePlan, bytes: String = "abc", reported: Int64 = 3) throws -> URL {
+        let partial = try XCTUnwrap(cache.partialFileURL)
+        try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(bytes.utf8).write(to: partial)
+        try XCTUnwrap(cache.onComplete)(partial, reported)
+        return partial
+    }
+
+    func testSharedWaitersSurviveCancellationEvictionAndRepeatedAcquisition() async throws {
+        let store = try await makeStore()
+        let audio = stream(checksum: "900150983cd24fb0d6963f7d28e17f72")
+        let (cache, remote) = store.playbackAttachments(owner: 1, songID: 7, stream: audio, autoMixEnabled: true)
+        let source = try XCTUnwrap(remote)
+        let first = Task { try await source.acquire() }
+        let second = Task { try await source.acquire() }
+        let cancelled = Task { try await source.acquire() }
+        await Task.yield()
+        cancelled.cancel()
         do {
-            try await request.value
-            XCTFail("A cancelled transfer must not succeed")
+            _ = try await cancelled.value
+            XCTFail("Cancelled consumer received a file")
         } catch is CancellationError {}
-        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        try complete(cache)
+        let lease = try await first.value
+        let other = try await second.value
+        XCTAssertTrue(lease === other)
+        XCTAssertEqual(lease.version, audio.contentVersion)
+        let cached = try XCTUnwrap(store.cachedStreamURL(owner: 1, songID: 7, stream: audio))
+        let inode = try FileManager.default.attributesOfItem(atPath: cached.path)[.systemFileNumber] as? NSNumber
+        XCTAssertNotNil(inode)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: lease.url.path)[.systemFileNumber] as? NSNumber, inode)
+        await store.streamCache.clearCache()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cached.path))
+        XCTAssertEqual(try Data(contentsOf: lease.url), Data("abc".utf8))
+        let replay = try await source.acquire()
+        XCTAssertTrue(replay === lease)
+        await store.activate(nil)
+        XCTAssertFalse(lease.access.isValid)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lease.url.path))
     }
 
-    func testClosingGateCancelsWaitingTransferWithoutCreatingFile() async throws {
-        let destination = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: destination) }
-        let gate = AutoMixTransferGate()
-        let transfer = NeteaseAutoMixTransfer(destination: destination, expectedBytes: nil, limit: 64,
-                                              access: AutoMixFileAccess(), expiresAt: Date().addingTimeInterval(5))
-        let request = Task { try await transfer.fetch(URL(string: "http://127.0.0.1:1")!, gate: gate) }
-        await gate.finish()
+    func testInvalidBytesNeverReachAnalysisOrCache() async throws {
+        let store = try await makeStore()
+        let audio = stream(checksum: "900150983cd24fb0d6963f7d28e17f72")
+        for (bytes, size) in [("bad", 3), ("ab", 2), ("abc", 2)] {
+            let (cache, remote) = store.playbackAttachments(owner: 1, songID: 7, stream: audio, autoMixEnabled: true)
+            let partial = try complete(cache, bytes: bytes, reported: Int64(size))
+            do {
+                _ = try await XCTUnwrap(remote).acquire()
+                XCTFail("Invalid file was accepted")
+            } catch OnlineTrackCompletion.Failure.incomplete {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+            XCTAssertNil(store.cachedStreamURL(owner: 1, songID: 7, stream: audio))
+        }
+    }
+
+    func testClearAndLogoutRejectLateCompletions() async throws {
+        let store = try await makeStore()
+        for logout in [false, true] {
+            let (cache, remote) = store.playbackAttachments(owner: 1, songID: 7, stream: stream(), autoMixEnabled: true)
+            let source = try XCTUnwrap(remote)
+            let pending = Task { try await source.acquire() }
+            await Task.yield()
+            if logout { await store.activate(nil) } else { await store.streamCache.clearCache() }
+            do {
+                _ = try await pending.value
+                XCTFail("Stale consumer received a file")
+            } catch is CancellationError {}
+            await store.streamCache.refreshUsage()
+            let file = try complete(cache)
+            for _ in 0..<100 where FileManager.default.fileExists(atPath: file.path) { await Task.yield() }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertNil(store.cachedStreamURL(owner: 1, songID: 7, stream: stream()))
+        }
+    }
+
+    func testCellularAndDisabledCachePolicy() async throws {
+        let store = try await makeStore()
+        func plan(_ enabled: Bool = true) -> (OnlineStreamCachePlan, AutoMixRemoteSource?) {
+            store.playbackAttachments(owner: 1, songID: 7, stream: stream(), autoMixEnabled: enabled)
+        }
+        store.updateNetworkType(isCellular: true)
+        XCTAssertFalse(plan().0.prefetchFullTrack)
+        XCTAssertNil(plan().1)
+        store.streamCache.allowsCellular = true
+        XCTAssertTrue(plan().0.prefetchFullTrack)
+        XCTAssertNotNil(plan().1)
+        store.streamCache.limit = .disabled
+        XCTAssertNil(plan().0.partialFileURL)
+        XCTAssertNil(plan().1)
+        await store.streamCache.refreshUsage()
+        store.updateNetworkType(isCellular: false)
+        XCTAssertNil(plan(false).0.partialFileURL)
+        XCTAssertNil(plan(false).1)
+        let link: URL
         do {
-            try await request.value
-            XCTFail("A closed gate must cancel the transfer")
-        } catch is CancellationError {}
-        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            let (cache, remote) = plan()
+            XCTAssertTrue(cache.prefetchFullTrack)
+            let partial = try complete(cache)
+            let lease = try await XCTUnwrap(remote).acquire()
+            link = lease.url
+            XCTAssertEqual(lease.version, "lossless:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            XCTAssertEqual(try Data(contentsOf: link), Data("abc".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+            XCTAssertEqual(store.streamCache.cachedBytes, 0)
+        }
+        for _ in 0..<100 where FileManager.default.fileExists(atPath: link.path) { await Task.yield() }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: link.path))
+    }
+
+    func testUnsupportedSizeAndAccountAreNeverAttached() async throws {
+        let store = try await makeStore()
+        var audio = stream()
+        audio.byteCount = NeteaseAutoMixFiles.fileLimit + 1
+        XCTAssertNil(store.playbackAttachments(owner: 1, songID: 7, stream: audio, autoMixEnabled: true).source)
+        XCTAssertNil(store.playbackAttachments(owner: 2, songID: 7, stream: stream(), autoMixEnabled: true).source)
     }
 }

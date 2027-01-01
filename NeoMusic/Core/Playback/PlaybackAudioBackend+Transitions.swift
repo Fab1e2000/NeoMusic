@@ -13,8 +13,6 @@ extension PlaybackAudioBackend {
     func discardAutoMix(keepIncomingFile: Bool = false) {
         planning?.cancel()
         planning = nil
-        transferGate?.finish()
-        transferGate = nil
         planID = nil
         planAccess.removeAll()
         transition = nil
@@ -75,14 +73,7 @@ extension PlaybackAudioBackend {
         let makePlan = self.makePlan
         let threshold = self.threshold
         let existing = player?.autoMixFile
-        let gate = AutoMixTransferGate(initial: transferAllowed(headroom: canPreloadNetwork))
-        if online { transferGate = gate }
         planning = Task { [weak self] in
-            @PlaybackAudioActor func finishTransfers() {
-                gate.finish()
-                if self?.transferGate === gate { self?.transferGate = nil }
-            }
-            defer { finishTransfers() }
             do {
                 // Remote duration becomes available only after the decoder opens the stream.
                 try await self?.player.waitUntilReady()
@@ -95,10 +86,9 @@ extension PlaybackAudioBackend {
                 if max(currentDuration, nextDuration) > AutoMixPCMReader.maxAnalysisDuration {
                     throw AutoMixAnalysisError.trackTooLong
                 }
-                let nextFile = try await next.autoMixSource?.acquire(gate)
+                let nextFile = try await next.autoMixSource?.acquire()
                 try Task.checkCancellation()
-                let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire(gate) }
-                finishTransfers()
+                let currentFile = if let existing { existing } else { try await outgoing.autoMixSource?.acquire() }
                 try Task.checkCancellation()
                 let plan = try await makePlan(
                     AnalysisInput(id: a, url: currentFile?.url ?? outgoing.url, lease: currentFile),
@@ -118,6 +108,8 @@ extension PlaybackAudioBackend {
                 }
                 self.planAccess = access
                 self.transition = plan
+                let kindLabel = plan.kind == .smart ? "smart" : "fallback"
+                AppLogger.playback.notice("automix.plan.ready kind=\(kindLabel, privacy: .public) style=\(plan.styleID.rawValue, privacy: .public) duration_s=\(plan.duration) staged=\(nextFile != nil) sr=\(self.incoming.autoMixSampleRate ?? 0)")
                 let seconds = plan.duration.formatted(.number.precision(.fractionLength(0...1)))
                 if plan.styleID == .seam {
                     self.autoMixStatus = "已准备好「\(plan.localizedStyleName)」。"
@@ -139,14 +131,6 @@ extension PlaybackAudioBackend {
                 self.emitSnapshot(force: true)
             }
         }
-    }
-
-    func transferAllowed(headroom: Bool) -> Bool {
-        headroom && !isCrossfading && !isGaplessArmed
-    }
-
-    func publishTransferPermission(headroom: Bool) {
-        transferGate?.setAllowed(transferAllowed(headroom: headroom))
     }
 
     func updateAutoMix(elapsed: Double?, duration: Double?) -> Bool {
@@ -205,6 +189,7 @@ extension PlaybackAudioBackend {
                     ? (incoming.localNode?.isPlaying == true)
                     : (incoming.error == nil && incoming.itemID != nil)
             }
+            AppLogger.playback.notice("automix.transition.arm started=\(started) staged=\(self.incoming.autoMixFile != nil) in_pos=\(plan.incomingStartTime) rate=\(plan.incomingStartPlaybackRate)")
             guard started else { cancelFade(); discardAutoMix(); return false }
         }
         guard let start = mixStartHostTime else { return false }
