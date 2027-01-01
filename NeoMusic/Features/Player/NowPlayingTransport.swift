@@ -47,12 +47,8 @@ struct AsyncPlaybackResourceResolver: PlaybackResourceResolving {
 @MainActor
 private struct ClosureOfflineSongProvider: PlaybackOfflineSongProviding {
     let offline: @MainActor (String) -> LibrarySongItem?
-    let history: (@MainActor (String, URL) -> LibrarySongItem?)?
 
     func offlineSong(for songID: String) -> LibrarySongItem? { offline(songID) }
-    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem? {
-        history?(songID, playedURL)
-    }
 }
 
 extension NowPlayingModel {
@@ -104,9 +100,8 @@ extension NowPlayingModel {
         reconcileOfflineAvailability()
     }
 
-    func configureOfflineSongs(historySong: (@MainActor (String, URL) -> LibrarySongItem?)? = nil,
-                               _ resolver: @escaping @MainActor (String) -> LibrarySongItem?) {
-        configureOfflineSongs(ClosureOfflineSongProvider(offline: resolver, history: historySong))
+    func configureOfflineSongs(_ resolver: @escaping @MainActor (String) -> LibrarySongItem?) {
+        configureOfflineSongs(ClosureOfflineSongProvider(offline: resolver))
     }
 
     func reconcileOfflineAvailability() {
@@ -120,38 +115,96 @@ extension NowPlayingModel {
 
     var hasOfflineCurrentSong: Bool { hasCurrent && (offlineSongIDs.contains(current.id) || isPlayingDownloadedResource) }
 
-    func remapSongReferences(_ replacements: [String: LibrarySongItem]) {
-        let replacements = replacements.filter { $0.key != $0.value.id }
-        guard !replacements.isEmpty else { return }
-        func remapped(_ entry: QueueOccurrence) -> QueueOccurrence {
-            guard let replacement = replacements[entry.song.id] else { return entry }
-            return QueueOccurrence(replacement, id: entry.id)
+    /// One-time, idempotent migration normalizing legacy file-path song IDs in persisted playback
+    /// queues to canonical logical IDs while strictly preserving `QueueOccurrence.id` (UUID),
+    /// `originalOrder`, `userQueuedIDs`, `recommendedEntries`, `currentIndex`, and elapsed progress.
+    @discardableResult
+    func normalizeLegacySongIDs(
+        map: [String: String],
+        resolveSong: @MainActor (String) -> LibrarySongItem?
+    ) -> Bool {
+        guard !map.isEmpty else { return false }
+        var changed = false
+        var updated = occurrences
+        for index in updated.indices {
+            let oldSong = updated[index].song
+            guard let canonicalID = map[oldSong.id], canonicalID != oldSong.id else { continue }
+            changed = true
+            let replacement: LibrarySongItem
+            if let offline = offlineSongProvider?.offlineSong(for: canonicalID) {
+                replacement = offline
+            } else if let known = resolveSong(canonicalID) {
+                replacement = known
+            } else if let owner = OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID {
+                if !hasResolvedOnlineIdentity {
+                    let preserved = Self.retaggedSong(oldSong, canonicalID: canonicalID)
+                    pendingRestoredSongs[canonicalID] = PlaybackSongSnapshot(preserved)
+                    replacement = Self.unavailableOnlineSong(canonicalID)
+                } else if owner == resolvedOnlineOwnerID {
+                    replacement = Self.retaggedSong(oldSong, canonicalID: canonicalID)
+                } else {
+                    replacement = Self.unavailableOnlineSong(canonicalID)
+                }
+            } else {
+                replacement = Self.retaggedSong(oldSong, canonicalID: canonicalID)
+            }
+            updated[index] = QueueOccurrence(replacement, id: updated[index].id)
+            unavailableIDs.remove(oldSong.id)
+            if replacement.unavailabilityReason == nil { unavailableIDs.remove(canonicalID) }
+            else { unavailableIDs.insert(canonicalID) }
+            offlineSongIDs.remove(oldSong.id)
+            if offlineSongProvider?.offlineSong(for: canonicalID) != nil { offlineSongIDs.insert(canonicalID) }
         }
-        let updated = occurrences.map(remapped)
         if var pending = pendingPlay {
-            let songs = pending.songs.map { replacements[$0.id] ?? $0 }
-            if songs != pending.songs {
-                pending.songs = songs
+            let remappedPending = pending.songs.map { song -> LibrarySongItem in
+                guard let canonicalID = map[song.id], canonicalID != song.id else { return song }
+                return offlineSongProvider?.offlineSong(for: canonicalID)
+                    ?? resolveSong(canonicalID)
+                    ?? Self.retaggedSong(song, canonicalID: canonicalID)
+            }
+            if remappedPending != pending.songs {
+                pending.songs = remappedPending
                 pendingPlay = pending
             }
         }
-        for (id, replacement) in replacements where pendingRestoredSongs[id] != nil {
-            pendingRestoredSongs.removeValue(forKey: id)
-            pendingRestoredSongs[replacement.id] = PlaybackSongSnapshot(replacement)
+        for (oldID, canonicalID) in map where pendingRestoredSongs[oldID] != nil {
+            if let snapshot = pendingRestoredSongs.removeValue(forKey: oldID) {
+                pendingRestoredSongs[canonicalID] = PlaybackSongSnapshot(Self.retaggedSong(snapshot.song, canonicalID: canonicalID))
+                changed = true
+            }
         }
-        guard updated != occurrences else { return }
-        for song in queue {
-            guard let replacement = replacements[song.id] else { continue }
-            unavailableIDs.remove(song.id)
-            if replacement.unavailabilityReason == nil { unavailableIDs.remove(replacement.id) }
-            else { unavailableIDs.insert(replacement.id) }
-            offlineSongIDs.remove(song.id)
-            if offlineSongProvider?.offlineSong(for: replacement.id) != nil { offlineSongIDs.insert(replacement.id) }
-        }
+        guard changed else { return false }
         occurrences = updated
         prepareNext()
         updateNowPlaying()
-        saveQueue()
+        saveQueue(immediate: true)
+        return true
+    }
+
+    private static func retaggedSong(_ song: LibrarySongItem, canonicalID: String) -> LibrarySongItem {
+        LibrarySongItem(
+            id: canonicalID,
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            albumArtist: song.albumArtist,
+            trackNumber: song.trackNumber,
+            artwork: song.artwork,
+            albumDirectory: song.albumDirectory,
+            discNumber: song.discNumber,
+            artworkData: song.artworkData,
+            artworkURL: song.artworkURL,
+            artworkBackdrop: song.artworkBackdrop,
+            duration: song.duration,
+            isPinned: song.isPinned,
+            addedOrder: song.addedOrder,
+            isFavorite: song.isFavorite,
+            favoriteAddedAt: song.favoriteAddedAt,
+            unavailabilityReason: song.unavailabilityReason,
+            onlineAlbumID: song.onlineAlbumID,
+            artistReferences: song.artistReferences,
+            year: song.year
+        )
     }
 
     func reloadCurrentResource(onFailure: @escaping (String) -> Void = { _ in }) {
@@ -190,7 +243,8 @@ extension NowPlayingModel {
         var updated = occurrences
         for index in updated.indices {
             let item = updated[index].song
-            if let offline = offlineSongProvider?.offlineSong(for: item.id) {
+            if let offline = offlineSongProvider?.offlineSong(for: item.id),
+               offline.onlineOwnerID == nil || offline.onlineOwnerID == ownerID {
                 updated[index].song = mergingFavorite(into: offline, from: pendingRestoredSongs[item.id]?.song ?? item)
                 unavailableIDs.remove(item.id)
                 continue
@@ -237,13 +291,15 @@ extension NowPlayingModel {
         clearNextPreparation()
         for index in occurrences.indices where occurrences[index].song.id.hasPrefix("netease:") {
             let id = occurrences[index].song.id
-            if let offline = offlineSongProvider?.offlineSong(for: id) {
-                occurrences[index].song = mergingFavorite(into: offline, from: occurrences[index].song)
-                unavailableIDs.remove(id)
-                offlineSongIDs.insert(id)
+            if let ownerID, id.hasPrefix("netease:\(ownerID):") {
+                if let offline = offlineSongProvider?.offlineSong(for: id) {
+                    occurrences[index].song = mergingFavorite(into: offline, from: occurrences[index].song)
+                    unavailableIDs.remove(id)
+                    offlineSongIDs.insert(id)
+                }
                 continue
             }
-            if let ownerID, id.hasPrefix("netease:\(ownerID):") { continue }
+            offlineSongIDs.remove(id)
             occurrences[index].song = Self.unavailableOnlineSong(id)
             unavailableIDs.insert(id)
         }
@@ -1011,9 +1067,7 @@ extension NowPlayingModel {
     }
 
     func historySong() -> LibrarySongItem {
-        let song = current
-        guard let loadedResourceURL, loadedResourceURL.isFileURL, song.onlineOwnerID != nil else { return song }
-        return offlineSongProvider?.downloadedHistorySong(for: song.id, playedURL: loadedResourceURL) ?? song
+        current
     }
 
     func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {

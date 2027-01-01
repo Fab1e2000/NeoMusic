@@ -15,6 +15,17 @@ struct NeteaseDownloadSong: Codable, Sendable, Equatable {
     var year: Int? = nil
 }
 
+struct NeteaseDownloadKey: Hashable, Sendable, Equatable {
+    let ownerID: Int64?
+    let songID: Int64
+}
+
+struct NeteaseDownloadCollectionKey: Hashable, Sendable, Equatable {
+    let ownerID: Int64
+    let kind: NeteaseDownloadCollection.Kind
+    let id: Int64
+}
+
 struct NeteaseDownloadRecord: Codable, Sendable, Equatable {
     let metadata: NeteaseDownloadSong
     let relativePath: String
@@ -24,6 +35,11 @@ struct NeteaseDownloadRecord: Codable, Sendable, Equatable {
     var ownerID: Int64? = nil
     var songID: Int64 { metadata.song.id }
     var song: NeteaseMusicSong { metadata.song }
+    var downloadKey: NeteaseDownloadKey { .init(ownerID: ownerID, songID: songID) }
+    var canonicalLogicalID: String {
+        if let ownerID { return OnlineSongIdentity.format(owner: ownerID, song: songID) }
+        return relativePath
+    }
 }
 
 struct NeteaseDownloadCollection: Codable, Sendable, Equatable {
@@ -35,6 +51,7 @@ struct NeteaseDownloadCollection: Codable, Sendable, Equatable {
     let artist: String
     let orderedSongIDs: [Int64]
     var key: String { "\(kind.rawValue):\(id)" }
+    var collectionKey: NeteaseDownloadCollectionKey { .init(ownerID: ownerID, kind: kind, id: id) }
 }
 
 struct NeteaseDownloadSource: Sendable {

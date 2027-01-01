@@ -40,9 +40,11 @@ extension DownloadedLibraryTests {
         let transport = NeteaseDownloadTransport(spool: downloadStore.appending(path: "Transfers"), configuration: .ephemeral)
         defer { transport.invalidate() }
         let store = NeteaseDownloadStore(directory: downloadStore, musicDirectory: music, transport: transport)
+        let session = try NeteaseSavedSession(profile: .init(userID: 42, nickname: "User", avatarURL: nil),
+                                              credential: .init(musicU: "test-secret"))
         let account = NeteaseAccount(
-            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
-            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
             downloads: store
         )
@@ -50,6 +52,7 @@ extension DownloadedLibraryTests {
         let runtime = LocalLibraryRuntime(
             documents: root, store: localStore, songLibrary: app.songLibrary,
             playlistLibrary: app.playlistLibrary, player: app.player,
+            offlineBacking: app.offlineBacking,
             pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs
         )
@@ -60,18 +63,16 @@ extension DownloadedLibraryTests {
         let onlineFav = LibrarySongItem(id: "netease:42:401", title: "Removed", artist: "Artist", album: "Album",
                                         albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
         app.songLibrary.replaceOnline([onlineFav])
+        await store.activate(session)
         await integration.restore()
-        XCTAssertNotNil(app.songLibrary.localSong(id: rel))
+        XCTAssertNil(app.songLibrary.localSong(id: rel), "Owned download must not pollute localSongs with file-path ID")
+        XCTAssertTrue(app.offlineBacking.hasBacking(for: "netease:42:401"))
 
         try await store.remove(songIDs: [401])
         await integration.finishPendingMetadataPublication()
-        for _ in 0..<20 {
-            if app.songLibrary.localSong(id: rel) == nil { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
 
-        XCTAssertNil(app.songLibrary.localSong(id: rel), "Deleted downloaded file must be purged from local songs")
-        XCTAssertEqual(app.favorites.map(\.id), ["netease:42:401"], "Favorites must revert to online song identity")
+        XCTAssertFalse(app.offlineBacking.hasBacking(for: "netease:42:401"), "Deleted download must clear offline backing")
+        XCTAssertEqual(app.favorites.map(\.id), ["netease:42:401"], "Favorites must keep stable online song identity")
         withExtendedLifetime(integration) {}
     }
 
@@ -191,9 +192,11 @@ extension DownloadedLibraryTests {
                 }
             }
         )
+        let session = try NeteaseSavedSession(profile: .init(userID: 42, nickname: "User", avatarURL: nil),
+                                              credential: .init(musicU: "test-secret"))
         let account = NeteaseAccount(
-            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
-            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
             downloads: store
         )
@@ -202,6 +205,7 @@ extension DownloadedLibraryTests {
         let runtime = LocalLibraryRuntime(
             documents: root, store: localStore, songLibrary: app.songLibrary,
             playlistLibrary: app.playlistLibrary, player: app.player,
+            offlineBacking: app.offlineBacking,
             pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, onLocalSongsApplied: app.downloads.setLocalSongs
         )
@@ -220,21 +224,16 @@ extension DownloadedLibraryTests {
                                    albumArtist: "Artist", trackNumber: 3, artwork: .missing,
                                    isFavorite: true, favoriteAddedAt: now.addingTimeInterval(1))
         app.songLibrary.replaceOnline([fav1, fav2, fav3])
-        // Simulate favorite projection having been overlaid onto the local downloaded copies.
+        await store.activate(session)
         await integration.restore()
-        var localFav1 = try XCTUnwrap(app.songLibrary.localSong(id: path1))
-        localFav1.isFavorite = true
-        localFav1.favoriteAddedAt = fav1.favoriteAddedAt
-        var localFav2 = try XCTUnwrap(app.songLibrary.localSong(id: path2))
-        localFav2.isFavorite = true
-        localFav2.favoriteAddedAt = fav2.favoriteAddedAt
-        app.songLibrary.updateLocalMetadata([path1: localFav1, path2: localFav2])
-        // Simulate the removed track currently being loaded in the active playback queue.
-        app.player.play([localFav1, fav2, fav3], startingAt: 0, from: "喜爱歌曲")
+        // Queue holds canonical logical IDs directly.
+        app.player.play([fav1, fav2, fav3], startingAt: 0, from: "喜爱歌曲")
 
         let expectedFavorites = ["netease:42:501", "netease:42:502", "netease:42:503"]
         XCTAssertEqual(app.favorites.map(\.id), expectedFavorites)
         XCTAssertEqual(app.downloads.state(of: "netease:42:501"), .downloaded)
+        XCTAssertTrue(app.offlineBacking.hasBacking(for: "netease:42:501"))
+        XCTAssertTrue(app.offlineBacking.hasBacking(for: "netease:42:502"))
 
         // Track both synchronous mutation edges (records/favorites/localSongs) and async observation ticks.
         capture.observeFavorites()
@@ -244,11 +243,11 @@ extension DownloadedLibraryTests {
         capture.captureOnNextWrite = true
         try await store.remove(songIDs: [501])
         XCTAssertEqual(app.favorites.map(\.id), expectedFavorites, "Favorites must remain identical right after remove")
-        XCTAssertNil(app.songLibrary.localSong(id: path1), "Removed download file must be purged immediately")
-        XCTAssertFalse(app.downloads.isDownloadedSong(path1))
+        XCTAssertFalse(app.offlineBacking.hasBacking(for: "netease:42:501"), "Removed download backing must clear immediately")
+        XCTAssertTrue(app.offlineBacking.hasBacking(for: "netease:42:502"))
         XCTAssertNil(app.downloads.state(of: "netease:42:501"))
         XCTAssertEqual(app.downloads.state(of: "netease:42:502"), .downloaded)
-        XCTAssertEqual(app.player.current.id, "netease:42:501", "Active player song must remap cleanly to online ID")
+        XCTAssertEqual(app.player.current.id, "netease:42:501", "Active player song keeps its stable canonical ID")
 
         await integration.finishPendingMetadataPublication()
         await Task.yield()
@@ -260,11 +259,9 @@ extension DownloadedLibraryTests {
                            "Favorites must never duplicate the removed song during any index persistence pass")
         }
         XCTAssertEqual(capture.allSongsDuringPersists.last?.filter { $0 == path1 || $0 == "netease:42:501" }, ["netease:42:501"],
-                       "Catalog must transition atomically without showing both local and online rows")
+                       "Catalog must keep single canonical online row without duplicates")
         XCTAssertEqual(capture.firstStateIsNilDuringLastPersist, true)
         XCTAssertEqual(capture.firstLocalIsNilDuringLastPersist, true)
-        XCTAssertEqual(capture.secondLocalFavoriteWhenFirstPurged, true,
-                       "Purging one removed download must not clobber unrelated downloaded songs' projected metadata")
         XCTAssertEqual(capture.asyncSnapshots, [expectedFavorites], "Favorites row identities must never churn or duplicate")
         for syncSnapshot in capture.syncSnapshots {
             XCTAssertEqual(syncSnapshot, expectedFavorites,
@@ -413,9 +410,11 @@ extension DownloadedLibraryTests {
         let transport = NeteaseDownloadTransport(spool: downloadStore.appending(path: "Transfers"), configuration: .ephemeral)
         defer { transport.invalidate() }
         let store = NeteaseDownloadStore(directory: downloadStore, musicDirectory: music, transport: transport)
+        let session = try NeteaseSavedSession(profile: .init(userID: 42, nickname: "User", avatarURL: nil),
+                                              credential: .init(musicU: "test-secret"))
         let account = NeteaseAccount(
-            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
-            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
             downloads: store
         )
@@ -423,6 +422,7 @@ extension DownloadedLibraryTests {
         let runtime = LocalLibraryRuntime(
             documents: root, store: localStore, songLibrary: app.songLibrary,
             playlistLibrary: app.playlistLibrary, player: app.player,
+            offlineBacking: app.offlineBacking,
             pinnedAlbums: app.pinnedAlbums,
             deletedAlbums: app.deletedAlbums, defaults: defaults,
             beforeCacheWrite: { await gate.pauseIfArmed() },
@@ -440,6 +440,7 @@ extension DownloadedLibraryTests {
                                    albumArtist: "Artist", trackNumber: 2, artwork: .missing,
                                    isFavorite: true, favoriteAddedAt: now.addingTimeInterval(1))
         app.songLibrary.replaceOnline([fav1, fav2])
+        await store.activate(session)
         await integration.restore()
 
         let expectedFavorites = ["netease:42:601", "netease:42:602"]

@@ -50,20 +50,24 @@ extension AppContainer {
     }
 
     private func downloadedPlaylistSong(_ song: LibrarySongItem) -> LibrarySongItem? {
-        if song.isOnline || song.displaySource.isCatalogGuest {
-            let prepared = hasSongLibraryActionPreparer ? prepareSongForLibraryAction(song) : nil
-            guard let local = downloadedSong(for: song) ?? prepared,
-                  !local.isOnline, !local.displaySource.isCatalogGuest, local.unavailabilityReason == nil,
-                  downloads.isDownloadedSong(local.id) else { return nil }
-            return local
+        guard song.unavailabilityReason == nil else { return nil }
+        if song.isOnline {
+            guard offlineBacking.hasBacking(for: song.id) else { return nil }
+            return songLibrary.song(id: song.id) ?? offlineBacking.song(for: song.id) ?? song
         }
-        guard downloads.isDownloadedSong(song.id), song.unavailabilityReason == nil else { return nil }
+        guard !song.displaySource.isCatalogGuest, downloads.isDownloadedSong(song.id) else { return nil }
         return song
     }
 
     var downloadedSongs: [LibrarySongItem] {
+        let backed = songLibrary.offlineBackedSongs.filter {
+            $0.unavailabilityReason == nil && !deletedAlbums.ids.contains($0.albumID)
+        }
         let downloadedIDs = downloads.downloadedSongIDs
-        return songs.filter { downloadedIDs.contains($0.id) && $0.unavailabilityReason == nil }
+        let pureLocal = songs.filter {
+            downloadedIDs.contains($0.id) && $0.unavailabilityReason == nil
+        }
+        return backed + pureLocal
     }
 
     func downloadedAlbumSongs(_ id: String) -> [LibrarySongItem] {
@@ -76,7 +80,8 @@ extension AppContainer {
         let downloadedIDs = downloads.downloadedSongIDs
         guard let ids = songLibrary.albumIndex.songIDsByAlbum[id] else { return [] }
         return ids.compactMap { songID -> LibrarySongItem? in
-            guard downloadedIDs.contains(songID), let song = songLibrary.song(id: songID),
+            let isAvailable = downloadedIDs.contains(songID) || offlineBacking.hasBacking(for: songID)
+            guard isAvailable, let song = songLibrary.song(id: songID),
                   !deletedAlbums.ids.contains(song.albumID), song.unavailabilityReason == nil else { return nil }
             return song
         }.sorted(by: LibrarySongItem.albumOrder)
@@ -92,11 +97,20 @@ extension AppContainer {
 
     var downloadedArtists: [LibraryArtistEntry] {
         let owner = libraryArtistOwner
-        return LibraryArtistCatalog.make(local: downloadedSongs, online: [],
-                                  subscribed: catalog.artistOwnerID == owner ? catalog.artists : [],
-                                  albums: downloadedAlbumItems, owner: owner,
-                                  preferences: artistPreferences,
-                                  downloadedID: { downloadedOnlineSongID(for: $0) }).filter(\.isDownloaded)
+        let backed = songLibrary.offlineBackedSongs.filter {
+            $0.unavailabilityReason == nil && !deletedAlbums.ids.contains($0.albumID)
+        }
+        let downloadedIDs = downloads.downloadedSongIDs
+        let pureLocal = songs.filter { downloadedIDs.contains($0.id) && $0.unavailabilityReason == nil }
+        return LibraryArtistCatalog.make(
+            local: pureLocal,
+            online: backed,
+            subscribed: catalog.artistOwnerID == owner ? catalog.artists : [],
+            albums: downloadedAlbumItems,
+            owner: owner,
+            preferences: artistPreferences,
+            isDownloaded: { !OnlineSongIdentity.hasReservedPrefix($0) || offlineBacking.hasBacking(for: $0) }
+        ).filter(\.isDownloaded)
     }
 
     func downloadedAlbumDetail(_ id: String) -> CollectionDetail? {

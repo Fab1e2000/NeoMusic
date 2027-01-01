@@ -2,6 +2,19 @@ import AVFoundation
 import Foundation
 import ImageIO
 
+struct LocalTrackProvenance: Codable, Sendable, Equatable, Hashable {
+    let source: String
+    let ownerID: String?
+    let songID: Int64?
+
+    var canonicalOnlineID: String? {
+        guard source.lowercased() == "netease",
+              let ownerID, !ownerID.isEmpty, ownerID.allSatisfy(\.isNumber),
+              let songID, songID > 0 else { return nil }
+        return "netease:\(ownerID):\(songID)"
+    }
+}
+
 struct LocalAudioMetadata: Sendable {
     var title = ""
     var artist = ""
@@ -12,6 +25,7 @@ struct LocalAudioMetadata: Sendable {
     var year: Int?
     var duration: Double = 0
     var artworkData: Data?
+    var provenance: LocalTrackProvenance? = nil
 }
 
 enum LocalAudioMetadataReader {
@@ -25,7 +39,10 @@ enum LocalAudioMetadataReader {
     private static let artworkKeys: Set<String> = ["apic", "covr", "metadatablockpicture"]
     private static let coverBaseNames: Set<String> = ["cover", "folder"]
     private static let coverExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "webp"]
-    private static let flacCommentKeys: Set<String> = ["ARTIST", "ALBUMARTIST", "ALBUM", "DATE", "YEAR"]
+    private static let flacCommentKeys: Set<String> = [
+        "ARTIST", "ALBUMARTIST", "ALBUM", "DATE", "YEAR",
+        "NEOMUSICSOURCE", "NEOMUSICOWNERID", "NEOMUSICSONGID"
+    ]
 
     static func read(_ url: URL) async throws -> LocalAudioMetadata {
         let asset = AVURLAsset(url: url)
@@ -48,9 +65,10 @@ enum LocalAudioMetadataReader {
             try Task.checkCancellation()
             entries += (try? await asset.loadMetadata(for: format)) ?? []
         }
-        try await applyMetadata(entries, to: &output)
+        let sawCustomTextFrame = try await applyMetadata(entries, to: &output)
         try Task.checkCancellation()
-        if url.pathExtension.lowercased() == "flac" {
+        let ext = url.pathExtension.lowercased()
+        if ext == "flac" {
             let comments = flacComments(url)
             if let values = comments["ARTIST"], !values.isEmpty {
                 var credits: [String] = []
@@ -66,6 +84,19 @@ enum LocalAudioMetadataReader {
                 output.album = album
             }
             output.year = (comments["DATE"] ?? comments["YEAR"] ?? []).compactMap(releaseYear).first ?? output.year
+            if let source = comments["NEOMUSICSOURCE"]?.first, !source.isEmpty {
+                let ownerRaw = comments["NEOMUSICOWNERID"]?.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let songRaw = comments["NEOMUSICSONGID"]?.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+                output.provenance = LocalTrackProvenance(
+                    source: source,
+                    ownerID: ownerRaw.flatMap { $0.isEmpty ? nil : $0 },
+                    songID: songRaw.flatMap(Int64.init).flatMap { $0 > 0 ? $0 : nil }
+                )
+            }
+        } else if ext == "mp3", output.provenance == nil, sawCustomTextFrame {
+            if let tags = try? await DownloadedAudioTags.read(url) {
+                output.provenance = tags.provenance
+            }
         }
         return output
     }
@@ -81,9 +112,14 @@ enum LocalAudioMetadataReader {
         return (cleaned, cleaned)
     }
 
-    static func applyMetadata(_ entries: [AVMetadataItem], to output: inout LocalAudioMetadata) async throws {
+    @discardableResult
+    static func applyMetadata(_ entries: [AVMetadataItem], to output: inout LocalAudioMetadata) async throws -> Bool {
         var artists: [String] = []
         var albumArtists: [String] = []
+        var sawCustomTextFrame = false
+        var provenanceSource: String?
+        var provenanceOwner: String?
+        var provenanceSongID: Int64?
         for entry in entries {
             try Task.checkCancellation()
             let key1 = entry.identifier.map { normalizedKey($0.rawValue) }
@@ -92,6 +128,17 @@ enum LocalAudioMetadataReader {
                 if let key1, values.contains(key1.full) || values.contains(key1.suffix) { return true }
                 if let key2, values.contains(key2.full) || values.contains(key2.suffix) { return true }
                 return false
+            }
+            if key1?.suffix == "txxx" || key2?.suffix == "txxx" {
+                sawCustomTextFrame = true
+                if let info = (entry.extraAttributes?[.info] as? String).map({ normalizedKey($0).full }) {
+                    let value = ((try? await entry.load(.stringValue)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty {
+                        if info == "neomusicsource" { provenanceSource = value }
+                        else if info == "neomusicownerid" { provenanceOwner = value }
+                        else if info == "neomusicsongid", let parsed = Int64(value), parsed > 0 { provenanceSongID = parsed }
+                    }
+                }
             }
             let commonKey = entry.commonKey
             let needsTitle = output.title.isEmpty && (commonKey == .commonKeyTitle || matches(titleKeys))
@@ -131,6 +178,14 @@ enum LocalAudioMetadataReader {
         }
         output.artist = artists.joined(separator: " / ")
         output.albumArtist = albumArtists.joined(separator: " / ")
+        if let provenanceSource, !provenanceSource.isEmpty {
+            output.provenance = LocalTrackProvenance(
+                source: provenanceSource,
+                ownerID: provenanceOwner,
+                songID: provenanceSongID
+            )
+        }
+        return sawCustomTextFrame
     }
 
     static func number(_ value: String) -> Int {

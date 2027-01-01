@@ -79,6 +79,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let integration = DownloadMusicIntegration(account: account(downloads: store, read: { nil }), container: app)
         integration.connect()
         await store.restore()
+        await store.activate(try saved())
         for route in [LibraryRoute.album("catalog:album:3"), .playlist("home:playlist:3")] {
             let summary = try XCTUnwrap(app.downloads.collectionState(of: route))
             XCTAssertEqual(summary.totalCount, 2)
@@ -130,6 +131,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
             changes.withLock { $0 += 1 }
         }
         await store.restore()
+        await store.activate(try saved())
 
         let expected = try XCTUnwrap(store.records.values.first { $0.relativePath == path }?.songID)
         XCTAssertEqual(changes.withLock { $0 }, 1)
@@ -140,9 +142,8 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
         integration.connect()
         withExtendedLifetime(integration) {
-            XCTAssertEqual(app.catalog.downloadedOnlineSongID?(path), expected)
-            XCTAssertEqual(app.catalog.downloadedOnlineSongID?("netease:1:13"), 13)
-            XCTAssertNil(app.catalog.downloadedOnlineSongID?("Imported.flac"))
+            XCTAssertTrue(integration.isOwnedBackingPath(path, provenance: nil))
+            XCTAssertFalse(integration.isOwnedBackingPath("Imported.flac", provenance: nil))
         }
     }
 
@@ -343,6 +344,9 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let index = try String(contentsOf: root.appending(path: "index.json"), encoding: .utf8)
         XCTAssertFalse(index.contains("test-secret")); XCTAssertFalse(index.contains("https://"))
         await store.activate(nil)
+        XCTAssertNil(store.resource(songID: 12))
+        XCTAssertNil(store.states[12])
+        await store.activate(try saved())
         XCTAssertEqual(store.resource(songID: 12), file)
         XCTAssertEqual(store.states[12], .downloaded)
     }
@@ -593,6 +597,8 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(files.fileExists(atPath: orphanProcess.path))
         XCTAssertTrue(files.fileExists(atPath: liveTransfer.path))
         XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), audio.path)
+        XCTAssertNil(store.resource(songID: 99))
+        await store.activate(try saved())
         XCTAssertEqual(store.resource(songID: 99)?.path, audio.path)
         for url in [unrelated, liveProcess.appending(path: leaf), unrelatedProcess.appending(path: "notes.txt"), audio] {
             XCTAssertEqual(try Data(contentsOf: url), bytes)

@@ -19,6 +19,7 @@ struct LocalTrack: Codable, Sendable, Equatable, Identifiable {
     var artworkKey: String? = nil
     var artworkBackdrop: AlbumArtworkBackdrop? = nil
     var year: Int? = nil
+    var provenance: LocalTrackProvenance? = nil
 }
 
 struct LocalFileFingerprint: Codable, Sendable, Equatable {
@@ -343,7 +344,7 @@ actor LocalMusicScanner {
                     cover = (coverFiles, signature)
                     directoryCover = (directoryID, coverFiles, signature)
                 }
-                let fingerprint = LocalFileFingerprint(version: 3, size: values.fileSize ?? 0, modified: values.contentModificationDate, covers: cover.signature)
+                let fingerprint = LocalFileFingerprint(version: 4, size: values.fileSize ?? 0, modified: values.contentModificationDate, covers: cover.signature)
                 if let old = previous[relative], old.fingerprint == fingerprint {
                     orderedSlots.append(try artworkStorage.externalize(old))
                     result.reusedCount += 1
@@ -441,7 +442,7 @@ actor LocalMusicScanner {
                         addedDate: previous[item.relative]?.addedDate ?? item.creationDate ?? .distantPast,
                         albumDirectory: resolvedAlbum.albumDirectory,
                         discNumber: metadata.discNumber > 0 ? metadata.discNumber : Self.folderDisc(item.directory.lastPathComponent),
-                        fingerprint: item.fingerprint, artworkKey: artworkKey, year: metadata.year)
+                        fingerprint: item.fingerprint, artworkKey: artworkKey, year: metadata.year, provenance: metadata.provenance)
                 } catch is CancellationError { throw CancellationError() }
                 catch let error as ArtworkWriteFailure { throw error.underlying }
                 catch { result.failures.append(item.relative); result.issues.append("\(item.relative)：\(error.localizedDescription)") }

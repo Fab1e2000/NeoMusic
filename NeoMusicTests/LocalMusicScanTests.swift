@@ -154,7 +154,7 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
             albums: songLibrary.albumIndex.items + [bogusBlankAlbum],
             owner: "1",
             preferences: preferences,
-            downloadedID: { _ in nil }
+            isDownloaded: { _ in false }
         )
         let localArtist = try XCTUnwrap(entries.first { $0.name == "Solo Artist" })
         XCTAssertEqual(localArtist.songs.count, 3)

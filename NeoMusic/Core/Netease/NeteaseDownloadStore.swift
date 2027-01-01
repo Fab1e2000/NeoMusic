@@ -7,9 +7,17 @@ final class NeteaseDownloadStore {
     typealias Processor = @Sendable (URL, String, DownloadedAudioTags.Metadata, URL) async throws -> URL
     var states: [Int64: NeteaseDownloadState] = [:]
     @ObservationIgnored private var recordSongIDsByPath: [String: Int64]?
+    @ObservationIgnored private var allRecordsByPath: [String: NeteaseDownloadRecord]?
+    /// All persisted download records across every account (plus any legacy unowned records).
+    var allRecords: [NeteaseDownloadKey: NeteaseDownloadRecord] = [:] {
+        didSet { allRecordsByPath = nil }
+    }
+    /// Active-account-scoped download records (`ownerID == userID`). Empty when signed out.
     var records: [Int64: NeteaseDownloadRecord] = [:] {
         didSet { recordSongIDsByPath = nil }
     }
+    /// Legacy records without an owner ID (treated as local-file assets; never leaked into accounts).
+    private(set) var unownedRecords: [Int64: NeteaseDownloadRecord] = [:]
     struct DownloadedStorageSummary: Equatable, Sendable {
         var songCount: Int = 0
         var totalBytes: Int64 = 0
@@ -17,6 +25,9 @@ final class NeteaseDownloadStore {
 
     var availableFileIDs: Set<Int64> = []
     private(set) var downloadedStorage = DownloadedStorageSummary()
+    /// All persisted download collections across every account.
+    var allCollections: [NeteaseDownloadCollectionKey: NeteaseDownloadCollection] = [:]
+    /// Active-account-scoped download collections (`ownerID == userID`). Empty when signed out.
     var collections: [String: NeteaseDownloadCollection] = [:]
     var isRestored = false
     private(set) var storageRestoreError: String?
@@ -42,7 +53,7 @@ final class NeteaseDownloadStore {
     @ObservationIgnored var onRecordsChanged: (() -> Void)?
     /// Called with the audio/lyrics file URLs unlinked by `remove(songIDs:)` so playback can drop preloaded nodes.
     @ObservationIgnored var onFilesRemoved: (([URL]) -> Void)?
-    /// Called with removed download records before their provenance entries are cleared so queue and playlist references can remap to online IDs.
+    /// Called with removed download records before their provenance entries are cleared so backing state and local file cache stay in sync.
     @ObservationIgnored var onRecordsRemoved: (([NeteaseDownloadRecord]) -> Void)?
     @ObservationIgnored var resumeBackgroundSession: (() async -> Void)?
     let musicDirectory: URL
@@ -143,31 +154,112 @@ final class NeteaseDownloadStore {
         restoreTask = nil
     }
 
+    func setRecord(_ record: NeteaseDownloadRecord?, for key: NeteaseDownloadKey) {
+        allRecords[key] = record
+        if key.ownerID == nil {
+            unownedRecords[key.songID] = record
+        } else if key.ownerID == userID {
+            records[key.songID] = record
+        }
+    }
+
+    func setCollection(_ collection: NeteaseDownloadCollection?, for key: NeteaseDownloadCollectionKey) {
+        allCollections[key] = collection
+        if key.ownerID == userID {
+            let shortKey = "\(key.kind.rawValue):\(key.id)"
+            collections[shortKey] = collection
+        }
+    }
+
+    func syncActiveOwnerViews() {
+        var nextActiveRecords: [Int64: NeteaseDownloadRecord] = [:]
+        var nextUnownedRecords: [Int64: NeteaseDownloadRecord] = [:]
+        for record in allRecords.values {
+            if record.ownerID == nil {
+                nextUnownedRecords[record.songID] = record
+            } else if record.ownerID == userID {
+                nextActiveRecords[record.songID] = record
+            }
+        }
+        if records != nextActiveRecords { records = nextActiveRecords }
+        if unownedRecords != nextUnownedRecords { unownedRecords = nextUnownedRecords }
+        var nextCollections: [String: NeteaseDownloadCollection] = [:]
+        if let userID {
+            for collection in allCollections.values where collection.ownerID == userID {
+                nextCollections[collection.key] = collection
+            }
+        }
+        if collections != nextCollections { collections = nextCollections }
+    }
+
+    var allOwnedPathToLogicalID: [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(allRecords.count)
+        for record in allRecords.values where record.ownerID != nil {
+            map[record.relativePath] = record.canonicalLogicalID
+        }
+        return map
+    }
+
+    func record(forOwner ownerID: Int64, songID: Int64) -> NeteaseDownloadRecord? {
+        allRecords[.init(ownerID: ownerID, songID: songID)]
+    }
+
+    func resource(forOwner ownerID: Int64, songID: Int64) -> URL? {
+        guard let record = record(forOwner: ownerID, songID: songID),
+              let url = try? ownedFile(record.relativePath),
+              Self.isRegularFile(url) else { return nil }
+        return url
+    }
+
     private func performRestore() async {
         do {
             let snapshot = try await Self.readSnapshot(from: directory)
             if let snapshot {
-                records = Dictionary(snapshot.records.map { ($0.songID, $0) }, uniquingKeysWith: { _, last in last })
-                collections = Dictionary(snapshot.collections.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
+                allCollections = Dictionary(
+                    snapshot.collections.map { ($0.collectionKey, $0) },
+                    uniquingKeysWith: { _, last in last }
+                )
+                var collectionOwnersBySong: [Int64: Set<Int64>] = [:]
+                for collection in allCollections.values {
+                    for songID in collection.orderedSongIDs {
+                        collectionOwnersBySong[songID, default: []].insert(collection.ownerID)
+                    }
+                }
+                var restoredRecords: [NeteaseDownloadKey: NeteaseDownloadRecord] = [:]
+                restoredRecords.reserveCapacity(snapshot.records.count)
+                for var record in snapshot.records {
+                    if record.ownerID == nil,
+                       let owners = collectionOwnersBySong[record.songID],
+                       owners.count == 1,
+                       let soleOwner = owners.first {
+                        record.ownerID = soleOwner
+                    }
+                    restoredRecords[record.downloadKey] = record
+                }
+                allRecords = restoredRecords
+                syncActiveOwnerViews()
                 for job in snapshot.jobs { updateJob(job.id, to: job) }
             }
             transferring = await transport.activeTransferPolicies()
             for job in jobs.values {
                 if job.cancelled { continue }
-                states[job.metadata.song.id] = job.error.map(NeteaseDownloadState.failed) ?? .queued
+                if userID == nil || job.ownerID == userID {
+                    states[job.metadata.song.id] = job.error.map(NeteaseDownloadState.failed) ?? .queued
+                }
                 if let persisted = job.sources {
                     jobSources[job.id] = persisted
                 } else if job.isSongSelection == true {
                     jobSources[job.id] = [Self.selectionSourceKey]
                 } else {
-                    let inferred = Set(collections.values.compactMap { collection in
+                    let inferred = Set(allCollections.values.compactMap { collection in
                         collection.ownerID == job.ownerID && collection.orderedSongIDs.contains(job.metadata.song.id)
                             ? collection.key : nil
                     })
                     if !inferred.isEmpty { jobSources[job.id] = inferred }
                 }
             }
-            let available = await Self.availableSongIDs(records: records, musicDirectory: musicDirectory)
+            let available = records.isEmpty ? Set<Int64>() : await Self.availableSongIDs(records: records, musicDirectory: musicDirectory)
             availableFileIDs = available
             for id in available { states[id] = .downloaded }
             for id in jobs.keys where transferring[id] == nil {
@@ -208,6 +300,7 @@ final class NeteaseDownloadStore {
         changingSession = true
         let revision = sessionScope.advance()
         session = saved; userID = saved?.profile.userID
+        syncActiveOwnerViews()
         let obsolete = Set(jobs.values.filter {
             $0.cancelled || $0.ownerID != saved?.profile.userID || (hasActivated && !sameIdentity)
         }.map(\.id))
@@ -221,15 +314,24 @@ final class NeteaseDownloadStore {
         for id in obsolete {
             guard let job = jobs[id] else { continue }
             cleanupTransfer(job)
-            if !availableFileIDs.contains(job.metadata.song.id) { states.removeValue(forKey: job.metadata.song.id) }
             updateJob(id, to: nil)
         }
         jobSources = jobSources.filter { jobs[$0.key] != nil }
+        let activeSnapshot = records
+        let available = activeSnapshot.isEmpty ? Set<Int64>() : await Self.availableSongIDs(records: activeSnapshot, musicDirectory: musicDirectory)
+        guard sessionRevision == revision else { return }
+        availableFileIDs = available
+        var nextStates: [Int64: NeteaseDownloadState] = [:]
+        for job in jobs.values where !job.cancelled && job.ownerID == userID {
+            nextStates[job.metadata.song.id] = job.error.map(NeteaseDownloadState.failed) ?? .queued
+        }
+        for id in available { nextStates[id] = .downloaded }
+        states = nextStates
         hasActivated = true; changingSession = false
         do { try await persist() }
         catch { if sessionRevision == revision { self.error = error.localizedDescription } }
         guard sessionRevision == revision else { return }
-        onChange?()
+        onRecordsChanged?(); onChange?()
         await restartTransfersForNetworkPolicy()
     }
 
@@ -337,7 +439,7 @@ final class NeteaseDownloadStore {
             var songsWithStoppingJobs = Set<Int64>()
             var oldStates: [Int64: NeteaseDownloadState] = [:]
             var submittedStates: [Int64: NeteaseDownloadState] = [:]
-            if let collection { self.collections[collection.key] = collection }
+            if let collection { self.setCollection(collection, for: collection.collectionKey) }
             for metadata in songs {
                 let songID = metadata.song.id
                 let nextState: NeteaseDownloadState
@@ -394,7 +496,7 @@ final class NeteaseDownloadStore {
                 for id in adoptedJobs { self.jobs[id]?.isSongSelection = true }
                 var restoredCollection = false
                 if let collection, self.collections[collection.key] == collection {
-                    self.collections[collection.key] = oldCollection
+                    self.setCollection(oldCollection, for: collection.collectionKey)
                     restoredCollection = oldCollection != collection
                 }
                 let rolledBackSongs = Set(addedJobs.compactMap { songID, job -> Int64? in
@@ -465,12 +567,13 @@ final class NeteaseDownloadStore {
     /// 只移除合集记录；已下载的歌曲与歌词文件保留。
     func removeCollection(key: String) async throws {
         plans[key]?.task.cancel()
-        guard let removed = collections.removeValue(forKey: key) else { return }
+        guard let removed = collections[key] else { return }
+        setCollection(nil, for: removed.collectionKey)
         onRecordsChanged?(); onChange?()
         do { try await persist() }
         catch {
             if collections[key] == nil {
-                collections[key] = removed
+                setCollection(removed, for: removed.collectionKey)
                 onRecordsChanged?(); onChange?()
             }
             throw error
@@ -514,9 +617,10 @@ final class NeteaseDownloadStore {
         if let collection = collections[key], collection.ownerID == userID {
             let remaining = collection.orderedSongIDs.filter { !songIDs.contains($0) }
             if remaining.count != collection.orderedSongIDs.count {
-                collections[key] = remaining.isEmpty ? nil : NeteaseDownloadCollection(
+                let updated: NeteaseDownloadCollection? = remaining.isEmpty ? nil : NeteaseDownloadCollection(
                     kind: collection.kind, id: collection.id, ownerID: collection.ownerID,
                     title: collection.title, artist: collection.artist, orderedSongIDs: remaining)
+                setCollection(updated, for: collection.collectionKey)
                 changed = true
                 onRecordsChanged?()
             }
@@ -564,7 +668,7 @@ final class NeteaseDownloadStore {
         var removedEmptyCollection = false
         if let collection = collections[key],
            !collection.orderedSongIDs.contains(where: { availableFileIDs.contains($0) || resource(songID: $0) != nil }) {
-            collections.removeValue(forKey: key)
+            setCollection(nil, for: collection.collectionKey)
             removedEmptyCollection = true
         }
         if !stopping.isEmpty {
@@ -639,7 +743,7 @@ final class NeteaseDownloadStore {
                 removedFiles.append(url)
             }
             removedRecords.append(record)
-            records.removeValue(forKey: id)
+            setRecord(nil, for: record.downloadKey)
             states.removeValue(forKey: id)
         }
         finalizeRemovals()
@@ -663,6 +767,14 @@ final class NeteaseDownloadStore {
         let index = Dictionary(records.values.lazy.map { ($0.relativePath, $0.songID) },
                                uniquingKeysWith: { first, _ in first })
         recordSongIDsByPath = index
+        return index[path]
+    }
+
+    func record(at path: String) -> NeteaseDownloadRecord? {
+        if let allRecordsByPath { return allRecordsByPath[path] }
+        let index = Dictionary(allRecords.values.lazy.map { ($0.relativePath, $0) },
+                               uniquingKeysWith: { first, _ in first })
+        allRecordsByPath = index
         return index[path]
     }
 

@@ -344,8 +344,7 @@ extension HomeMusicIntegration {
     }
 
     private func setOnlineLiked(_ song: LibrarySongItem, liked: Bool) {
-        guard let owner,
-              let number = song.onlineSongID ?? container.catalog.downloadedOnlineSongID?(song.id) else {
+        guard let owner, let number = song.onlineSongID else {
             if LibraryNetworkAccess.allowOnlineAction() { showsLogin = true }
             return
         }
@@ -375,10 +374,7 @@ extension HomeMusicIntegration {
             return
         }
         if LibraryNetworkAccess.isOffline {
-            let available = songs.compactMap { song -> LibrarySongItem? in
-                if let local = container.downloadedSong(for: song) { return local }
-                return owner != nil && player.canPlayOffline(song) ? song : nil
-            }
+            let available = songs.filter { owner != nil && player.canPlayOffline($0) }
             if available.isEmpty { _ = LibraryNetworkAccess.allowOnlineAction() }
             else { action(available) }
             return
@@ -494,27 +490,13 @@ extension HomeMusicIntegration {
 
     private func rowSongID(_ song: LibrarySongItem) -> Int64? {
         song.onlineSongID ?? DownloadMusicIntegration.guestDownloadSongID(song.id)
-            ?? container.downloadedOnlineSongID(for: song.id)
-    }
-
-    private func downloadedTrackForGuest(_ song: LibrarySongItem) -> LibrarySongItem? {
-        guard container.hasSongLibraryActionPreparer,
-              let resolved = container.prepareSongForLibraryAction(song), resolved.id != song.id else { return nil }
-        return resolved
     }
 
     private func requestRowPlayback(_ id: String, list: [LibrarySongItem], index: Int, title: String) {
         guard list.indices.contains(index) else { return }
         if LibraryNetworkAccess.isOffline, owner == nil {
             cancelPendingNavigationActions()
-            let available = list.enumerated().compactMap { entry in
-                downloadedTrackForGuest(entry.element).map { (entry.offset, $0) }
-            }
-            guard let selected = available.firstIndex(where: { $0.0 == index }) else {
-                _ = LibraryNetworkAccess.allowOnlineAction()
-                return
-            }
-            player.requestPlay(available.map(\.1), startingAt: selected, from: title, givesFeedback: false)
+            _ = LibraryNetworkAccess.allowOnlineAction()
             return
         }
         let identified = list.enumerated().compactMap { entry in
@@ -531,13 +513,6 @@ extension HomeMusicIntegration {
         cancelPendingPlayback()
         let request = Pending(route: id, pageID: activePageID, selection: selection)
         if LibraryNetworkAccess.isOffline {
-            if owner == nil, case .collection(let shuffled) = selection {
-                let songs = detailLibrary.songs(in: id).compactMap { downloadedTrackForGuest($0) }
-                if !songs.isEmpty {
-                    player.requestPlay(songs, from: detailLibrary.playlist(id)?.title ?? "播放列表", shuffled: shuffled, givesFeedback: givesFeedback)
-                    return
-                }
-            }
             guard let owner, loaded[id] != nil else {
                 _ = LibraryNetworkAccess.allowOnlineAction()
                 return

@@ -2,7 +2,7 @@ import Foundation
 import SQLite3
 
 struct LocalTrackSQLiteStore {
-    private static let schemaVersion: Int32 = 1
+    private static let schemaVersion: Int32 = 2
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     struct StoreError: LocalizedError {
@@ -119,8 +119,9 @@ struct LocalTrackSQLiteStore {
                         id, sort_order, title, artist, album, album_artist, track_number, duration,
                         added_date, album_directory, disc_number,
                         fingerprint_version, fingerprint_size, fingerprint_modified, fingerprint_covers,
-                        artwork_key, artwork_backdrop, year
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        artwork_key, artwork_backdrop, year,
+                        provenance_source, provenance_owner_id, provenance_song_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         sort_order = excluded.sort_order,
                         title = excluded.title,
@@ -138,7 +139,10 @@ struct LocalTrackSQLiteStore {
                         fingerprint_covers = excluded.fingerprint_covers,
                         artwork_key = excluded.artwork_key,
                         artwork_backdrop = excluded.artwork_backdrop,
-                        year = excluded.year
+                        year = excluded.year,
+                        provenance_source = excluded.provenance_source,
+                        provenance_owner_id = excluded.provenance_owner_id,
+                        provenance_song_id = excluded.provenance_song_id
                     """, database: db)
                 defer { sqlite3_finalize(upsertStatement) }
                 let encoder = JSONEncoder()
@@ -171,14 +175,27 @@ struct LocalTrackSQLiteStore {
     }
 
     private func readExistingRows(database db: OpaquePointer) throws -> [LocalTrack] {
-        let query = try prepare("""
+        let version = (try? readUserVersion(database: db)) ?? 0
+        let hasProvenance = version >= 2
+        let sql = hasProvenance
+            ? """
+            SELECT id, title, artist, album, album_artist, track_number, duration,
+                   added_date, album_directory, disc_number,
+                   fingerprint_version, fingerprint_size, fingerprint_modified, fingerprint_covers,
+                   artwork_key, artwork_backdrop, year,
+                   provenance_source, provenance_owner_id, provenance_song_id
+            FROM local_tracks
+            ORDER BY sort_order ASC
+            """
+            : """
             SELECT id, title, artist, album, album_artist, track_number, duration,
                    added_date, album_directory, disc_number,
                    fingerprint_version, fingerprint_size, fingerprint_modified, fingerprint_covers,
                    artwork_key, artwork_backdrop, year
             FROM local_tracks
             ORDER BY sort_order ASC
-            """, database: db)
+            """
+        let query = try prepare(sql, database: db)
         defer { sqlite3_finalize(query) }
         let decoder = JSONDecoder()
         var tracks: [LocalTrack] = []
@@ -189,7 +206,7 @@ struct LocalTrackSQLiteStore {
             let status = sqlite3_step(query)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure(db, code: status) }
-            tracks.append(try decodeRow(query, decoder: decoder, decodedBackdrops: &decodedBackdrops, decodedCovers: &decodedCovers))
+            tracks.append(try decodeRow(query, hasProvenance: hasProvenance, decoder: decoder, decodedBackdrops: &decodedBackdrops, decodedCovers: &decodedCovers))
         }
         return tracks
     }
@@ -220,12 +237,20 @@ struct LocalTrackSQLiteStore {
     }
 
     private func initializeSchema(database db: OpaquePointer) throws {
-        if (try? readUserVersion(database: db)) == Self.schemaVersion {
+        let currentVersion = (try? readUserVersion(database: db)) ?? 0
+        if currentVersion == Self.schemaVersion {
             try execute("PRAGMA synchronous = NORMAL", database: db)
             return
         }
         try execute("PRAGMA journal_mode = WAL", database: db)
         try execute("PRAGMA synchronous = NORMAL", database: db)
+        if currentVersion == 1 {
+            try execute("ALTER TABLE local_tracks ADD COLUMN provenance_source TEXT", database: db)
+            try execute("ALTER TABLE local_tracks ADD COLUMN provenance_owner_id TEXT", database: db)
+            try execute("ALTER TABLE local_tracks ADD COLUMN provenance_song_id INTEGER", database: db)
+            try execute("PRAGMA user_version = \(Self.schemaVersion)", database: db)
+            return
+        }
         try execute("""
             CREATE TABLE IF NOT EXISTS local_tracks (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -245,7 +270,10 @@ struct LocalTrackSQLiteStore {
                 fingerprint_covers TEXT,
                 artwork_key TEXT,
                 artwork_backdrop BLOB,
-                year INTEGER
+                year INTEGER,
+                provenance_source TEXT,
+                provenance_owner_id TEXT,
+                provenance_song_id INTEGER
             ) WITHOUT ROWID
             """, database: db)
         try execute("CREATE INDEX IF NOT EXISTS idx_local_tracks_sort ON local_tracks(sort_order)", database: db)
@@ -294,9 +322,12 @@ struct LocalTrackSQLiteStore {
             try check(sqlite3_bind_null(statement, 17), database: db)
         }
         try bindOptionalInt(track.year, at: 18, to: statement, database: db)
+        try bindOptionalText(track.provenance?.source, at: 19, to: statement, database: db)
+        try bindOptionalText(track.provenance?.ownerID, at: 20, to: statement, database: db)
+        try bindOptionalInt64(track.provenance?.songID, at: 21, to: statement, database: db)
     }
 
-    private func decodeRow(_ statement: OpaquePointer, decoder: JSONDecoder,
+    private func decodeRow(_ statement: OpaquePointer, hasProvenance: Bool, decoder: JSONDecoder,
                            decodedBackdrops: inout [String: AlbumArtworkBackdrop],
                            decodedCovers: inout [String: [String]]) throws -> LocalTrack {
         let id = requiredText(statement, column: 0)
@@ -349,6 +380,16 @@ struct LocalTrackSQLiteStore {
             artworkBackdrop = nil
         }
         let year = optionalInt(statement, column: 16)
+        let provenance: LocalTrackProvenance?
+        if hasProvenance, let source = optionalText(statement, column: 17), !source.isEmpty {
+            provenance = LocalTrackProvenance(
+                source: source,
+                ownerID: optionalText(statement, column: 18),
+                songID: optionalInt64(statement, column: 19)
+            )
+        } else {
+            provenance = nil
+        }
 
         return LocalTrack(
             id: id,
@@ -365,7 +406,8 @@ struct LocalTrackSQLiteStore {
             fingerprint: fingerprint,
             artworkKey: artworkKey,
             artworkBackdrop: artworkBackdrop,
-            year: year
+            year: year,
+            provenance: provenance
         )
     }
 
@@ -414,6 +456,14 @@ struct LocalTrackSQLiteStore {
         }
     }
 
+    private func bindOptionalInt64(_ value: Int64?, at index: Int32, to statement: OpaquePointer, database db: OpaquePointer) throws {
+        if let value {
+            try check(sqlite3_bind_int64(statement, index, value), database: db)
+        } else {
+            try check(sqlite3_bind_null(statement, index), database: db)
+        }
+    }
+
     private func bindOptionalDouble(_ value: Double?, at index: Int32, to statement: OpaquePointer, database db: OpaquePointer) throws {
         if let value {
             try check(sqlite3_bind_double(statement, index, value), database: db)
@@ -443,6 +493,11 @@ struct LocalTrackSQLiteStore {
     private func optionalInt(_ statement: OpaquePointer, column: Int32) -> Int? {
         guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
         return Int(sqlite3_column_int64(statement, column))
+    }
+
+    private func optionalInt64(_ statement: OpaquePointer, column: Int32) -> Int64? {
+        guard sqlite3_column_type(statement, column) != SQLITE_NULL else { return nil }
+        return sqlite3_column_int64(statement, column)
     }
 
     private func optionalDouble(_ statement: OpaquePointer, column: Int32) -> Double? {

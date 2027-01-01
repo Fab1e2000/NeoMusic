@@ -3,9 +3,12 @@ import SwiftUI
 extension PlaylistLibrary {
     func reconcileOfflineAvailability() {
         _ = transformContents { song in
-            if let offline = offlineSong(for: song.id) { return offline }
-            if song.isOnline, song.onlineOwnerID != restoredOnlineOwnerID { return LibrarySongItem.unavailable(song.id) }
-            return song
+            if song.isOnline {
+                guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
+                if let offline = offlineSong(for: song.id) { return offline }
+                return song
+            }
+            return offlineSong(for: song.id) ?? song
         }
     }
 
@@ -174,9 +177,9 @@ extension PlaylistLibrary {
                 contents[id] = nextSongs
             }
             _ = transformContents(matching: { !oldOnline.contains($0) && newOnlineContents[$0] == nil }) { song in
-                if let offline = offlineSong(for: song.id) { return offline }
-                guard song.isOnline else { return song }
-                return song.onlineOwnerID == ownerID ? song : LibrarySongItem.unavailable(song.id)
+                guard song.isOnline else { return offlineSong(for: song.id) ?? song }
+                guard song.onlineOwnerID == ownerID else { return LibrarySongItem.unavailable(song.id) }
+                return offlineSong(for: song.id) ?? song
             }
             if placement != updatedPlacement { placement = updatedPlacement }
             publishDownloadedPlaylists(onto: updatedPlaylists)
@@ -207,39 +210,138 @@ extension PlaylistLibrary {
             if lookup[song.id] == nil { lookup[song.id] = song }
         }
         let result = transformContents(includingReadOnly: !excludingReadOnly) { song in
-            if let offline = offlineSong(for: song.id) { return offline }
-            guard song.isOnline else { return song }
+            guard song.isOnline else { return offlineSong(for: song.id) ?? song }
             guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
-            return lookup[song.id] ?? song
+            return offlineSong(for: song.id) ?? lookup[song.id] ?? song
         }
         if result.changedLocal { markRestoredMetadataChanged() }
     }
 
-    func remapSongReferences(_ replacements: [String: LibrarySongItem]) {
-        guard !replacements.isEmpty else { return }
+    /// One-time, idempotent migration normalizing legacy file-path song IDs in persisted local
+    /// playlists and mixed online playlist local-track anchors to their canonical logical IDs.
+    @discardableResult
+    func normalizeLegacySongIDs(
+        map: [String: String],
+        resolveSong: @MainActor (String) -> LibrarySongItem?
+    ) -> Bool {
+        guard !map.isEmpty else { return false }
         var changedLocalContent = false
-        for (id, existing) in contents {
-            let updated = existing.map { replacements[$0.id] ?? $0 }
-            guard existing != updated else { continue }
-            contents[id] = updated
-            if playlist(id)?.isReadOnly == false { changedLocalContent = true }
-        }
-        for (id, existing) in downloadedContents {
-            let updated = existing.map { replacements[$0.id] ?? $0 }
-            if existing != updated { downloadedContents[id] = updated }
-        }
-        for (id, replacement) in replacements {
-            transferSongAddedDate(from: id, to: replacement.id)
-            if savedOnlineSongs[id] != nil {
-                savedOnlineSongs.removeValue(forKey: id)
-                if replacement.isOnline, replacement != .unavailable(replacement.id) {
-                    savedOnlineSongs[replacement.id] = PlaybackSongSnapshot(replacement)
+        var migratedPairs: [(oldID: String, newID: String)] = []
+
+        for playlist in playlists where !playlist.isReadOnly && !playlist.isSystem {
+            let pid = playlist.id
+            guard let existing = contents[pid], !existing.isEmpty else { continue }
+            let mappedTargets = Set(existing.compactMap { map[$0.id] })
+            guard !mappedTargets.isEmpty else { continue }
+            var seenMappedTargets = Set<String>()
+            var updated: [LibrarySongItem] = []
+            updated.reserveCapacity(existing.count)
+            for item in existing {
+                if let canonicalID = map[item.id] {
+                    migratedPairs.append((item.id, canonicalID))
+                    guard seenMappedTargets.insert(canonicalID).inserted else { continue }
+                    let resolved: LibrarySongItem
+                    if let offline = offlineSong(for: canonicalID) {
+                        resolved = offline
+                    } else if let known = resolveSong(canonicalID) {
+                        resolved = known
+                    } else if OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID == restoredOnlineOwnerID {
+                        resolved = savedOnlineSongs[canonicalID]?.song
+                            ?? LibrarySongItem(
+                                id: canonicalID,
+                                title: item.title,
+                                artist: item.artist,
+                                album: item.album,
+                                albumArtist: item.albumArtist,
+                                trackNumber: item.trackNumber,
+                                artwork: item.artwork,
+                                albumDirectory: item.albumDirectory,
+                                discNumber: item.discNumber,
+                                artworkData: item.artworkData,
+                                artworkURL: item.artworkURL,
+                                artworkBackdrop: item.artworkBackdrop,
+                                duration: item.duration,
+                                isPinned: item.isPinned,
+                                addedOrder: item.addedOrder,
+                                isFavorite: item.isFavorite,
+                                favoriteAddedAt: item.favoriteAddedAt,
+                                unavailabilityReason: item.unavailabilityReason,
+                                onlineAlbumID: item.onlineAlbumID,
+                                artistReferences: item.artistReferences,
+                                year: item.year
+                            )
+                    } else {
+                        resolved = LibrarySongItem.unavailable(canonicalID)
+                    }
+                    updated.append(resolved)
+                } else if mappedTargets.contains(item.id) {
+                    guard seenMappedTargets.insert(item.id).inserted else { continue }
+                    updated.append(item)
+                } else {
+                    updated.append(item)
                 }
-            } else if replacement.isOnline, replacement != .unavailable(replacement.id), changedLocalContent {
-                savedOnlineSongs[replacement.id] = PlaybackSongSnapshot(replacement)
+            }
+            if updated != existing {
+                contents[pid] = updated
+                changedLocalContent = true
             }
         }
+
+        for pair in migratedPairs {
+            mergeSongAddedDate(from: pair.oldID, to: pair.newID)
+            savedOnlineSongs.removeValue(forKey: pair.oldID)
+            if let resolved = offlineSong(for: pair.newID) ?? resolveSong(pair.newID),
+               resolved.isOnline, resolved != .unavailable(resolved.id) {
+                savedOnlineSongs[resolved.id] = PlaybackSongSnapshot(resolved)
+            }
+        }
+
+        var changedOnlinePreferences = false
+        if let owner = onlineOwnerID, canChangeOnlinePreferences {
+            var nextPrefs = onlinePreferences
+            for (playlistID, var pref) in onlinePreferences {
+                guard let tracks = pref.localTracks, !tracks.isEmpty else { continue }
+                let remoteOrder = Set(onlineService?.completeAccountOrder(for: playlistID) ?? [])
+                var normalizedTracks: [PlaylistLocalTrack] = []
+                normalizedTracks.reserveCapacity(tracks.count)
+                var seenTrackIDs = Set<String>()
+                var prefChanged = false
+                for var track in tracks {
+                    if let before = track.before, let canonicalBefore = map[before], canonicalBefore != before {
+                        track.before = canonicalBefore
+                        prefChanged = true
+                    }
+                    if let canonicalID = map[track.id] {
+                        if OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID == owner,
+                           remoteOrder.contains(canonicalID) {
+                            prefChanged = true
+                            continue
+                        }
+                        if track.id != canonicalID {
+                            track.id = canonicalID
+                            prefChanged = true
+                        }
+                    }
+                    if seenTrackIDs.insert(track.id).inserted {
+                        normalizedTracks.append(track)
+                    } else {
+                        prefChanged = true
+                    }
+                }
+                if prefChanged {
+                    pref.localTracks = normalizedTracks
+                    nextPrefs[playlistID] = pref
+                    changedOnlinePreferences = true
+                }
+            }
+            if changedOnlinePreferences {
+                onlinePreferences = nextPrefs
+                saveOnlinePreferences(force: true)
+            }
+        }
+
         if changedLocalContent { persist() }
+        return changedLocalContent || changedOnlinePreferences
     }
 
     func persistRestoredMetadata() {
@@ -262,9 +364,9 @@ extension PlaylistLibrary {
         for playlist in playlists where !playlist.isReadOnly {
             let current = contents[playlist.id, default: []]
             let updated = current.map { song in
-                if let offline = offlineSong(for: song.id) { return offline }
-                guard song.isOnline else { return song }
+                guard song.isOnline else { return offlineSong(for: song.id) ?? song }
                 guard let ownerID, song.onlineOwnerID == ownerID else { return LibrarySongItem.unavailable(song.id) }
+                if let offline = offlineSong(for: song.id) { return offline }
                 return song == LibrarySongItem.unavailable(song.id) ? savedOnlineSongs[song.id]?.song ?? song : song
             }
             if current != updated { contents[playlist.id] = updated }

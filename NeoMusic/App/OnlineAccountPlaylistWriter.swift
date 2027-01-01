@@ -177,9 +177,6 @@ extension OnlineLibraryIntegration: AccountPlaylistWriting {
                 guard identity.owner == owner else { throw NeteaseAccountError.authenticationRequired }
                 return songID
             }
-            if let number = container.catalog.downloadedOnlineSongID?(songID) {
-                return OnlineSongIdentity.format(owner: owner, song: number)
-            }
             guard container.songLibrary.song(id: songID)?.isOnline == false || current.contains(songID) else {
                 throw PlaylistWriteFailure.message("所选歌曲当前不可用。")
             }

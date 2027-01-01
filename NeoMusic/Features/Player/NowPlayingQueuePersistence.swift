@@ -302,11 +302,18 @@ extension NowPlayingModel {
         var offline: [String: LibrarySongItem] = [:]
         offline.reserveCapacity(queueIDs.count)
         for id in queueIDs {
-            if let resolved = offlineSongProvider?.offlineSong(for: id) { offline[id] = resolved }
+            if let resolved = offlineSongProvider?.offlineSong(for: id) {
+                if let owner = resolved.onlineOwnerID, !(hasResolvedOnlineIdentity && owner == resolvedOnlineOwnerID) {
+                    continue
+                }
+                offline[id] = resolved
+            }
         }
         let nextOfflineIDs = Set(offline.keys)
         let currentBecameAvailableOffline = hasCurrent && !offlineSongIDs.contains(current.id)
             && nextOfflineIDs.contains(current.id)
+        let currentLostOfflineBacking = hasCurrent && offlineSongIDs.contains(current.id)
+            && !nextOfflineIDs.contains(current.id)
         if offlineSongIDs != nextOfflineIDs {
             offlineSongIDs = nextOfflineIDs
         }
@@ -369,6 +376,23 @@ extension NowPlayingModel {
         }
         if currentBecameAvailableOffline, loadedEntry == currentEntryID, audio?.isStreamingNetwork == true {
             resolveCurrent(at: elapsed, replacing: true, requiringDownloadedFile: true)
+        } else if currentLostOfflineBacking, loadedEntry == currentEntryID, isPlayingDownloadedResource,
+                  !unavailableIDs.contains(current.id) {
+            isPlayingDownloadedResource = false
+            if current.isOnline, hasResolvedOnlineIdentity, current.onlineOwnerID == resolvedOnlineOwnerID,
+               !LibraryNetworkAccess.isOffline {
+                resolveCurrent(at: elapsed, replacing: true)
+            } else {
+                let interrupted = isPlaying || resolvingResource || retryingPlayback
+                playbackInterrupted = interrupted || playbackInterrupted
+                cancelPlaybackRetry()
+                resourceRevision = UUID(); resourceTask?.cancel(); clearNextPreparation()
+                resourceTask = nil; resolvingResource = false
+                audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil
+                if interrupted {
+                    errorMessage = current.isOnline ? "已移除本地下载文件，请联网播放" : "当前文件已移除"
+                }
+            }
         }
         let nextCurrent = hasCurrent ? occurrences[currentIndex].song : nil
         let nextCurrentUnavailable = nextCurrent.map { unavailableIDs.contains($0.id) } ?? false

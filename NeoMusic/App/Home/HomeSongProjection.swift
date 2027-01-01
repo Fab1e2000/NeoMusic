@@ -52,27 +52,15 @@ extension HomeMusicIntegration {
 
     static func currentOnlineSongID(
         _ song: LibrarySongItem,
-        owner: String?,
-        downloadedOnlineSongID: ((String) -> Int64?)? = nil
+        owner: String?
     ) -> Int64? {
-        guard let owner, song.unavailabilityReason == nil else { return nil }
-        if song.onlineOwnerID == owner, let id = song.onlineSongID, id > 0 {
-            return id
-        }
-        if song.onlineOwnerID == nil,
-           let downloadedID = downloadedOnlineSongID?(song.id),
-           downloadedID > 0 {
-            return downloadedID
-        }
-        return nil
+        guard let owner, song.unavailabilityReason == nil,
+              song.onlineOwnerID == owner, let id = song.onlineSongID, id > 0 else { return nil }
+        return id
     }
 
     func resolvedOnlineSongID(_ song: LibrarySongItem, owner: String?) -> Int64? {
-        Self.currentOnlineSongID(song, owner: owner) { [weak self] id in
-            self?.container.catalog.downloadedOnlineSongID?(id)
-                ?? self?.account.downloads?.recordedSongID(at: id)
-                ?? DownloadMusicIntegration.guestDownloadSongID(id)
-        }
+        Self.currentOnlineSongID(song, owner: owner)
     }
 
     func onlineSongIDForSimilar(_ song: LibrarySongItem) -> Int64? {
@@ -83,16 +71,8 @@ extension HomeMusicIntegration {
             }
             return id
         }
-        if let downloadedID = container.catalog.downloadedOnlineSongID?(song.id)
-            ?? account.downloads?.recordedSongID(at: song.id)
-            ?? DownloadMusicIntegration.guestDownloadSongID(song.id),
-           downloadedID > 0 {
-            return downloadedID
-        }
-        for prefix in ["home-guest:", "catalog-guest:", "search-guest:"] where song.id.hasPrefix(prefix) {
-            if let guestID = Int64(song.id.dropFirst(prefix.count)), guestID > 0 {
-                return guestID
-            }
+        if let guestID = DownloadMusicIntegration.guestDownloadSongID(song.id), guestID > 0 {
+            return guestID
         }
         return nil
     }

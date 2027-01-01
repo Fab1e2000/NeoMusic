@@ -19,27 +19,20 @@ extension AppContainer {
     var songs: [LibrarySongItem] { runtime.localSongs }
     var allSongs: [LibrarySongItem] { runtime.allSongs }
 
-    /// 资料库“歌曲”页聚合：本地歌曲 + 喜爱歌曲 + 当前账号/本地播放列表中的歌曲（按在线 ID 去重）。
+    /// 资料库“歌曲”页聚合：本地歌曲 + 当前账号已下载歌曲 + 喜爱歌曲 + 当前账号/本地播放列表中的歌曲（按规范 ID 去重）。
     var librarySongs: [LibrarySongItem] {
         let owner = libraryArtistOwner
         let local = songs
         let recentAdditions = playlistLibrary.recentlyAddedSongs()
         var seen = Set<String>()
-        var seenOnlineIDs = Set<Int64>()
         var result: [LibrarySongItem] = []
 
         func appendSong(_ raw: LibrarySongItem, fallbackAddedAt: Date? = nil) {
             var song = visibleLibrarySong(id: raw.id) ?? raw
             if song.isOnline {
                 let wrongOwner = owner == nil || (song.onlineOwnerID != nil && song.onlineOwnerID != owner)
-                if wrongOwner || song.unavailabilityReason != nil {
-                    if let offline = downloadedSong(for: song),
-                       offline.unavailabilityReason == nil,
-                       !deletedAlbums.ids.contains(offline.albumID) {
-                        song = offline
-                    } else {
-                        return
-                    }
+                if wrongOwner || (song.unavailabilityReason != nil && !offlineBacking.hasBacking(for: song.id)) {
+                    return
                 }
             } else if song.unavailabilityReason != nil || deletedAlbums.ids.contains(song.albumID) {
                 return
@@ -55,9 +48,6 @@ extension AppContainer {
                     song.addedOrder = LibraryRecentAdditions.addedOrder(for: latest)
                 }
             }
-            if let onlineID = song.onlineSongID ?? favoriteSourceSongID(for: song.id) {
-                guard seenOnlineIDs.insert(onlineID).inserted else { return }
-            }
             guard seen.insert(song.id).inserted else { return }
             result.append(song)
         }
@@ -71,15 +61,13 @@ extension AppContainer {
                 appendSong(track, fallbackAddedAt: playlist.addedAt)
             }
         }
+        for song in songLibrary.offlineBackedSongs {
+            appendSong(song)
+        }
         for song in local {
             appendSong(song)
         }
         return result
-    }
-
-    func downloadedSong(for song: LibrarySongItem) -> LibrarySongItem? {
-        guard let file = songLibrary.downloadedFileID(for: song.id) else { return nil }
-        return songLibrary.song(id: file)
     }
 
     func visibleLibrarySong(id: String) -> LibrarySongItem? {
@@ -87,35 +75,8 @@ extension AppContainer {
         return song
     }
 
-    func favoriteSourceSongID(for id: String) -> Int64? {
-        favoriteDownloadedSongID(for: id) ?? downloadedOnlineSongID(for: id)
-    }
-
     var favorites: [LibrarySongItem] {
-        Self.favoriteRows(online: songLibrary.onlineSongs, favorites: songLibrary.favoriteSongs,
-                     downloadedSongID: { favoriteSourceSongID(for: $0) })
-            .filter { $0.isOnline || !deletedAlbums.ids.contains($0.albumID) }
-    }
-
-    static func favoriteRows(online: [LibrarySongItem],
-                             favorites: [LibrarySongItem],
-                             downloadedSongID: (String) -> Int64?) -> [LibrarySongItem] {
-        var onlineBySongID: [Int64: LibrarySongItem] = [:]
-        for song in online where song.isFavorite {
-            guard let id = song.onlineSongID, onlineBySongID[id] == nil else { continue }
-            onlineBySongID[id] = song
-        }
-        var seen: Set<String> = []
-        var items: [LibrarySongItem] = []
-        items.reserveCapacity(favorites.count + onlineBySongID.count)
-        for song in favorites {
-            let shown = song.isOnline ? song : downloadedSongID(song.id).flatMap { onlineBySongID[$0] } ?? song
-            if seen.insert(shown.id).inserted { items.append(shown) }
-        }
-        for song in online where song.isFavorite {
-            if seen.insert(song.id).inserted { items.append(song) }
-        }
-        return SongLibrary.orderedFavorites(items)
+        songLibrary.favoriteSongs.filter { $0.isOnline || !deletedAlbums.ids.contains($0.albumID) }
     }
 
     func albumSongs(_ id: String) -> [LibrarySongItem] {
@@ -271,21 +232,21 @@ extension AppContainer {
         var subscribed: [LibraryArtistItem] = []
         if let owner, catalogIDs?.isEmpty != true {
             let additions = playlistLibrary.recentlyAddedSongs()
-            let downloaded: Set<Int64> = identities == nil ? [] : Set(allLocal.compactMap { downloadedOnlineSongID(for: $0.id) })
+            for song in songLibrary.offlineBackedSongs where matches(song) {
+                online.append(song)
+            }
             for playlist in playlistLibrary.playlists where !playlist.isSystem
                 && (playlist.sourceOwnerID == nil || playlist.sourceOwnerID == owner) {
                 for track in playlistLibrary.songs(in: playlist.id) where track.isOnline {
                     var song = songLibrary.song(id: track.id) ?? track
-                    guard matches(song), song.onlineSongID.map(downloaded.contains) != true else { continue }
+                    guard matches(song) else { continue }
                     if let date = additions[track.id]?.addedAt {
                         song.addedOrder = max(song.addedOrder, LibraryRecentAdditions.addedOrder(for: date))
                     }
                     online.append(song)
                 }
             }
-            online += songLibrary.onlineSongs.filter {
-                $0.isFavorite && matches($0) && $0.onlineSongID.map(downloaded.contains) != true
-            }
+            online += songLibrary.onlineSongs.filter { $0.isFavorite && matches($0) }
             let trackAlbums = identities.map { _ in Set(online.map(\.albumID) + local.map(\.albumID)) }
             collected = catalog.albums.filter { album in
                 guard album.sourceOwnerID == owner else { return false }
@@ -307,7 +268,7 @@ extension AppContainer {
             albums: collected + localAlbums + downloadedAlbums,
             owner: owner,
             preferences: artistPreferences,
-            downloadedID: { downloadedOnlineSongID(for: $0) }
+            isDownloaded: { !OnlineSongIdentity.hasReservedPrefix($0) || offlineBacking.hasBacking(for: $0) }
         )
     }
 
@@ -389,7 +350,7 @@ extension AppContainer {
         let currentAlbums = Set(current.albums.filter(\.isInLibrary).map(\.id))
         var seen = Set<String>()
         let playable = (current.songs + loaded.filter { currentAlbums.contains($0.albumID) }).filter { track in
-            let stableID = track.onlineSongID ?? downloadedOnlineSongID(for: track.id)
+            let stableID = track.onlineSongID
             return track.unavailabilityReason == nil && seen.insert(stableID.map { "catalog-song:\($0)" } ?? track.id).inserted
         }
         guard !playable.isEmpty else {
@@ -402,7 +363,8 @@ extension AppContainer {
 
     func libraryArtistAlbum(_ id: LibraryArtistIdentity, albumID: String) -> CollectionDetail? {
         guard let artist = libraryArtist(id), let item = artist.albums.first(where: { $0.id == albumID }) else { return nil }
-        let tracks = songs.filter { $0.albumID == albumID }.map(resolvingFavorite).sorted(by: LibrarySongItem.albumOrder)
+        let candidates = songs + songLibrary.offlineBackedSongs
+        let tracks = candidates.filter { $0.albumID == albumID }.map(resolvingFavorite).sorted(by: LibrarySongItem.albumOrder)
         guard !tracks.isEmpty else { return nil }
         return .init(kind: .album, title: item.title, subtitle: item.subtitle,
                      caption: CollectionDetail.releaseYearCaption(item.year),

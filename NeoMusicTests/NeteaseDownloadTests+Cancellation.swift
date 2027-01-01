@@ -22,7 +22,9 @@ extension NeteaseDownloadTests {
         await account.resumeRestoredDownloads()
         XCTAssertEqual(account.restoredPlaybackIdentity, .pending)
         XCTAssertEqual(store.states[12], .queued)
-        XCTAssertEqual(store.records[99], record); XCTAssertEqual(store.resource(songID: 99), file)
+        XCTAssertEqual(store.record(forOwner: 1, songID: 99), record)
+        XCTAssertEqual(store.resource(forOwner: 1, songID: 99), file)
+        XCTAssertTrue(store.records.isEmpty, "Owned downloads must not be exposed while account identity is pending")
         XCTAssertEqual(try Data(contentsOf: root.appending(path: "index.json")), originalIndex)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appending(path: "Transfers/" + job.stagedFilename!).path))
     }
@@ -54,7 +56,9 @@ extension NeteaseDownloadTests {
         await gate.open(); try await logout.value
         XCTAssertEqual(account.restoredPlaybackIdentity, .signedOut)
         XCTAssertNil(store.states[12]); XCTAssertNil(store.records[12])
-        XCTAssertEqual(store.records[99], record); XCTAssertEqual(store.resource(songID: 99), file)
+        XCTAssertTrue(store.records.isEmpty, "Logged-out active records must be empty so User 1 downloads never leak to Guest")
+        XCTAssertEqual(store.record(forOwner: 1, songID: 99), record)
+        XCTAssertEqual(store.resource(forOwner: 1, songID: 99), file)
         XCTAssertEqual(try Data(contentsOf: file), Data("existing-audio".utf8))
     }
     @MainActor func testFinalCommitRemainsConsistentDuringStopAndAccountSwitch() async throws {
@@ -86,6 +90,10 @@ extension NeteaseDownloadTests {
             let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             XCTAssertEqual((snapshot["jobs"] as? [Any])?.count, 0)
             XCTAssertEqual((snapshot["records"] as? [Any])?.count, 1)
+            if switchingAccount {
+                XCTAssertNil(store.resource(songID: 12))
+                await store.activate(try saved())
+            }
             XCTAssertNotNil(store.resource(songID: 12))
         }
     }
@@ -156,7 +164,7 @@ extension NeteaseDownloadTests {
         let existingURL = root.appending(path: "Music/" + path)
         try FileManager.default.createDirectory(at: existingURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("existing".utf8).write(to: existingURL)
-        let record = NeteaseDownloadRecord(metadata: song(99), relativePath: path, lyricsRelativePath: nil, quality: .high, downloadedAt: Date())
+        let record = NeteaseDownloadRecord(metadata: song(99), relativePath: path, lyricsRelativePath: nil, quality: .high, downloadedAt: Date(), ownerID: 1)
         try persist(Saved(records: [record], jobs: [job]), root: root)
         let store = store(root, responses: [#"{"code":200}"#]) { file, _, _, staging in
             await gate.pause()

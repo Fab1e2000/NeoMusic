@@ -218,7 +218,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(history.visible(owner: nil, generation: 4, entry: following).map(\.entryID), [first, duplicate])
     }
 
-    func testOfflinePlaylistHistoryUsesTheDownloadedFileIdentity() async throws {
+    func testOfflinePlaylistHistoryPreservesCanonicalIdentityAndOwnerIsolation() async throws {
         let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = try PlayerTestFixtures.silentAudio(at: directory.appendingPathComponent("history.wav"), seconds: 10)
@@ -227,28 +227,30 @@ final class PlaybackTests: XCTestCase {
         let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
         defer { player.shutdownPlayback() }
         let downloaded = song("netease:42:7")
-        let downloadFile = song("Downloaded/history.wav")
         let onlineOnly = song("netease:42:8")
         let local = song("another.wav")
         player.configurePlayback(resolveResource: { PlaybackResource(url: $0 == onlineOnly.id ? cachedStream : file) },
                                  persistenceURL: directory.appendingPathComponent("queue.json"))
-        player.configureOfflineSongs(historySong: { _, playedURL in playedURL == file ? downloadFile : nil }) {
+        player.configureOfflineSongs {
             $0 == downloaded.id ? downloaded : nil
         }
         player.restoreOnlineIdentity(ownerID: "42")
         player.play([onlineOnly], from: "Online playlist", shuffled: false)
         try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == onlineOnly.id }
 
-        player.invalidateOnlinePlayback(ownerID: nil)
+        // Signed-in owner playing an offline-backed song records the canonical online ID (never a raw file path).
         player.requestPlay([downloaded, local], from: "Downloaded playlist", shuffled: false)
-        try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == downloadFile.id }
+        try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == downloaded.id }
         player.skipForward()
         try await waitForTrackHistory { player.recentlyPlayedSongs.first?.id == local.id }
 
-        XCTAssertEqual(player.playbackHistory.map(\.song.id), [downloadFile.id])
-        XCTAssertEqual(player.recentlyPlayedSongs.map(\.id), [local.id, downloadFile.id])
-        player.restoreOnlineIdentity(ownerID: "42")
-        XCTAssertEqual(player.playbackHistory.map(\.song.id), [onlineOnly.id, downloadFile.id])
+        XCTAssertEqual(player.playbackHistory.map(\.song.id), [onlineOnly.id, downloaded.id])
+        XCTAssertEqual(player.recentlyPlayedSongs.map(\.id), [local.id, downloaded.id, onlineOnly.id])
+
+        // Logging out to Guest hides owner 42's online/downloaded history while keeping pure local history.
+        player.invalidateOnlinePlayback(ownerID: nil)
+        XCTAssertTrue(player.playbackHistory.isEmpty)
+        XCTAssertEqual(player.recentlyPlayedSongs.map(\.id), [local.id])
         await player.flushQueuePersistence()
     }
 

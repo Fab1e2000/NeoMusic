@@ -40,8 +40,7 @@ extension AppContainer {
             },
             addToPlaylist: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return }
-                guard let prepared = self.prepareSongForLibraryAction(song) else { return }
-                self.playlistLibrary.pendingAddition = .init(songs: [prepared])
+                self.playlistLibrary.pendingAddition = .init(songs: [song])
             },
             openAlbum: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return }
@@ -83,7 +82,7 @@ extension AppContainer {
                           self.player.occurrences[destination.index].song.id == id else { return nil }
                     let song = self.player.occurrences[destination.index].song
                     let prepared = self.player.preparedResourceMetadata
-                    let downloadedPath = self.songLibrary.downloadedFileID(for: id)
+                    let downloadedPath = self.offlineBacking.relativePath(for: id)
                     let isDownloaded = prepared?.isDownloaded == true || downloadedPath != nil
                     if isDownloaded || !song.isOnline {
                         let quality = prepared?.quality.flatMap(NeteaseMusicQuality.init(rawValue:))
@@ -141,7 +140,7 @@ extension AppContainer {
                         allowsSettings: true
                     )
                 }
-                let downloadedPath = self.songLibrary.downloadedFileID(for: id)
+                let downloadedPath = self.offlineBacking.relativePath(for: id)
                 let isDownloaded = self.player.displaysDownloadedQuality(fileExists: downloadedPath != nil)
                 if isDownloaded || !self.player.current.isOnline {
                     let quality = self.player.actualQuality.flatMap(NeteaseMusicQuality.init(rawValue:))
@@ -459,7 +458,7 @@ extension AppContainer {
     }
 
     func favoriteRequiresAccount(_ song: LibrarySongItem) -> Bool {
-        song.isOnline || song.displaySource.isCatalogGuest || downloadedOnlineSongID(for: song.id) != nil
+        song.isOnline || song.displaySource.isCatalogGuest
     }
 
     private var songActions: SongMenuActions {
@@ -471,8 +470,7 @@ extension AppContainer {
             removeFromFavorites: { self.songLibrary.setFavorite($0.id, false) },
             togglePin: { self.songLibrary.togglePin($0.id) },
             addToPlaylist: { song in
-                guard let prepared = self.prepareSongForLibraryAction(song) else { return }
-                self.playlistLibrary.pendingAddition = .init(songs: [prepared])
+                self.playlistLibrary.pendingAddition = .init(songs: [song])
             },
             playLater: { self.player.appendLater([$0]) },
             delete: { song in
@@ -483,6 +481,7 @@ extension AppContainer {
             albumPreview: songAlbumPreview,
             openAlbum: { song, open in
                 if let albumID = song.onlineAlbumID, albumID > 0 { open(.album(song.albumID)) }
+                else if self.songLibrary.albumIndex.itemsByID[song.albumID] != nil { open(.album(song.albumID)) }
                 else if song.isOnline || song.displaySource.isCatalogGuest { self.catalog.openSongAlbum?(song, open) }
                 else if !LibraryMetadataPlaceholder.isMissing(song.album) { open(.album(song.albumID)) }
             },

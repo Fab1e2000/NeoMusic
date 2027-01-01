@@ -449,11 +449,11 @@ final class PlaylistLibrary {
             for id in contents.keys {
                 let previous = contents[id, default: []]
                 let updated = previous.compactMap { song -> LibrarySongItem? in
-                    if let offline = offlineSong(for: song.id) { return offline }
                     if song.isOnline {
                         guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
-                        return songForID(song.id) ?? song
+                        return offlineSong(for: song.id) ?? songForID(song.id) ?? song
                     }
+                    if let offline = offlineSong(for: song.id) { return offline }
                     if let existing = songForID(song.id) {
                         for owner in Array(removedOnlineLocalSongIDs.keys) {
                             removedOnlineLocalSongIDs[owner]?.remove(song.id)
@@ -719,7 +719,7 @@ final class PlaylistLibrary {
         }
     }
 
-    func transferSongAddedDate(from oldID: String, to newID: String) {
+    func mergeSongAddedDate(from oldID: String, to newID: String) {
         guard oldID != newID, let date = songAddedAt[oldID] else { return }
         if let existing = songAddedAt[newID] {
             songAddedAt[newID] = max(existing, date)

@@ -59,6 +59,8 @@ extension NeteaseDownloadTests {
         await store.activate(nil)
         await integration.finishPendingMetadataPublication()
         XCTAssertEqual(try Data(contentsOf: file), Data("done".utf8))
+        XCTAssertNil(store.resource(songID: 15))
+        await store.activate(try saved())
         XCTAssertNotNil(store.resource(songID: 15))
     }
 
@@ -243,6 +245,7 @@ extension NeteaseDownloadTests {
         XCTAssertNil(store.recordedSongID(at: path))
         let reopened = self.store(root)
         await reopened.restore()
+        await reopened.activate(try saved())
         XCTAssertNil(reopened.records[12])
         XCTAssertNil(reopened.recordedSongID(at: path))
         XCTAssertEqual(reopened.collections[collection.key], collection)
@@ -261,6 +264,7 @@ extension NeteaseDownloadTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
         let reopened = store(root)
         await reopened.restore()
+        await reopened.activate(try saved())
         XCTAssertNil(reopened.collections[collection.key])
         XCTAssertNotNil(reopened.resource(songID: 12))
     }
@@ -407,7 +411,7 @@ extension NeteaseDownloadTests {
         XCTAssertEqual(paths.filter { $0.contains("/download/") }.count, 3)
         XCTAssertEqual(store.states.count, 1)
     }
-    @MainActor func testGuestSongMenusUseAnExistingDownloadAndRejectItsRemovedFile() async throws {
+    @MainActor func testGuestSongMenusDoNotLeakOwnedDownloadsAndStillPlayPureLocalFiles() async throws {
         let root = try directory()
         let path = "网易云/Album [3]/Song [12].flac"
         let file = root.appending(path: "Music/" + path)
@@ -428,55 +432,39 @@ extension NeteaseDownloadTests {
         let search = SearchMusicIntegration(account: account, container: app)
         let rows = [(home.songActions(forPlaylist: "home:playlist:1"), "home-guest:12"),
                     (artist.songActions(.artist("catalog:artist:1")), "catalog-guest:12"),
-                    (search.songActions, "netease:search-guest:12")]
+                    (search.songActions, "search-guest:12")]
         var offlineNotices = 0
-        var feedback: [LibraryHaptics.Feedback] = []
         func invoke(offline: Bool) {
             LibraryNetworkAccess.$override.withValue(.init(isOffline: { offline }, reportOffline: { offlineNotices += 1 })) {
-                LibraryHaptics.$output.withValue(.init { feedback.append($0) }) {
-                    for (actions, id) in rows {
-                        let row = LibrarySongItem(id: id, title: "Song", artist: "Artist", album: "Album",
-                                                  albumArtist: "Artist", trackNumber: 1, artwork: .missing)
-                        actions.playNext(row)
-                        actions.playLater(row)
-                    }
+                for (actions, id) in rows {
+                    let row = LibrarySongItem(id: id, title: "Song", artist: "Artist", album: "Album",
+                                              albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+                    actions.playNext(row)
+                    actions.playLater(row)
                 }
             }
         }
+        // Signed-out Guest must NOT access User 1's owned download offline or online.
         invoke(offline: true)
-        XCTAssertEqual(app.player.queue.map(\.id), Array(repeating: path, count: 6))
-        XCTAssertEqual(feedback, Array(repeating: .impact, count: 6))
-        try FileManager.default.removeItem(at: file)
-        XCTAssertTrue(store.availableFileIDs.contains(12))
-        invoke(offline: true)
+        XCTAssertTrue(app.player.queue.isEmpty)
         XCTAssertEqual(offlineNotices, 6)
         XCTAssertFalse(home.showsLogin || artist.showsLogin || search.showsLogin)
+
         invoke(offline: false)
         XCTAssertTrue(home.showsLogin && artist.showsLogin && search.showsLogin)
-        XCTAssertEqual(app.player.queue.count, 6)
-        XCTAssertEqual(feedback.count, 6)
+        XCTAssertTrue(app.player.queue.isEmpty)
 
-        let otherPath = "网易云/Other [55].flac"
-        let cachedRow = LibrarySongItem(id: otherPath, title: "Other", artist: "Artist", album: "Album",
-                                        albumArtist: "Artist", trackNumber: 1, artwork: .missing)
-        app.songLibrary.replace([cachedRow])
-        XCTAssertNil(store.records[55])
-        LibraryNetworkAccess.$override.withValue(.init(isOffline: { false }, reportOffline: { XCTFail() })) {
-            for (actions, _) in rows { actions.playNext(cachedRow) }
-            guard case .error = app.toasts.current?.toast else { return XCTFail("Missing file must report an error") }
-        }
-        XCTAssertEqual(app.player.queue.count, 6)
-        LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: { offlineNotices += 1 })) {
-            for (actions, _) in rows { actions.playLater(cachedRow) }
-        }
-        XCTAssertEqual(offlineNotices, 9)
-        XCTAssertEqual(app.player.queue.count, 6)
-
-        try Data([2]).write(to: root.appending(path: "Music/" + otherPath))
+        // Pure user-imported local file (not owned by any account) remains queueable offline.
+        let localPath = "Imported/PureLocal.flac"
+        try FileManager.default.createDirectory(at: root.appending(path: "Music/Imported"), withIntermediateDirectories: true)
+        try Data([2]).write(to: root.appending(path: "Music/" + localPath))
+        let localRow = LibrarySongItem(id: localPath, title: "PureLocal", artist: "Artist", album: "Album",
+                                       albumArtist: "Artist", trackNumber: 1, artwork: .missing)
+        app.songLibrary.replace([localRow])
         LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: { XCTFail() })) {
-            for (actions, _) in rows { actions.playLater(cachedRow) }
+            for (actions, _) in rows { actions.playLater(localRow) }
         }
-        XCTAssertEqual(app.player.queue.suffix(3).map(\.id), Array(repeating: otherPath, count: 3))
+        XCTAssertEqual(app.player.queue.map(\.id), Array(repeating: localPath, count: 3))
     }
 
     @MainActor func testRealDownloadedUnsubscribedAlbumIsNotInLibraryAndOnlineAlbumPinUpdatesDetailsLive() async throws {
@@ -541,10 +529,9 @@ extension NeteaseDownloadTests {
         defer { withExtendedLifetime(downloads) {} }
         await downloads.restore()
 
-        let local = LibrarySongItem(id: path, title: "Track", artist: "Artist", album: "Album",
-                                    albumArtist: "Artist", trackNumber: 1, artwork: .missing)
-        app.songLibrary.replace([local])
-        app.downloads.setLocalSongs([local])
+        app.offlineBacking.updateScannedAssets([
+            path: ScannedBackingAsset(relativePath: path, artworkURL: nil, artworkBackdrop: nil, duration: 60, year: nil, provenance: nil)
+        ])
         await downloads.publishMetadataAsync()
         XCTAssertNotNil(app.downloadedAlbumDetail("catalog:album:3"))
 

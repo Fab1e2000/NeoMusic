@@ -233,29 +233,22 @@ final class NeteaseAccountURLProtocol: URLProtocol, @unchecked Sendable {
 
 @MainActor
 struct StubManagedDownloadQuery: ManagedDownloadQuerying {
-    var isManaged: (LibrarySongItem) -> Bool = { _ in false }
-    var fileID: (String) -> String? = { _ in nil }
-    var onlineSongID: (String) -> Int64? = { _ in nil }
-    var favoriteSongID: (String) -> Int64? = { _ in nil }
+    var backing: (String) -> OfflineBacking? = { _ in nil }
+    var ownedPath: (String, LocalTrackProvenance?) -> Bool = { _, _ in false }
     var offline: (String) -> LibrarySongItem? = { _ in nil }
-    var history: (String, URL) -> LibrarySongItem? = { _, _ in nil }
-    var project: (LibrarySongItem) -> LibrarySongItem = { $0 }
 
-    func isManagedDownloadSong(_ song: LibrarySongItem) -> Bool { isManaged(song) }
-    func downloadedFileID(for songID: String) -> String? { fileID(songID) }
-    func downloadedOnlineSongID(for songID: String) -> Int64? { onlineSongID(songID) }
-    func favoriteDownloadedSongID(for songID: String) -> Int64? { favoriteSongID(songID) }
+    func offlineBacking(for songID: String) -> OfflineBacking? { backing(songID) }
+    func hasOfflineBacking(for songID: String) -> Bool { backing(songID) != nil }
+    func isOwnedBackingPath(_ relativePath: String, provenance: LocalTrackProvenance?) -> Bool {
+        ownedPath(relativePath, provenance)
+    }
     func offlineSong(for songID: String) -> LibrarySongItem? { offline(songID) }
-    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem? { history(songID, playedURL) }
-    func projectLocalSong(_ song: LibrarySongItem) -> LibrarySongItem { project(song) }
 }
 
 @MainActor
 struct StubSongFavoriteHandler: SongFavoriteHandling {
-    var downloaded: (LibrarySongItem, Bool) -> Bool = { _, _ in false }
     var online: (String, Bool) -> Void = { _, _ in }
 
-    func setDownloadedSongFavorite(_ song: LibrarySongItem, isFavorite: Bool) -> Bool { downloaded(song, isFavorite) }
     func setOnlineSongFavorite(id: String, isFavorite: Bool) { online(id, isFavorite) }
 }
 
@@ -378,15 +371,6 @@ final class StubLocalLibraryRuntimeObserver: LocalLibraryRuntimeObserving {
     }
     func localLibraryDidRestoreState() { onRestored() }
     func localLibraryDidPublishLocalSongs() { onPublished() }
-}
-
-@MainActor
-struct StubDownloadSongPreparer: DownloadSongPreparing {
-    var resolveQueue: (LibrarySongItem) -> LibrarySongItem? = { $0 }
-    var prepareAction: (LibrarySongItem) -> LibrarySongItem? = { $0 }
-
-    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem? { resolveQueue(song) }
-    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem? { prepareAction(song) }
 }
 
 @MainActor

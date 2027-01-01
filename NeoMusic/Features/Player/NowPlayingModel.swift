@@ -21,7 +21,6 @@ protocol PlaybackResourceResolving {
 @MainActor
 protocol PlaybackOfflineSongProviding {
     func offlineSong(for songID: String) -> LibrarySongItem?
-    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem?
 }
 
 @MainActor

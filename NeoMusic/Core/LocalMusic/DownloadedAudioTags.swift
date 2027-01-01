@@ -14,6 +14,7 @@ nonisolated enum DownloadedAudioTags {
         let discNumber: Int
         var artwork: Data? = nil
         var lyrics: String? = nil
+        var provenance: LocalTrackProvenance? = nil
     }
 
     struct Failure: LocalizedError {
@@ -34,6 +35,15 @@ nonisolated enum DownloadedAudioTags {
             if metadata.trackNumber > 0 { values["TRACKNUMBER"] = [String(metadata.trackNumber)] }
             if metadata.discNumber > 0 { values["DISCNUMBER"] = [String(metadata.discNumber)] }
             if let lyrics = metadata.lyrics, !lyrics.isEmpty { values["LYRICS"] = [lyrics] }
+            if let provenance = metadata.provenance, !provenance.source.isEmpty {
+                values["NEOMUSIC_SOURCE"] = [provenance.source]
+                if let ownerID = provenance.ownerID, !ownerID.isEmpty {
+                    values["NEOMUSIC_OWNER_ID"] = [ownerID]
+                }
+                if let songID = provenance.songID, songID > 0 {
+                    values["NEOMUSIC_SONG_ID"] = [String(songID)]
+                }
+            }
             let document: [String: Any] = ["values": values]
             var coverData: Data?
             var coverMime: String?
@@ -80,10 +90,18 @@ nonisolated enum DownloadedAudioTags {
             nil
         }
         let lyrics = value("LYRICS")
+        let source = value("NEOMUSIC_SOURCE").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ownerRaw = value("NEOMUSIC_OWNER_ID").trimmingCharacters(in: .whitespacesAndNewlines)
+        let songRaw = value("NEOMUSIC_SONG_ID").trimmingCharacters(in: .whitespacesAndNewlines)
+        let provenance: LocalTrackProvenance? = source.isEmpty ? nil : LocalTrackProvenance(
+            source: source,
+            ownerID: ownerRaw.isEmpty ? nil : ownerRaw,
+            songID: Int64(songRaw).flatMap { $0 > 0 ? $0 : nil }
+        )
         return Metadata(title: value("TITLE"), artist: value("ARTIST"), album: value("ALBUM"),
                         albumArtist: value("ALBUMARTIST"), trackNumber: LocalAudioMetadataReader.number(value("TRACKNUMBER")),
                         discNumber: LocalAudioMetadataReader.number(value("DISCNUMBER")), artwork: cover,
-                        lyrics: lyrics.isEmpty ? nil : lyrics)
+                        lyrics: lyrics.isEmpty ? nil : lyrics, provenance: provenance)
     }
 
     private static func response(_ pointer: UnsafeMutablePointer<CChar>?) throws -> [String: Any] {

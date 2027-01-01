@@ -35,6 +35,10 @@ private struct LocalLibraryPlaybackResourceResolver: PlaybackResourceResolving {
 
     func resolveResource(for songID: String) async throws -> PlaybackResource {
         guard let runtime else { throw CocoaError(.fileReadNoSuchFile) }
+        if let backing = runtime.offlineBacking.backing(for: songID),
+           let url = runtime.offlineBacking.audioURL(for: songID, root: runtime.root) {
+            return PlaybackResource(url: url, quality: backing.qualityRawValue, isDownloaded: true)
+        }
         if let offline = runtime.remoteResourceProvider?.resolveOfflineResource(for: songID) {
             return offline
         }
@@ -169,9 +173,10 @@ final class LocalLibraryRuntime {
     private let songLibrary: SongLibrary
     private let playlistLibrary: PlaylistLibrary
     private let player: NowPlayingModel
+    let offlineBacking: OfflineBackingRegistry
     private let pinnedAlbums: LibrarySelectionSet
     private let deletedAlbums: LibrarySelectionSet
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     @ObservationIgnored private let onLocalSongsApplied: @MainActor ([LibrarySongItem]) -> Void
     private var cachedTracks: [LocalTrack] = []
     private var removalRevision: UInt64 = 0
@@ -180,6 +185,7 @@ final class LocalLibraryRuntime {
     init(documents: URL = .documentsDirectory,
          store: URL = AppStoragePaths.library,
          songLibrary: SongLibrary, playlistLibrary: PlaylistLibrary, player: NowPlayingModel,
+         offlineBacking: OfflineBackingRegistry = OfflineBackingRegistry(),
          pinnedAlbums: LibrarySelectionSet,
          deletedAlbums: LibrarySelectionSet, defaults: UserDefaults = .standard,
          backdropPreparer: AlbumArtworkBackdropPreparer = .shared,
@@ -188,6 +194,7 @@ final class LocalLibraryRuntime {
         self.songLibrary = songLibrary
         self.playlistLibrary = playlistLibrary
         self.player = player
+        self.offlineBacking = offlineBacking
         self.pinnedAlbums = pinnedAlbums
         self.deletedAlbums = deletedAlbums
         self.defaults = defaults
@@ -581,7 +588,10 @@ final class LocalLibraryRuntime {
         }
         append(from: songLibrary.localSongs)
         append(from: songLibrary.onlineSongs)
+        append(from: songLibrary.offlineBackedSongs)
         append(from: songLibrary.externalSongs)
+        append(from: offlineBacking.activeSongs)
+        urls += offlineBacking.scannedAssetsByPath.values.compactMap(\.artworkURL)
         append(from: playlistLibrary.pendingAddition?.songs ?? [])
         append(from: player.queue)
         append(from: player.playbackHistory.map(\.song))
@@ -677,26 +687,49 @@ final class LocalLibraryRuntime {
         return changed
     }
 
-    private func apply(_ tracks: [LocalTrack]) {
+    func reapplyCachedTracks(notifyPublished: Bool = false) {
+        apply(cachedTracks, notifyPublished: notifyPublished)
+    }
+
+    func apply(_ tracks: [LocalTrack], notifyPublished: Bool = true) {
         cachedTracks = tracks
         let favorites = Set(defaults.stringArray(forKey: AppDefaultsKey.favoriteSongs) ?? [])
         let pins = Set(defaults.stringArray(forKey: AppDefaultsKey.pinnedSongs) ?? [])
         let hidden = Set(defaults.stringArray(forKey: AppDefaultsKey.hiddenSongs) ?? [])
-        songLibrary.replace(tracks.filter { !hidden.contains($0.id) }.map { track in
+        var scannedAssets: [String: ScannedBackingAsset] = [:]
+        var pureLocalItems: [LibrarySongItem] = []
+        pureLocalItems.reserveCapacity(tracks.count)
+        for track in tracks {
             let url = track.artworkKey.map { artworkDirectory.appending(path: $0 + ".image") }
+            let duration = Int(UInt32(exactly: track.duration.rounded(.towardZero)) ?? 0)
+            let isOwnedBacking = offlineBacking.isOwnedBackingPath(track.id, provenance: track.provenance)
+                || downloadQueries?.isOwnedBackingPath(track.id, provenance: track.provenance) == true
+            if isOwnedBacking {
+                scannedAssets[track.id] = ScannedBackingAsset(
+                    relativePath: track.id,
+                    artworkURL: url,
+                    artworkBackdrop: track.artworkBackdrop,
+                    duration: duration,
+                    year: track.year,
+                    provenance: track.provenance
+                )
+                continue
+            }
+            guard !hidden.contains(track.id) else { continue }
             let artwork = track.artworkData.flatMap { UIImage(data: $0) }.map { Artwork.image(Image(uiImage: $0)) }
                 ?? url.map(Artwork.file) ?? .missing
-            let duration = UInt32(exactly: track.duration.rounded(.towardZero)) ?? 0
             let addedOrder = LibraryRecentAdditions.addedOrder(for: track.addedDate)
             let item = LibrarySongItem(id: track.id, title: track.title, artist: track.artist, album: track.album,
                 albumArtist: track.albumArtist, trackNumber: track.trackNumber, artwork: artwork,
                 albumDirectory: track.albumDirectory, discNumber: track.discNumber ?? 1, artworkData: track.artworkData, artworkURL: url,
-                artworkBackdrop: track.artworkBackdrop, duration: Int(duration), isPinned: pins.contains(track.id),
+                artworkBackdrop: track.artworkBackdrop, duration: duration, isPinned: pins.contains(track.id),
                 addedOrder: addedOrder, isFavorite: favorites.contains(track.id), year: track.year)
-            return downloadQueries?.projectLocalSong(item) ?? item
-        })
+            pureLocalItems.append(item)
+        }
+        offlineBacking.updateScannedAssets(scannedAssets)
+        songLibrary.replace(pureLocalItems)
         onLocalSongsApplied(localSongs)
-        notifyLibraryPublished()
+        if notifyPublished { notifyLibraryPublished() }
     }
 }
 

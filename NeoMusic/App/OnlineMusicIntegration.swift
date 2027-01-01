@@ -193,11 +193,8 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
     }
 
     func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite? {
-        if let identity = OnlineSongIdentity.parseOwnerAndSong(song.id) {
-            return account.songFavorite(identity.songID, owner: Int64(identity.ownerID))
-        }
-        guard let id = container.downloadedOnlineSongID(for: song.id) else { return nil }
-        return account.songFavorite(id, owner: account.profile?.userID)
+        guard let identity = OnlineSongIdentity.parseOwnerAndSong(song.id) else { return nil }
+        return account.songFavorite(identity.songID, owner: Int64(identity.ownerID))
     }
 
     func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool {
@@ -235,11 +232,7 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
         }
         #endif
         guard let music = account.music,
-              let target = Self.resolveSingAlongTarget(
-                  trackID: id,
-                  music: music,
-                  downloadedOnlineSongID: { self.container.downloadedOnlineSongID(for: $0) }
-              ) else {
+              let target = Self.resolveSingAlongTarget(trackID: id, music: music) else {
             return false
         }
         do {
@@ -267,11 +260,7 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
         }
         #endif
         guard let music = account.music,
-              let target = Self.resolveSingAlongTarget(
-                  trackID: id,
-                  music: music,
-                  downloadedOnlineSongID: { self.container.downloadedOnlineSongID(for: $0) }
-              ) else {
+              let target = Self.resolveSingAlongTarget(trackID: id, music: music) else {
             return nil
         }
         guard let stream = try await music.probeAccompaniment(songID: target.songID) else {
@@ -554,7 +543,8 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
                 throw NeteaseAccountError.authenticationRequired
             }
             let amllEnabled = UserDefaults.standard.bool(forKey: AppDefaultsKey.amllLyricsEnabled)
-            if let file = downloads?.lyricsURL(songID: parts.song),
+            if let downloads, downloads.userID == parts.owner,
+               let file = downloads.lyricsURL(songID: parts.song),
                let lyrics = try? await LyricsReader.loadDownloadedFile(file) {
                 return await Self.resolveAMLLFallbackIfNeeded(
                     songID: parts.song,
@@ -642,35 +632,21 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
 
     private static func resolveSingAlongTarget(
         trackID: String,
-        music: NeteaseMusicStore,
-        downloadedOnlineSongID: ((String) -> Int64?)?
+        music: NeteaseMusicStore
     ) -> (owner: Int64, songID: Int64)? {
-        guard let owner = music.userID else { return nil }
-        if let parts = OnlineSongIdentity.parse(trackID), parts.owner == owner {
-            return (owner, parts.song)
-        }
-        if let downloadedID = downloadedOnlineSongID?(trackID), downloadedID > 0 {
-            return (owner, downloadedID)
-        }
-        return nil
+        guard let owner = music.userID,
+              let parts = OnlineSongIdentity.parse(trackID),
+              parts.owner == owner else { return nil }
+        return (owner, parts.song)
     }
 
     private static func resolveReportingTarget(_ song: LibrarySongItem,
                                                collection: PlaybackCollectionReference?,
                                                account: NeteaseAccount,
                                                container: AppContainer) -> (ownerID: String, songID: Int64, sourceID: Int64?, sourceType: NeteasePlaybackReportSource)? {
-        let activeOwner = account.profile.map { String($0.userID) }
-        let ownerID: String
-        let songID: Int64
-        if let parsed = OnlineSongIdentity.parseOwnerAndSong(song.id) {
-            ownerID = parsed.ownerID
-            songID = parsed.songID
-        } else if let activeOwner, let downloadedID = container.downloadedOnlineSongID(for: song.id), downloadedID > 0 {
-            ownerID = activeOwner
-            songID = downloadedID
-        } else {
-            return nil
-        }
+        guard let parsed = OnlineSongIdentity.parseOwnerAndSong(song.id) else { return nil }
+        let ownerID = parsed.ownerID
+        let songID = parsed.songID
         guard songID > 0, account.restoredPlaybackIdentity == .signedIn(ownerID) else { return nil }
         let playlistSourceID: Int64? = {
             guard let collection, collection.kind == .onlinePlaylist,
@@ -951,9 +927,7 @@ final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
                 container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
             }
         }
-        let localFavoritesCount = container.songLibrary.localSongs.filter {
-            $0.isFavorite && container.favoriteSourceSongID(for: $0.id) == nil
-        }.count
+        let localFavoritesCount = container.songLibrary.localSongs.filter(\.isFavorite).count
         for item in container.playlistLibrary.playlists where item.sourceOwnerID == ownerID || item.id == "favorites" {
             guard let id = Self.playlistID(item.id, music: music) else {
                 container.playlistLibrary.setOnlineHasMore(item.id, false)

@@ -3,12 +3,7 @@ import SwiftUI
 
 @MainActor
 private struct AppSongFavoriteService: SongFavoriteHandling {
-    weak var downloads: DownloadMusicIntegration?
     weak var onlineLibrary: OnlineLibraryIntegration?
-
-    func setDownloadedSongFavorite(_ song: LibrarySongItem, isFavorite: Bool) -> Bool {
-        downloads?.handleDownloadedFavorite(song, liked: isFavorite) ?? false
-    }
 
     func setOnlineSongFavorite(id: String, isFavorite: Bool) {
         onlineLibrary?.handleOnlineFavorite(id: id, liked: isFavorite)
@@ -84,12 +79,11 @@ extension OnlineServiceAssembly {
         let bridge = OnlineBridge(
             downloads: activeDownloads?.makeManagedDownloadQuery(),
             collectionDownloads: activeDownloads?.makeCollectionDownloadCoordinator(),
-            songPreparation: activeDownloads?.makeDownloadSongPreparer(),
             accountSongs: activeOnline?.makeAccountSongServices(),
             similarSongs: home?.makeSimilarSongPlayer()
         )
-        let songFavorites: (any SongFavoriteHandling)? = (activeDownloads != nil || activeOnline != nil)
-            ? AppSongFavoriteService(downloads: activeDownloads, onlineLibrary: activeOnline)
+        let songFavorites: (any SongFavoriteHandling)? = activeOnline != nil
+            ? AppSongFavoriteService(onlineLibrary: activeOnline)
             : nil
         let remoteResources: (any RemotePlaybackResourceProviding)? = (activeDownloads != nil || activeOnline != nil)
             ? AppRemotePlaybackResourceProvider(downloads: activeDownloads, onlineLibrary: activeOnline)
@@ -254,6 +248,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             await lyricsReady
             await online
             guard !Task.isCancelled else { return }
+            downloads.normalizeLegacyPersistence()
             await onlineLibrary.finishPendingPublication()
             await downloads.publishMetadataAsync()
             guard !Task.isCancelled else { return }

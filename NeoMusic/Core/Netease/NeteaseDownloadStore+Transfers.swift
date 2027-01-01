@@ -128,7 +128,8 @@ extension NeteaseDownloadStore {
         let realAlbumArtist = NeteaseSongPayload.realText(job.metadata.albumArtist) ?? realArtist
         let tags = DownloadedAudioTags.Metadata(title: realTitle, artist: realArtist, album: realAlbum,
             albumArtist: realAlbumArtist, trackNumber: job.metadata.trackNumber, discNumber: job.metadata.discNumber,
-            artwork: artwork, lyrics: lyricText)
+            artwork: artwork, lyrics: lyricText,
+            provenance: LocalTrackProvenance(source: "netease", ownerID: String(saved.profile.userID), songID: song.id))
         let prepared = try await process(file, type, tags, staging)
         try check(job.id, revision: revision)
         let folder: String
@@ -182,7 +183,8 @@ extension NeteaseDownloadStore {
             try Self.claimFile(prepared, at: ownedFile(relative))
             audioIdentity = identity
         }
-        let previousRecord = records[song.id]
+        let recordKey = NeteaseDownloadKey(ownerID: saved.profile.userID, songID: song.id)
+        let previousRecord = allRecords[recordKey]
         var newLyricIdentity: FileIdentity?
         let lyricPath = (relative as NSString).deletingPathExtension + ".lrc"
         do {
@@ -198,9 +200,12 @@ extension NeteaseDownloadStore {
                 } catch CocoaError.fileWriteFileExists {
                 }
             }
-            records[song.id] = .init(metadata: job.metadata, relativePath: relative,
-                                     lyricsRelativePath: recoveredLyrics || newLyricIdentity != nil ? lyricPath : nil,
-                                     quality: actual, downloadedAt: Date(), ownerID: saved.profile.userID)
+            let committedRecord = NeteaseDownloadRecord(
+                metadata: job.metadata, relativePath: relative,
+                lyricsRelativePath: recoveredLyrics || newLyricIdentity != nil ? lyricPath : nil,
+                quality: actual, downloadedAt: Date(), ownerID: saved.profile.userID
+            )
+            setRecord(committedRecord, for: recordKey)
             committingJobs.insert(job.id)
             try await persist()
             committingJobs.remove(job.id)
@@ -208,7 +213,7 @@ extension NeteaseDownloadStore {
         } catch {
             AppLogger.failure(AppLogger.download, "download.commit.rollback", error: error)
             committingJobs.remove(job.id)
-            records[song.id] = previousRecord
+            setRecord(previousRecord, for: recordKey)
             if jobs[job.id] == nil { updateJob(job.id, to: job) }
             if let audioIdentity { removeClaimedFile(relative, identity: audioIdentity) }
             if let newLyricIdentity { removeClaimedFile(lyricPath, identity: newLyricIdentity) }
@@ -504,7 +509,7 @@ extension NeteaseDownloadStore {
         try await enqueuePersistence().value
     }
     func enqueuePersistence() -> Task<Void, Error> {
-        let value = Snapshot(records: Array(records.values), collections: Array(collections.values), jobs: jobs.values.filter { !committingJobs.contains($0.id) })
+        let value = Snapshot(records: Array(allRecords.values), collections: Array(allCollections.values), jobs: jobs.values.filter { !committingJobs.contains($0.id) })
         let previous = persistenceTask, directory = directory, writeIndex = writeIndex
         let task = Task.detached {
             _ = await previous?.result

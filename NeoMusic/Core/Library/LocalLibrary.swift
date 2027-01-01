@@ -161,7 +161,6 @@ private final class SongCatalogPartition: Observable {
 
     private var observation: ObservationRegistrar?
     private var entries: [String: Entry] = [:]
-    private var occupiedFiles: Set<String> = []
     private(set) var visible: [LibrarySongItem] = []
     private(set) var favorites: [LibrarySongItem] = []
 
@@ -183,32 +182,22 @@ private final class SongCatalogPartition: Observable {
         }
     }
 
-    func replace(_ tracks: [LibrarySongItem], localFiles: Set<String> = [], after preceding: SongCatalogPartition? = nil,
-                 downloads: (any ManagedDownloadQuerying)?) {
-        var files = localFiles
+    func replace(_ tracks: [LibrarySongItem], after preceding: SongCatalogPartition? = nil) {
         var next: [String: Entry] = [:]
         var visible: [LibrarySongItem] = []
         var favorites: [LibrarySongItem] = []
         next.reserveCapacity(tracks.count)
         visible.reserveCapacity(tracks.count)
         for (index, track) in tracks.enumerated() where preceding?.entries[track.id] == nil {
-            var show = true
-            if track.isOnline, let file = downloads?.downloadedFileID(for: track.id) {
-                show = preceding?.occupiedFiles.contains(file) != true && files.insert(file).inserted
-            }
             if next[track.id] == nil {
-                next[track.id] = Entry(song: track, sourceIndex: index, visibleIndex: show ? visible.count : nil)
-            } else {
-                next[track.id]?.hasDuplicates = true
-                if show, next[track.id]?.visibleIndex == nil { next[track.id]?.visibleIndex = visible.count }
-            }
-            if show {
+                next[track.id] = Entry(song: track, sourceIndex: index, visibleIndex: visible.count)
                 visible.append(track)
                 if track.isFavorite { favorites.append(track) }
+            } else {
+                next[track.id]?.hasDuplicates = true
             }
         }
         replaceEntries(next)
-        occupiedFiles = files
         self.visible = visible
         self.favorites = favorites
     }
@@ -251,16 +240,13 @@ private final class SongCatalogPartition: Observable {
 
 @MainActor
 protocol ManagedDownloadQuerying: PlaybackOfflineSongProviding {
-    func isManagedDownloadSong(_ song: LibrarySongItem) -> Bool
-    func downloadedFileID(for songID: String) -> String?
-    func downloadedOnlineSongID(for songID: String) -> Int64?
-    func favoriteDownloadedSongID(for songID: String) -> Int64?
-    func projectLocalSong(_ song: LibrarySongItem) -> LibrarySongItem
+    func offlineBacking(for songID: String) -> OfflineBacking?
+    func hasOfflineBacking(for songID: String) -> Bool
+    func isOwnedBackingPath(_ relativePath: String, provenance: LocalTrackProvenance?) -> Bool
 }
 
 @MainActor
 protocol SongFavoriteHandling {
-    func setDownloadedSongFavorite(_ song: LibrarySongItem, isFavorite: Bool) -> Bool
     func setOnlineSongFavorite(id: String, isFavorite: Bool)
 }
 
@@ -287,6 +273,8 @@ final class SongLibrary {
             rebuildCatalog()
         }
     }
+    @ObservationIgnored private var offlineBackedSongsByID: [String: LibrarySongItem] = [:]
+    private(set) var offlineBackedSongs: [LibrarySongItem] = []
     private(set) var externalSongs: [LibrarySongItem] = []
     private struct ExternalSongSource {
         let songs: [LibrarySongItem]
@@ -344,16 +332,16 @@ final class SongLibrary {
         }
     }
 
-    func isManagedDownload(_ song: LibrarySongItem) -> Bool {
-        downloadQueries?.isManagedDownloadSong(song) ?? false
+    func offlineBacking(for songID: String) -> OfflineBacking? {
+        downloadQueries?.offlineBacking(for: songID)
     }
 
-    func downloadedFileID(for songID: String) -> String? {
-        downloadQueries?.downloadedFileID(for: songID)
+    func hasOfflineBacking(for songID: String) -> Bool {
+        downloadQueries?.hasOfflineBacking(for: songID) ?? false
     }
 
     /// Atomically binds managed-download and favorite services and explicitly refreshes
-    /// album index & catalog partitions without relying on property `didSet` side effects.
+    /// catalog partitions without relying on property `didSet` side effects.
     func configureServices(
         downloads: (any ManagedDownloadQuerying)?,
         favorites: (any SongFavoriteHandling)?
@@ -361,34 +349,30 @@ final class SongLibrary {
         let hadDownloads = downloadQueries != nil
         downloadQueries = downloads
         favoriteHandler = favorites
-        if !songs.isEmpty {
-            let updatedLocalAlbumSongs = localAlbumSongs(in: songs)
-            albumIndex = LocalAlbumIndex(songs: updatedLocalAlbumSongs)
-        }
-        if hadDownloads || downloads != nil, !songs.isEmpty || !onlineSongs.isEmpty || !externalSongs.isEmpty {
+        if hadDownloads || downloads != nil, !songs.isEmpty || !onlineSongs.isEmpty || !offlineBackedSongs.isEmpty || !externalSongs.isEmpty {
             rebuildCatalog()
         }
     }
 
     func refreshDownloadPresentation() { rebuildCatalog() }
 
-    private var localAlbumDownloadIDs: Set<String> = []
-
-    private func localAlbumSongs(in items: [LibrarySongItem]) -> [LibrarySongItem] {
+    private func localAlbumSongs(local: [LibrarySongItem], offlineBacked: [LibrarySongItem]) -> [LibrarySongItem] {
         let downloads = downloadQueries
-        return items.filter {
+        let pureLocal = local.filter {
             $0.onlineAlbumID == nil
-                && (!(downloads?.isManagedDownloadSong($0) ?? false) || localAlbumDownloadIDs.contains($0.id))
+                && !(downloads?.isOwnedBackingPath($0.id, provenance: nil) ?? false)
                 && !LibraryMetadataPlaceholder.isMissing($0.album)
         }
+        let unmatchedCloud = offlineBacked.filter {
+            $0.onlineAlbumID == nil && !LibraryMetadataPlaceholder.isMissing($0.album)
+        }
+        return pureLocal + unmatchedCloud
     }
 
-    private func setLocalSongs(_ updated: [LibrarySongItem], albumDownloads: Set<String>? = nil) -> Bool {
-        let nextIDs = albumDownloads ?? localAlbumDownloadIDs
-        guard songs != updated || nextIDs != localAlbumDownloadIDs else { return false }
-        let previousLocalAlbumSongs = localAlbumSongs(in: songs)
-        localAlbumDownloadIDs = nextIDs
-        let updatedLocalAlbumSongs = localAlbumSongs(in: updated)
+    private func setLocalSongs(_ updated: [LibrarySongItem]) -> Bool {
+        guard songs != updated else { return false }
+        let previousLocalAlbumSongs = localAlbumSongs(local: songs, offlineBacked: offlineBackedSongs)
+        let updatedLocalAlbumSongs = localAlbumSongs(local: updated, offlineBacked: offlineBackedSongs)
         let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(previousLocalAlbumSongs, updatedLocalAlbumSongs)
         songs = updated
         if albumMetadataChanged {
@@ -397,9 +381,23 @@ final class SongLibrary {
         return true
     }
 
-    func updateLocalMetadata(_ replacements: [String: LibrarySongItem]) {
-        let updated = songs.map { replacements[$0.id] ?? $0 }
-        if setLocalSongs(updated) { rebuildCatalog() }
+    private func setOfflineBackedSongs(_ updated: [LibrarySongItem]) -> Bool {
+        var seen = Set<String>()
+        let deduplicated = updated.filter { $0.isOnline && seen.insert($0.id).inserted }
+        guard offlineBackedSongs != deduplicated else { return false }
+        let previousLocalAlbumSongs = localAlbumSongs(local: songs, offlineBacked: offlineBackedSongs)
+        let updatedLocalAlbumSongs = localAlbumSongs(local: songs, offlineBacked: deduplicated)
+        let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(previousLocalAlbumSongs, updatedLocalAlbumSongs)
+        offlineBackedSongs = deduplicated
+        offlineBackedSongsByID = Dictionary(deduplicated.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if albumMetadataChanged {
+            albumIndex = LocalAlbumIndex(songs: updatedLocalAlbumSongs)
+        }
+        return true
+    }
+
+    func replaceOfflineBacked(_ songs: [LibrarySongItem]) {
+        applyBatch(offlineBackedSongs: songs)
     }
 
     func removeLocalSongs(ids: Set<String>, forceCatalogRefresh: Bool = false) {
@@ -412,8 +410,7 @@ final class SongLibrary {
         }
     }
 
-    func applyBatch(localMetadata: [String: LibrarySongItem]? = nil,
-                    albumDownloads: Set<String>? = nil,
+    func applyBatch(offlineBackedSongs backedValues: [LibrarySongItem]? = nil,
                     externalSongs externalValues: [LibrarySongItem]? = nil,
                     externalSource: String = "home",
                     forceCatalogRefresh: Bool = false) {
@@ -421,9 +418,8 @@ final class SongLibrary {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             var retainedChanged = forceCatalogRefresh
-            if let localMetadata {
-                let updated = songs.map { localMetadata[$0.id] ?? $0 }
-                retainedChanged = setLocalSongs(updated, albumDownloads: albumDownloads) || retainedChanged
+            if let backedValues {
+                retainedChanged = setOfflineBackedSongs(backedValues) || retainedChanged
             }
             var externalChanged = false
             if let externalValues, externalSources[externalSource]?.songs != externalValues {
@@ -459,15 +455,55 @@ final class SongLibrary {
             ?? browsing.firstVisibleSong(id: id, excludingAlbums: excludingAlbums)
     }
 
+    private static func mergingOfflineBacking(_ backed: LibrarySongItem, into online: LibrarySongItem) -> LibrarySongItem {
+        var merged = online
+        merged.unavailabilityReason = nil
+        if let url = backed.artworkURL, url.isFileURL {
+            merged.artwork = backed.artwork
+            merged.artworkURL = url
+            merged.artworkData = backed.artworkData
+            if let backdrop = backed.artworkBackdrop { merged.artworkBackdrop = backdrop }
+        } else if let data = backed.artworkData, !data.isEmpty, merged.artworkURL == nil {
+            merged.artwork = backed.artwork
+            merged.artworkData = data
+            if let backdrop = backed.artworkBackdrop { merged.artworkBackdrop = backdrop }
+        }
+        if merged.year == nil { merged.year = backed.year }
+        if merged.albumDirectory == nil { merged.albumDirectory = backed.albumDirectory }
+        if merged.onlineAlbumID == nil { merged.onlineAlbumID = backed.onlineAlbumID }
+        if merged.artistReferences.isEmpty { merged.artistReferences = backed.artistReferences }
+        if merged.addedOrder == 0 { merged.addedOrder = backed.addedOrder }
+        return merged
+    }
+
+    private func mergedRetainedOnlineSongs() -> [LibrarySongItem] {
+        guard !offlineBackedSongs.isEmpty else { return onlineSongs }
+        var result: [LibrarySongItem] = []
+        result.reserveCapacity(onlineSongs.count + offlineBackedSongs.count)
+        var seen = Set<String>()
+        for song in onlineSongs {
+            seen.insert(song.id)
+            if let backed = offlineBackedSongsByID[song.id] {
+                result.append(Self.mergingOfflineBacking(backed, into: song))
+            } else {
+                result.append(song)
+            }
+        }
+        for backed in offlineBackedSongs where seen.insert(backed.id).inserted {
+            result.append(backed)
+        }
+        return result
+    }
+
     private func rebuildCatalog(retainedChanged: Bool = true) {
         let oldRetained = retained.visible
         let oldBrowsing = browsing.visible
         let oldRetainedFavorites = retained.favorites
         let oldBrowsingFavorites = browsing.favorites
         if retainedChanged {
-            retained.replace(songs + onlineSongs, localFiles: Set(songs.map(\.id)), downloads: downloadQueries)
+            retained.replace(songs + mergedRetainedOnlineSongs())
         }
-        browsing.replace(externalSongs, after: retained, downloads: downloadQueries)
+        browsing.replace(externalSongs, after: retained)
         if (retainedChanged && oldRetained != retained.visible) || oldBrowsing != browsing.visible {
             withMutation(keyPath: \.allSongs) { mergedSongs = nil }
             catalogRevision &+= 1
@@ -560,6 +596,9 @@ final class SongLibrary {
         }
         for (id, replacement) in replacements {
             changed = onlineSongsByID[id]?.publishArtwork(from: replacement) == true || changed
+            if let backed = offlineBackedSongsByID[id], backed.artworkURL == nil {
+                changed = backed.publishArtwork(from: replacement) || changed
+            }
             changed = retained[id]?.song.publishArtwork(from: replacement) == true || changed
             changed = browsing[id]?.song.publishArtwork(from: replacement) == true || changed
         }
@@ -578,7 +617,6 @@ final class SongLibrary {
     }
 
     func setFavorite(_ id: String, _ value: Bool) {
-        if let song = song(id: id), favoriteHandler?.setDownloadedSongFavorite(song, isFavorite: value) == true { return }
         if OnlineSongIdentity.parse(id) != nil {
             favoriteHandler?.setOnlineSongFavorite(id: id, isFavorite: value)
             return

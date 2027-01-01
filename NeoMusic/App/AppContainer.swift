@@ -12,12 +12,6 @@ protocol CollectionDownloadCoordinating {
 }
 
 @MainActor
-protocol DownloadSongPreparing {
-    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem?
-    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem?
-}
-
-@MainActor
 protocol AccountSongServices {
     func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite?
     func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool
@@ -34,7 +28,6 @@ protocol SimilarSongPlaying {
 struct OnlineBridge {
     let downloads: (any ManagedDownloadQuerying)?
     let collectionDownloads: (any CollectionDownloadCoordinating)?
-    let songPreparation: (any DownloadSongPreparing)?
     let accountSongs: (any AccountSongServices)?
     let similarSongs: (any SimilarSongPlaying)?
 
@@ -43,13 +36,11 @@ struct OnlineBridge {
     init(
         downloads: (any ManagedDownloadQuerying)? = nil,
         collectionDownloads: (any CollectionDownloadCoordinating)? = nil,
-        songPreparation: (any DownloadSongPreparing)? = nil,
         accountSongs: (any AccountSongServices)? = nil,
         similarSongs: (any SimilarSongPlaying)? = nil
     ) {
         self.downloads = downloads
         self.collectionDownloads = collectionDownloads
-        self.songPreparation = songPreparation
         self.accountSongs = accountSongs
         self.similarSongs = similarSongs
     }
@@ -119,6 +110,7 @@ final class AppContainer: SongLibraryObserving {
 
     let catalog = LibraryCatalog()
     let songLibrary = SongLibrary(songs: [])
+    let offlineBacking = OfflineBackingRegistry()
     let player: NowPlayingModel
     let playlistLibrary = PlaylistLibrary(playlists: [
         LibraryPlaylistItem(id: "favorites", title: "喜爱歌曲", artwork: .favorites,
@@ -135,9 +127,6 @@ final class AppContainer: SongLibraryObserving {
 
     func installOnlineBridge(_ bridge: OnlineBridge) {
         onlineBridge = bridge
-        if let downloads = bridge.downloads {
-            catalog.downloadedOnlineSongID = { downloads.downloadedOnlineSongID(for: $0) }
-        }
     }
 
     /// Atomically binds all online, download, playlist, and playback services in a single
@@ -166,28 +155,8 @@ final class AppContainer: SongLibraryObserving {
 
     var collectionDownloads: (any CollectionDownloadCoordinating)? { onlineBridge.collectionDownloads }
 
-    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem? {
-        guard let preparer = onlineBridge.songPreparation else { return song }
-        return preparer.resolveQueueDownload(for: song)
-    }
-
-    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem? {
-        guard let preparer = onlineBridge.songPreparation else { return song }
-        return preparer.prepareSongForLibraryAction(song)
-    }
-
-    var hasSongLibraryActionPreparer: Bool { onlineBridge.songPreparation != nil }
-
     func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite? {
         onlineBridge.accountSongs?.favoriteForAccountSong(song)
-    }
-
-    func favoriteDownloadedSongID(for songID: String) -> Int64? {
-        onlineBridge.downloads?.favoriteDownloadedSongID(for: songID)
-    }
-
-    func downloadedOnlineSongID(for songID: String) -> Int64? {
-        onlineBridge.downloads?.downloadedOnlineSongID(for: songID) ?? catalog.downloadedOnlineSongID?(songID)
     }
 
     func playSimilarSongs(for song: LibrarySongItem) {
@@ -226,19 +195,25 @@ final class AppContainer: SongLibraryObserving {
     private(set) lazy var runtime = LocalLibraryRuntime(
         documents: documentsDirectory, store: libraryStoreDirectory,
         songLibrary: songLibrary, playlistLibrary: playlistLibrary, player: player,
+        offlineBacking: offlineBacking,
         pinnedAlbums: pinnedAlbums, deletedAlbums: deletedAlbums,
         backdropPreparer: backdropPreparer,
-        onLocalSongsApplied: { [artistPreferences, downloads, songLibrary] songs in
-            artistPreferences.registerLocalCredits(in: songs.filter { !songLibrary.isManagedDownload($0) })
+        onLocalSongsApplied: { [artistPreferences, downloads] songs in
+            artistPreferences.registerLocalCredits(in: songs)
             downloads.setLocalSongs(songs)
         })
 
     private(set) lazy var referencePlayer = PlayerState(model: player)
     private(set) lazy var referenceLibrary: PlayerLyricsController = {
         let root = runtime.root
+        let offlineBacking = offlineBacking
         return PlayerLyricsController(reader: PlayerLyricsStoreAdapter(
             root: root,
             resolveAudioURL: { id in
+                if let backedURL = offlineBacking.audioURL(for: id, root: root) {
+                    return backedURL
+                }
+                guard !OnlineSongIdentity.hasReservedPrefix(id) else { return nil }
                 let url = root.appending(path: id)
                 return FileManager.default.fileExists(atPath: url.path) ? url : nil
             }))
@@ -276,11 +251,6 @@ enum LocalLibrary {
     static var recentlyAdded: [LibraryShelfItem] { shared.recentlyAdded }
     static var menuActions: CollectionMenuActions { shared.menuActions }
     static var app: some View { shared.app }
-
-    static func favoriteRows(online: [LibrarySongItem], favorites: [LibrarySongItem],
-                             downloadedSongID: (String) -> Int64?) -> [LibrarySongItem] {
-        AppContainer.favoriteRows(online: online, favorites: favorites, downloadedSongID: downloadedSongID)
-    }
 
     static func albumDetail(_ id: String) -> CollectionDetail? { shared.albumDetail(id) }
     static func playlistDetail(_ id: String) -> CollectionDetail? { shared.playlistDetail(id) }

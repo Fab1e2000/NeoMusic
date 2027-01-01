@@ -35,7 +35,11 @@ static String tag(NSString *value) {
     return utf8 ? String(utf8, String::UTF8) : String();
 }
 static NSArray *fields() {
-    static NSArray *kFields = @[@"TITLE", @"ARTIST", @"ALBUM", @"ALBUMARTIST", @"TRACKNUMBER", @"DISCNUMBER", @"LYRICS"];
+    static NSArray *kFields = @[
+        @"TITLE", @"ARTIST", @"ALBUM", @"ALBUMARTIST",
+        @"TRACKNUMBER", @"DISCNUMBER", @"LYRICS",
+        @"NEOMUSIC_SOURCE", @"NEOMUSIC_OWNER_ID", @"NEOMUSIC_SONG_ID"
+    ];
     return kFields;
 }
 

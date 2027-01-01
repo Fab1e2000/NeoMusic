@@ -56,9 +56,11 @@ extension DownloadedLibraryTests {
         let online = NeteaseMusicStore(directory: root.appending(path: "Online"))
         online.playlists = [.init(id: 900, title: "Favorites", creator: "Me", creatorID: 42, artworkURL: nil,
                                   trackCount: 3, isFavorites: true)]
+        let session = try NeteaseSavedSession(profile: .init(userID: 42, nickname: "Me", avatarURL: nil),
+                                              credential: .init(musicU: "test-secret"))
         let account = NeteaseAccount(
-            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
-            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
             music: online, downloads: store
         )
@@ -72,9 +74,9 @@ extension DownloadedLibraryTests {
                                    albumArtist: "Artist", trackNumber: 2, artwork: .missing, isFavorite: true)
         let fav3 = LibrarySongItem(id: "netease:42:103", title: "AddedLater", artist: "Artist", album: "Album",
                                    albumArtist: "Artist", trackNumber: 3, artwork: .missing, isFavorite: true)
-        app.songLibrary.replace([song(path1, title: "Old1"), song(path2, title: "Old2"), song(path3, title: "AddedLater")])
         app.playlistLibrary.setPlaylistDetailReceived(true, for: "favorites")
         app.songLibrary.replaceOnline([fav1, fav2, fav3])
+        await store.activate(session)
         await integration.restore()
 
         XCTAssertTrue(app.collectionDownloads?.canRemoveDownloadedCollection(.playlist("favorites")) == true)
@@ -82,17 +84,17 @@ extension DownloadedLibraryTests {
 
         XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(.playlist("favorites")) == true)
         let pendingIDs = Set(app.downloads.pendingRemoval.map(\.id))
-        XCTAssertEqual(pendingIDs, Set([path1, path2, path3]))
+        XCTAssertEqual(pendingIDs, Set(["netease:42:101", "netease:42:102", "netease:42:103"]))
 
         // Removing from "已下载 -> 喜爱歌曲" must also include all currently liked downloaded songs.
         app.downloads.cancelRemoval()
         app.downloadedMenuActions.removeDownload(.downloadedPlaylist("favorites"))
-        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), Set([path1, path2, path3]))
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), Set(["netease:42:101", "netease:42:102", "netease:42:103"]))
 
         app.downloads.cancelRemoval()
         app.songLibrary.replaceOnline([fav2, fav3])
         app.downloadedMenuActions.removeDownload(.downloadedPlaylist("favorites"))
-        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path2, path3])
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), ["netease:42:102", "netease:42:103"])
 
         // If a 4th song is liked but NOT downloaded yet, downloadedState and collectionState must both report incomplete
         // so the download button and menu become clickable again.
@@ -151,9 +153,11 @@ extension DownloadedLibraryTests {
         let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
         defer { transport.invalidate() }
         let store = NeteaseDownloadStore(directory: root, musicDirectory: music, transport: transport)
+        let session = try NeteaseSavedSession(profile: .init(userID: 42, nickname: "Me", avatarURL: nil),
+                                              credential: .init(musicU: "test-secret"))
         let account = NeteaseAccount(
-            readSession: { nil }, saveSession: { _ in }, deleteSession: {},
-            validateCredential: { _ in throw NeteaseAccountError.authenticationRequired },
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
             downloads: store
         )
@@ -167,8 +171,8 @@ extension DownloadedLibraryTests {
         let s1 = song("netease:42:201", title: "Track1")
         let s2 = song("netease:42:202", title: "Track2")
         let s3 = song("netease:42:203", title: "NewTrack3")
-        app.songLibrary.replace([song(path1, title: "Track1"), song(path2, title: "Track2")])
         app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s1, s2]], ownerID: "42")
+        await store.activate(session)
         await integration.restore()
 
         XCTAssertEqual(app.downloads.collectionState(of: route)?.isComplete, true)
@@ -189,12 +193,12 @@ extension DownloadedLibraryTests {
         let s4 = song("netease:42:204", title: "AddedLater")
         app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s2, s3, s4]], ownerID: "42")
         XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(route) == true)
-        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path2, path4])
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), ["netease:42:202", "netease:42:204"])
         app.downloads.cancelRemoval()
 
         app.playlistLibrary.setOnlineHasMore(playlistID, true, totalCount: 5)
         XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(route) == true)
-        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path1, path2, path4])
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), ["netease:42:201", "netease:42:202", "netease:42:204"])
         app.downloads.cancelRemoval()
 
         app.playlistLibrary.setOnlineHasMore(playlistID, false, totalCount: 0)
@@ -202,12 +206,12 @@ extension DownloadedLibraryTests {
         app.playlistLibrary.setPlaylistDetailReceived(true, for: playlistID)
         XCTAssertFalse(app.collectionDownloads?.canRemoveDownloadedCollection(route) == true)
         app.downloadedMenuActions.removeDownload(.downloadedPlaylist("downloaded:playlist:888"))
-        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path1, path2])
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), ["netease:42:201", "netease:42:202"])
         app.downloads.cancelRemoval()
 
         app.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
         XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(route) == true)
-        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path1, path2])
+        XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), ["netease:42:201", "netease:42:202"])
         withExtendedLifetime(integration) {}
     }
 

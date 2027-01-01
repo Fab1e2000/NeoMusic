@@ -794,8 +794,8 @@ final class AppContainerLibrarySongsAggregationTests: XCTestCase {
             id: "netease:200:555", title: "Active Account Track", artist: "Artist", album: "Album", albumArtist: "Artist",
             trackNumber: 1, artwork: .missing, isFavorite: true, favoriteAddedAt: newerDate
         )
-        let localDownloadedTrack = LibrarySongItem(
-            id: "downloaded-777.flac", title: "Downloaded Track", artist: "Artist", album: "Album", albumArtist: "Artist",
+        let backedTrack = LibrarySongItem(
+            id: "netease:200:777", title: "Downloaded Track", artist: "Artist", album: "Album", albumArtist: "Artist",
             trackNumber: 2, artwork: .missing, addedOrder: LibraryRecentAdditions.addedOrder(for: olderDate)
         )
         let onlineDuplicateOfDownloaded = LibrarySongItem(
@@ -804,14 +804,13 @@ final class AppContainerLibrarySongsAggregationTests: XCTestCase {
         )
 
         container.catalog.activeArtistOwner = { "200" }
-        container.catalog.downloadedOnlineSongID = { $0 == "downloaded-777.flac" ? 777 : nil }
-        container.songLibrary.replace([localDownloadedTrack])
+        container.songLibrary.replaceOfflineBacked([backedTrack])
         container.songLibrary.replaceOnline([currentAccountTrack, onlineDuplicateOfDownloaded])
 
         let localPlaylist = try XCTUnwrap(
             container.playlistLibrary.createPlaylist(named: "Local Mix", artwork: .playlist, in: nil)
         )
-        _ = container.playlistLibrary.addSongs([otherAccountTrack, localDownloadedTrack], to: localPlaylist.id)
+        _ = container.playlistLibrary.addSongs([otherAccountTrack, backedTrack], to: localPlaylist.id)
         container.playlistLibrary.replaceOnlinePlaylists(
             items: [
                 LibraryPlaylistItem(

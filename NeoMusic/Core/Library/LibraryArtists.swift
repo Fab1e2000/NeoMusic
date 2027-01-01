@@ -154,7 +154,7 @@ final class LibraryArtistPreferences {
 enum LibraryArtistCatalog {
     static func make(local: [LibrarySongItem], online: [LibrarySongItem], subscribed: [LibraryArtistItem],
                      albums: [LibraryShelfItem], owner: String?, preferences: LibraryArtistPreferences,
-                     downloadedID: (String) -> Int64?) -> [LibraryArtistEntry] {
+                     isDownloaded: (String) -> Bool = { !OnlineSongIdentity.hasReservedPrefix($0) }) -> [LibraryArtistEntry] {
         let pins = preferences.pins(for: owner)
         var entries = pins.reduce(into: [LibraryArtistIdentity: LibraryArtistEntry]()) { entries, pin in
             entries[pin.key] = .init(id: pin.key, name: pin.value, isPinned: true)
@@ -165,7 +165,6 @@ enum LibraryArtistCatalog {
             entries[id] = .init(id: id, name: artist.name, portrait: artist.artwork,
                                 isFavorite: artist.isFavorite, isPinned: pins[id] != nil)
         }
-        let downloadedIDs = Set(local.compactMap { downloadedID($0.id) })
         var seenSongs = Set<String>(minimumCapacity: local.count + online.count)
         var localFieldCreditsCache: [String: [(LibraryArtistIdentity, String)]] = [:]
         func resolveLocalField(_ field: String) -> [(LibraryArtistIdentity, String)] {
@@ -178,8 +177,8 @@ enum LibraryArtistCatalog {
         }
         func processSong(_ song: LibrarySongItem) {
             guard seenSongs.insert(song.id).inserted else { return }
-            let onDevice = !song.isOnline
-            guard onDevice || (owner != nil && song.onlineOwnerID == owner && song.onlineSongID.map(downloadedIDs.contains) != true) else { return }
+            let onDevice = !song.isOnline || isDownloaded(song.id)
+            guard !song.isOnline || (owner != nil && song.onlineOwnerID == owner) else { return }
             if !song.artistReferences.isEmpty {
                 if song.artistReferences.count == 1 {
                     let ref = song.artistReferences[0]

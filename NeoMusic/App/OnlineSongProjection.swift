@@ -24,7 +24,7 @@ extension NeteaseAccount {
 enum OnlineSongProjector {
     struct DownloadedFields {
         let record: NeteaseDownloadRecord
-        let localSong: LibrarySongItem?
+        let scannedAsset: ScannedBackingAsset?
         let unavailabilityReason: String?
     }
 
@@ -35,7 +35,7 @@ enum OnlineSongProjector {
                          favorite: OnlineSongFavorite,
                          downloaded: DownloadedFields? = nil) -> LibrarySongItem {
         let metadata = downloaded?.record.metadata
-        let local = downloaded?.localSong
+        let asset = downloaded?.scannedAsset
         let seconds = UInt32(exactly: value.duration.rounded(.towardZero)) ?? 0
         return LibrarySongItem(
             id: id,
@@ -47,12 +47,12 @@ enum OnlineSongProjector {
             artwork: artwork,
             albumDirectory: downloaded.map { ($0.record.relativePath as NSString).deletingLastPathComponent },
             discNumber: metadata?.discNumber ?? value.discNumber ?? 1,
-            artworkData: local?.artworkData,
+            artworkData: nil,
             artworkURL: artworkURL,
-            artworkBackdrop: local?.artworkBackdrop,
+            artworkBackdrop: asset?.artworkBackdrop,
             duration: Int(seconds),
-            isPinned: local?.isPinned ?? false,
-            addedOrder: local?.addedOrder ?? 0,
+            isPinned: false,
+            addedOrder: downloaded.map { LibraryRecentAdditions.addedOrder(for: $0.record.downloadedAt) } ?? 0,
             isFavorite: favorite.isFavorite,
             favoriteAddedAt: favorite.addedAt,
             unavailabilityReason: downloaded == nil ? (value.unavailable ? "暂无完整音源" : nil) : downloaded?.unavailabilityReason,
@@ -60,7 +60,7 @@ enum OnlineSongProjector {
             artistReferences: (value.artists ?? []).filter { $0.id > 0 }.map {
                 .init(id: CatalogRouteIdentity.artistID($0.id), name: $0.name)
             },
-            year: metadata?.year ?? local?.year
+            year: metadata?.year ?? asset?.year
         )
     }
 

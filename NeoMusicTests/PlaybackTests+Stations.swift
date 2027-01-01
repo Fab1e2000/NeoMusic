@@ -138,7 +138,7 @@ extension PlaybackTests {
         let audioURL = URL.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
         _ = try PlayerTestFixtures.silentAudio(at: audioURL, seconds: 2)
         defer { try? FileManager.default.removeItem(at: audioURL) }
-        for current in [seed, song("Music/download.flac")] {
+        for current in [seed] {
             let model = NowPlayingModel(queue: [song("past"), current, song("old")], currentIndex: 1, elapsed: 37)
             defer { model.shutdownPlayback() }
             let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -146,10 +146,10 @@ extension PlaybackTests {
             model.configurePlayback(resolveURL: { _ in audioURL }, persistenceURL: url)
             let entry = model.currentEntryID
             model.loadedEntry = entry
-            model.isPlayingDownloadedResource = current != seed
+            model.isPlayingDownloadedResource = false
             model.repeatMode = .all
             let generation = model.playbackGeneration
-            let id = HomeMusicIntegration.currentOnlineSongID(current, owner: "42") { $0 == "Music/download.flac" ? 1 : nil }
+            let id = HomeMusicIntegration.currentOnlineSongID(current, owner: "42")
             var starts = 0
             func apply(_ batch: [LibrarySongItem]) {
                 model.requestSimilarStation(batch, seedID: 1, currentSongID: id, from: "相似歌曲",
@@ -237,7 +237,6 @@ extension PlaybackTests {
         _ = try PlayerTestFixtures.silentAudio(at: root.appending(path: downloadedRelPath), seconds: 2)
         _ = try PlayerTestFixtures.silentAudio(at: root.appending(path: localRelPath), seconds: 2)
 
-        let downloadedSong = song(downloadedRelPath)
         let pureLocalSong = song(localRelPath)
         let onlineSong = LibrarySongItem(
             id: "netease:42:9001",
@@ -249,20 +248,18 @@ extension PlaybackTests {
             artwork: .missing
         )
 
-        // Heart Mode seed resolution for downloaded NetEase track vs pure local file.
+        // Heart Mode seed resolution for canonical online track vs pure local file.
         XCTAssertEqual(
             HomeMusicIntegration.currentOnlineSongID(
-                downloadedSong,
-                owner: "42",
-                downloadedOnlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
+                onlineSong,
+                owner: "42"
             ),
             9001
         )
         XCTAssertNil(
             HomeMusicIntegration.currentOnlineSongID(
                 pureLocalSong,
-                owner: "42",
-                downloadedOnlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
+                owner: "42"
             )
         )
 
@@ -272,14 +269,27 @@ extension PlaybackTests {
 
         let container = AppContainer(albumDefaults: defaults, documents: root, store: storeDir)
         defer { container.player.shutdownPlayback() }
-        container.songLibrary.replace([downloadedSong, pureLocalSong])
+        let backing = OfflineBacking(
+            logicalID: onlineSong.id,
+            ownerID: "42",
+            remoteSongID: 9001,
+            relativePath: downloadedRelPath,
+            lyricsRelativePath: nil,
+            qualityRawValue: NeteaseMusicQuality.lossless.rawValue,
+            downloadedAt: Date(),
+            song: onlineSong
+        )
+        container.offlineBacking.update(
+            activeOwnerID: "42",
+            activeBackings: [onlineSong.id: backing],
+            allOwnedPathToLogicalID: [downloadedRelPath: onlineSong.id]
+        )
+        container.songLibrary.replace([pureLocalSong])
+        container.songLibrary.replaceOfflineBacked([onlineSong])
         container.songLibrary.replaceExternalSongs([onlineSong], source: "test")
         let downloadsStub = StubManagedDownloadQuery(
-            fileID: { id in
-                if id == onlineSong.id || id == downloadedRelPath { return downloadedRelPath }
-                return nil
-            },
-            onlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
+            backing: { $0 == onlineSong.id ? backing : nil },
+            offline: { $0 == onlineSong.id ? onlineSong : nil }
         )
         container.songLibrary.configureServices(downloads: downloadsStub, favorites: nil)
 
@@ -288,9 +298,7 @@ extension PlaybackTests {
             downloads: downloadsStub,
             similarSongs: StubSimilarSongPlayer(
                 play: { playedSimilarIDs.append($0.id) },
-                supports: { song in
-                    song.onlineSongID != nil || container.downloadedOnlineSongID(for: song.id) != nil
-                }
+                supports: { song in song.onlineSongID != nil }
             )
         )
         container.installOnlineBridge(bridge)
@@ -355,18 +363,17 @@ extension PlaybackTests {
         XCTAssertNil(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), NeteaseMusicQuality.high.title)
 
-        // Player & song menu "播放相似歌曲": enabled for online + downloaded NetEase, hidden for pure local.
-        let downloadedTrack = PlayerTrack(id: downloadedSong.id, title: downloadedSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
+        // Player & song menu "播放相似歌曲": enabled for canonical online/offline-backed NetEase, hidden for pure local.
         let localTrack = PlayerTrack(id: pureLocalSong.id, title: pureLocalSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)
         XCTAssertTrue(actions.canPlaySimilar(onlineTrack))
-        XCTAssertTrue(actions.canPlaySimilar(downloadedTrack))
         XCTAssertFalse(actions.canPlaySimilar(localTrack))
-        actions.playSimilar?(downloadedTrack)
-        XCTAssertEqual(playedSimilarIDs, [downloadedSong.id])
+        actions.playSimilar?(onlineTrack)
+        XCTAssertEqual(playedSimilarIDs, [onlineSong.id])
 
         let songMenu = container.songActions(for: .category(.songs))
         let onlineTitles = songMenu.sections(for: onlineSong, goToAlbum: {}).flatMap { $0.map(\.title) }
-        let downloadedTitles = songMenu.sections(for: downloadedSong, goToAlbum: {}).flatMap { $0.map(\.title) }
+        let downloadedTitles = container.songActions(for: .downloadedCategory(.songs))
+            .sections(for: onlineSong, goToAlbum: {}).flatMap { $0.map(\.title) }
         let localTitles = songMenu.sections(for: pureLocalSong, goToAlbum: {}).flatMap { $0.map(\.title) }
         XCTAssertTrue(onlineTitles.contains("播放相似歌曲"))
         XCTAssertTrue(downloadedTitles.contains("播放相似歌曲"))

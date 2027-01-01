@@ -244,50 +244,42 @@ final class AuditAppPlayerTests: XCTestCase {
 
     func testBridgePublishesBothProvidersTogether() {
         let app = AppContainer()
-        let track = makeSong("local")
         let bridge = OnlineBridge(
-            songPreparation: StubDownloadSongPreparer(
-                resolveQueue: { _ in nil },
-                prepareAction: { _ in nil }
-            ),
+            downloads: StubManagedDownloadQuery(),
             accountSongs: StubAccountSongServices(favorite: { _ in nil })
         )
-        XCTAssertEqual(app.resolveQueueDownload(for: track)?.id, track.id)
-        XCTAssertFalse(app.hasSongLibraryActionPreparer)
+        XCTAssertNil(app.onlineBridge.downloads)
         XCTAssertNil(app.onlineBridge.accountSongs)
         app.installOnlineBridge(bridge)
-        XCTAssertNil(app.resolveQueueDownload(for: track))
-        XCTAssertTrue(app.hasSongLibraryActionPreparer)
+        XCTAssertNotNil(app.onlineBridge.downloads)
         XCTAssertNotNil(app.onlineBridge.accountSongs)
     }
 
     func testSongLibraryConfigureServicesRebuildsAlbumIndexAndCatalogAtomically() {
-        let managed = LibrarySongItem(
-            id: "NeteaseDownloads/track.flac", title: "Cloud", artist: "Artist", album: "Cloud Album",
-            albumArtist: "Artist", trackNumber: 1, artwork: .missing
-        )
         let imported = LibrarySongItem(
             id: "Imported/song.flac", title: "Local", artist: "Artist", album: "Local Album",
             albumArtist: "Artist", trackNumber: 1, artwork: .missing
         )
-        let onlineDuplicate = LibrarySongItem(
+        let onlineTrack = LibrarySongItem(
             id: "netease:1:42", title: "Cloud", artist: "Artist", album: "Cloud Album",
-            albumArtist: "Artist", trackNumber: 1, artwork: .missing
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing, onlineAlbumID: 99
         )
-        let library = SongLibrary(songs: [managed, imported])
-        library.replaceOnline([onlineDuplicate])
-        XCTAssertEqual(library.albumIndex.items.count, 2)
-        XCTAssertEqual(library.allSongs.map(\.id), [managed.id, imported.id, onlineDuplicate.id])
+        let backedCloud = LibrarySongItem(
+            id: "netease:1:42", title: "Cloud", artist: "Artist", album: "Cloud Album",
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing, onlineAlbumID: 99
+        )
+        let library = SongLibrary(songs: [imported])
+        library.replaceOnline([onlineTrack])
+        library.replaceOfflineBacked([backedCloud])
+        XCTAssertEqual(library.albumIndex.items.map(\.title), ["Local Album"])
+        XCTAssertEqual(library.allSongs.map(\.id), [imported.id, onlineTrack.id])
 
         library.configureServices(
-            downloads: StubManagedDownloadQuery(
-                isManaged: { $0.id.hasPrefix("NeteaseDownloads/") },
-                fileID: { $0 == onlineDuplicate.id ? managed.id : nil }
-            ),
+            downloads: StubManagedDownloadQuery(),
             favorites: nil
         )
         XCTAssertEqual(library.albumIndex.items.map(\.title), ["Local Album"])
-        XCTAssertEqual(library.allSongs.map(\.id), [managed.id, imported.id])
+        XCTAssertEqual(library.allSongs.map(\.id), [imported.id, onlineTrack.id])
     }
 
     func testLocalLibraryRuntimeResourceResolutionIsOrderIndependent() async throws {

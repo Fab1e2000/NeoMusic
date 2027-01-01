@@ -298,12 +298,10 @@ final class SearchMusicIntegration {
         var song: LibrarySongItem?
         if let value = resource.song {
             let favorite = account.songFavorite(value.id, owner: store?.sessionOwnerID.flatMap(Int64.init)) ?? .unliked
-            if let downloads = account.downloads, downloads.availableFileIDs.contains(value.id),
-               let record = downloads.records[value.id],
-               let local = container.songLibrary.song(id: record.relativePath) {
-                song = favorite.applying(to: local)
+            let id = OnlineSongIdentity.format(ownerID: store?.sessionOwnerID, guestPrefix: "search-guest", song: value.id)
+            if let backed = container.offlineBacking.song(for: id) {
+                song = favorite.applying(to: backed)
             } else {
-                let id = OnlineSongIdentity.format(ownerID: store?.sessionOwnerID, guestPrefix: "search-guest", song: value.id)
                 let coverFileURL: URL? = if case .file(let url) = cover { url } else { nil }
                 let resolvedArtworkURL = value.artworkURL.flatMap { store?.cachedArtwork($0) } ?? coverFileURL
                 var projected = OnlineSongProjector.makeSong(

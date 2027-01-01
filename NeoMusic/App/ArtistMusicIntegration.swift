@@ -648,10 +648,8 @@ import Observation
         }
     }
     func play(_ route: LibraryRoute, song: LibrarySongItem? = nil, shuffled: Bool = false, givesFeedback: Bool = true) {
-        if owner == nil, let song {
-            if let local = container.downloadedSong(for: song) {
-                player.requestPlay([local], startingAt: 0, from: local.album, givesFeedback: givesFeedback)
-            } else if LibraryNetworkAccess.allowOnlineAction() {
+        if owner == nil, song != nil {
+            if LibraryNetworkAccess.allowOnlineAction() {
                 showsLogin = true
             }
             return
@@ -802,12 +800,13 @@ import Observation
             title = detail?.name ?? "艺人"
         }
         let playable = tracks.compactMap { song -> LibrarySongItem? in
-            if song.displaySource.isCatalogGuest { return container.downloadedSong(for: song) }
+            if song.displaySource.isCatalogGuest { return nil }
             return player.canPlayOffline(song) ? song : nil
         }
         if !playable.isEmpty { return (playable, title) }
         let artistID = CatalogRouteIdentity.artistID(id)
-        let local = container.songs.filter { song in
+        let candidates = container.offlineBacking.activeSongs + container.songs
+        let local = candidates.filter { song in
             let matches = route.isCatalogAlbum ? song.onlineAlbumID == id : song.artistReferences.contains { $0.id == artistID }
             return matches && player.canPlayOffline(song)
         }
@@ -849,8 +848,7 @@ import Observation
         }
     }
     private func openSong(_ song: LibrarySongItem, artist: String?, album: Bool, open: @escaping (LibraryRoute) -> Void) {
-        let downloadedID = container.catalog.downloadedOnlineSongID?(song.id)
-        guard song.onlineOwnerID == owner.map(String.init) || downloadedID != nil else { return }
+        guard song.onlineOwnerID == owner.map(String.init) else { return }
         if album, let id = song.onlineAlbumID, id > 0 { open(.album("catalog:album:\(id)")); return }
         if !album {
             if let artist, NeteaseSongPayload.isMissingPlaceholder(artist) { return }
@@ -862,7 +860,7 @@ import Observation
             }
             if artist == nil, NeteaseSongPayload.realText(song.artist) == nil { return }
         }
-        guard let id = song.onlineSongID ?? downloadedID, let store else { return }
+        guard let id = song.onlineSongID, let store else { return }
         let captured = owner
         let revision = store.sessionRevision
         Task {

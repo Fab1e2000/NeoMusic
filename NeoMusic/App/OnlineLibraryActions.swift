@@ -47,20 +47,23 @@ extension AppContainer {
         var actions = songActions(for: route)
         actions.defersQueueNotice = true
         func enqueue(_ song: LibrarySongItem, next: Bool) {
-            guard let selected = resolveQueueDownload(for: song) else {
-                if LibraryNetworkAccess.allowOnlineAction() { toasts.show(.error("文件不可用")) }
+            if OnlineSongIdentity.hasReservedPrefix(song.id) {
+                let hasLocalBacking = offlineBacking.hasBacking(for: song.id)
+                if !hasLocalBacking {
+                    guard LibraryNetworkAccess.allowOnlineAction() else { return }
+                    guard let owner = song.onlineOwnerID,
+                          account.restoredPlaybackIdentity == .signedIn(owner) else { requestLogin(); return }
+                }
+            } else if DownloadMusicIntegration.guestDownloadSongID(song.id) != nil {
+                guard LibraryNetworkAccess.allowOnlineAction() else { return }
+                requestLogin()
                 return
             }
-            if OnlineSongIdentity.hasReservedPrefix(selected.id) || DownloadMusicIntegration.guestDownloadSongID(selected.id) != nil {
-                guard LibraryNetworkAccess.allowOnlineAction() else { return }
-                guard let owner = selected.onlineOwnerID,
-                      account.restoredPlaybackIdentity == .signedIn(owner) else { requestLogin(); return }
-            }
-            if let reason = selected.unavailabilityReason {
+            if let reason = song.unavailabilityReason, !offlineBacking.hasBacking(for: song.id) {
                 toasts.show(.error(reason))
                 return
             }
-            if next { player.insertNext([selected]) } else { player.appendLater([selected]) }
+            if next { player.insertNext([song]) } else { player.appendLater([song]) }
             toasts.show(next ? .playingNext : .addedToQueue)
         }
         actions.playNext = { enqueue($0, next: true) }

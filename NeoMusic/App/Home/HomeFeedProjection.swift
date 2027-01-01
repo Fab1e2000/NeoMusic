@@ -458,16 +458,7 @@ extension HomeMusicIntegration {
         guard let selection = Self.feedPlayback(feed, section: section, item: item) else { return }
         cancelPendingPlayback()
         if LibraryNetworkAccess.isOffline, owner == nil {
-            let localSongs = selection.songs.compactMap { value in
-                container.downloadedSong(for: mapSong(value)).map { (value.id, $0) }
-            }
-            let target = selection.songs[selection.index].id
-            guard let index = localSongs.firstIndex(where: { $0.0 == target }) else {
-                _ = LibraryNetworkAccess.allowOnlineAction()
-                return
-            }
-            player.requestPlay(localSongs.map(\.1), startingAt: index, from: selection.title,
-                               sourceOwnerID: NowPlayingModel.guestSourceOwnerID, givesFeedback: selection.givesFeedback)
+            _ = LibraryNetworkAccess.allowOnlineAction()
             return
         }
         if LibraryNetworkAccess.isOffline {
