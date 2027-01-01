@@ -21,12 +21,24 @@ final class NavigationTests: XCTestCase {
         app.tabBars.buttons["资料库"].tapWhenReady()
         let account = app.buttons["account.open"].firstMatch
         account.tapWhenReady()
-        app.buttons["account.quality"].tapWhenReady()
+        app.buttons["account.player"].tapWhenReady()
+        let autoHideSwitch = app.switches["player.lyricsAutoHide.enabled"].firstMatch
+        autoHideSwitch.assertReady()
+        let autoHideSlider = app.sliders["player.lyricsAutoHide.duration"].firstMatch
+        autoHideSlider.assertReady()
+        let toggleTarget = autoHideSwitch.switches.firstMatch.exists ? autoHideSwitch.switches.firstMatch : autoHideSwitch
+        toggleTarget.tap()
+        XCTAssertTrue(autoHideSlider.waitForNonExistence(timeout: 5))
+        toggleTarget.tap()
+        autoHideSlider.assertReady()
         app.buttons["playback.autoplayMode"].tapWhenReady()
         app.buttons["私人漫游"].assertReady()
         app.buttons["心动模式"].assertReady()
         app.navigationBars["推荐方式"].buttons["BackButton"].tapWhenReady()
-        app.navigationBars["音质与音效"].buttons["BackButton"].tapWhenReady()
+        app.navigationBars["播放器"].buttons["BackButton"].tapWhenReady()
+        app.buttons["account.quality"].tapWhenReady()
+        app.buttons["quality.wifi"].assertReady()
+        app.navigationBars["音频质量"].buttons["BackButton"].tapWhenReady()
         app.buttons["account.close"].tapWhenReady()
         account.tapWhenReady()
         app.buttons["account.cache"].tapWhenReady()
@@ -378,8 +390,11 @@ final class IPadNavigationTests: XCTestCase {
         }
 
         openSidebarAccount()
+        let playerSettings = app.buttons["account.player"]
         let quality = app.buttons["account.quality"]
-        quality.tapWhenReady()
+        playerSettings.tapWhenReady()
+        let autoHideSwitch = app.switches["player.lyricsAutoHide.enabled"].firstMatch
+        autoHideSwitch.assertReady()
         let autoplay = app.buttons["playback.autoplayMode"]
         autoplay.assertReady()
         device.orientation = .portrait
@@ -387,15 +402,19 @@ final class IPadNavigationTests: XCTestCase {
         autoplay.tapWhenReady()
         app.buttons["私人漫游"].assertReady()
         app.navigationBars["推荐方式"].buttons["BackButton"].tapWhenReady()
-        app.navigationBars["音质与音效"].buttons["BackButton"].tapWhenReady()
+        app.navigationBars["播放器"].buttons["BackButton"].tapWhenReady()
+        quality.tapWhenReady()
+        app.buttons["quality.wifi"].assertReady()
+        app.navigationBars["音频质量"].buttons["BackButton"].tapWhenReady()
         app.buttons["account.close"].tapWhenReady()
-        XCTAssertTrue(quality.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(playerSettings.waitForNonExistence(timeout: 5))
         device.orientation = .landscapeLeft
         XCTAssertTrue(app.waitForFrame { $0.width > $0.height })
         openSidebarAccount()
+        playerSettings.assertReady()
         quality.assertReady()
         app.buttons["account.close"].tapWhenReady()
-        XCTAssertTrue(quality.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(playerSettings.waitForNonExistence(timeout: 5))
     }
 
     func testNewPlaylistFromSidebarAndToolbarAcceptsInput() throws {

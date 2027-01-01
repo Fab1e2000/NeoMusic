@@ -26,9 +26,22 @@ enum AppDefaultsKey {
     static let onlineAudioCacheCellular = "playback.onlineCache.cellular"
     static let immersiveModeEnabled = "appearance.immersiveModeEnabled"
     static let amllLyricsEnabled = "lyrics.amll.enabled"
+    static let lyricsControlsAutoHideEnabled = "player.lyricsControlsAutoHide.enabled"
+    static let lyricsControlsAutoHideDuration = "player.lyricsControlsAutoHide.duration"
     static let cachedDeveloperMessage = "account.developerMessage.cache.v1"
 
     static func onlineSearchHistory(owner: String) -> String {
         "search.history.\(owner).online"
+    }
+}
+
+enum LyricsControlsAutoHideSettings {
+    static let defaultEnabled = true
+    static let defaultDuration: Double = 4
+    static let durationRange: ClosedRange<Double> = 2...15
+
+    static func clampedDuration(_ seconds: Double) -> Double {
+        guard seconds.isFinite else { return defaultDuration }
+        return min(max(seconds.rounded(), durationRange.lowerBound), durationRange.upperBound)
     }
 }

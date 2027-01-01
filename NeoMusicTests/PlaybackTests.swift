@@ -395,6 +395,18 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(model.crossfadeDuration, 4)
     }
 
+    func testLyricsControlsAutoHideSettingsDefaultsAndClamping() {
+        XCTAssertTrue(LyricsControlsAutoHideSettings.defaultEnabled)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.defaultDuration, 4)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.durationRange, 2...15)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.clampedDuration(0), 2)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.clampedDuration(1.4), 2)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.clampedDuration(6.6), 7)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.clampedDuration(99), 15)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.clampedDuration(.nan), 4)
+        XCTAssertEqual(LyricsControlsAutoHideSettings.clampedDuration(.infinity), 4)
+    }
+
     func testRetryCurrentPlaybackNearEndOfTrackRestartsFromZero() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

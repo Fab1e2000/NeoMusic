@@ -14,6 +14,7 @@ struct PlayerPopup: ViewModifier {
     @State private var cache = PlayerPresentationCache()
     @Environment(\.artworkLoadAction) private var loadArtwork
     @Environment(\.immersiveCollectionDetailEnabled) private var immersiveModeEnabled
+    @Environment(\.lyricsControlsAutoHidePolicy) private var lyricsControlsAutoHidePolicy
     @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerState.self) private var player
 
@@ -42,6 +43,7 @@ struct PlayerPopup: ViewModifier {
                 PlayerNowPlayingHostView(onDismiss: dismiss, isActive: active,
                                          onPresentationColorSchemeChange: onPresentationColorSchemeChange)
                     .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
+                    .environment(\.lyricsControlsAutoHidePolicy, lyricsControlsAutoHidePolicy)
                     .modifier(OptionalPlayerToastModifier(toasts: active ? toasts : nil, openRoute: openToastRoute))
             })
     }

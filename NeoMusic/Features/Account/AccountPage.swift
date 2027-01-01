@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum AccountRoute: Hashable {
-    case settings, login, quality, cache, tabs, developerMessage, checkUpdates
+    case settings, login, player, quality, cache, tabs, developerMessage, checkUpdates
 }
 
 struct AccountPage: View {
@@ -15,9 +15,7 @@ struct AccountPage: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(PlaylistLibrary.self) private var playlistLibrary: PlaylistLibrary?
-    @Environment(PlayerLyricsController.self) private var lyricsController: PlayerLyricsController?
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
-    @AppStorage(AppDefaultsKey.amllLyricsEnabled) private var amllLyricsEnabled = false
     @AppStorage(AppTabOrder.storageKey) private var storedTabOrder = AppTabOrder.defaultRaw
     @AppStorage(AppTabOrder.hiddenKey) private var storedTabHidden: String?
     @State private var path: [AccountRoute]
@@ -50,11 +48,19 @@ struct AccountPage: View {
                     }
                 }
 
-                if let music = account.music {
-                    Section("播放与音频") {
+                Section("播放与音频") {
+                    NavigationLink(value: AccountRoute.player) {
+                        SettingsRowLabel(
+                            title: "播放器",
+                            systemImage: "play.circle"
+                        )
+                    }
+                    .accessibilityIdentifier("account.player")
+
+                    if let music = account.music {
                         NavigationLink(value: AccountRoute.quality) {
                             SettingsRowLabel(
-                                title: "音质与音效",
+                                title: "音频质量",
                                 systemImage: "waveform",
                                 detail: music.playbackQuality.title
                             )
@@ -70,20 +76,6 @@ struct AccountPage: View {
                         }
                         .accessibilityIdentifier("account.cache")
                     }
-                }
-
-                Section {
-                    Toggle(isOn: $amllLyricsEnabled) {
-                        SettingsRowLabel(
-                            title: "AMLL 逐词歌词库",
-                            systemImage: "quote.bubble"
-                        )
-                    }
-                    .accessibilityIdentifier("account.amllLyrics")
-                } header: {
-                    Text("歌词")
-                } footer: {
-                    Text("开启后优先使用网易云官方逐词歌词；未提供时自动从开源 AMLL 词库匹配逐词歌词，未命中则回退普通歌词。")
                 }
 
                 Section {
@@ -151,6 +143,8 @@ struct AccountPage: View {
             }
             .navigationDestination(for: AccountRoute.self) { route in
                 switch route {
+                case .player:
+                    PlayerSettingsPage()
                 case .quality:
                     if let music = account.music { MusicQualitySettingsPage(music: music, downloads: account.downloads) }
                 case .cache:
@@ -200,9 +194,6 @@ struct AccountPage: View {
         .onChange(of: account.profile?.userID) { previous, current in
             if previous != nil, current == nil, path.last != .login { path.removeAll() }
         }
-        .onChange(of: amllLyricsEnabled) { _, _ in
-            Task { await lyricsController?.invalidateRemoteLyrics() }
-        }
     }
 
     private var immersiveModeDescription: String {
@@ -229,6 +220,7 @@ struct AccountPage: View {
         switch route {
         case .settings: "settings"
         case .login: "login"
+        case .player: "player"
         case .quality: "quality"
         case .cache: "cache"
         case .tabs: "tabs"

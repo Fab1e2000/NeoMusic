@@ -46,6 +46,8 @@ struct AppShell<Library: View>: View {
     @Environment(\.searchMusicIntegration) private var search
     @Environment(NeteaseAccount.self) private var account
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
+    @AppStorage(AppDefaultsKey.lyricsControlsAutoHideEnabled) private var lyricsControlsAutoHideEnabled = LyricsControlsAutoHideSettings.defaultEnabled
+    @AppStorage(AppDefaultsKey.lyricsControlsAutoHideDuration) private var lyricsControlsAutoHideDuration = LyricsControlsAutoHideSettings.defaultDuration
     private var detailNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .library) }
     private var playlistFolderTabItems: [AppTabFolder] {
         playlistLibrary.folders.compactMap { folder in
@@ -224,6 +226,13 @@ struct AppShell<Library: View>: View {
             .environment(playlistLibrary)
             .environment(\.libraryToastCenter, toasts)
             .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
+            .environment(
+                \.lyricsControlsAutoHidePolicy,
+                LyricsControlsAutoHidePolicy(
+                    isEnabled: lyricsControlsAutoHideEnabled,
+                    duration: LyricsControlsAutoHideSettings.clampedDuration(lyricsControlsAutoHideDuration)
+                )
+            )
             .onChange(of: immersiveModeEnabled) { _, _ in
                 nowPlaying?.updateNowPlaying()
             }
