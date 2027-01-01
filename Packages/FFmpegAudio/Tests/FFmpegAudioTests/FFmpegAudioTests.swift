@@ -305,9 +305,9 @@ final class FFmpegAudioTests: XCTestCase {
     }
 
     func testGaplessSampleAccurateSineContinuityAcrossStreamBoundary() throws {
-        let sampleRate = 44_100
-        let track1Frames = 22_277 // intentionally unaligned to 512-frame slices (22277 % 512 == 261)
-        let track2Frames = 22_050
+        let sampleRate = Int(FFmpegStreamPlayer.defaultSampleRate)
+        let track1Frames = 24_325 // intentionally unaligned to 512-frame slices (24325 % 512 == 261)
+        let track2Frames = 24_000
         let freq = 440.0
 
         func idealSample(_ index: Int) -> Float {
@@ -355,6 +355,9 @@ final class FFmpegAudioTests: XCTestCase {
         let player1 = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
         let player2 = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
         defer { player1.stop(); player2.stop() }
+        XCTAssertEqual(player1.sampleRate, 48_000)
+        XCTAssertEqual(player1.renderAudioFormat.sampleRate, 48_000)
+        XCTAssertEqual(player2.renderAudioFormat.sampleRate, 48_000)
 
         player1.play(url: server1.url, initialPosition: 0, startPlaying: true)
         player2.play(url: server2.url, initialPosition: 0, startPlaying: false)
@@ -604,6 +607,8 @@ final class FFmpegAudioTests: XCTestCase {
             channelMixMode: .fourChannelSingAlong(initialVocalLevel: 0.0)
         )
         defer { player.stop() }
+        XCTAssertEqual(player.sampleRate, 48_000)
+        XCTAssertEqual(player.renderAudioFormat.sampleRate, 48_000)
         XCTAssertEqual(player.renderAudioFormat.channelCount, 2)
 
         player.play(url: wavURL, initialPosition: 0, startPlaying: true)
@@ -714,7 +719,8 @@ final class FFmpegAudioTests: XCTestCase {
             }
             wait(for: [finishedExp], timeout: 3.0)
             XCTAssertNil(box.error, "\(testCase.name) reported error while draining")
-            XCTAssertGreaterThan(Double(renderedFrames) / 44_100.0, testCase.minRenderedSeconds, "\(testCase.name) rendered too little audio")
+            XCTAssertEqual(player.renderAudioFormat.sampleRate, 48_000)
+            XCTAssertGreaterThan(Double(renderedFrames) / player.renderAudioFormat.sampleRate, testCase.minRenderedSeconds, "\(testCase.name) rendered too little audio")
         }
     }
 
@@ -762,6 +768,8 @@ final class FFmpegAudioTests: XCTestCase {
         XCTAssertEqual(player.state, .playing)
         XCTAssertNil(box.error)
 
+        let outputRate = player.renderAudioFormat.sampleRate
+        XCTAssertEqual(outputRate, 48_000)
         let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 4096))
         pcm.frameLength = 4096
         var renderedFrames = 0
@@ -772,7 +780,7 @@ final class FFmpegAudioTests: XCTestCase {
             XCTAssertEqual(player.renderExternal(inNumberFrames: 4096, ioData: pcm.mutableAudioBufferList), noErr)
             if before > 0 { renderedFrames += 4096 }
             if server.requestCount >= 2 && before > 0.5 && box.error == nil {
-                if !saw403WhileStillPlaying && server.completedRequestCount >= 2 && renderedFrames > 7 * sampleRate {
+                if !saw403WhileStillPlaying && server.completedRequestCount >= 2 && Double(renderedFrames) / outputRate > 7.0 {
                     Thread.sleep(forTimeInterval: 0.07)
                     saw403WhileStillPlaying = true
                     player.pause()
@@ -789,7 +797,7 @@ final class FFmpegAudioTests: XCTestCase {
         wait(for: [errorExp], timeout: 3.0)
         XCTAssertNotNil(box.error)
         XCTAssertTrue(saw403WhileStillPlaying, "Mid-stream HTTP error must wait for buffered PCM to drain instead of cutting off immediately")
-        XCTAssertGreaterThan(Double(renderedFrames) / Double(sampleRate), 7.5, "All ~8.7s of the first valid chunk must play before erroring")
+        XCTAssertGreaterThan(Double(renderedFrames) / outputRate, 7.5, "All ~8.7s of the first valid chunk must play before erroring")
     }
 
     func testTruncatedFLACCannotFinishAsACompleteTrack() throws {
@@ -879,6 +887,444 @@ final class FFmpegAudioTests: XCTestCase {
         }
         XCTAssertEqual(readCount, 4096, "ChunkedHTTPMediaSource must recover after 3 consecutive transient drops")
         XCTAssertEqual(Data(scratch), payload[firstChunkLimit..<(firstChunkLimit + 4096)])
+    }
+
+    // MARK: - 48 kHz Sample Rate Alignment & Edge-Case Tests
+
+    private static func makeFloatWAV(
+        sampleRate: UInt32,
+        channels: UInt16,
+        frameCount: Int,
+        generator: (_ frame: Int, _ channel: Int) -> Float
+    ) -> Data {
+        let blockAlign = channels * 4
+        let byteRate = sampleRate * UInt32(blockAlign)
+        let dataBytes = UInt32(frameCount * Int(blockAlign))
+        var wav = Data(capacity: 44 + Int(dataBytes))
+        func appendLE32(_ v: UInt32) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 4)) }
+        func appendLE16(_ v: UInt16) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 2)) }
+        wav.append(contentsOf: "RIFF".utf8)
+        appendLE32(36 + dataBytes)
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        appendLE32(16)
+        appendLE16(3) // IEEE float
+        appendLE16(channels)
+        appendLE32(sampleRate)
+        appendLE32(byteRate)
+        appendLE16(blockAlign)
+        appendLE16(32)
+        wav.append(contentsOf: "data".utf8)
+        appendLE32(dataBytes)
+
+        var samples = [Float](repeating: 0, count: frameCount * Int(channels))
+        for frame in 0..<frameCount {
+            let base = frame * Int(channels)
+            for ch in 0..<Int(channels) {
+                samples[base + ch] = generator(frame, ch)
+            }
+        }
+        samples.withUnsafeBufferPointer { ptr in
+            wav.append(UnsafeBufferPointer(
+                start: UnsafeRawPointer(ptr.baseAddress!).assumingMemoryBound(to: UInt8.self),
+                count: ptr.count * MemoryLayout<Float>.size
+            ))
+        }
+        return wav
+    }
+
+    private static func goertzelMagnitude(samples: [Float], targetFrequency: Double, sampleRate: Double) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        let omega = 2.0 * Double.pi * targetFrequency / sampleRate
+        let coeff = 2.0 * cos(omega)
+        var q0 = 0.0
+        var q1 = 0.0
+        var q2 = 0.0
+        for s in samples {
+            q0 = coeff * q1 - q2 + Double(s)
+            q2 = q1
+            q1 = q0
+        }
+        let real = q1 - q2 * cos(omega)
+        let imag = q2 * sin(omega)
+        return 2.0 * hypot(real, imag) / Double(samples.count)
+    }
+
+    func testSampleRateDefaultParameterizationAndInvalidFallback() throws {
+        let defaultPlayer = FFmpegStreamPlayer()
+        defer { defaultPlayer.stop() }
+        XCTAssertEqual(FFmpegStreamPlayer.defaultSampleRate, 48_000)
+        XCTAssertEqual(defaultPlayer.sampleRate, 48_000)
+        XCTAssertEqual(defaultPlayer.renderAudioFormat.sampleRate, 48_000)
+        XCTAssertEqual(defaultPlayer.renderAudioFormat.channelCount, 2)
+
+        for invalidRate in [0.0, -48_000.0, 1_000.0, 1_000_000.0, Double.nan, Double.infinity] {
+            let player = FFmpegStreamPlayer(sampleRate: invalidRate)
+            defer { player.stop() }
+            XCTAssertEqual(player.sampleRate, 48_000, "Invalid rate \(invalidRate) must fall back to 48 kHz")
+            XCTAssertEqual(player.renderAudioFormat.sampleRate, 48_000)
+        }
+
+        // Verify arbitrary valid output sample rates remain independently testable.
+        let wavData = Self.makeFloatWAV(sampleRate: 48_000, channels: 2, frameCount: 48_000) { frame, _ in
+            Float(0.5 * sin(2.0 * Double.pi * 1000.0 * Double(frame) / 48_000.0))
+        }
+        let wavURL = URL.temporaryDirectory.appendingPathComponent("ParamRate-\(UUID().uuidString).wav")
+        try wavData.write(to: wavURL)
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        for configuredRate in [44_100.0, 48_000.0, 96_000.0] {
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 2, startupBufferSeconds: 0.05, sampleRate: configuredRate)
+            defer { player.stop() }
+            XCTAssertEqual(player.sampleRate, configuredRate)
+            XCTAssertEqual(player.renderAudioFormat.sampleRate, configuredRate)
+
+            let finishedExp = expectation(description: "Finished at \(configuredRate) Hz")
+            player.onFinished = { _ in finishedExp.fulfill() }
+            player.play(url: wavURL, initialPosition: 0, startPlaying: true)
+
+            let eofDeadline = Date().addingTimeInterval(3.0)
+            while !player.hasReachedEOF && Date() < eofDeadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertTrue(player.hasReachedEOF)
+            XCTAssertEqual(player.bufferedDuration, 1.0, accuracy: 0.03)
+
+            let chunkFrames: AVAudioFrameCount = 1024
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: chunkFrames))
+            pcm.frameLength = chunkFrames
+            var leftSamples: [Float] = []
+            for _ in 0..<200 {
+                if player.state == .stopped { break }
+                XCTAssertEqual(player.renderExternal(inNumberFrames: chunkFrames, ioData: pcm.mutableAudioBufferList), noErr)
+                let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+                for i in 0..<Int(chunkFrames) {
+                    leftSamples.append(ptr[i * 2])
+                }
+            }
+            wait(for: [finishedExp], timeout: 3.0)
+
+            let midWindow = Array(leftSamples.dropFirst(2048).prefix(4096))
+            let mag1k = Self.goertzelMagnitude(samples: midWindow, targetFrequency: 1000.0, sampleRate: configuredRate)
+            XCTAssertGreaterThan(mag1k, 0.4, "1 kHz tone must remain accurate at configured output rate \(configuredRate) Hz")
+            XCTAssertEqual(player.progress, 1.0, accuracy: 0.05)
+        }
+    }
+
+    func testCrossSampleRateResamplingTo48kHzPreservesFrequencyPTSAndSeek() throws {
+        for inputRate: UInt32 in [44_100, 48_000, 96_000] {
+            let durationSeconds = 2.5
+            let frameCount = Int(Double(inputRate) * durationSeconds)
+            let wavData = Self.makeFloatWAV(sampleRate: inputRate, channels: 2, frameCount: frameCount) { frame, _ in
+                let t = Double(frame) / Double(inputRate)
+                let base = 0.45 * sin(2.0 * Double.pi * 1000.0 * t)
+                // For 96 kHz input, superimpose 22.2 kHz (above 44.1 kHz Nyquist 22.05 kHz, below 48 kHz Nyquist 24 kHz)
+                // to verify the 44.1 kHz intermediate bottleneck is eliminated.
+                let ultrasonic = inputRate == 96_000 ? 0.25 * sin(2.0 * Double.pi * 22_200.0 * t) : 0.0
+                return Float(base + ultrasonic)
+            }
+            let server = try LocalRangeHTTPServer(data: wavData)
+            defer { server.stop() }
+
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+            defer { player.stop() }
+            XCTAssertEqual(player.sampleRate, 48_000)
+            XCTAssertEqual(player.renderAudioFormat.sampleRate, 48_000)
+
+            let box = TestStateBox()
+            player.onError = { err in box.error = err }
+            player.play(url: server.url, initialPosition: 0, startPlaying: true)
+
+            let readyDeadline = Date().addingTimeInterval(4.0)
+            while (player.state != .playing || player.bufferedDuration < 0.5) && box.error == nil && Date() < readyDeadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertNil(box.error)
+            XCTAssertEqual(player.duration, durationSeconds, accuracy: 0.02)
+
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 4096))
+            pcm.frameLength = 4096
+            XCTAssertEqual(player.renderExternal(inNumberFrames: 4096, ioData: pcm.mutableAudioBufferList), noErr)
+            let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+            let left = (0..<4096).map { ptr[$0 * 2] }
+            let analysisSlice = Array(left.dropFirst(256))
+
+            let mag1k = Self.goertzelMagnitude(samples: analysisSlice, targetFrequency: 1000.0, sampleRate: 48_000)
+            let magShifted = Self.goertzelMagnitude(samples: analysisSlice, targetFrequency: 1000.0 * 44_100.0 / 48_000.0, sampleRate: 48_000)
+            XCTAssertGreaterThan(mag1k, 0.35, "Input \(inputRate) Hz must preserve 1 kHz frequency at 48 kHz output")
+            XCTAssertLessThan(magShifted, 0.05, "Input \(inputRate) Hz must not suffer 44.1/48 pitch shift")
+
+            if inputRate == 96_000 {
+                let mag22200 = Self.goertzelMagnitude(samples: analysisSlice, targetFrequency: 22_200.0, sampleRate: 48_000)
+                XCTAssertGreaterThan(mag22200, 0.15, "96 kHz -> 48 kHz must retain 22.2 kHz content above 44.1 kHz Nyquist")
+            }
+
+            // Seek to 1.25s and confirm PTS and rendered signal at 48 kHz.
+            let seekTarget = 1.25
+            player.seek(to: seekTarget, resumeAfterSeek: true)
+            let seekDeadline = Date().addingTimeInterval(3.0)
+            while (player.isSeeking || player.state != .playing || player.bufferedDuration < 0.15) && box.error == nil && Date() < seekDeadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertNil(box.error)
+            XCTAssertFalse(player.isSeeking)
+            XCTAssertEqual(player.renderExternal(inNumberFrames: 4096, ioData: pcm.mutableAudioBufferList), noErr)
+            let expectedAfterChunk = seekTarget + 4096.0 / 48_000.0
+            XCTAssertEqual(player.progress, expectedAfterChunk, accuracy: 0.05, "PTS after seek for \(inputRate) Hz input must align at 48 kHz")
+            let postSeekLeft = Array((0..<4096).map { ptr[$0 * 2] }.dropFirst(256))
+            XCTAssertGreaterThan(Self.goertzelMagnitude(samples: postSeekLeft, targetFrequency: 1000.0, sampleRate: 48_000), 0.35)
+        }
+    }
+
+    func testShortTrackRingBufferWrapAndLeadingTrailingSilenceAt48kHz() throws {
+        // 1. Ultra-short tracks (< startupBufferFrames and < seekReadyFrames) across 44.1k / 48k / 96k.
+        for inputRate: UInt32 in [44_100, 48_000, 96_000] {
+            let shortFrames = Int(Double(inputRate) * 0.04)
+            let wavData = Self.makeFloatWAV(sampleRate: inputRate, channels: 2, frameCount: shortFrames) { frame, _ in
+                Float(0.5 * sin(2.0 * Double.pi * 660.0 * Double(frame) / Double(inputRate)))
+            }
+            let url = URL.temporaryDirectory.appendingPathComponent("Short-\(inputRate)-\(UUID().uuidString).wav")
+            try wavData.write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 2, startupBufferSeconds: 0.15)
+            defer { player.stop() }
+            let box = TestStateBox()
+            let finishedExp = expectation(description: "Ultra-short \(inputRate) Hz finishes")
+            player.onError = { box.error = $0 }
+            player.onFinished = { _ in finishedExp.fulfill() }
+            player.play(url: url, initialPosition: 0, startPlaying: true)
+
+            let deadline = Date().addingTimeInterval(3.0)
+            while (!player.hasReachedEOF || player.state == .buffering) && box.error == nil && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertNil(box.error)
+            XCTAssertTrue(player.hasReachedEOF)
+            XCTAssertEqual(player.state, .playing)
+
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 4096))
+            pcm.frameLength = 4096
+            XCTAssertEqual(player.renderExternal(inNumberFrames: 4096, ioData: pcm.mutableAudioBufferList), noErr)
+            let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+            let peak = (0..<4096).reduce(Float(0)) { max($0, abs(ptr[$1 * 2])) }
+            XCTAssertGreaterThan(peak, 0.25, "Ultra-short \(inputRate) Hz track must render audible PCM")
+            wait(for: [finishedExp], timeout: 3.0)
+            XCTAssertNil(box.error)
+        }
+
+        // 2. Leading & trailing silence preservation across 44.1k / 48k / 96k.
+        for inputRate: UInt32 in [44_100, 48_000, 96_000] {
+            let leadFrames = Int(Double(inputRate) * 0.35)
+            let toneFrames = Int(Double(inputRate) * 0.50)
+            let tailFrames = Int(Double(inputRate) * 0.35)
+            let totalFrames = leadFrames + toneFrames + tailFrames
+            let wavData = Self.makeFloatWAV(sampleRate: inputRate, channels: 2, frameCount: totalFrames) { frame, _ in
+                guard frame >= leadFrames && frame < leadFrames + toneFrames else { return 0 }
+                return Float(0.5 * sin(2.0 * Double.pi * 880.0 * Double(frame) / Double(inputRate)))
+            }
+            let url = URL.temporaryDirectory.appendingPathComponent("Silence-\(inputRate)-\(UUID().uuidString).wav")
+            try wavData.write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+            defer { player.stop() }
+            let box = TestStateBox()
+            let finishedExp = expectation(description: "Silence-padded \(inputRate) Hz finishes")
+            player.onError = { box.error = $0 }
+            player.onFinished = { _ in finishedExp.fulfill() }
+            player.play(url: url, initialPosition: 0, startPlaying: true)
+
+            let eofDeadline = Date().addingTimeInterval(3.0)
+            while !player.hasReachedEOF && box.error == nil && Date() < eofDeadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertNil(box.error)
+            XCTAssertTrue(player.hasReachedEOF)
+
+            let chunk: AVAudioFrameCount = 512
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: chunk))
+            pcm.frameLength = chunk
+            var renderedLeft: [Float] = []
+            for _ in 0..<200 {
+                if player.state == .stopped { break }
+                XCTAssertEqual(player.renderExternal(inNumberFrames: chunk, ioData: pcm.mutableAudioBufferList), noErr)
+                let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+                for i in 0..<Int(chunk) { renderedLeft.append(ptr[i * 2]) }
+            }
+            wait(for: [finishedExp], timeout: 3.0)
+            XCTAssertNil(box.error)
+
+            let expectedTotal48k = Int(1.2 * 48_000.0)
+            XCTAssertGreaterThanOrEqual(renderedLeft.count, expectedTotal48k - 512)
+            let leadPeak = renderedLeft[0..<12_000].reduce(Float(0)) { max($0, abs($1)) }
+            let midPeak = renderedLeft[20_000..<36_000].reduce(Float(0)) { max($0, abs($1)) }
+            let tailStart = min(renderedLeft.count - 1, 46_000)
+            let tailEnd = min(renderedLeft.count, 56_000)
+            let tailPeak = renderedLeft[tailStart..<tailEnd].reduce(Float(0)) { max($0, abs($1)) }
+            XCTAssertLessThan(leadPeak, 0.001, "Leading silence must stay silent at \(inputRate) Hz -> 48 kHz")
+            XCTAssertGreaterThan(midPeak, 0.35, "Middle tone must remain audible at \(inputRate) Hz -> 48 kHz")
+            XCTAssertLessThan(tailPeak, 0.001, "Trailing silence must stay silent at \(inputRate) Hz -> 48 kHz")
+        }
+
+        // 3. Long relative to ring buffer: 2.5s 96 kHz stream through a 0.5s 48 kHz ring buffer (5x wrap).
+        let wrapFrames = 96_000 * 5 / 2
+        let wrapData = Self.makeFloatWAV(sampleRate: 96_000, channels: 2, frameCount: wrapFrames) { frame, _ in
+            Float(0.4 * sin(2.0 * Double.pi * 500.0 * Double(frame) / 96_000.0))
+        }
+        let wrapServer = try LocalRangeHTTPServer(data: wrapData)
+        defer { wrapServer.stop() }
+
+        let wrapPlayer = FFmpegStreamPlayer(bufferSizeInSeconds: 0.5, startupBufferSeconds: 0.1)
+        defer { wrapPlayer.stop() }
+        let wrapBox = TestStateBox()
+        let wrapFinished = expectation(description: "Ring-buffer-wrapped 48 kHz stream finishes")
+        wrapPlayer.onError = { wrapBox.error = $0 }
+        wrapPlayer.onFinished = { _ in wrapFinished.fulfill() }
+        wrapPlayer.play(url: wrapServer.url, initialPosition: 0, startPlaying: true)
+
+        let startDeadline = Date().addingTimeInterval(3.0)
+        while wrapPlayer.state != .playing && wrapBox.error == nil && Date() < startDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertNil(wrapBox.error)
+
+        let wrapChunk: AVAudioFrameCount = 1024
+        let wrapPCM = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: wrapPlayer.renderAudioFormat, frameCapacity: wrapChunk))
+        wrapPCM.frameLength = wrapChunk
+        var prevPTS = 0.0
+        var consumedSeconds = 0.0
+        var audibleChunks = 0
+        let drainDeadline = Date().addingTimeInterval(6.0)
+        while wrapPlayer.state != .stopped && wrapBox.error == nil && Date() < drainDeadline {
+            let beforePTS = wrapPlayer.progress
+            XCTAssertEqual(wrapPlayer.renderExternal(inNumberFrames: wrapChunk, ioData: wrapPCM.mutableAudioBufferList), noErr)
+            let curPTS = wrapPlayer.progress
+            let delta = curPTS - beforePTS
+            if delta > 0 {
+                XCTAssertGreaterThanOrEqual(curPTS + 0.001, prevPTS, "PTS must advance monotonically across ring wraps")
+                consumedSeconds += delta
+                prevPTS = curPTS
+                let ptr = wrapPCM.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+                let chunkPeak = (0..<Int(wrapChunk)).reduce(Float(0)) { max($0, abs(ptr[$1 * 2])) }
+                if chunkPeak > 0.1 { audibleChunks += 1 }
+            } else {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+        }
+        wait(for: [wrapFinished], timeout: 3.0)
+        XCTAssertNil(wrapBox.error)
+        XCTAssertEqual(consumedSeconds, 2.5, accuracy: 0.06)
+        XCTAssertGreaterThanOrEqual(audibleChunks, 100, "Must render continuous audible PCM across 5 ring-buffer wraps")
+        XCTAssertEqual(wrapPlayer.progress, 2.5, accuracy: 0.05)
+    }
+
+    func testMidPlaybackInterruptRapidSeeksAndPauseResumeAt48kHz() throws {
+        let wavData = Self.makeFloatWAV(sampleRate: 96_000, channels: 2, frameCount: 96_000 * 4) { frame, _ in
+            Float(0.45 * sin(2.0 * Double.pi * 750.0 * Double(frame) / 96_000.0))
+        }
+        let server = try LocalRangeHTTPServer(data: wavData, latencyMs: 15)
+        defer { server.stop() }
+
+        let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+        defer { player.stop() }
+        let box = TestStateBox()
+        player.onError = { box.error = $0 }
+        player.play(url: server.url, initialPosition: 0, startPlaying: true)
+
+        // Rapid mid-buffer / mid-play seek storm + pause/resume toggles.
+        Thread.sleep(forTimeInterval: 0.02)
+        player.seek(to: 0.8, resumeAfterSeek: true)
+        player.pause()
+        player.seek(to: 2.4, resumeAfterSeek: false)
+        player.resume()
+        player.seek(to: 1.5, resumeAfterSeek: true)
+        player.pause()
+        player.resume()
+        let finalTarget = 3.0
+        player.seek(to: finalTarget, resumeAfterSeek: true)
+
+        let settleDeadline = Date().addingTimeInterval(5.0)
+        while (player.isSeeking || player.state != .playing || player.bufferedDuration < 0.15) && box.error == nil && Date() < settleDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertNil(box.error)
+        XCTAssertFalse(player.isSeeking)
+        XCTAssertEqual(player.state, .playing)
+
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 2048))
+        pcm.frameLength = 2048
+        XCTAssertEqual(player.renderExternal(inNumberFrames: 2048, ioData: pcm.mutableAudioBufferList), noErr)
+        let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+        let peak = (0..<2048).reduce(Float(0)) { max($0, abs(ptr[$1 * 2])) }
+        XCTAssertGreaterThan(peak, 0.3, "Audio must render cleanly after rapid seek and pause/resume storm")
+        XCTAssertEqual(player.progress, finalTarget + 2048.0 / 48_000.0, accuracy: 0.08)
+    }
+
+    func testFourChannelSingAlongCrossSampleRateAt48kHz() throws {
+        for inputRate: UInt32 in [44_100, 48_000, 96_000] {
+            let frames = Int(inputRate) * 2
+            let wavData = Self.makeFloatWAV(sampleRate: inputRate, channels: 4, frameCount: frames) { _, ch in
+                switch ch {
+                case 0, 1: return 0.4 // accL, accR
+                default: return 0.3   // vocL, vocR
+                }
+            }
+            let wavURL = URL.temporaryDirectory.appendingPathComponent("Sing4Ch-\(inputRate)-\(UUID().uuidString).wav")
+            try wavData.write(to: wavURL)
+            defer { try? FileManager.default.removeItem(at: wavURL) }
+
+            let player = FFmpegStreamPlayer(
+                bufferSizeInSeconds: 4,
+                startupBufferSeconds: 0.1,
+                channelMixMode: .fourChannelSingAlong(initialVocalLevel: 0.0)
+            )
+            defer { player.stop() }
+            XCTAssertEqual(player.sampleRate, 48_000)
+            XCTAssertEqual(player.renderAudioFormat.sampleRate, 48_000)
+            XCTAssertEqual(player.renderAudioFormat.channelCount, 2)
+
+            player.play(url: wavURL, initialPosition: 0, startPlaying: true)
+            let waitForBuffer: (Double) -> Void = { minSeconds in
+                let deadline = Date().addingTimeInterval(3.0)
+                while (player.isSeeking || player.bufferedDuration < minSeconds) && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+            }
+            waitForBuffer(0.25)
+
+            func renderTailPair(frames: AVAudioFrameCount = 4096) -> (Float, Float) {
+                let pcm = AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: frames)!
+                pcm.frameLength = frames
+                XCTAssertEqual(player.renderExternal(inNumberFrames: frames, ioData: pcm.mutableAudioBufferList), noErr)
+                let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+                let last = (Int(frames) - 1) * 2
+                return (ptr[last], ptr[last + 1])
+            }
+
+            let (l0, r0) = renderTailPair()
+            XCTAssertEqual(l0, 0.4, accuracy: 0.002, "0% vocal mix failed for \(inputRate) Hz 4ch input")
+            XCTAssertEqual(r0, 0.4, accuracy: 0.002)
+
+            player.vocalVolume = 0.5
+            let (l5, r5) = renderTailPair()
+            XCTAssertEqual(l5, 0.55, accuracy: 0.002, "50% vocal mix failed for \(inputRate) Hz 4ch input")
+            XCTAssertEqual(r5, 0.55, accuracy: 0.002)
+
+            player.vocalVolume = 1.0
+            let (l1, r1) = renderTailPair()
+            XCTAssertEqual(l1, 0.7, accuracy: 0.002, "100% vocal mix failed for \(inputRate) Hz 4ch input")
+            XCTAssertEqual(r1, 0.7, accuracy: 0.002)
+
+            // Pause, seek mid-playback, resume, and verify PTS + mix remain intact at 48 kHz.
+            player.pause()
+            player.seek(to: 0.75, resumeAfterSeek: true)
+            waitForBuffer(0.2)
+            XCTAssertFalse(player.isSeeking)
+            let (ls, rs) = renderTailPair()
+            XCTAssertEqual(ls, 0.7, accuracy: 0.002)
+            XCTAssertEqual(rs, 0.7, accuracy: 0.002)
+            XCTAssertEqual(player.progress, 0.75 + 4096.0 / 48_000.0, accuracy: 0.08)
+        }
     }
 }
 

@@ -1948,4 +1948,292 @@ extension SpatialAudioOutputTests {
             XCTAssertTrue(result.4)
         }
     }
+
+    // MARK: - Phase 3a: StreamingPlaybackDeck 48 kHz Base Alignment Regression Tests
+
+    private func makeCustomToneWAV(
+        in dir: URL,
+        name: String,
+        sampleRate: UInt32,
+        channels: UInt16,
+        frameCount: Int,
+        generator: (_ frame: Int, _ channel: Int) -> Float
+    ) throws -> URL {
+        let url = dir.appendingPathComponent(name)
+        let blockAlign = Int(channels) * 4
+        let byteRate = sampleRate * UInt32(blockAlign)
+        let dataBytes = UInt32(frameCount * blockAlign)
+        var data = Data(capacity: 44 + Int(dataBytes))
+        data.append(Data("RIFF".utf8))
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        data.append(Data(bytes: &chunkSize, count: 4))
+        data.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        data.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(3).littleEndian // IEEE Float32
+        data.append(Data(bytes: &audioFormat, count: 2))
+        var ch = channels.littleEndian
+        data.append(Data(bytes: &ch, count: 2))
+        var sr = sampleRate.littleEndian
+        data.append(Data(bytes: &sr, count: 4))
+        var br = byteRate.littleEndian
+        data.append(Data(bytes: &br, count: 4))
+        var ba = UInt16(blockAlign).littleEndian
+        data.append(Data(bytes: &ba, count: 2))
+        var bps = UInt16(32).littleEndian
+        data.append(Data(bytes: &bps, count: 2))
+        data.append(Data("data".utf8))
+        var ds = dataBytes.littleEndian
+        data.append(Data(bytes: &ds, count: 4))
+
+        var samples = [Float](repeating: 0, count: frameCount * Int(channels))
+        for frame in 0..<frameCount {
+            let base = frame * Int(channels)
+            for channel in 0..<Int(channels) {
+                samples[base + channel] = generator(frame, channel)
+            }
+        }
+        samples.withUnsafeBytes { data.append(contentsOf: $0) }
+        try data.write(to: url)
+        return url
+    }
+
+    func testStreamingPlaybackDeckAlignsFFmpegRenderRateTo48kHzAcrossInputRates() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for rate: UInt32 in [44_100, 48_000, 96_000] {
+            let wav = try makeToneWAV(in: dir, name: "stream_align_\(rate).wav", seconds: 4.0, channels: 2, sampleRate: rate, frequency: 880, amplitude: 0.45)
+            let (server, base) = try await serveAudio(wav)
+            defer { server.cancel() }
+
+            let metrics = try await Task { @PlaybackAudioActor () -> (Double?, Bool, Float, Double, Double, Float, Double, Double) in
+                let graph = SharedAudioGraph()
+                defer { graph.stop() }
+                let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+                let deck = StreamingPlaybackDeck(graph: graph)
+                defer { deck.clear() }
+
+                deck.load(url: base.appendingPathComponent("song.wav"), position: 0)
+                deck.play()
+                try await deck.waitUntilReady()
+                for _ in 0..<100 where deck.rate == 0 {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+
+                let renderRate = deck.streamRenderSampleRate
+                let usesFFmpeg = deck.localNode == nil
+                graph.stopOutput()
+                let startTime = deck.enginePlaybackTime ?? 0
+                var initialPeak: Float = 0
+                try graph.withEngineLock {
+                    for _ in 0..<16 {
+                        _ = try graph.engine.renderOffline(512, to: renderBuf)
+                        if let ch0 = renderBuf.floatChannelData?[0] {
+                            for i in 0..<Int(renderBuf.frameLength) {
+                                initialPeak = max(initialPeak, abs(ch0[i]))
+                            }
+                        }
+                    }
+                }
+                let elapsedAfter16Slices = (deck.enginePlaybackTime ?? 0) - startTime
+                let expectedDelta = Double(16 * 512) / SharedAudioGraph.renderSampleRate
+
+                // Mid-playback pause -> seek -> resume at 48 kHz.
+                deck.pause()
+                deck.seek(to: 2.0)
+                try await deck.waitUntilReady()
+                deck.play()
+                for _ in 0..<100 where deck.rate == 0 {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                graph.stopOutput()
+                let postSeekStart = deck.enginePlaybackTime ?? -1
+                var postSeekPeak: Float = 0
+                try graph.withEngineLock {
+                    for _ in 0..<8 {
+                        _ = try graph.engine.renderOffline(512, to: renderBuf)
+                        if let ch0 = renderBuf.floatChannelData?[0] {
+                            for i in 0..<Int(renderBuf.frameLength) {
+                                postSeekPeak = max(postSeekPeak, abs(ch0[i]))
+                            }
+                        }
+                    }
+                }
+                let postSeekEnd = deck.enginePlaybackTime ?? -1
+                return (renderRate, usesFFmpeg, initialPeak, elapsedAfter16Slices, expectedDelta, postSeekPeak, postSeekStart, postSeekEnd - postSeekStart)
+            }.value
+
+            XCTAssertEqual(metrics.0, SharedAudioGraph.renderSampleRate, "StreamingPlaybackDeck must align FFmpeg output to 48 kHz for \(rate) Hz input")
+            XCTAssertTrue(metrics.1, "HTTP stream must exercise FFmpeg path")
+            XCTAssertGreaterThan(metrics.2, 0.2, "Aligned 48 kHz stream must output audible PCM for \(rate) Hz input")
+            XCTAssertEqual(metrics.3, metrics.4, accuracy: 0.03, "48 kHz stream clock must advance 1:1 with engine slices for \(rate) Hz input")
+            XCTAssertGreaterThan(metrics.5, 0.2, "Post-seek 48 kHz stream must output audible PCM for \(rate) Hz input")
+            XCTAssertGreaterThanOrEqual(metrics.6, 1.95, "Post-seek 48 kHz stream must start at or after 2.0s for \(rate) Hz input")
+            XCTAssertLessThan(metrics.6, 2.75, "Post-seek 48 kHz stream must not jump far past 2.0s for \(rate) Hz input")
+            XCTAssertEqual(metrics.7, Double(8 * 512) / SharedAudioGraph.renderSampleRate, accuracy: 0.02,
+                           "Post-seek 48 kHz stream clock must advance 1:1 across slices for \(rate) Hz input")
+        }
+    }
+
+    func testStreamingPlaybackDeckEdgeCasesShortSilenceAndFourChannelAt48kHz() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Ultra-short streaming track (0.08s at 96 kHz -> 48 kHz) completes cleanly.
+        let shortURL = try makeToneWAV(in: dir, name: "short_stream_96k.wav", seconds: 0.08, channels: 2, sampleRate: 96_000, amplitude: 0.45)
+        let (shortServer, shortBase) = try await serveAudio(shortURL)
+        defer { shortServer.cancel() }
+
+        let shortEnded = try await Task { @PlaybackAudioActor () -> (Double?, Bool, Bool) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            let deck = StreamingPlaybackDeck(graph: graph)
+            defer { deck.clear() }
+            var ended = false
+            deck.onEnded = { ended = true }
+            deck.load(url: shortBase.appendingPathComponent("short.wav"), position: 0)
+            deck.play()
+            try await deck.waitUntilReady()
+            let renderRate = deck.streamRenderSampleRate
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<24 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            for _ in 0..<100 where !ended && !deck.hasFinishedPlayback {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return (renderRate, ended || deck.hasFinishedPlayback, deck.error == nil)
+        }.value
+        XCTAssertEqual(shortEnded.0, SharedAudioGraph.renderSampleRate)
+        XCTAssertTrue(shortEnded.1, "Ultra-short 96 kHz stream must finish cleanly at 48 kHz")
+        XCTAssertTrue(shortEnded.2)
+
+        // 2. Leading/trailing silence streaming track at 96 kHz -> 48 kHz (1.0s silence + 0.5s tone + 0.5s silence).
+        let sr96: UInt32 = 96_000
+        let silenceURL = try makeCustomToneWAV(
+            in: dir,
+            name: "lead_tail_silence_96k.wav",
+            sampleRate: sr96,
+            channels: 2,
+            frameCount: Int(sr96) * 2
+        ) { frame, _ in
+            let lead = Int(sr96)
+            let toneEnd = Int(Double(sr96) * 1.5)
+            guard frame >= lead && frame < toneEnd else { return 0 }
+            return Float(0.45 * sin(2.0 * Double.pi * 660.0 * Double(frame) / Double(sr96)))
+        }
+        let (silServer, silBase) = try await serveAudio(silenceURL)
+        defer { silServer.cancel() }
+
+        let silenceMetrics = try await Task { @PlaybackAudioActor () -> (Float, Float, Float, Double?, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            let deck = StreamingPlaybackDeck(graph: graph)
+            defer { deck.clear() }
+            deck.load(url: silBase.appendingPathComponent("silence.wav"), position: 0)
+            deck.play()
+            try await deck.waitUntilReady()
+            let renderRate = deck.streamRenderSampleRate
+            graph.stopOutput()
+            let startPos = deck.enginePlaybackTime ?? 0
+            var rendered: [Float] = []
+            rendered.reserveCapacity(200 * 512)
+            try graph.withEngineLock {
+                for _ in 0..<200 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            rendered.append(ch0[i])
+                        }
+                    }
+                }
+            }
+            func peakInTrackWindow(_ startSec: Double, _ endSec: Double) -> Float {
+                let s = max(0, Int(((startSec - startPos) * SharedAudioGraph.renderSampleRate).rounded()))
+                let e = min(rendered.count, Int(((endSec - startPos) * SharedAudioGraph.renderSampleRate).rounded()))
+                guard e > s else { return -1 }
+                return rendered[s..<e].reduce(Float(0)) { max($0, abs($1)) }
+            }
+            let leadPeak = peakInTrackWindow(max(startPos + 0.02, 0.50), 0.95)
+            let midPeak = peakInTrackWindow(1.05, 1.45)
+            let tailPeak = peakInTrackWindow(1.55, 1.95)
+            return (leadPeak, midPeak, tailPeak, renderRate, startPos)
+        }.value
+        XCTAssertEqual(silenceMetrics.3, SharedAudioGraph.renderSampleRate)
+        XCTAssertLessThan(silenceMetrics.4, 0.85, "Pre-roll should leave measurable leading silence")
+        XCTAssertGreaterThanOrEqual(silenceMetrics.0, 0)
+        XCTAssertLessThan(silenceMetrics.0, 0.001, "Leading silence must remain silent at 48 kHz")
+        XCTAssertGreaterThan(silenceMetrics.1, 0.25, "Center tone must remain audible at 48 kHz")
+        XCTAssertGreaterThanOrEqual(silenceMetrics.2, 0)
+        XCTAssertLessThan(silenceMetrics.2, 0.001, "Trailing silence must remain silent at 48 kHz")
+
+        // 3. 4-channel sing-along stream at 48 kHz (fed from 96 kHz 4-channel source) verifies mix & seek.
+        let singURL = try makeCustomToneWAV(
+            in: dir,
+            name: "sing_4ch_96k.wav",
+            sampleRate: 96_000,
+            channels: 4,
+            frameCount: 96_000 * 3
+        ) { frame, ch in
+            let phase = 2.0 * Double.pi * 500.0 * Double(frame) / 96_000.0
+            let wave = Float(sin(phase))
+            return (ch < 2) ? 0.25 * wave : 0.45 * wave
+        }
+        let singMetrics = try await Task { @PlaybackAudioActor () -> (Double?, Float, Float, Double, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            let deck = StreamingPlaybackDeck(graph: graph)
+            defer { deck.clear() }
+            deck.load(url: singURL, position: 0, channelMix: .fourChannelSingAlong(initialVocalLevel: 0.0))
+            deck.play()
+            try await deck.waitUntilReady()
+            for _ in 0..<100 where deck.rate == 0 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let renderRate = deck.streamRenderSampleRate
+            graph.stopOutput()
+
+            @PlaybackAudioActor
+            func measurePeak(slices: Int) throws -> Float {
+                var peak: Float = 0
+                try graph.withEngineLock {
+                    for _ in 0..<slices {
+                        _ = try graph.engine.renderOffline(512, to: renderBuf)
+                        if let ch0 = renderBuf.floatChannelData?[0] {
+                            for i in 0..<Int(renderBuf.frameLength) {
+                                peak = max(peak, abs(ch0[i]))
+                            }
+                        }
+                    }
+                }
+                return peak
+            }
+
+            let accOnlyPeak = try measurePeak(slices: 12)
+            deck.setVocalLevel(1.0)
+            _ = try measurePeak(slices: 10) // settle vocal smoother
+            let fullMixPeak = try measurePeak(slices: 8)
+            deck.seek(to: 1.5)
+            try await deck.waitUntilReady()
+            graph.stopOutput()
+            let seekStart = deck.enginePlaybackTime ?? -1
+            _ = try measurePeak(slices: 6)
+            let seekEnd = deck.enginePlaybackTime ?? -1
+            return (renderRate, accOnlyPeak, fullMixPeak, seekStart, seekEnd - seekStart)
+        }.value
+
+        XCTAssertEqual(singMetrics.0, SharedAudioGraph.renderSampleRate, "4-channel sing-along must render at 48 kHz")
+        XCTAssertEqual(singMetrics.1, 0.25, accuracy: 0.04, "Vocal level 0.0 must output accompaniment only")
+        XCTAssertEqual(singMetrics.2, 0.70, accuracy: 0.05, "Vocal level 1.0 must output accompaniment + vocals")
+        XCTAssertGreaterThanOrEqual(singMetrics.3, 1.45, "4-channel sing-along seek must land near 1.5s")
+        XCTAssertLessThan(singMetrics.3, 2.25, "4-channel sing-along seek must not overshoot")
+        XCTAssertEqual(singMetrics.4, Double(6 * 512) / SharedAudioGraph.renderSampleRate, accuracy: 0.02,
+                       "4-channel sing-along clock must advance 1:1 at 48 kHz")
+    }
 }

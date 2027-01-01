@@ -155,16 +155,19 @@ private final class MediaSourceBox: @unchecked Sendable {
 /// FFmpeg-backed streaming audio player that renders Float32 stereo PCM via `renderExternal`
 /// for integration with `AVAudioSourceNode` / `SharedAudioGraph`.
 public final class FFmpegStreamPlayer: @unchecked Sendable {
+    public static let defaultSampleRate: Double = 48_000
+
     public let renderAudioFormat: AVAudioFormat
     public let channelMixMode: FFmpegChannelMixMode
-    private let sampleRate: Double = 44_100
+    public let sampleRate: Double
     private let outputChannels: Int = 2
     private let decodedChannels: Int
     private let isFourChannelSingAlong: Bool
     private let scratchCapacityFrames: Int = 4096
     private let scratch4Ch: UnsafeMutablePointer<Float>?
     private let startupBufferFrames: Int
-    private let seekReadyFrames: Int = 2048
+    private let seekReadyFrames: Int
+    private let vocalSmoothingCoeff: Float
 
     private let ringBuffer: PCMRingBuffer
     private let renderControl: OpaquePointer
@@ -240,8 +243,13 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
     public init(
         bufferSizeInSeconds: Double = 8.0,
         startupBufferSeconds: Double = 0.15,
-        channelMixMode: FFmpegChannelMixMode = .stereo
+        channelMixMode: FFmpegChannelMixMode = .stereo,
+        sampleRate: Double = FFmpegStreamPlayer.defaultSampleRate
     ) {
+        let resolvedSampleRate: Double = (sampleRate.isFinite && sampleRate >= 8_000 && sampleRate <= 384_000)
+            ? sampleRate.rounded()
+            : Self.defaultSampleRate
+        self.sampleRate = resolvedSampleRate
         self.channelMixMode = channelMixMode
         let fourChannel: Bool
         let initialVocalLevel: Float
@@ -258,13 +266,17 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         self.scratch4Ch = fourChannel ? UnsafeMutablePointer<Float>.allocate(capacity: 4096 * 4) : nil
         self.renderAudioFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 44_100,
-            channels: 2,
+            sampleRate: resolvedSampleRate,
+            channels: AVAudioChannelCount(outputChannels),
             interleaved: true
         )!
-        let capFrames = max(8192, Int(44_100 * bufferSizeInSeconds))
-        self.startupBufferFrames = max(1024, Int(44_100 * startupBufferSeconds))
-        self.ringBuffer = PCMRingBuffer(capacityFrames: capFrames, channels: self.decodedChannels, sampleRate: 44_100)
+        let safeBufferSeconds = bufferSizeInSeconds.isFinite ? max(0, bufferSizeInSeconds) : 8.0
+        let safeStartupSeconds = startupBufferSeconds.isFinite ? max(0, startupBufferSeconds) : 0.15
+        let capFrames = max(8192, Int((resolvedSampleRate * safeBufferSeconds).rounded()))
+        self.startupBufferFrames = min(capFrames / 2, max(1024, Int((resolvedSampleRate * safeStartupSeconds).rounded())))
+        self.seekReadyFrames = min(capFrames / 2, max(1024, Int((resolvedSampleRate * (2048.0 / 44_100.0)).rounded())))
+        self.vocalSmoothingCoeff = Float(1.0 - pow(1.0 - 0.003, 44_100.0 / resolvedSampleRate))
+        self.ringBuffer = PCMRingBuffer(capacityFrames: capFrames, channels: self.decodedChannels, sampleRate: resolvedSampleRate)
         guard let ctrl = ff_render_control_create() else {
             self.scratch4Ch?.deallocate()
             fatalError("Failed to allocate FFStreamRenderControl")
@@ -581,6 +593,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
         if isFourChannelSingAlong, let scratch = scratch4Ch {
             let targetVocal = ff_render_control_get_vocal_volume(renderControl)
             var smoothed = ff_render_control_get_smoothed_vocal_volume(renderControl)
+            let smoothingCoeff = vocalSmoothingCoeff
             var totalRead = 0
             while totalRead < requested {
                 let chunkLimit = min(scratchCapacityFrames, requested - totalRead)
@@ -598,7 +611,7 @@ public final class FFmpegStreamPlayer: @unchecked Sendable {
                     let accR = scratch[srcBase + 1]
                     let vocL = scratch[srcBase + 2]
                     let vocR = scratch[srcBase + 3]
-                    smoothed += (targetVocal - smoothed) * 0.003
+                    smoothed += (targetVocal - smoothed) * smoothingCoeff
                     outFloats[dstBase + f * 2 + 0] = (accL + smoothed * vocL) * vol
                     outFloats[dstBase + f * 2 + 1] = (accR + smoothed * vocR) * vol
                 }

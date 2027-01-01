@@ -2,6 +2,7 @@
 
 @PlaybackAudioActor final class SharedAudioGraph {
     nonisolated static let manualRenderSampleRate: Double = 48_000
+    nonisolated static let renderSampleRate: Double = manualRenderSampleRate
     nonisolated static let manualRenderMaxFrames: AVAudioFrameCount = 4096
     nonisolated static let manualRenderSliceFrames: AVAudioFrameCount = 512
 

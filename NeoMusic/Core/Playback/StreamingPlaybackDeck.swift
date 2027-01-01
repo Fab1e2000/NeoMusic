@@ -267,7 +267,8 @@ import Foundation
         let player = FFmpegStreamPlayer(
             bufferSizeInSeconds: 8,
             startupBufferSeconds: Self.startupBuffer,
-            channelMixMode: mixMode
+            channelMixMode: mixMode,
+            sampleRate: SharedAudioGraph.renderSampleRate
         )
         if let pendingVocal = self.pendingVocalLevel, self.channelMix != .standard {
             player.vocalVolume = pendingVocal
@@ -639,6 +640,7 @@ import Foundation
 
     var autoMixDuration: Double? { stagedNode?.duration ?? localNode?.duration }
     var autoMixSampleRate: Double? { stagedNode?.sampleRate ?? localNode?.sampleRate }
+    var streamRenderSampleRate: Double? { audio?.renderAudioFormat.sampleRate }
 
     func clear() {
         preparation?.cancel(); preparation = nil
