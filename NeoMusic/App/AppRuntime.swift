@@ -41,16 +41,19 @@ private struct AppRemotePlaybackResourceProvider: RemotePlaybackResourceProvidin
 struct AppPlaybackReportingCoordinator: PlaybackReportingObserving {
     weak var playlistLibrary: PlaylistLibrary?
     weak var onlineLibrary: OnlineLibraryIntegration?
+    weak var mediaSuggestions: MediaSuggestionsCoordinator?
 
     func playbackDidStartCollection(_ collection: PlaybackCollectionReference) {
-        guard let playlistLibrary else { return }
-        if collection.kind == .localPlaylist {
-            playlistLibrary.markPlayed(collection.id)
+        if let playlistLibrary {
+            if collection.kind == .localPlaylist {
+                playlistLibrary.markPlayed(collection.id)
+            }
+            if collection.kind == .onlinePlaylist, let owner = collection.ownerID {
+                let id = collection.id.hasPrefix("netease-playlist:") ? collection.id : "netease-playlist:\(owner):\(collection.id)"
+                playlistLibrary.markPlayed(id)
+            }
         }
-        if collection.kind == .onlinePlaylist, let owner = collection.ownerID {
-            let id = collection.id.hasPrefix("netease-playlist:") ? collection.id : "netease-playlist:\(owner):\(collection.id)"
-            playlistLibrary.markPlayed(id)
-        }
+        mediaSuggestions?.recordCollectionPlaybackStarted(collection)
     }
 
     func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?, downloaded: Bool, quality: String?) {
@@ -72,7 +75,8 @@ extension OnlineServiceAssembly {
         container: AppContainer,
         downloads: DownloadMusicIntegration?,
         onlineLibrary: OnlineLibraryIntegration?,
-        home: HomeMusicIntegration?
+        home: HomeMusicIntegration?,
+        mediaSuggestions: MediaSuggestionsCoordinator? = nil
     ) -> OnlineServiceAssembly {
         let activeDownloads = downloads?.account.downloads != nil ? downloads : nil
         let activeOnline = onlineLibrary?.account.music != nil ? onlineLibrary : nil
@@ -88,9 +92,11 @@ extension OnlineServiceAssembly {
         let remoteResources: (any RemotePlaybackResourceProviding)? = (activeDownloads != nil || activeOnline != nil)
             ? AppRemotePlaybackResourceProvider(downloads: activeDownloads, onlineLibrary: activeOnline)
             : nil
-        let reporting: (any PlaybackReportingObserving)? = (activeOnline != nil || home != nil)
-            ? AppPlaybackReportingCoordinator(playlistLibrary: container.playlistLibrary, onlineLibrary: activeOnline)
-            : nil
+        let reporting: (any PlaybackReportingObserving)? = AppPlaybackReportingCoordinator(
+            playlistLibrary: container.playlistLibrary,
+            onlineLibrary: activeOnline,
+            mediaSuggestions: mediaSuggestions
+        )
         return OnlineServiceAssembly(
             bridge: bridge,
             songFavorites: songFavorites,
@@ -116,15 +122,21 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
     let home: HomeMusicIntegration
     let search: SearchMusicIntegration
     let downloads: DownloadMusicIntegration
+    let mediaSuggestions: MediaSuggestionsCoordinator
     private let widgetCoordinator: NowPlayingWidgetCoordinator
     private(set) var startupTask: Task<Void, Never>?
+    private(set) var isLocalPlaybackReady = false
+    private(set) var isOnlinePlaybackReady = false
+    private var localReadinessWaiters: [CheckedContinuation<Void, Never>] = []
+    private var onlineReadinessWaiters: [CheckedContinuation<Void, Never>] = []
     private var needsForegroundRefresh = false
     private var foregroundResumeTask: Task<Void, Never>?
     private var observingAccountSession = false
     private var recoveringMissingArtworkFiles: Set<URL> = []
 
     init(account: NeteaseAccount? = nil, container: AppContainer = .shared,
-         widgetCoordinator: NowPlayingWidgetCoordinator = .shared) {
+         widgetCoordinator: NowPlayingWidgetCoordinator = .shared,
+         mediaSuggestions: MediaSuggestionsCoordinator = .shared) {
         #if DEBUG && targetEnvironment(simulator)
         let defaultAccount = DebugLaunchRouter.playbackTestAccount()
             ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
@@ -137,6 +149,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
         self.account = account
         self.container = container
         self.widgetCoordinator = widgetCoordinator
+        self.mediaSuggestions = mediaSuggestions
         onlineLibrary = OnlineLibraryIntegration(account: account, container: container)
         home = HomeMusicIntegration(account: account, container: container)
         artists = ArtistMusicIntegration(account: account, container: container)
@@ -144,6 +157,45 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
         let downloads = DownloadMusicIntegration(account: account, container: container)
         self.downloads = downloads
         observeAccountSessionIfNeeded()
+    }
+
+    func waitForLocalPlaybackReadiness() async {
+        if isLocalPlaybackReady { return }
+        await withCheckedContinuation { continuation in
+            if isLocalPlaybackReady {
+                continuation.resume()
+            } else {
+                localReadinessWaiters.append(continuation)
+            }
+        }
+    }
+
+    func waitForOnlinePlaybackReadiness() async {
+        if isOnlinePlaybackReady { return }
+        await withCheckedContinuation { continuation in
+            if isOnlinePlaybackReady {
+                continuation.resume()
+            } else {
+                onlineReadinessWaiters.append(continuation)
+            }
+        }
+    }
+
+    private func markLocalPlaybackReady() {
+        guard !isLocalPlaybackReady else { return }
+        isLocalPlaybackReady = true
+        let waiters = localReadinessWaiters
+        localReadinessWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func markOnlinePlaybackReady() {
+        markLocalPlaybackReady()
+        guard !isOnlinePlaybackReady else { return }
+        isOnlinePlaybackReady = true
+        let waiters = onlineReadinessWaiters
+        onlineReadinessWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     var resolvedPlaybackAccountID: String? {
@@ -192,6 +244,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
     func onlineLibraryDidPublish() {
         downloads.scheduleMetadataPublication()
         widgetCoordinator.scheduleRefresh(immediate: false)
+        mediaSuggestions.scheduleRefresh(immediate: false)
     }
 
     func searchDidRequestNavigationPreparation(_ preview: LibraryNavigationPreview) {
@@ -204,6 +257,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
 
     func songLibraryDidUpdateArtwork() {
         widgetCoordinator.scheduleRefresh(immediate: false)
+        mediaSuggestions.scheduleRefresh(immediate: false)
     }
 
     /// Deterministically connects all store listeners and installs the complete immutable
@@ -226,7 +280,8 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             container: container,
             downloads: downloads,
             onlineLibrary: onlineLibrary,
-            home: home
+            home: home,
+            mediaSuggestions: mediaSuggestions
         )
         container.installOnlineServices(assembly)
         onlineLibrary.publish()
@@ -236,6 +291,10 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
         guard startupTask == nil else { return }
         observeAccountSessionIfNeeded()
         widgetCoordinator.attach(runtime: self)
+        mediaSuggestions.attach(runtime: self)
+        home.onMediaSuggestionsContentChanged = { [weak mediaSuggestions] in
+            mediaSuggestions?.scheduleRefresh(immediate: false)
+        }
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }
             let interval = PerformanceDiagnostics.begin("StartupRestore")
@@ -247,6 +306,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             async let lyricsReady: Void = onlineLibrary.connectLyrics()
             async let online: Void = restoreInitialOnlineContent()
             await container.runtime.restoreCachedState()
+            markLocalPlaybackReady()
             guard !Task.isCancelled else { return }
             await lyricsReady
             await online
@@ -259,7 +319,9 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             }
             guard !Task.isCancelled else { return }
             completeRestoredPlayback()
+            markOnlinePlaybackReady()
             widgetCoordinator.scheduleRefresh(immediate: true)
+            mediaSuggestions.handleInitialRestoreCompleted()
             await prepareInitialLibraryArtwork()
             guard !Task.isCancelled else { return }
             container.runtime.completeInitialPresentation()
@@ -272,6 +334,8 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             await onlineLibrary.finishPendingPublication()
             await downloads.finishPendingMetadataPublication()
             widgetCoordinator.scheduleRefresh(immediate: false)
+            mediaSuggestions.updateUserContext()
+            mediaSuggestions.scheduleRefresh(immediate: false)
         }
     }
 
@@ -343,6 +407,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             container.player.saveQueueForBackground()
             container.playlistLibrary.saveForBackground()
             widgetCoordinator.scheduleRefresh(immediate: true)
+            mediaSuggestions.scheduleRefresh(immediate: true)
             Task { await AlbumArtworkBackdropPreparer.shared.flush() }
             return
         }

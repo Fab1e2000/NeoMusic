@@ -795,6 +795,51 @@ final class NowPlayingModel {
         start(pending)
     }
 
+    @discardableResult
+    func playSuggestedCollection(
+        _ songs: [LibrarySongItem],
+        from source: String,
+        shuffled: Bool = false,
+        collection: PlaybackCollectionReference,
+        continuation: PlaybackQueueContinuation? = nil,
+        sourceOwnerID: String? = nil
+    ) -> Bool {
+        var candidateSongs = songs
+        if LibraryNetworkAccess.isOffline {
+            candidateSongs = songs.filter { canPlayOffline($0) }
+        }
+        guard !candidateSongs.isEmpty else { return false }
+        let resolvedOwner = playbackOwner(
+            for: candidateSongs,
+            collection: collection,
+            continuation: continuation,
+            explicitOwner: sourceOwnerID
+        )
+        if hasResolvedOnlineIdentity {
+            let probe = PendingPlay(
+                songs: candidateSongs,
+                source: source,
+                shuffled: shuffled,
+                collection: collection,
+                continuation: continuation,
+                sourceOwnerID: resolvedOwner
+            )
+            guard probe.belongs(to: resolvedOnlineOwnerID, canPlayOffline: canPlayOffline) else {
+                return false
+            }
+        }
+        playbackIntent &+= 1
+        play(
+            candidateSongs,
+            from: source,
+            shuffled: shuffled,
+            collection: collection,
+            continuation: continuation,
+            sourceOwnerID: resolvedOwner
+        )
+        return true
+    }
+
     private func start(_ pending: PendingPlay) {
         guard !hasResolvedOnlineIdentity || pending.belongs(to: resolvedOnlineOwnerID, canPlayOffline: canPlayOffline) else { return }
         if let index = pending.startingIndex {

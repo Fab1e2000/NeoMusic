@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct NeoMusicApp: App {
-    @UIApplicationDelegateAdaptor(DownloadBackgroundDelegate.self) private var downloadDelegate
+    @UIApplicationDelegateAdaptor(NeoMusicAppDelegate.self) private var appDelegate
     @State private var runtime: AppRuntime
     @Environment(\.scenePhase) private var scenePhase
 
@@ -126,6 +126,9 @@ struct NeoMusicApp: App {
             .environment(\.artistMusicIntegration, artists)
             .environment(\.searchMusicIntegration, search)
             .environment(\.artworkLoadAction, runtime.artworkLoadAction)
+            .onContinueUserActivity("INPlayMediaIntent") { activity in
+                PlayMediaIntentHandler().handleUserActivity(activity)
+            }
     }
 }
 

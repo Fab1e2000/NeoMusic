@@ -657,11 +657,29 @@ import Observation
         guard owner != nil || LibraryNetworkAccess.isOffline else { showsLogin = true; return }
         let songs: [LibrarySongItem]
         let title: String
+        let collection: PlaybackCollectionReference?
         guard let id = Self.number(route) else { return }
-        if route.isCatalogAlbum { guard let detail = albumDetail(id) else { return }; songs = detail.songs; title = detail.title }
-        else { guard let detail = artistDetail(id) else { return }; songs = detail.songs; title = detail.name }
-        if let song, let index = songs.firstIndex(where: { $0.id == song.id }) { player.requestPlay(songs, startingAt: index, from: title, givesFeedback: givesFeedback) }
-        else { player.requestPlay(songs, from: title, shuffled: shuffled, givesFeedback: givesFeedback) }
+        if route.isCatalogAlbum {
+            guard let detail = albumDetail(id) else { return }
+            songs = detail.songs
+            title = detail.title
+            collection = PlaybackCollectionReference(
+                kind: .onlineAlbum,
+                id: CatalogRouteIdentity.albumID(id),
+                ownerID: owner.map(String.init),
+                title: detail.title
+            )
+        } else {
+            guard let detail = artistDetail(id) else { return }
+            songs = detail.songs
+            title = detail.name
+            collection = nil
+        }
+        if let song, let index = songs.firstIndex(where: { $0.id == song.id }) {
+            player.requestPlay(songs, startingAt: index, from: title, collection: collection, givesFeedback: givesFeedback)
+        } else {
+            player.requestPlay(songs, from: title, shuffled: shuffled, collection: collection, givesFeedback: givesFeedback)
+        }
     }
     func toggle(_ route: LibraryRoute) {
         guard owner != nil else {

@@ -247,6 +247,10 @@ final class PlaylistLibrary {
     @ObservationIgnored var persistenceFailures: [URL: String] = [:]
     @ObservationIgnored private var savedArtwork: [String: (image: Image, data: Data)] = [:]
 
+    func customArtworkData(for id: String) -> Data? {
+        savedArtwork[id]?.data
+    }
+
     private struct PendingWrite {
         let metadataRevision: Int
         let failureMessage: String

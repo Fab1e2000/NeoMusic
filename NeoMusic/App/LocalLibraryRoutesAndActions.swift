@@ -250,8 +250,11 @@ extension AppContainer {
 
     func playbackCollection(_ route: LibraryRoute) -> PlaybackCollectionReference? {
         switch route {
-        case .album(let id):
-            guard let detail = albumDetail(id) else { return nil }
+        case .album(let id), .downloadedAlbum(let id):
+            guard let detail = albumDetail(id) ?? downloadedAlbumDetail(id) else { return nil }
+            if CatalogRouteIdentity.isCatalogID(id) {
+                return .init(kind: .onlineAlbum, id: id, ownerID: playbackAccountID, title: detail.title)
+            }
             return .init(kind: .localAlbum, id: id, ownerID: nil, title: detail.title)
         case .libraryArtistAlbum(let artist, let album):
             guard let detail = libraryArtistAlbum(artist, albumID: album) else { return nil }
@@ -421,16 +424,26 @@ extension AppContainer {
                 if self.catalog.handles(route) { self.catalog.actions.delete(route); return }
                 switch route {
                 case .playlist(let id):
+                    let deletedReference = self.playbackCollection(route)
                     if !self.playlistLibrary.canUnsubscribe(id) { LibraryHaptics.mediumImpact() }
                     if self.playlistLibrary.playlist(id)?.isAccountEditable == true {
                         self.playlistLibrary.pendingDeletion = self.playlistLibrary.playlist(id)
-                    } else { self.playlistLibrary.deletePlaylist(id) }
+                    } else {
+                        self.playlistLibrary.deletePlaylist(id)
+                        if let ref = deletedReference, let containerID = MediaSuggestionContainerID(reference: ref) {
+                            MediaSuggestionsCoordinator.shared.handleContainerDeleted(containerID)
+                        }
+                    }
                 case .album(let id):
+                    let deletedReference = self.playbackCollection(route)
                     LibraryHaptics.mediumImpact()
                     let removed = self.albumSongs(id)
                     self.deletedAlbums.insert(id)
                     self.removeDeletedSongReferences(removed)
                     self.pinnedAlbums.remove(id)
+                    if let ref = deletedReference, let containerID = MediaSuggestionContainerID(reference: ref) {
+                        MediaSuggestionsCoordinator.shared.handleContainerDeleted(containerID)
+                    }
                 default: break
                 }
             },
@@ -572,11 +585,12 @@ extension AppContainer {
     }
 
     func playAlbums(_ ids: [String], shuffled: Bool) {
+        let singleCollection = ids.count == 1 ? playbackCollection(.album(ids[0])) : nil
         if LibraryNetworkAccess.isOffline, ids.contains(where: CatalogRouteIdentity.isCatalogID) {
             let albums = Set(ids)
             let tracks = songs.filter { albums.contains($0.albumID) }.sorted(by: LibrarySongItem.albumOrder)
             guard !tracks.isEmpty else { _ = LibraryNetworkAccess.allowOnlineAction(); return }
-            player.requestPlay(tracks, from: "专辑", shuffled: shuffled)
+            player.requestPlay(tracks, from: singleCollection?.title ?? "专辑", shuffled: shuffled, collection: singleCollection)
             return
         }
         if ids.contains(where: CatalogRouteIdentity.isCatalogID) {
@@ -588,13 +602,13 @@ extension AppContainer {
                         if CatalogRouteIdentity.isCatalogID(id), let load = catalog.loadAlbumSongs { songs += try await load(id) }
                         else { songs += albumDetail(id)?.songs ?? [] }
                     }
-                    player.requestPlay(songs, from: "专辑", shuffled: shuffled, givesFeedback: false)
+                    player.requestPlay(songs, from: singleCollection?.title ?? "专辑", shuffled: shuffled, collection: singleCollection, givesFeedback: false)
                 } catch is CancellationError { } catch { toasts.show(.error(error.localizedDescription)) }
             }
             return
         }
         let tracks = ids.flatMap { albumDetail($0)?.songs ?? [] }
-        player.requestPlay(tracks, from: "专辑", shuffled: shuffled)
+        player.requestPlay(tracks, from: singleCollection?.title ?? "专辑", shuffled: shuffled, collection: singleCollection)
     }
 
     @ViewBuilder fileprivate func destination(_ route: LibraryRoute) -> some View {

@@ -36,6 +36,9 @@ targets:
       - path: NeoMusic
         excludes:
           - "*.entitlements"
+          - "Resources/Intents.intentdefinition"
+      - path: NeoMusic/Resources/Intents.intentdefinition
+        attributes: [no_codegen]
     dependencies:
       - package: FrontAM
         product: FrontAMPlayer
@@ -68,6 +71,8 @@ targets:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations: {}
         UIBackgroundModes: [audio]
+        INIntentsSupported: [INPlayMediaIntent]
+        INSupportedMediaCategories: [INMediaCategoryMusic]
         NSBluetoothAlwaysUsageDescription: 读取当前耳机型号，以显示对应的音频设备图标。
         NSCameraUsageDescription: 拍摄照片作为播放列表封面。
         UIFileSharingEnabled: true

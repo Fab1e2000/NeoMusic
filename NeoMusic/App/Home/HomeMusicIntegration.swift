@@ -204,6 +204,7 @@ private struct HomePlaybackContinuationService: PlaybackContinuationProviding {
     var showsLogin = false
     var openNowPlaying: () -> Void = {}
     @ObservationIgnored private weak var widgetContentObserver: (any HomeWidgetContentObserving)?
+    @ObservationIgnored var onMediaSuggestionsContentChanged: (@MainActor () -> Void)?
     private(set) var cachedSongs: [LibrarySongItem] = []
 
     func setWidgetContentObserver(_ observer: (any HomeWidgetContentObserving)?) {
@@ -864,6 +865,7 @@ private struct HomePlaybackContinuationService: PlaybackContinuationProviding {
         syncCachedSongs(values, home: account.home?.userID == effectiveOwnerID ? account.home : nil, preferAsync: allowAsync)
         refreshRetainedArtwork(contentChanged: true)
         widgetContentObserver?.homeContentDidChangeForWidget()
+        onMediaSuggestionsContentChanged?()
     }
 
     func triggerRevalidationForPendingActionIfNeeded() {

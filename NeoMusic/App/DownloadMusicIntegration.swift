@@ -1354,9 +1354,3 @@ final class DownloadMusicIntegration: LocalLibraryRuntimeObserving {
         return collection
     }
 }
-
-final class DownloadBackgroundDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
-        NeteaseDownloadTransport.handleEvents(identifier: identifier, completion: completionHandler)
-    }
-}
