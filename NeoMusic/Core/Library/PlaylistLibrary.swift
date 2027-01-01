@@ -17,8 +17,13 @@ protocol PlaylistOnlineServing {
 protocol PlaylistDownloadHandling {
     var canRemoveDownloadedPlaylist: Bool { get }
     func offlineSong(for songID: String) -> LibrarySongItem?
+    func isPendingOrOwnedDownloadPath(_ songID: String) -> Bool
     func localTracksRemoved(from playlistID: String, songIDs: Set<String>)
     func removeDownloadedPlaylist(id: Int64)
+}
+
+extension PlaylistDownloadHandling {
+    func isPendingOrOwnedDownloadPath(_ songID: String) -> Bool { false }
 }
 
 @MainActor @Observable
@@ -406,7 +411,9 @@ final class PlaylistLibrary {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             @MainActor func isLocalTrackRemoved(_ localID: String) -> Bool {
-                guard !OnlineSongIdentity.hasReservedPrefix(localID), offlineSong(for: localID) == nil else { return false }
+                guard !OnlineSongIdentity.hasReservedPrefix(localID),
+                      offlineSong(for: localID) == nil,
+                      downloadHandler?.isPendingOrOwnedDownloadPath(localID) != true else { return false }
                 if songForID(localID) != nil { return false }
                 let outsideScan = checkingLocalIDs?.contains(localID) == false
                 if outsideScan || failedIDs.contains(localID) || failedDirectories.contains(where: {

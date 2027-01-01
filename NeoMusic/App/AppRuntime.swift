@@ -116,13 +116,15 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
     let home: HomeMusicIntegration
     let search: SearchMusicIntegration
     let downloads: DownloadMusicIntegration
+    private let widgetCoordinator: NowPlayingWidgetCoordinator
     private(set) var startupTask: Task<Void, Never>?
     private var needsForegroundRefresh = false
     private var foregroundResumeTask: Task<Void, Never>?
     private var observingAccountSession = false
     private var recoveringMissingArtworkFiles: Set<URL> = []
 
-    init(account: NeteaseAccount? = nil, container: AppContainer = .shared) {
+    init(account: NeteaseAccount? = nil, container: AppContainer = .shared,
+         widgetCoordinator: NowPlayingWidgetCoordinator = .shared) {
         #if DEBUG && targetEnvironment(simulator)
         let defaultAccount = DebugLaunchRouter.playbackTestAccount()
             ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
@@ -134,6 +136,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
         let account = account ?? defaultAccount
         self.account = account
         self.container = container
+        self.widgetCoordinator = widgetCoordinator
         onlineLibrary = OnlineLibraryIntegration(account: account, container: container)
         home = HomeMusicIntegration(account: account, container: container)
         artists = ArtistMusicIntegration(account: account, container: container)
@@ -188,7 +191,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
 
     func onlineLibraryDidPublish() {
         downloads.scheduleMetadataPublication()
-        NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+        widgetCoordinator.scheduleRefresh(immediate: false)
     }
 
     func searchDidRequestNavigationPreparation(_ preview: LibraryNavigationPreview) {
@@ -200,7 +203,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
     }
 
     func songLibraryDidUpdateArtwork() {
-        NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+        widgetCoordinator.scheduleRefresh(immediate: false)
     }
 
     /// Deterministically connects all store listeners and installs the complete immutable
@@ -232,7 +235,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
     func start() {
         guard startupTask == nil else { return }
         observeAccountSessionIfNeeded()
-        NowPlayingWidgetCoordinator.shared.attach(runtime: self)
+        widgetCoordinator.attach(runtime: self)
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }
             let interval = PerformanceDiagnostics.begin("StartupRestore")
@@ -248,12 +251,15 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             await lyricsReady
             await online
             guard !Task.isCancelled else { return }
-            downloads.normalizeLegacyPersistence()
             await onlineLibrary.finishPendingPublication()
             await downloads.publishMetadataAsync()
             guard !Task.isCancelled else { return }
+            if downloads.normalizeLegacyPersistence() {
+                await downloads.publishMetadataAsync()
+            }
+            guard !Task.isCancelled else { return }
             completeRestoredPlayback()
-            NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: true)
+            widgetCoordinator.scheduleRefresh(immediate: true)
             await prepareInitialLibraryArtwork()
             guard !Task.isCancelled else { return }
             container.runtime.completeInitialPresentation()
@@ -265,7 +271,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             guard !Task.isCancelled else { return }
             await onlineLibrary.finishPendingPublication()
             await downloads.finishPendingMetadataPublication()
-            NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+            widgetCoordinator.scheduleRefresh(immediate: false)
         }
     }
 
@@ -336,7 +342,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
             container.player.snapshotReportingDraftForBackground()
             container.player.saveQueueForBackground()
             container.playlistLibrary.saveForBackground()
-            NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: true)
+            widgetCoordinator.scheduleRefresh(immediate: true)
             Task { await AlbumArtworkBackdropPreparer.shared.flush() }
             return
         }
@@ -374,7 +380,7 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
         switch account.restoredPlaybackIdentity {
         case .pending:
             if container.runtime.completePureLocalPlaybackRestorationIfPossible(songs: container.allSongs) {
-                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+                widgetCoordinator.scheduleRefresh(immediate: false)
                 return
             }
             PerformanceDiagnostics.restoration("player.waitingForIdentity")
@@ -383,15 +389,17 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
         case .signedIn(let value): owner = value
         }
         container.runtime.completeInitialPlaybackRestoration(ownerID: owner, songs: container.allSongs)
-        NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+        widgetCoordinator.scheduleRefresh(immediate: false)
     }
 
     private func restoreInitialOnlineContent() async {
         guard !Task.isCancelled else { return }
-        async let restoredDownloads: Void = downloads.restore()
+        async let restoredDownloads: Void? = account.downloads?.restore()
         async let restoredAccount: Void = account.restoreCachedContent()
-        await restoredDownloads
+        _ = await restoredDownloads
         await restoredAccount
+        guard !Task.isCancelled else { return }
+        await account.resumeRestoredDownloads()
     }
 
     private func prepareInitialLibraryArtwork() async {
@@ -441,13 +449,10 @@ final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObservi
     }
 
     private func restoreRemainingOnlineContent() async {
-        async let homeCache: Void = account.restoreHomeCachedContent()
-        async let resumedDownloads: Void = account.resumeRestoredDownloads()
-        await homeCache
+        await account.restoreHomeCachedContent()
         if !Task.isCancelled {
             await onlineLibrary.restoreReferencedMetadata()
         }
-        await resumedDownloads
         guard !Task.isCancelled else { return }
         await account.revalidate()
         guard !Task.isCancelled else { return }

@@ -1,6 +1,8 @@
 import FrontAMPages
 import FrontAMPlayer
+import Observation
 import SQLite3
+import Synchronization
 import XCTest
 @testable import NeoMusic
 
@@ -536,5 +538,732 @@ final class CanonicalIdentityMigrationTests: XCTestCase {
         XCTAssertEqual(player.current.id, canonicalID, "Logical ID must stay unchanged")
         XCTAssertEqual(player.currentEntryID, originalEntryID, "Queue occurrence UUID must stay unchanged")
         XCTAssertFalse(player.offlineSongIDs.contains(canonicalID))
+    }
+
+    // MARK: 9. AppRuntime Cold-Start Legacy Upgrade, Airplane-Mode First Frame & Corrupt-Index Retry
+
+    private final class OfflineURLProtocol: URLProtocol {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        }
+        override func stopLoading() {}
+    }
+
+    private func makeOfflineMusicClient() -> NeteaseMusicClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineURLProtocol.self]
+        let session = URLSession(configuration: config)
+        return NeteaseMusicClient(transport: NeteaseAccountClient(session: session, deviceID: "TESTDEVICE12345678901234567890123456"))
+    }
+
+    private struct MusicSummaryFixture: Encodable {
+        let playlists: [NeteaseMusicPlaylist]
+        let liked: Set<Int64>
+        let times: [Int64: Date]
+        let favoritesPreview: NeteasePlaylistDetail?
+        var hasCompleteLikes: Bool? = true
+        var individuallyKnownLikes: Set<Int64>? = []
+    }
+
+    private struct PlaybackProgressFixture: Encodable {
+        let snapshotID: UUID
+        let entryID: UUID
+        let index: Int
+        let elapsed: Double
+    }
+
+    private func seedLegacyColdStartDiskState(
+        root: URL,
+        stateDir: URL,
+        onlineDir: URL,
+        ownerID: Int64,
+        legacyPath: String,
+        pureLocalPath: String,
+        hiddenPureLocalPath: String,
+        unownedLegacyPath: String,
+        queueEntryID1: UUID,
+        queueEntryID2: UUID,
+        writeValidIndex: Bool
+    ) async throws -> (playlistID: String, onlinePlaylistID: String, canonicalID: String) {
+        let music = AppStoragePaths.musicDirectory(in: root)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: onlineDir, withIntermediateDirectories: true)
+
+        let validFLAC = try NeteaseDownloadedAudioTests.fixture("audio-local-tags", extension: "flac")
+        for rel in [legacyPath, pureLocalPath, hiddenPureLocalPath] {
+            let file = music.appending(path: rel)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try validFLAC.write(to: file)
+        }
+
+        // 1. Seed genuine SQLite v1 tracks.sqlite (no provenance columns).
+        let dbURL = stateDir.appending(path: "tracks.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        let v1SQL = """
+            CREATE TABLE local_tracks (
+                id TEXT PRIMARY KEY NOT NULL,
+                sort_order INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                album_artist TEXT NOT NULL,
+                track_number INTEGER NOT NULL,
+                duration REAL NOT NULL,
+                added_date REAL NOT NULL,
+                album_directory TEXT,
+                disc_number INTEGER,
+                fingerprint_version INTEGER,
+                fingerprint_size INTEGER,
+                fingerprint_modified REAL,
+                fingerprint_covers TEXT,
+                artwork_key TEXT,
+                artwork_backdrop TEXT,
+                year INTEGER
+            );
+            INSERT INTO local_tracks (id, sort_order, title, artist, album, album_artist, track_number, duration, added_date)
+            VALUES ('\(legacyPath)', 0, 'Legacy Cloud Song', 'Cloud Artist', 'Cloud Album', 'Cloud Artist', 1, 215.0, 1700000000.0);
+            INSERT INTO local_tracks (id, sort_order, title, artist, album, album_artist, track_number, duration, added_date)
+            VALUES ('\(pureLocalPath)', 1, 'Pure Local Song', 'Local Artist', 'Local Album', 'Local Artist', 1, 180.0, 1700000001.0);
+            INSERT INTO local_tracks (id, sort_order, title, artist, album, album_artist, track_number, duration, added_date)
+            VALUES ('\(hiddenPureLocalPath)', 2, 'Hidden Pure Local Song', 'Local Artist', 'Local Album', 'Local Artist', 2, 180.0, 1700000002.0);
+            PRAGMA user_version = 1;
+            """
+        XCTAssertEqual(sqlite3_exec(db, v1SQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let canonicalID = OnlineSongIdentity.format(owner: ownerID, song: 12)
+
+        // 2. Seed download index.json (valid or corrupt).
+        let indexURL = root.appending(path: "index.json")
+        if writeValidIndex {
+            let record = makeRecord(ownerID: ownerID, songID: 12, title: "Legacy Cloud Song", artist: "Cloud Artist",
+                                    album: "Cloud Album", relativePath: legacyPath)
+            try AtomicJSONStore.write(DownloadIndexFixture(records: [record]), to: indexURL)
+        } else {
+            try Data("corrupt-index-json".utf8).write(to: indexURL)
+        }
+
+        // 3. Seed playlists.json with legacy file-path ID + pure local ID.
+        let localPlaylistID = "local-mix-1"
+        let snapshot = PlaylistLibrary.Snapshot(
+            playlists: [
+                PlaylistLibrary.SavedPlaylist(
+                    id: "favorites", title: "喜爱歌曲", description: "", showsOnProfile: false,
+                    isFavorite: false, isPinned: true, isSystem: true,
+                    addedOrder: 0, lastPlayedOrder: 0, updatedOrder: 0, artworkData: nil, songs: []
+                ),
+                PlaylistLibrary.SavedPlaylist(
+                    id: localPlaylistID, title: "Legacy Mix", description: "", showsOnProfile: false,
+                    isFavorite: false, isPinned: false, isSystem: false,
+                    addedOrder: 1, lastPlayedOrder: 0, updatedOrder: 1, artworkData: nil,
+                    songs: [legacyPath, pureLocalPath]
+                )
+            ],
+            folders: [],
+            placement: [:],
+            nextOrder: 1001,
+            onlineSongs: nil,
+            songAddedAt: [legacyPath: Date(timeIntervalSince1970: 1_700_000_100),
+                          pureLocalPath: Date(timeIntervalSince1970: 1_700_000_200)],
+            downloadedPreferences: nil
+        )
+        try AtomicJSONStore.write(snapshot, to: stateDir.appending(path: "playlists.json"))
+
+        // 4. Seed online-playlist-preferences-<owner>.json with legacy localTracks anchor.
+        let onlinePlaylistID = PlaylistRouteIdentity.accountID(owner: ownerID, playlistID: 88)
+        let onlinePrefs: [String: PlaylistLibrary.OnlinePreference] = [
+            onlinePlaylistID: PlaylistLibrary.OnlinePreference(
+                favorite: false,
+                pinned: true,
+                folder: nil,
+                firstSeen: Date(timeIntervalSince1970: 1_700_000_000),
+                lastPlayed: nil,
+                retained: nil,
+                localTracks: [
+                    PlaylistLocalTrack(id: legacyPath, before: nil),
+                    PlaylistLocalTrack(id: pureLocalPath, before: nil)
+                ]
+            )
+        ]
+        try AtomicJSONStore.write(
+            onlinePrefs,
+            to: stateDir.appending(path: "online-playlist-preferences-\(ownerID).json")
+        )
+
+        // 5. Seed playback.json + playback.json.progress with legacy path ID & exact elapsed progress.
+        let snapshotID = UUID()
+        let legacySnapshot = PlaybackSongSnapshot(makeSong(legacyPath, title: "Legacy Cloud Song"))
+        let localSnapshot = PlaybackSongSnapshot(makeSong(pureLocalPath, title: "Pure Local Song"))
+        let savedQueue = NowPlayingModel.SavedQueue(
+            snapshotID: snapshotID,
+            ids: [legacyPath, pureLocalPath],
+            index: 0,
+            elapsed: 10,
+            repeatMode: .off,
+            shuffled: false,
+            entryIDs: [queueEntryID1, queueEntryID2],
+            songs: [legacySnapshot, localSnapshot]
+        )
+        let queueURL = stateDir.appending(path: "playback.json")
+        try AtomicJSONStore.write(savedQueue, to: queueURL)
+        try AtomicJSONStore.write(
+            PlaybackProgressFixture(snapshotID: snapshotID, entryID: queueEntryID1, index: 0, elapsed: 42.5),
+            to: queueURL.appendingPathExtension("progress")
+        )
+
+        // 6. Seed NeteasePageCache with cached online library (favorites + editable playlist 88 + songs).
+        let favoritesPlaylist = NeteaseMusicPlaylist(
+            id: 70, title: "我喜欢的音乐", creator: "Alice", creatorID: ownerID,
+            artworkURL: nil, trackCount: 260, isFavorites: true, specialType: 5
+        )
+        let editablePlaylist = NeteaseMusicPlaylist(
+            id: 88, title: "Cloud Mix", creator: "Alice", creatorID: ownerID,
+            artworkURL: nil, trackCount: 0, isFavorites: false, specialType: 0
+        )
+        let previewSongs: [NeteaseMusicSong] = (1...260).map { idx in
+            let sid = idx == 1 ? Int64(12) : Int64(1000 + idx)
+            return NeteaseMusicSong(
+                id: sid,
+                title: sid == 12 ? "Legacy Cloud Song" : "Online Song \(sid)",
+                artist: sid == 12 ? "Cloud Artist" : "Artist",
+                album: sid == 12 ? "Cloud Album" : "Album",
+                artworkURL: nil,
+                duration: 215,
+                albumID: 3
+            )
+        }
+        let previewDetail = NeteasePlaylistDetail(
+            playlist: favoritesPlaylist,
+            songs: previewSongs,
+            addedTimes: [:],
+            trackIDs: previewSongs.map(\.id),
+            loadedTrackCount: previewSongs.count
+        )
+        let pages = NeteasePageCache(directory: onlineDir)
+        try await pages.save(
+            MusicSummaryFixture(
+                playlists: [favoritesPlaylist, editablePlaylist],
+                liked: [12],
+                times: [12: Date(timeIntervalSince1970: 1_700_000_000)],
+                favoritesPreview: previewDetail
+            ),
+            scope: String(ownerID),
+            key: "library"
+        )
+
+        // 7. Seed UserDefaults.standard (backed up/restored by caller) with legacy + pure local + unowned paths.
+        let defaults = UserDefaults.standard
+        defaults.set([legacyPath, pureLocalPath, unownedLegacyPath], forKey: AppDefaultsKey.favoriteSongs)
+        defaults.set([legacyPath: 100.0, pureLocalPath: 200.0, unownedLegacyPath: 300.0], forKey: AppDefaultsKey.favoriteSongDates)
+        defaults.set([legacyPath, pureLocalPath], forKey: AppDefaultsKey.pinnedSongs)
+        defaults.set([legacyPath, hiddenPureLocalPath], forKey: AppDefaultsKey.hiddenSongs)
+
+        return (localPlaylistID, onlinePlaylistID, canonicalID)
+    }
+
+    private func backupAndRestoreStandardDefaults() -> () -> Void {
+        let defaults = UserDefaults.standard
+        let keys = [
+            AppDefaultsKey.favoriteSongs,
+            AppDefaultsKey.favoriteSongDates,
+            AppDefaultsKey.pinnedSongs,
+            AppDefaultsKey.hiddenSongs
+        ]
+        let saved = Dictionary(uniqueKeysWithValues: keys.map { ($0, defaults.object(forKey: $0)) })
+        return {
+            for (key, value) in saved {
+                if let value { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+        }
+    }
+
+    private func waitUntil(timeout: TimeInterval = 5, _ predicate: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !predicate() {
+            if Date() > deadline { XCTFail("Timed out waiting for condition"); return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func testAppRuntimeColdStartUpgradeAndAirplaneModeOfflineFirstFrame() async throws {
+        let restoreDefaults = backupAndRestoreStandardDefaults()
+        defer { restoreDefaults() }
+
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appending(path: "LocalState", directoryHint: .isDirectory)
+        let onlineDir = root.appending(path: "OnlineCache", directoryHint: .isDirectory)
+        let widgetDir = root.appending(path: "WidgetStore", directoryHint: .isDirectory)
+        let musicDir = AppStoragePaths.musicDirectory(in: root)
+        let ownerID: Int64 = 7
+        let legacyPath = "网易云/Cloud Album [3]/Legacy Cloud Song [12].flac"
+        let pureLocalPath = "Local/Pure.flac"
+        let hiddenPureLocalPath = "Local/HiddenPure.flac"
+        let unownedLegacyPath = "网易云/LegacyUnowned/Orphan.flac"
+        let entryID1 = UUID()
+        let entryID2 = UUID()
+
+        let seeded = try await seedLegacyColdStartDiskState(
+            root: root, stateDir: stateDir, onlineDir: onlineDir, ownerID: ownerID,
+            legacyPath: legacyPath, pureLocalPath: pureLocalPath, hiddenPureLocalPath: hiddenPureLocalPath,
+            unownedLegacyPath: unownedLegacyPath,
+            queueEntryID1: entryID1, queueEntryID2: entryID2, writeValidIndex: true
+        )
+
+        // (a) Cold-start upgrade: gate credential revalidation so we inspect exact FIRST-FRAME state
+        // right at completeInitialPresentation() BEFORE restoreRemainingOnlineContent() completes.
+        let session = try makeSession(userID: ownerID, nickname: "Alice")
+        let transport1 = NeteaseDownloadTransport(spool: root.appending(path: "Transfers1"), configuration: .ephemeral)
+        defer { transport1.invalidate() }
+        let downloadStore1 = NeteaseDownloadStore(client: makeOfflineMusicClient(), directory: root,
+                                                  musicDirectory: musicDir, defaults: autoplayTestDefaults(),
+                                                  transport: transport1)
+        let musicStore1 = NeteaseMusicStore(client: makeOfflineMusicClient(), directory: onlineDir,
+                                            defaults: autoplayTestDefaults())
+        var validationResult: Result<NeteaseProfile, Error>?
+        var releaseValidation: CheckedContinuation<NeteaseProfile, Error>?
+        let completeValidation: @MainActor (Result<NeteaseProfile, Error>) -> Void = { result in
+            guard validationResult == nil else { return }
+            validationResult = result
+            if let continuation = releaseValidation {
+                releaseValidation = nil
+                continuation.resume(with: result)
+            }
+        }
+        let account1 = NeteaseAccount(
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in
+                if let validationResult {
+                    return try validationResult.get()
+                }
+                return try await withCheckedThrowingContinuation { continuation in
+                    releaseValidation = continuation
+                }
+            },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            music: musicStore1, downloads: downloadStore1
+        )
+        let container1 = AppContainer(albumDefaults: autoplayTestDefaults(), documents: root, store: stateDir)
+        let widget1 = NowPlayingWidgetCoordinator(baseURL: widgetDir, reloadTimelines: {})
+        let runtime1 = AppRuntime(account: account1, container: container1, widgetCoordinator: widget1)
+        defer {
+            completeValidation(.failure(CancellationError()))
+            runtime1.startupTask?.cancel()
+            container1.player.shutdownPlayback()
+        }
+
+        runtime1.start()
+        try await waitUntil { container1.runtime.isInitialPresentationReady }
+        await widget1.waitForPendingPublish()
+
+        // First-frame Bug B check: download session & offline backing MUST be active BEFORE initial presentation.
+        XCTAssertEqual(downloadStore1.userID, ownerID)
+        XCTAssertTrue(container1.offlineBacking.hasBacking(for: seeded.canonicalID))
+        XCTAssertEqual(container1.songLibrary.offlineBackedSongs.map(\.id), [seeded.canonicalID])
+        XCTAssertFalse(container1.songLibrary.localSongs.contains { $0.id == legacyPath })
+
+        // First-frame Bug A check: local playlists normalized with real metadata (never .unavailable).
+        let migratedLocalSongs = container1.playlistLibrary.songs(in: seeded.playlistID)
+        XCTAssertEqual(migratedLocalSongs.map(\.id), [seeded.canonicalID, pureLocalPath])
+        XCTAssertEqual(migratedLocalSongs.first?.title, "Legacy Cloud Song")
+        XCTAssertNil(migratedLocalSongs.first?.unavailabilityReason)
+
+        // Online playlist preferences normalized in memory AND persisted on disk.
+        XCTAssertEqual(
+            container1.playlistLibrary.onlinePreferences[seeded.onlinePlaylistID]?.localTracks?.map(\.id),
+            [seeded.canonicalID, pureLocalPath]
+        )
+
+        // Queue normalized preserving exact occurrence UUIDs, elapsed progress from .progress, and offline backing.
+        XCTAssertEqual(container1.player.queue.map(\.id), [seeded.canonicalID, pureLocalPath])
+        XCTAssertEqual(container1.player.occurrences.map(\.id), [entryID1, entryID2])
+        XCTAssertEqual(container1.player.elapsed, 42.5, accuracy: 0.01)
+        XCTAssertTrue(container1.player.offlineSongIDs.contains(seeded.canonicalID))
+        XCTAssertFalse(container1.player.unavailableIDs.contains(seeded.canonicalID))
+
+        // UserDefaults cleaned of owned legacy path while preserving pure local & unowned legacy paths.
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: AppDefaultsKey.favoriteSongs), [pureLocalPath, unownedLegacyPath])
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: AppDefaultsKey.pinnedSongs), [pureLocalPath])
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: AppDefaultsKey.hiddenSongs), [hiddenPureLocalPath])
+
+        // Initial widget snapshot populated on first frame with canonical song.
+        let initialWidgetSnapshot = NowPlayingWidgetStore.readSnapshot(baseURL: widgetDir)
+        XCTAssertEqual(initialWidgetSnapshot.sourceKind, .queue)
+        XCTAssertEqual(initialWidgetSnapshot.current?.id, seeded.canonicalID)
+        XCTAssertEqual(initialWidgetSnapshot.current?.title, "Legacy Cloud Song")
+
+        // Flush persistence and finish first runtime cleanly before testing deferred >250 publish & airplane cold start.
+        await container1.playlistLibrary.flushPersistence()
+        await container1.player.flushQueuePersistence()
+        let persistedPrefs = try XCTUnwrap(
+            AtomicJSONStore.read(
+                [String: PlaylistLibrary.OnlinePreference].self,
+                from: stateDir.appending(path: "online-playlist-preferences-\(ownerID).json")
+            )
+        )
+        XCTAssertEqual(persistedPrefs[seeded.onlinePlaylistID]?.localTracks?.map(\.id), [seeded.canonicalID, pureLocalPath])
+        completeValidation(.success(session.profile))
+        await runtime1.startupTask?.value
+        container1.player.shutdownPlayback()
+
+        // (a2) Verify deferred >250-song onlineLibrary.schedulePublish() normalization path:
+        // Re-seed legacy preference on disk, preload >250 songs into musicStore so music.onChange defers via
+        // schedulePublish(), then verify finishPendingPublication() -> publishMetadataAsync() -> normalizeLegacyPersistence()
+        // normalizes online-playlist-preferences-<owner>.json cleanly.
+        let deferredPrefs: [String: PlaylistLibrary.OnlinePreference] = [
+            seeded.onlinePlaylistID: PlaylistLibrary.OnlinePreference(
+                favorite: false, pinned: true, folder: nil, firstSeen: nil, lastPlayed: nil, retained: nil,
+                localTracks: [PlaylistLocalTrack(id: legacyPath, before: nil)]
+            )
+        ]
+        try AtomicJSONStore.write(deferredPrefs, to: stateDir.appending(path: "online-playlist-preferences-\(ownerID).json"))
+        let transportDeferred = NeteaseDownloadTransport(spool: root.appending(path: "TransfersDeferred"), configuration: .ephemeral)
+        defer { transportDeferred.invalidate() }
+        let downloadStoreDeferred = NeteaseDownloadStore(client: makeOfflineMusicClient(), directory: root,
+                                                         musicDirectory: musicDir, defaults: autoplayTestDefaults(),
+                                                         transport: transportDeferred)
+        let musicStoreDeferred = NeteaseMusicStore(client: makeOfflineMusicClient(), directory: onlineDir,
+                                                   defaults: autoplayTestDefaults())
+        let accountDeferred = NeteaseAccount(
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            music: musicStoreDeferred, downloads: downloadStoreDeferred
+        )
+        let containerDeferred = AppContainer(albumDefaults: autoplayTestDefaults(), documents: root, store: stateDir)
+        let widgetDeferred = NowPlayingWidgetCoordinator(baseURL: widgetDir, reloadTimelines: {})
+        let runtimeDeferred = AppRuntime(account: accountDeferred, container: containerDeferred, widgetCoordinator: widgetDeferred)
+        defer { containerDeferred.player.shutdownPlayback() }
+        await containerDeferred.runtime.restoreCachedState()
+        await accountDeferred.restoreCachedContent()
+        await accountDeferred.resumeRestoredDownloads()
+        // Populate 260 songs BEFORE connecting onlineLibrary so first music.onChange has published == nil
+        // and songs.count > 250, forcing deferred schedulePublish()!
+        let largeSongs: [NeteaseMusicSong] = (1...260).map { idx in
+            NeteaseMusicSong(id: Int64(idx == 1 ? 12 : 2000 + idx), title: "Song \(idx)", artist: "A",
+                             album: "Al", artworkURL: nil, duration: 180, albumID: 3)
+        }
+        let largePlaylist = NeteaseMusicPlaylist(id: 88, title: "Cloud Mix", creator: "Alice", creatorID: ownerID,
+                                                 artworkURL: nil, trackCount: 260, isFavorites: false, specialType: 0)
+        musicStoreDeferred.playlists = [largePlaylist]
+        musicStoreDeferred.apply(NeteasePlaylistDetail(playlist: largePlaylist, songs: largeSongs, addedTimes: [:],
+                                                       trackIDs: largeSongs.map(\.id), loadedTrackCount: largeSongs.count),
+                                 persist: false)
+        XCTAssertGreaterThan(musicStoreDeferred.songs.count, 250)
+        runtimeDeferred.downloads.connectStore()
+        runtimeDeferred.onlineLibrary.connectStore()
+        containerDeferred.installOnlineServices(OnlineServiceAssembly.make(
+            container: containerDeferred,
+            downloads: runtimeDeferred.downloads,
+            onlineLibrary: runtimeDeferred.onlineLibrary,
+            home: nil
+        ))
+        musicStoreDeferred.onChange?() // Defers via schedulePublish() because songs.count > 250
+        XCTAssertNil(containerDeferred.playlistLibrary.onlineOwnerID, "Deferred >250 publish must still be pending before finishPendingPublication")
+        await runtimeDeferred.onlineLibrary.finishPendingPublication()
+        XCTAssertEqual(containerDeferred.playlistLibrary.onlineOwnerID, String(ownerID))
+        await runtimeDeferred.downloads.publishMetadataAsync()
+        _ = runtimeDeferred.downloads.normalizeLegacyPersistence()
+        await containerDeferred.playlistLibrary.flushPersistence()
+        // Song 12 is already in playlist 88's remote order, so legacy anchor deduplicates cleanly!
+        XCTAssertEqual(containerDeferred.playlistLibrary.onlinePreferences[seeded.onlinePlaylistID]?.localTracks, [])
+
+        // (b) Airplane-mode signed-in cold start over the migrated disk state:
+        let transport2 = NeteaseDownloadTransport(spool: root.appending(path: "Transfers2"), configuration: .ephemeral)
+        defer { transport2.invalidate() }
+        let downloadStore2 = NeteaseDownloadStore(client: makeOfflineMusicClient(), directory: root,
+                                                  musicDirectory: musicDir, defaults: autoplayTestDefaults(),
+                                                  transport: transport2)
+        let musicStore2 = NeteaseMusicStore(client: makeOfflineMusicClient(), directory: onlineDir,
+                                            defaults: autoplayTestDefaults())
+        let account2 = NeteaseAccount(
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in throw URLError(.notConnectedToInternet) },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            music: musicStore2, downloads: downloadStore2
+        )
+        let container2 = AppContainer(albumDefaults: autoplayTestDefaults(), documents: root, store: stateDir)
+        let widgetDir2 = root.appending(path: "WidgetStore2", directoryHint: .isDirectory)
+        let widget2 = NowPlayingWidgetCoordinator(baseURL: widgetDir2, reloadTimelines: {})
+        let runtime2 = AppRuntime(account: account2, container: container2, widgetCoordinator: widget2)
+        defer {
+            runtime2.startupTask?.cancel()
+            container2.player.shutdownPlayback()
+        }
+
+        try await LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: {})) {
+            runtime2.start()
+            try await waitUntil { container2.runtime.isInitialPresentationReady }
+            await widget2.waitForPendingPublish()
+
+            XCTAssertEqual(downloadStore2.userID, ownerID)
+            XCTAssertTrue(container2.offlineBacking.hasBacking(for: seeded.canonicalID))
+            XCTAssertEqual(container2.songLibrary.offlineBackedSongs.map(\.id), [seeded.canonicalID])
+            XCTAssertEqual(container2.player.current.id, seeded.canonicalID)
+            XCTAssertTrue(container2.player.offlineSongIDs.contains(seeded.canonicalID))
+            XCTAssertFalse(container2.player.unavailableIDs.contains(seeded.canonicalID))
+            XCTAssertEqual(container2.player.elapsed, 42.5, accuracy: 0.01)
+
+            let offlineWidgetSnapshot = NowPlayingWidgetStore.readSnapshot(baseURL: widgetDir2)
+            XCTAssertEqual(offlineWidgetSnapshot.sourceKind, .queue)
+            XCTAssertEqual(offlineWidgetSnapshot.current?.id, seeded.canonicalID)
+            await runtime2.startupTask?.value
+        }
+    }
+
+    func testAppRuntimeCorruptIndexRetryStorageRestoreMigratesLegacyPersistence() async throws {
+        let restoreDefaults = backupAndRestoreStandardDefaults()
+        defer { restoreDefaults() }
+
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stateDir = root.appending(path: "LocalState", directoryHint: .isDirectory)
+        let onlineDir = root.appending(path: "OnlineCache", directoryHint: .isDirectory)
+        let widgetDir = root.appending(path: "WidgetStore", directoryHint: .isDirectory)
+        let musicDir = AppStoragePaths.musicDirectory(in: root)
+        let ownerID: Int64 = 7
+        let legacyPath = "网易云/Cloud Album [3]/Legacy Cloud Song [12].flac"
+        let pureLocalPath = "Local/Pure.flac"
+        let hiddenPureLocalPath = "Local/HiddenPure.flac"
+        let unownedLegacyPath = "网易云/LegacyUnowned/Orphan.flac"
+        let entryID1 = UUID()
+        let entryID2 = UUID()
+
+        let seeded = try await seedLegacyColdStartDiskState(
+            root: root, stateDir: stateDir, onlineDir: onlineDir, ownerID: ownerID,
+            legacyPath: legacyPath, pureLocalPath: pureLocalPath, hiddenPureLocalPath: hiddenPureLocalPath,
+            unownedLegacyPath: unownedLegacyPath,
+            queueEntryID1: entryID1, queueEntryID2: entryID2, writeValidIndex: false
+        )
+
+        let session = try makeSession(userID: ownerID, nickname: "Alice")
+        let transport = NeteaseDownloadTransport(spool: root.appending(path: "Transfers"), configuration: .ephemeral)
+        defer { transport.invalidate() }
+        let downloadStore = NeteaseDownloadStore(client: makeOfflineMusicClient(), directory: root,
+                                                 musicDirectory: musicDir, defaults: autoplayTestDefaults(),
+                                                 transport: transport)
+        let musicStore = NeteaseMusicStore(client: makeOfflineMusicClient(), directory: onlineDir,
+                                           defaults: autoplayTestDefaults())
+        let account = NeteaseAccount(
+            readSession: { session }, saveSession: { _ in }, deleteSession: {},
+            validateCredential: { _ in session.profile },
+            cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {},
+            music: musicStore, downloads: downloadStore
+        )
+        let container = AppContainer(albumDefaults: autoplayTestDefaults(), documents: root, store: stateDir)
+        let widget = NowPlayingWidgetCoordinator(baseURL: widgetDir, reloadTimelines: {})
+        let runtime = AppRuntime(account: account, container: container, widgetCoordinator: widget)
+        defer {
+            runtime.startupTask?.cancel()
+            container.player.shutdownPlayback()
+        }
+
+        runtime.start()
+        try await waitUntil { container.runtime.isInitialPresentationReady }
+        await runtime.startupTask?.value
+
+        // Corrupt index must be preserved untouched and reported; legacy stores stay unmigrated until repaired.
+        XCTAssertFalse(downloadStore.isRestored)
+        XCTAssertNil(downloadStore.userID)
+        XCTAssertNotNil(container.downloads.storageRestoreError)
+        XCTAssertEqual(try Data(contentsOf: root.appending(path: "index.json")), Data("corrupt-index-json".utf8))
+
+        // Repair index.json on disk and run retryStorageRestore().
+        let record = makeRecord(ownerID: ownerID, songID: 12, title: "Legacy Cloud Song", artist: "Cloud Artist",
+                                album: "Cloud Album", relativePath: legacyPath)
+        try AtomicJSONStore.write(DownloadIndexFixture(records: [record]), to: root.appending(path: "index.json"))
+
+        await container.downloads.retryStorageRestore()
+        await container.playlistLibrary.flushPersistence()
+        await container.player.flushQueuePersistence()
+
+        // Session MUST be activated and ALL legacy stores migrated cleanly with full metadata!
+        XCTAssertTrue(downloadStore.isRestored)
+        XCTAssertEqual(downloadStore.userID, ownerID)
+        XCTAssertNil(container.downloads.storageRestoreError)
+        XCTAssertTrue(container.offlineBacking.hasBacking(for: seeded.canonicalID))
+
+        let localSongsAfterRetry = container.playlistLibrary.songs(in: seeded.playlistID)
+        XCTAssertEqual(localSongsAfterRetry.map(\.id), [seeded.canonicalID, pureLocalPath])
+        XCTAssertEqual(localSongsAfterRetry.first?.title, "Legacy Cloud Song")
+        XCTAssertNil(localSongsAfterRetry.first?.unavailabilityReason)
+
+        XCTAssertEqual(
+            container.playlistLibrary.onlinePreferences[seeded.onlinePlaylistID]?.localTracks?.map(\.id),
+            [seeded.canonicalID, pureLocalPath]
+        )
+
+        XCTAssertEqual(container.player.queue.map(\.id), [seeded.canonicalID, pureLocalPath])
+        XCTAssertEqual(container.player.occurrences.map(\.id), [entryID1, entryID2])
+        XCTAssertEqual(container.player.elapsed, 42.5, accuracy: 0.01)
+        XCTAssertTrue(container.player.offlineSongIDs.contains(seeded.canonicalID))
+        XCTAssertFalse(container.player.unavailableIDs.contains(seeded.canonicalID))
+
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: AppDefaultsKey.favoriteSongs), [pureLocalPath, unownedLegacyPath])
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: AppDefaultsKey.pinnedSongs), [pureLocalPath])
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: AppDefaultsKey.hiddenSongs), [hiddenPureLocalPath])
+    }
+
+    // MARK: 10. OfflineBackingRegistry Per-ID Observation Isolation
+
+    func testOfflineBackingRegistryPerIDObservationDoesNotInvalidateUnrelatedSongs() {
+        let registry = OfflineBackingRegistry()
+        let idA = OnlineSongIdentity.format(owner: 7, song: 101)
+        let idB = OnlineSongIdentity.format(owner: 7, song: 202)
+        let songA = makeSong(idA, title: "Song A")
+        let songB = makeSong(idB, title: "Song B")
+        let backingA = OfflineBacking(
+            logicalID: idA, ownerID: "7", remoteSongID: 101,
+            relativePath: "网易云/Album/A.flac", lyricsRelativePath: nil,
+            qualityRawValue: "lossless", downloadedAt: Date(timeIntervalSince1970: 100), song: songA
+        )
+        let backingB = OfflineBacking(
+            logicalID: idB, ownerID: "7", remoteSongID: 202,
+            relativePath: "网易云/Album/B.flac", lyricsRelativePath: nil,
+            qualityRawValue: "lossless", downloadedAt: Date(timeIntervalSince1970: 200), song: songB
+        )
+        registry.update(
+            activeOwnerID: "7",
+            activeBackings: [idB: backingB],
+            allOwnedPathToLogicalID: [backingB.relativePath: idB]
+        )
+
+        let invalidationsA = Atomic(0)
+        let invalidationsB = Atomic(0)
+        let invalidationsBulk = Atomic(0)
+
+        withObservationTracking {
+            _ = registry.hasBacking(for: idA)
+        } onChange: {
+            invalidationsA.add(1, ordering: .relaxed)
+        }
+        withObservationTracking {
+            _ = registry.hasBacking(for: idB)
+        } onChange: {
+            invalidationsB.add(1, ordering: .relaxed)
+        }
+        withObservationTracking {
+            _ = registry.activeBackingsByID.count
+        } onChange: {
+            invalidationsBulk.add(1, ordering: .relaxed)
+        }
+
+        // Adding song A MUST notify song A's observer and bulk dictionary observer, but NOT song B's observer!
+        registry.update(
+            activeOwnerID: "7",
+            activeBackings: [idA: backingA, idB: backingB],
+            allOwnedPathToLogicalID: [backingA.relativePath: idA, backingB.relativePath: idB]
+        )
+        XCTAssertEqual(invalidationsA.load(ordering: .relaxed), 1, "Updating song A must trigger observation for song A")
+        XCTAssertEqual(invalidationsB.load(ordering: .relaxed), 0, "Updating song A must NOT invalidate unrelated song B")
+        XCTAssertEqual(invalidationsBulk.load(ordering: .relaxed), 1, "Bulk activeBackingsByID readers must still be notified")
+
+        // Removing song A MUST notify song A's observer again, without invalidating song B!
+        withObservationTracking {
+            _ = registry.backing(for: idA)
+        } onChange: {
+            invalidationsA.add(1, ordering: .relaxed)
+        }
+        withObservationTracking {
+            _ = registry.backing(for: idB)
+        } onChange: {
+            invalidationsB.add(1, ordering: .relaxed)
+        }
+
+        registry.removeBackings(logicalIDs: [idA], removedPaths: [backingA.relativePath])
+        XCTAssertEqual(invalidationsA.load(ordering: .relaxed), 2, "Removing song A must trigger observation for song A")
+        XCTAssertEqual(invalidationsB.load(ordering: .relaxed), 0, "Removing song A must NOT invalidate unrelated song B")
+    }
+
+    // MARK: 11. Live Playback Hot-Swap & Active Download Deletion (Online Reload vs Offline Stop)
+
+    func testLivePlaybackHotSwapAndActiveDownloadDeletionOnlineAndOffline() async throws {
+        let localFile = try PlayerTestFixtures.silentAudio(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: localFile) }
+        let (server, baseURL) = try await serveAudio(localFile)
+        defer { server.cancel() }
+        let remoteURL = baseURL.appendingPathComponent("stream.wav")
+
+        let canonicalID = OnlineSongIdentity.format(owner: 7, song: 12)
+        let song = makeSong(canonicalID, title: "Live Track")
+        let engine = LocalPlaybackEngine()
+        let model = NowPlayingModel(queue: [song], currentIndex: 0, isPlaying: false, makeAudioEngine: { engine })
+        let stateURL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            model.shutdownPlayback()
+            try? FileManager.default.removeItem(at: stateURL)
+        }
+
+        let hasOfflineBacking = Atomic(false)
+        model.configurePlayback(resolveResource: { _ in
+            if hasOfflineBacking.load(ordering: .relaxed) {
+                return PlaybackResource(url: localFile, quality: "lossless", isDownloaded: true)
+            }
+            return PlaybackResource(url: remoteURL, quality: "standard", isDownloaded: false)
+        }, persistenceURL: stateURL)
+        model.configureOfflineSongs(StubManagedDownloadQuery(
+            offline: { id in (hasOfflineBacking.load(ordering: .relaxed) && id == canonicalID) ? song : nil }
+        ))
+        model.restoreOnlineIdentity(ownerID: "7")
+        model.repeatMode = .off
+
+        // 1. Start streaming online track over HTTP.
+        let originalEntryID = try XCTUnwrap(model.currentEntryID)
+        model.startCurrent(at: 1.5)
+        await model.waitForResourceResolution()
+        try await waitUntil { !engine.isLoading }
+        XCTAssertTrue(engine.isStreamingNetwork)
+        XCTAssertFalse(model.isPlayingDownloadedResource)
+        XCTAssertEqual(model.actualQuality, "standard")
+        XCTAssertEqual(model.currentEntryID, originalEntryID)
+
+        // 2. Download completes while streaming -> hot-swaps seamlessly to local downloaded file.
+        hasOfflineBacking.store(true, ordering: .relaxed)
+        model.reconcileOfflineAvailability()
+        await model.waitForResourceResolution()
+        try await waitUntil { !engine.isLoading }
+        XCTAssertFalse(engine.isStreamingNetwork)
+        XCTAssertTrue(model.isPlayingDownloadedResource)
+        XCTAssertEqual(model.actualQuality, "lossless")
+        XCTAssertEqual(model.current.id, canonicalID)
+        XCTAssertEqual(model.currentEntryID, originalEntryID)
+
+        // 3. Active downloaded file deleted while ONLINE -> reloads stream without error or queue disruption.
+        try await LibraryNetworkAccess.$override.withValue(.init(isOffline: { false }, reportOffline: {})) {
+            hasOfflineBacking.store(false, ordering: .relaxed)
+            model.reconcileOfflineAvailability()
+            await model.waitForResourceResolution()
+            try await waitUntil { !engine.isLoading }
+            XCTAssertTrue(engine.isStreamingNetwork)
+            XCTAssertFalse(model.isPlayingDownloadedResource)
+            XCTAssertEqual(model.actualQuality, "standard")
+            XCTAssertNil(model.errorMessage)
+            XCTAssertEqual(model.current.id, canonicalID)
+            XCTAssertEqual(model.currentEntryID, originalEntryID)
+        }
+
+        // 4. Switch back to downloaded playback, resume active playback, then delete while OFFLINE ->
+        // stops cleanly with "已移除本地下载文件，请联网播放" while preserving canonical ID & occurrence.
+        hasOfflineBacking.store(true, ordering: .relaxed)
+        model.reconcileOfflineAvailability()
+        await model.waitForResourceResolution()
+        try await waitUntil { !engine.isLoading }
+        XCTAssertTrue(model.isPlayingDownloadedResource)
+        model.isPlaying = true
+
+        LibraryNetworkAccess.$override.withValue(.init(isOffline: { true }, reportOffline: {})) {
+            hasOfflineBacking.store(false, ordering: .relaxed)
+            model.reconcileOfflineAvailability()
+        }
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertFalse(model.isPlayingDownloadedResource)
+        XCTAssertNil(model.actualQuality)
+        XCTAssertEqual(model.errorMessage, "已移除本地下载文件，请联网播放")
+        XCTAssertEqual(model.current.id, canonicalID)
+        XCTAssertEqual(model.currentEntryID, originalEntryID)
     }
 }

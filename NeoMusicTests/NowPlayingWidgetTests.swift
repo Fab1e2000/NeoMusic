@@ -2,6 +2,7 @@ import XCTest
 import CryptoKit
 import FrontAMCore
 import Synchronization
+import UIKit
 @testable import NeoMusic
 
 @MainActor
@@ -101,5 +102,132 @@ final class NowPlayingWidgetTests: XCTestCase {
         let before = changeCount
         model.isPlaying = true
         XCTAssertGreaterThan(changeCount, before)
+    }
+
+    func testWidgetCoordinatorLogoutAndAccountSwitchIsolation() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let widgetBase = root.appending(path: "Widget", directoryHint: .isDirectory)
+        let stateDir = root.appending(path: "State", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: widgetBase, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sessionA = try NeteaseSavedSession(
+            profile: .init(userID: 100, nickname: "Alice", avatarURL: nil),
+            credential: .init(musicU: "cookie-a")
+        )
+        let sessionB = try NeteaseSavedSession(
+            profile: .init(userID: 200, nickname: "Bob", avatarURL: nil),
+            credential: .init(musicU: "cookie-b")
+        )
+        var persistedSession: NeteaseSavedSession? = sessionA
+        var validationProfile = sessionA.profile
+        let account = NeteaseAccount(
+            readSession: { persistedSession },
+            saveSession: { persistedSession = $0 },
+            deleteSession: { persistedSession = nil },
+            validateCredential: { _ in validationProfile },
+            cachedAvatar: { _ in nil },
+            loadAvatar: { _ in Data() },
+            clearAvatarCache: {}
+        )
+        let container = AppContainer(albumDefaults: autoplayTestDefaults(), documents: root, store: stateDir)
+        var reloadCount = 0
+        let coordinator = NowPlayingWidgetCoordinator(baseURL: widgetBase, reloadTimelines: { reloadCount += 1 })
+        let runtime = AppRuntime(account: account, container: container, widgetCoordinator: coordinator)
+        defer { container.player.shutdownPlayback() }
+
+        await account.restoreCachedContent()
+        coordinator.attach(runtime: runtime)
+
+        // 1. Signed in as User A with User A's online track + cover artwork.
+        let makeSolidPNG: (UIColor) throws -> Data = { color in
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { ctx in
+                color.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            }
+            return try XCTUnwrap(image.pngData())
+        }
+        let coverAData = try makeSolidPNG(.systemIndigo)
+        let songA = LibrarySongItem(
+            id: OnlineSongIdentity.format(owner: 100, song: 1),
+            title: "Alice Track", artist: "Alice Artist", album: "Alice Album",
+            albumArtist: "Alice Artist", trackNumber: 1, artwork: .missing, artworkData: coverAData
+        )
+        container.player.restoreOnlineIdentity(ownerID: "100")
+        container.player.play([songA], from: "Cloud", shuffled: false)
+        coordinator.scheduleRefresh(immediate: true)
+        await coordinator.waitForPendingPublish()
+
+        let snapA = NowPlayingWidgetStore.readSnapshot(baseURL: widgetBase)
+        XCTAssertEqual(snapA.sourceKind, .queue)
+        XCTAssertEqual(snapA.current?.id, songA.id)
+        let coverAFileName = try XCTUnwrap(snapA.current?.artworkFileName)
+        XCTAssertNotNil(NowPlayingWidgetStore.artworkFileURL(named: coverAFileName, baseURL: widgetBase))
+        XCTAssertGreaterThan(reloadCount, 0)
+
+        // 2. Logout with no pure local songs -> clears User A's snapshot and prunes User A's cover file.
+        try await account.logout()
+        await Task.yield()
+        await coordinator.waitForPendingPublish()
+
+        let snapLoggedOutEmpty = NowPlayingWidgetStore.readSnapshot(baseURL: widgetBase)
+        XCTAssertEqual(snapLoggedOutEmpty.sourceKind, .empty)
+        XCTAssertNil(snapLoggedOutEmpty.current)
+        XCTAssertNil(
+            NowPlayingWidgetStore.artworkFileURL(named: coverAFileName, baseURL: widgetBase),
+            "User A's cached widget cover must be pruned on logout"
+        )
+
+        // 3. Sign back in as User A with a pure local song also in library, then logout ->
+        // User A's track clears and widget falls back cleanly to pure local track.
+        validationProfile = sessionA.profile
+        try await account.completeLogin(credential: sessionA.credential)
+        let pureLocalCover = try makeSolidPNG(.systemTeal)
+        let pureLocal = LibrarySongItem(
+            id: "Local/PureLocal.flac",
+            title: "Pure Local Track", artist: "Local Artist", album: "Local Album",
+            albumArtist: "Local Artist", trackNumber: 1, artwork: .missing, artworkData: pureLocalCover
+        )
+        container.songLibrary.replace([pureLocal])
+        container.player.restoreOnlineIdentity(ownerID: "100")
+        container.player.play([songA], from: "Cloud", shuffled: false)
+        coordinator.scheduleRefresh(immediate: true)
+        await coordinator.waitForPendingPublish()
+        XCTAssertEqual(NowPlayingWidgetStore.readSnapshot(baseURL: widgetBase).current?.id, songA.id)
+
+        try await account.logout()
+        await Task.yield()
+        await coordinator.waitForPendingPublish()
+
+        let snapLocalFallback = NowPlayingWidgetStore.readSnapshot(baseURL: widgetBase)
+        XCTAssertEqual(snapLocalFallback.sourceKind, .localFallback)
+        XCTAssertEqual(snapLocalFallback.current?.id, pureLocal.id)
+        XCTAssertNil(
+            NowPlayingWidgetStore.artworkFileURL(named: coverAFileName, baseURL: widgetBase),
+            "User A's cover must not linger after fallback to pure local song"
+        )
+
+        // 4. Direct account switch User A -> User B (without intermediate logout) ->
+        // User A's snapshot + cover MUST be cleared/replaced and never leak into User B.
+        container.songLibrary.replace([])
+        validationProfile = sessionA.profile
+        try await account.completeLogin(credential: sessionA.credential)
+        container.player.restoreOnlineIdentity(ownerID: "100")
+        container.player.play([songA], from: "Cloud", shuffled: false)
+        coordinator.scheduleRefresh(immediate: true)
+        await coordinator.waitForPendingPublish()
+        let snapBeforeSwitch = NowPlayingWidgetStore.readSnapshot(baseURL: widgetBase)
+        XCTAssertEqual(snapBeforeSwitch.current?.id, songA.id)
+        let coverABeforeSwitch = try XCTUnwrap(snapBeforeSwitch.current?.artworkFileName)
+
+        validationProfile = sessionB.profile
+        try await account.completeLogin(credential: sessionB.credential)
+        await Task.yield()
+        await coordinator.waitForPendingPublish()
+
+        let snapAfterSwitch = NowPlayingWidgetStore.readSnapshot(baseURL: widgetBase)
+        XCTAssertNotEqual(snapAfterSwitch.current?.id, songA.id, "User A's track must never remain after switching to User B")
+        XCTAssertEqual(snapAfterSwitch.sourceKind, .empty)
+        XCTAssertNil(NowPlayingWidgetStore.artworkFileURL(named: coverABeforeSwitch, baseURL: widgetBase))
     }
 }

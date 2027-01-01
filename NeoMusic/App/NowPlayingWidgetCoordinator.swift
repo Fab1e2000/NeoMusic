@@ -134,10 +134,13 @@ final class NowPlayingWidgetCoordinator {
             Task { @MainActor in self?.observeAccountSession() }
         }
         let nextOwner = runtime.resolvedPlaybackAccountID
-        let loggedOut = observedAccountOwnerID != nil && nextOwner == nil
+        let ownerChanged = observedAccountOwnerID != nextOwner
+        let clearedOrSwitched = observedAccountOwnerID != nil && ownerChanged
         observedAccountOwnerID = nextOwner
-        if loggedOut {
+        if clearedOrSwitched {
             handleAccountLoggedOut()
+        } else if ownerChanged {
+            scheduleRefresh(immediate: false)
         }
     }
 
@@ -194,7 +197,7 @@ final class NowPlayingWidgetCoordinator {
         if activeOwner == nil && forceCommit {
             // Immediately clear account-scoped widget snapshot & cover upon logout;
             // only eligible local tracks may remain if no online session is active.
-            if player.hasCurrent, isEligibleForWidget(player.current, activeOwner: nil, player: player) {
+            if player.hasCurrent, isEligibleForWidget(player.current, activeOwner: nil) {
                 sourceKind = .queue
                 currentSong = player.current
             } else if let fallback = resolveFallbackSong(runtime: runtime, activeOwner: nil) {
@@ -204,7 +207,7 @@ final class NowPlayingWidgetCoordinator {
                 sourceKind = .empty
                 currentSong = nil
             }
-        } else if player.hasCurrent, isEligibleForWidget(player.current, activeOwner: activeOwner, player: player) {
+        } else if player.hasCurrent, isEligibleForWidget(player.current, activeOwner: activeOwner) {
             sourceKind = .queue
             currentSong = player.current
         } else if let fallback = resolveFallbackSong(runtime: runtime, activeOwner: activeOwner) {
@@ -263,11 +266,10 @@ final class NowPlayingWidgetCoordinator {
         return true
     }
 
-    private func isEligibleForWidget(_ song: LibrarySongItem, activeOwner: String?, player: NowPlayingModel) -> Bool {
+    private func isEligibleForWidget(_ song: LibrarySongItem, activeOwner: String?) -> Bool {
         guard song.unavailabilityReason == nil else { return false }
         guard let owner = song.onlineOwnerID else { return true }
-        if let activeOwner, owner == activeOwner { return true }
-        return player.canPlayOffline(song)
+        return activeOwner == owner
     }
 
     @MainActor
@@ -292,20 +294,19 @@ final class NowPlayingWidgetCoordinator {
         runtime: AppRuntime,
         activeOwner: String?
     ) -> (kind: NowPlayingWidgetSourceKind, song: LibrarySongItem)? {
-        let player = runtime.container.player
         if activeOwner != nil,
            let first = runtime.home.cachedDailySongsForWidget.first(where: {
-               isEligibleForWidget($0, activeOwner: activeOwner, player: player)
+               isEligibleForWidget($0, activeOwner: activeOwner)
            }) {
             return (.dailyFallback, first)
         }
         if let first = runtime.container.favorites.first(where: {
-            isEligibleForWidget($0, activeOwner: activeOwner, player: player)
+            isEligibleForWidget($0, activeOwner: activeOwner)
         }) {
             return (.favoritesFallback, first)
         }
         if let first = runtime.container.allSongs.first(where: {
-            isEligibleForWidget($0, activeOwner: activeOwner, player: player)
+            isEligibleForWidget($0, activeOwner: activeOwner)
         }) {
             return (.localFallback, first)
         }

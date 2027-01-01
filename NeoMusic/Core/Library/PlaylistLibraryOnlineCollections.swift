@@ -245,33 +245,20 @@ extension PlaylistLibrary {
                         resolved = offline
                     } else if let known = resolveSong(canonicalID) {
                         resolved = known
-                    } else if OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID == restoredOnlineOwnerID {
-                        resolved = savedOnlineSongs[canonicalID]?.song
-                            ?? LibrarySongItem(
-                                id: canonicalID,
-                                title: item.title,
-                                artist: item.artist,
-                                album: item.album,
-                                albumArtist: item.albumArtist,
-                                trackNumber: item.trackNumber,
-                                artwork: item.artwork,
-                                albumDirectory: item.albumDirectory,
-                                discNumber: item.discNumber,
-                                artworkData: item.artworkData,
-                                artworkURL: item.artworkURL,
-                                artworkBackdrop: item.artworkBackdrop,
-                                duration: item.duration,
-                                isPinned: item.isPinned,
-                                addedOrder: item.addedOrder,
-                                isFavorite: item.isFavorite,
-                                favoriteAddedAt: item.favoriteAddedAt,
-                                unavailabilityReason: item.unavailabilityReason,
-                                onlineAlbumID: item.onlineAlbumID,
-                                artistReferences: item.artistReferences,
-                                year: item.year
-                            )
                     } else {
-                        resolved = LibrarySongItem.unavailable(canonicalID)
+                        let preserved = savedOnlineSongs[canonicalID]?.song
+                            ?? (item != LibrarySongItem.unavailable(item.id)
+                                ? Self.retaggedOnlineSong(from: item, canonicalID: canonicalID)
+                                : nil)
+                        if let preserved, preserved.isOnline {
+                            savedOnlineSongs[canonicalID] = PlaybackSongSnapshot(preserved)
+                        }
+                        if OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID == restoredOnlineOwnerID,
+                           let preserved {
+                            resolved = preserved
+                        } else {
+                            resolved = LibrarySongItem.unavailable(canonicalID)
+                        }
                     }
                     updated.append(resolved)
                 } else if mappedTargets.contains(item.id) {
@@ -298,50 +285,144 @@ extension PlaylistLibrary {
 
         var changedOnlinePreferences = false
         if let owner = onlineOwnerID, canChangeOnlinePreferences {
-            var nextPrefs = onlinePreferences
-            for (playlistID, var pref) in onlinePreferences {
-                guard let tracks = pref.localTracks, !tracks.isEmpty else { continue }
-                let remoteOrder = Set(onlineService?.completeAccountOrder(for: playlistID) ?? [])
-                var normalizedTracks: [PlaylistLocalTrack] = []
-                normalizedTracks.reserveCapacity(tracks.count)
-                var seenTrackIDs = Set<String>()
-                var prefChanged = false
-                for var track in tracks {
-                    if let before = track.before, let canonicalBefore = map[before], canonicalBefore != before {
-                        track.before = canonicalBefore
-                        prefChanged = true
-                    }
-                    if let canonicalID = map[track.id] {
-                        if OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID == owner,
-                           remoteOrder.contains(canonicalID) {
-                            prefChanged = true
-                            continue
-                        }
-                        if track.id != canonicalID {
-                            track.id = canonicalID
-                            prefChanged = true
-                        }
-                    }
-                    if seenTrackIDs.insert(track.id).inserted {
-                        normalizedTracks.append(track)
-                    } else {
-                        prefChanged = true
-                    }
+            let result = normalizeOnlinePreferenceMap(
+                onlinePreferences,
+                owner: owner,
+                map: map,
+                remoteOrderForPlaylist: { Set(onlineService?.completeAccountOrder(for: $0) ?? []) }
+            )
+            if result.changed {
+                onlinePreferences = result.updated
+                saveOnlinePreferences(force: true)
+                changedOnlinePreferences = true
+            }
+        }
+
+        for (otherOwner, savedPrefs) in preferencesByOwner where otherOwner != onlineOwnerID {
+            let result = normalizeOnlinePreferenceMap(
+                savedPrefs,
+                owner: otherOwner,
+                map: map,
+                remoteOrderForPlaylist: { _ in [] }
+            )
+            if result.changed {
+                preferencesByOwner[otherOwner] = result.updated
+                if let baseDir = persistenceLocation?.deletingLastPathComponent() {
+                    let fileURL = baseDir.appendingPathComponent("online-playlist-preferences-\(otherOwner).json", isDirectory: false)
+                    enqueuePersistence(result.updated, to: fileURL, failureMessage: "无法保存播放列表整理")
                 }
-                if prefChanged {
-                    pref.localTracks = normalizedTracks
-                    nextPrefs[playlistID] = pref
+                changedOnlinePreferences = true
+            }
+        }
+
+        if let baseDir = persistenceLocation?.deletingLastPathComponent(),
+           let files = try? FileManager.default.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: nil) {
+            let prefix = "online-playlist-preferences-"
+            for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" {
+                let stem = file.deletingPathExtension().lastPathComponent
+                let fileOwner = String(stem.dropFirst(prefix.count))
+                guard !fileOwner.isEmpty, fileOwner.allSatisfy(\.isNumber),
+                      preferencesByOwner[fileOwner] == nil else { continue }
+                if fileOwner == onlineOwnerID && onlinePreferenceReadFailures[fileOwner] != nil {
+                    continue
+                }
+                guard let diskPrefs = try? AtomicJSONStore.read([String: OnlinePreference].self, from: file) else {
+                    continue
+                }
+                let result = normalizeOnlinePreferenceMap(
+                    diskPrefs,
+                    owner: fileOwner,
+                    map: map,
+                    remoteOrderForPlaylist: { playlistID in
+                        guard fileOwner == onlineOwnerID else { return [] }
+                        return Set(onlineService?.completeAccountOrder(for: playlistID) ?? [])
+                    }
+                )
+                if result.changed {
+                    preferencesByOwner[fileOwner] = result.updated
+                    if fileOwner == onlineOwnerID {
+                        onlinePreferences = result.updated
+                    }
+                    enqueuePersistence(result.updated, to: file, failureMessage: "无法保存播放列表整理")
                     changedOnlinePreferences = true
                 }
-            }
-            if changedOnlinePreferences {
-                onlinePreferences = nextPrefs
-                saveOnlinePreferences(force: true)
             }
         }
 
         if changedLocalContent { persist() }
         return changedLocalContent || changedOnlinePreferences
+    }
+
+    private static func retaggedOnlineSong(from item: LibrarySongItem, canonicalID: String) -> LibrarySongItem {
+        LibrarySongItem(
+            id: canonicalID,
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            albumArtist: item.albumArtist,
+            trackNumber: item.trackNumber,
+            artwork: item.artwork,
+            albumDirectory: item.albumDirectory,
+            discNumber: item.discNumber,
+            artworkData: item.artworkData,
+            artworkURL: item.artworkURL,
+            artworkBackdrop: item.artworkBackdrop,
+            duration: item.duration,
+            isPinned: item.isPinned,
+            addedOrder: item.addedOrder,
+            isFavorite: item.isFavorite,
+            favoriteAddedAt: item.favoriteAddedAt,
+            unavailabilityReason: item.unavailabilityReason,
+            onlineAlbumID: item.onlineAlbumID,
+            artistReferences: item.artistReferences,
+            year: item.year
+        )
+    }
+
+    private func normalizeOnlinePreferenceMap(
+        _ preferences: [String: OnlinePreference],
+        owner: String,
+        map: [String: String],
+        remoteOrderForPlaylist: (String) -> Set<String>
+    ) -> (updated: [String: OnlinePreference], changed: Bool) {
+        var nextPrefs = preferences
+        var changedAny = false
+        for (playlistID, var pref) in preferences {
+            guard let tracks = pref.localTracks, !tracks.isEmpty else { continue }
+            let remoteOrder = remoteOrderForPlaylist(playlistID)
+            var normalizedTracks: [PlaylistLocalTrack] = []
+            normalizedTracks.reserveCapacity(tracks.count)
+            var seenTrackIDs = Set<String>()
+            var prefChanged = false
+            for var track in tracks {
+                if let before = track.before, let canonicalBefore = map[before], canonicalBefore != before {
+                    track.before = canonicalBefore
+                    prefChanged = true
+                }
+                if let canonicalID = map[track.id] {
+                    if OnlineSongIdentity.parseOwnerAndSong(canonicalID)?.ownerID == owner,
+                       remoteOrder.contains(canonicalID) {
+                        prefChanged = true
+                        continue
+                    }
+                    if track.id != canonicalID {
+                        track.id = canonicalID
+                        prefChanged = true
+                    }
+                }
+                if seenTrackIDs.insert(track.id).inserted {
+                    normalizedTracks.append(track)
+                } else {
+                    prefChanged = true
+                }
+            }
+            if prefChanged {
+                pref.localTracks = normalizedTracks
+                nextPrefs[playlistID] = pref
+                changedAny = true
+            }
+        }
+        return (nextPrefs, changedAny)
     }
 
     func persistRestoredMetadata() {

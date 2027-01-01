@@ -31,7 +31,8 @@ struct OfflineBacking: Equatable {
 final class OfflineBackingRegistry {
     @ObservationIgnored private var perIDObservation = ObservationRegistrar()
     private(set) var activeOwnerID: String?
-    private(set) var activeBackingsByID: [String: OfflineBacking] = [:]
+    @ObservationIgnored private var backingStorage: [String: OfflineBacking] = [:]
+    private(set) var activeBackingsRevision: UInt64 = 0
     private(set) var activeSongs: [LibrarySongItem] = []
     private(set) var ownedBackingPaths: Set<String> = []
     private(set) var legacyPathToLogicalID: [String: String] = [:]
@@ -39,9 +40,14 @@ final class OfflineBackingRegistry {
     @ObservationIgnored private var recordOwnedPathToLogicalID: [String: String] = [:]
     @ObservationIgnored private var scannedOwnedPathToLogicalID: [String: String] = [:]
 
+    var activeBackingsByID: [String: OfflineBacking] {
+        _ = activeBackingsRevision
+        return backingStorage
+    }
+
     subscript(logicalID: String) -> OfflineBacking? {
         perIDObservation.access(self, keyPath: \.[logicalID])
-        return activeBackingsByID[logicalID]
+        return backingStorage[logicalID]
     }
 
     func backing(for logicalID: String) -> OfflineBacking? {
@@ -61,13 +67,13 @@ final class OfflineBackingRegistry {
     }
 
     func audioURL(for logicalID: String, root: URL) -> URL? {
-        guard let path = activeBackingsByID[logicalID]?.relativePath else { return nil }
+        guard let path = backingStorage[logicalID]?.relativePath else { return nil }
         let url = root.appending(path: path)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     func lyricsURL(for logicalID: String, root: URL) -> URL? {
-        guard let path = activeBackingsByID[logicalID]?.lyricsRelativePath else { return nil }
+        guard let path = backingStorage[logicalID]?.lyricsRelativePath else { return nil }
         let url = root.appending(path: path)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
@@ -127,7 +133,7 @@ final class OfflineBackingRegistry {
             rebuildOwnedPathIndexes()
         }
         guard !logicalIDs.isEmpty else { return }
-        var next = activeBackingsByID
+        var next = backingStorage
         var changed = false
         for id in logicalIDs where next.removeValue(forKey: id) != nil {
             changed = true
@@ -138,21 +144,22 @@ final class OfflineBackingRegistry {
     }
 
     private func applyActiveBackings(_ next: [String: OfflineBacking]) {
-        let old = activeBackingsByID
+        let old = backingStorage
         let removedKeys = old.keys.filter { next[$0] == nil }
         let updatedKeys = next.keys.filter { old[$0] != next[$0] }
         guard !removedKeys.isEmpty || !updatedKeys.isEmpty else { return }
         for id in removedKeys {
-            perIDObservation.withMutation(of: self, keyPath: \.[id]) {
-                activeBackingsByID.removeValue(forKey: id)
+            _ = perIDObservation.withMutation(of: self, keyPath: \.[id]) {
+                backingStorage.removeValue(forKey: id)
             }
         }
         for id in updatedKeys {
             perIDObservation.withMutation(of: self, keyPath: \.[id]) {
-                activeBackingsByID[id] = next[id]
+                backingStorage[id] = next[id]
             }
         }
-        let sortedSongs = activeBackingsByID.values.sorted { lhs, rhs in
+        activeBackingsRevision &+= 1
+        let sortedSongs = backingStorage.values.sorted { lhs, rhs in
             if lhs.downloadedAt != rhs.downloadedAt { return lhs.downloadedAt > rhs.downloadedAt }
             return lhs.logicalID < rhs.logicalID
         }.map(\.song)

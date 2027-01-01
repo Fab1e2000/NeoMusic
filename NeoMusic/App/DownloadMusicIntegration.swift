@@ -68,6 +68,10 @@ private struct DownloadPlaylistHandler: PlaylistDownloadHandling {
         integration?.resolveOfflineSong(for: songID)
     }
 
+    func isPendingOrOwnedDownloadPath(_ songID: String) -> Bool {
+        integration?.isOwnedBackingPath(songID, provenance: nil) ?? false
+    }
+
     func localTracksRemoved(from playlistID: String, songIDs: Set<String>) {
         integration?.handleLocalTracksRemoved(from: playlistID, removed: songIDs)
     }
@@ -386,6 +390,9 @@ final class DownloadMusicIntegration: LocalLibraryRuntimeObserving {
     @discardableResult
     func normalizeLegacyPersistence() -> Bool {
         guard let store = account.downloads, store.isRestored else { return false }
+        if case .signedIn(let owner) = account.restoredPlaybackIdentity {
+            container.playlistLibrary.restoreOnlineIdentity(ownerID: owner)
+        }
         let ownedMap = store.allOwnedPathToLogicalID
         offlineBackingRegistry.update(
             activeOwnerID: store.userID.map(String.init),
@@ -402,7 +409,15 @@ final class DownloadMusicIntegration: LocalLibraryRuntimeObserving {
             player: container.player,
             resolveSong: { [weak self] id in
                 guard let self else { return nil }
-                return self.container.songLibrary.song(id: id) ?? self.offlineBackingRegistry.song(for: id)
+                if let song = self.container.songLibrary.song(id: id) ?? self.offlineBackingRegistry.song(for: id) {
+                    return song
+                }
+                guard let store = self.account.downloads,
+                      let activeOwner = store.userID,
+                      let parsed = OnlineSongIdentity.parse(id),
+                      parsed.owner == activeOwner,
+                      let record = store.records[parsed.song] else { return nil }
+                return self.song(record, id: id)
             }
         )
         return changed
@@ -412,17 +427,26 @@ final class DownloadMusicIntegration: LocalLibraryRuntimeObserving {
         await account.downloads?.restore()
         guard !Task.isCancelled else { return }
         runtime.reapplyCachedTracks(notifyPublished: false)
-        if runtime.isInitialLibraryReady {
-            _ = normalizeLegacyPersistence()
-        }
         await publishMetadataAsync()
+        guard !Task.isCancelled else { return }
+        if runtime.isInitialLibraryReady, normalizeLegacyPersistence() {
+            await publishMetadataAsync()
+        }
     }
 
     func retryStorageRestore() async {
-        await restore()
+        await account.downloads?.restore()
         guard !Task.isCancelled, account.downloads?.isRestored == true else { return }
-        _ = normalizeLegacyPersistence()
         await account.resumeRestoredDownloads()
+        guard !Task.isCancelled else { return }
+        runtime.reapplyCachedTracks(notifyPublished: false)
+        await publishMetadataAsync()
+        guard !Task.isCancelled else { return }
+        if normalizeLegacyPersistence() {
+            await publishMetadataAsync()
+            container.playlistLibrary.reconcileOfflineAvailability()
+            container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
+        }
     }
 
     func scheduleMetadataPublication(revalidateFiles: Bool = false, removeMissingFiles: Bool = false) {
