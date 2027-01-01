@@ -82,7 +82,7 @@ extension PlaylistLibrary {
 
     /// 资料库里只剩下载记录的歌单（在线列表中已没有对应条目）。
     func canDeleteDownloaded(_ playlistID: String) -> Bool {
-        guard removeDownloadedPlaylist != nil, let index = indexOfPlaylist(playlistID) else { return false }
+        guard downloadHandler?.canRemoveDownloadedPlaylist == true, let index = indexOfPlaylist(playlistID) else { return false }
         return playlists[index].isDownloadedSnapshot
     }
 
@@ -96,7 +96,7 @@ extension PlaylistLibrary {
         placement[id] = nil
         contents[id] = nil
         persist()
-        removeDownloadedPlaylist?(number)
+        downloadHandler?.removeDownloadedPlaylist(id: number)
     }
 
     func deletePlaylist(_ id: String) {
@@ -105,7 +105,7 @@ extension PlaylistLibrary {
             return
         }
         if playlist(id)?.isSubscribed == true {
-            unsubscribeOnlinePlaylist?(id)
+            onlineService?.unsubscribeOnlinePlaylist(id: id)
             return
         }
         guard canDelete(id) else { return }

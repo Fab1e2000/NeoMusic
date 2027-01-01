@@ -1,5 +1,13 @@
 import Foundation
 
+@MainActor
+protocol PlaybackReportingObserving {
+    func playbackDidStartCollection(_ collection: PlaybackCollectionReference)
+    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?)
+    func playbackDidFinish(_ event: NowPlayingModel.PlaybackReportingEvent)
+    func playbackReportingDraftDidChange(_ event: NowPlayingModel.PlaybackReportingEvent?)
+}
+
 extension NowPlayingModel {
     private static let maxPlaybackRateAllowance: Double = 1.25
     private static let continuousJitterAllowance: Double = 0.6
@@ -104,7 +112,7 @@ extension NowPlayingModel {
         }
         activeReportingSession = session
         clearReportingDraftIfNeeded()
-        onPlaybackConfirmed?(reportedSong, effectiveCollection)
+        reportingObserver?.playbackDidConfirm(song: reportedSong, collection: effectiveCollection)
     }
 
     func sampleActiveReportingSession(
@@ -183,7 +191,7 @@ extension NowPlayingModel {
             return
         }
         hasPublishedReportingDraft = true
-        onReportingDraftChanged?(PlaybackReportingEvent(
+        reportingObserver?.playbackReportingDraftDidChange(PlaybackReportingEvent(
             song: session.song,
             collection: session.collection,
             playedSeconds: playedSeconds,
@@ -219,7 +227,7 @@ extension NowPlayingModel {
             playedSeconds = trackDuration > 0 ? min(raw, trackDuration) : raw
         }
         guard completed || playedSeconds >= 3 else { return }
-        onPlaybackFinished?(PlaybackReportingEvent(
+        reportingObserver?.playbackDidFinish(PlaybackReportingEvent(
             song: session.song,
             collection: session.collection,
             playedSeconds: playedSeconds,
@@ -231,7 +239,7 @@ extension NowPlayingModel {
     private func clearReportingDraftIfNeeded() {
         guard hasPublishedReportingDraft else { return }
         hasPublishedReportingDraft = false
-        onReportingDraftChanged?(nil)
+        reportingObserver?.playbackReportingDraftDidChange(nil)
     }
 
     private func accumulateContinuousDelta(

@@ -2,16 +2,6 @@ import FrontAMNavigation
 import FrontAMPlayer
 import SwiftUI
 
-@MainActor
-struct CollectionDownloadHandling {
-    var download: ((LibraryRoute) -> Bool)?
-    var remove: ((LibraryRoute) -> Bool)?
-    var downloadedState: ((LibraryRoute) -> Bool?)?
-    var canDownload: ((LibraryRoute) -> Bool)?
-    var canRemoveDownload: ((LibraryRoute) -> Bool)?
-    var stop: ((LibraryRoute) -> Void)?
-}
-
 typealias AppLibrary = LocalLibrary
 
 extension CollectionDetail {
@@ -88,7 +78,7 @@ extension AppContainer {
     }
 
     func downloadedSong(for song: LibrarySongItem) -> LibrarySongItem? {
-        guard let file = songLibrary.downloadedFileID?(song.id) else { return nil }
+        guard let file = songLibrary.downloadedFileID(for: song.id) else { return nil }
         return songLibrary.song(id: file)
     }
 
@@ -98,7 +88,7 @@ extension AppContainer {
     }
 
     func favoriteSourceSongID(for id: String) -> Int64? {
-        favoriteDownloadedSongID?(id) ?? catalog.downloadedOnlineSongID?(id)
+        favoriteDownloadedSongID(for: id) ?? downloadedOnlineSongID(for: id)
     }
 
     var favorites: [LibrarySongItem] {
@@ -199,7 +189,7 @@ extension AppContainer {
             sessionID: { self.catalog.activeArtistSession?() },
             favoriteSongs: { self.favorites },
             prepareCompletePlaylist: { id in
-                if let complete = self.playlistLibrary.completeOnlinePlaylist { return await complete(id) }
+                if self.playlistLibrary.hasOnlinePlaylistLoader { return await self.playlistLibrary.completeOnlinePlaylist(id: id) }
                 return await self.playlistLibrary.prepareCompleteCollection(id)
             },
             hasReceivedPlaylistDetail: playlistLibrary.hasReceivedPlaylistDetail(for:),
@@ -281,7 +271,7 @@ extension AppContainer {
         var subscribed: [LibraryArtistItem] = []
         if let owner, catalogIDs?.isEmpty != true {
             let additions = playlistLibrary.recentlyAddedSongs()
-            let downloaded: Set<Int64> = identities == nil ? [] : Set(allLocal.compactMap { catalog.downloadedOnlineSongID?($0.id) })
+            let downloaded: Set<Int64> = identities == nil ? [] : Set(allLocal.compactMap { downloadedOnlineSongID(for: $0.id) })
             for playlist in playlistLibrary.playlists where !playlist.isSystem
                 && (playlist.sourceOwnerID == nil || playlist.sourceOwnerID == owner) {
                 for track in playlistLibrary.songs(in: playlist.id) where track.isOnline {
@@ -317,7 +307,7 @@ extension AppContainer {
             albums: collected + localAlbums + downloadedAlbums,
             owner: owner,
             preferences: artistPreferences,
-            downloadedID: { catalog.downloadedOnlineSongID?($0) }
+            downloadedID: { downloadedOnlineSongID(for: $0) }
         )
     }
 
@@ -399,7 +389,7 @@ extension AppContainer {
         let currentAlbums = Set(current.albums.filter(\.isInLibrary).map(\.id))
         var seen = Set<String>()
         let playable = (current.songs + loaded.filter { currentAlbums.contains($0.albumID) }).filter { track in
-            let stableID = track.onlineSongID ?? catalog.downloadedOnlineSongID?(track.id)
+            let stableID = track.onlineSongID ?? downloadedOnlineSongID(for: track.id)
             return track.unavailabilityReason == nil && seen.insert(stableID.map { "catalog-song:\($0)" } ?? track.id).inserted
         }
         guard !playable.isEmpty else {
@@ -470,7 +460,7 @@ extension AppContainer {
     }
 
     func resolvingFavorite(_ song: LibrarySongItem) -> LibrarySongItem {
-        if let favorite = favoriteForAccountSong?(song) { return favorite.applying(to: song) }
+        if let favorite = favoriteForAccountSong(song) { return favorite.applying(to: song) }
         guard let owner = song.onlineOwnerID, owner == playbackAccountID else { return song }
         if player.hasCurrent, player.current.id == song.id, player.current.unavailabilityReason == nil {
             return OnlineSongFavorite(isFavorite: player.current.isFavorite, addedAt: player.current.favoriteAddedAt).applying(to: song)

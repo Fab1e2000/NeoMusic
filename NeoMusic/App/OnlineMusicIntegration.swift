@@ -3,10 +3,73 @@ import SwiftUI
 typealias OnlineMusicIntegration = OnlineLibraryIntegration
 
 @MainActor
-final class OnlineLibraryIntegration {
+protocol OnlineLibraryPublicationObserving: AnyObject {
+    func onlineLibraryDidPublish()
+}
+
+@MainActor
+private struct OnlineAccountSongService: AccountSongServices {
+    weak var integration: OnlineLibraryIntegration?
+
+    func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite? {
+        integration?.favoriteForAccountSong(song)
+    }
+
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool {
+        integration?.shouldRetainSavedFavorite(for: song) ?? false
+    }
+}
+
+@MainActor
+private struct OnlineLibraryPlaylistService: PlaylistOnlineServing {
+    weak var integration: OnlineLibraryIntegration?
+
+    var showsOfflineTracks: Bool {
+        integration?.account.music?.isOffline == true
+    }
+
+    var supportsRetry: Bool {
+        integration?.account.music != nil
+    }
+
+    func localTrack(for songID: String) -> LibrarySongItem? {
+        integration?.container.songLibrary.song(id: songID)
+    }
+
+    func completeAccountOrder(for playlistID: String) -> [String]? {
+        integration?.completeAccountOrder(for: playlistID)
+    }
+
+    func loadOnlinePlaylist(id: String) async {
+        await integration?.loadOnlinePlaylist(id: id)
+    }
+
+    func loadMoreOnlinePlaylist(id: String) async {
+        await integration?.loadMoreOnlinePlaylist(id: id)
+    }
+
+    func completeOnlinePlaylist(id: String) async -> Bool {
+        await integration?.completeOnlinePlaylist(id: id) ?? false
+    }
+
+    func retryOnline() async {
+        await integration?.account.music?.refresh(force: true)
+    }
+
+    func unsubscribeOnlinePlaylist(id: String) {
+        integration?.unsubscribeOnlinePlaylist(id: id)
+    }
+}
+
+@MainActor
+final class OnlineLibraryIntegration: LocalLibraryRuntimeObserving {
     let account: NeteaseAccount
     let container: AppContainer
-    var onPublication: (() -> Void)?
+    private weak var publicationObserver: (any OnlineLibraryPublicationObserving)?
+
+    func setPublicationObserver(_ observer: (any OnlineLibraryPublicationObserving)?) {
+        publicationObserver = observer
+    }
     private struct Content: Equatable, Sendable {
         let owner: Int64
         let revision: UUID
@@ -75,28 +138,25 @@ final class OnlineLibraryIntegration {
         }
     }
 
-    func connect(into bridge: inout OnlineBridge) {
+    func localLibraryDidRestoreState() {
+        publish()
+    }
+
+    var supportsSingAlong: Bool { account.music != nil }
+
+    func makeAccountSongServices() -> any AccountSongServices {
+        OnlineAccountSongService(integration: self)
+    }
+
+    func makePlaylistOnlineService() -> any PlaylistOnlineServing {
+        OnlineLibraryPlaylistService(integration: self)
+    }
+
+    /// Connects NeteaseMusicStore callbacks and local-library restoration observation without mutating
+    /// shared `AppContainer` service slots (bound atomically by `AppRuntime`).
+    func connectStore() {
         guard let music = account.music else { return }
         let container = container
-        bridge.favoriteForAccountSong = { [weak account, weak container] song in
-            guard let account else { return nil }
-            if let identity = OnlineSongIdentity.parseOwnerAndSong(song.id) {
-                return account.songFavorite(identity.songID, owner: Int64(identity.ownerID))
-            }
-            guard let id = container?.catalog.downloadedOnlineSongID?(song.id) else { return nil }
-            return account.songFavorite(id, owner: account.profile?.userID)
-        }
-        container.player.shouldRetainSavedFavorite = { [weak account] song in
-            guard let account, let identity = OnlineSongIdentity.parse(song.id),
-                  account.profile?.userID == identity.owner else { return false }
-            return account.songFavorite(identity.song, owner: identity.owner) == nil
-        }
-        container.playlistLibrary.localTrackForPlaylist = { [weak container] id in container?.songLibrary.song(id: id) }
-        container.playlistLibrary.showsOfflineTracks = { [weak music] in music?.isOffline == true }
-        container.playlistLibrary.completeAccountOrder = { [weak music] route in
-            guard let music, let owner = music.userID, let id = Self.playlistID(route, music: music) else { return nil }
-            return music.fullTrackIDs(id)?.map { OnlineSongIdentity.format(owner: owner, song: $0) }
-        }
         music.onChange = { [weak self] in
             guard let self, let music = self.account.music else { return }
             self.syncAccountWriter()
@@ -119,7 +179,7 @@ final class OnlineLibraryIntegration {
             container.player.invalidateOnlinePlayback(ownerID: nil)
             container.songLibrary.replaceOnline([])
             container.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
-            self?.onPublication?()
+            self?.publicationObserver?.onlineLibraryDidPublish()
         }
         music.onQualityChange = {
             container.player.reloadCurrentResource { message in
@@ -129,185 +189,213 @@ final class OnlineLibraryIntegration {
         music.onNetworkQualityChange = {
             container.player.reloadPreparedNextResource()
         }
-        container.runtime.onLibraryRestored = { [weak self] in
-            self?.publish()
+        container.runtime.addObserver(self)
+    }
+
+    func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite? {
+        if let identity = OnlineSongIdentity.parseOwnerAndSong(song.id) {
+            return account.songFavorite(identity.songID, owner: Int64(identity.ownerID))
         }
-        container.runtime.configureOnlineResolver { [weak music, weak container] id in
-            guard let music, let parts = OnlineSongIdentity.parse(id), music.userID == parts.owner else {
-                throw NeteaseAccountError.authenticationRequired
-            }
-            let stream = try await music.stream(songID: parts.song)
-            if let cached = music.cachedStreamURL(owner: parts.owner, songID: parts.song, stream: stream) {
-                return PlaybackResource(url: cached, quality: stream.quality.rawValue, songID: id,
-                                        fileExtension: stream.fileExtension)
-            }
-            let attachments = music.playbackAttachments(owner: parts.owner, songID: parts.song, stream: stream,
-                                                        autoMixEnabled: container?.player.isAutoMixEnabled == true)
-            return PlaybackResource(url: stream.url, expiresAt: stream.expiresAt, quality: stream.quality.rawValue,
-                                    autoMixSource: attachments.source, streamCache: attachments.cache,
+        guard let id = container.downloadedOnlineSongID(for: song.id) else { return nil }
+        return account.songFavorite(id, owner: account.profile?.userID)
+    }
+
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool {
+        guard let identity = OnlineSongIdentity.parse(song.id),
+              account.profile?.userID == identity.owner else { return false }
+        return account.songFavorite(identity.song, owner: identity.owner) == nil
+    }
+
+    func completeAccountOrder(for route: String) -> [String]? {
+        guard let music = account.music, let owner = music.userID,
+              let id = Self.playlistID(route, music: music) else { return nil }
+        return music.fullTrackIDs(id)?.map { OnlineSongIdentity.format(owner: owner, song: $0) }
+    }
+
+    func resolveOnlinePlaybackResource(for id: String) async throws -> PlaybackResource {
+        guard let music = account.music, let parts = OnlineSongIdentity.parse(id), music.userID == parts.owner else {
+            throw NeteaseAccountError.authenticationRequired
+        }
+        let stream = try await music.stream(songID: parts.song)
+        if let cached = music.cachedStreamURL(owner: parts.owner, songID: parts.song, stream: stream) {
+            return PlaybackResource(url: cached, quality: stream.quality.rawValue, songID: id,
                                     fileExtension: stream.fileExtension)
         }
-        container.player.probeSingAlongAvailability = { [weak music, weak container] id in
-            #if DEBUG && targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong"), id == "PlaybackProbe.wav" {
-                return true
-            }
-            #endif
-            guard let music,
-                  let target = Self.resolveSingAlongTarget(
-                      trackID: id,
-                      music: music,
-                      downloadedOnlineSongID: container?.catalog.downloadedOnlineSongID
-                  ) else {
-                return false
-            }
-            do {
-                return try await music.probeAccompaniment(songID: target.songID) != nil
-            } catch {
-                // 网络波动或离线未命中缓存时返回 nil，避免误将曲目永久标为无伴奏。
-                return nil
+        let attachments = music.playbackAttachments(owner: parts.owner, songID: parts.song, stream: stream,
+                                                    autoMixEnabled: container.player.isAutoMixEnabled)
+        return PlaybackResource(url: stream.url, expiresAt: stream.expiresAt, quality: stream.quality.rawValue,
+                                autoMixSource: attachments.source, streamCache: attachments.cache,
+                                fileExtension: stream.fileExtension)
+    }
+
+    func probeSingAlongAvailability(for id: String) async -> Bool? {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong"), id == "PlaybackProbe.wav" {
+            return true
+        }
+        #endif
+        guard let music = account.music,
+              let target = Self.resolveSingAlongTarget(
+                  trackID: id,
+                  music: music,
+                  downloadedOnlineSongID: { self.container.downloadedOnlineSongID(for: $0) }
+              ) else {
+            return false
+        }
+        do {
+            return try await music.probeAccompaniment(songID: target.songID) != nil
+        } catch {
+            // 网络波动或离线未命中缓存时返回 nil，避免误将曲目永久标为无伴奏。
+            return nil
+        }
+    }
+
+    func resolveSingAlongResource(for id: String, initialVocalLevel: Float) async throws -> PlaybackResource? {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong"), id == "PlaybackProbe.wav" {
+            let probe4ChURL = URL.temporaryDirectory
+                .appending(path: "NeoMusicPlaybackUITest")
+                .appending(path: "PlaybackProbe4Ch.wav")
+            if FileManager.default.fileExists(atPath: probe4ChURL.path) {
+                return PlaybackResource(
+                    url: probe4ChURL,
+                    songID: id,
+                    disablesAutoMix: true,
+                    channelMix: .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
+                )
             }
         }
-        container.player.resolveSingAlongResource = { [weak music, weak container] id, initialVocalLevel in
-            #if DEBUG && targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong"), id == "PlaybackProbe.wav" {
-                let probe4ChURL = URL.temporaryDirectory
-                    .appending(path: "NeoMusicPlaybackUITest")
-                    .appending(path: "PlaybackProbe4Ch.wav")
-                if FileManager.default.fileExists(atPath: probe4ChURL.path) {
-                    return PlaybackResource(
-                        url: probe4ChURL,
-                        songID: id,
-                        disablesAutoMix: true,
-                        channelMix: .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
-                    )
-                }
-            }
-            #endif
-            guard let music,
-                  let target = Self.resolveSingAlongTarget(
-                      trackID: id,
-                      music: music,
-                      downloadedOnlineSongID: container?.catalog.downloadedOnlineSongID
-                  ) else {
-                return nil
-            }
-            guard let stream = try await music.probeAccompaniment(songID: target.songID) else {
-                return nil
-            }
-            let channelMix: PlaybackChannelMix = .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
-            if stream.url.isFileURL {
-                return PlaybackResource(
-                    url: stream.url,
-                    quality: stream.quality.rawValue,
-                    songID: id,
-                    disablesAutoMix: true,
-                    channelMix: channelMix,
-                    fileExtension: stream.fileExtension
-                )
-            }
-            if let cached = music.cachedStreamURL(owner: target.owner, songID: target.songID, stream: stream) {
-                return PlaybackResource(
-                    url: cached,
-                    quality: stream.quality.rawValue,
-                    songID: id,
-                    disablesAutoMix: true,
-                    channelMix: channelMix,
-                    fileExtension: stream.fileExtension
-                )
-            }
-            let cacheConfig = music.streamCacheConfiguration(owner: target.owner, songID: target.songID, stream: stream)
+        #endif
+        guard let music = account.music,
+              let target = Self.resolveSingAlongTarget(
+                  trackID: id,
+                  music: music,
+                  downloadedOnlineSongID: { self.container.downloadedOnlineSongID(for: $0) }
+              ) else {
+            return nil
+        }
+        guard let stream = try await music.probeAccompaniment(songID: target.songID) else {
+            return nil
+        }
+        let channelMix: PlaybackChannelMix = .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
+        if stream.url.isFileURL {
             return PlaybackResource(
                 url: stream.url,
-                expiresAt: stream.expiresAt,
                 quality: stream.quality.rawValue,
                 songID: id,
-                streamCache: cacheConfig,
                 disablesAutoMix: true,
                 channelMix: channelMix,
                 fileExtension: stream.fileExtension
             )
         }
-        container.player.onPlaybackConfirmed = { [weak account, weak container, weak music] song, collection in
-            guard let account, let container, let music,
-                  let target = Self.resolveReportingTarget(song, collection: collection, account: account, container: container) else { return }
-            music.recordPlaybackStart(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID)
-        }
-        container.player.onPlaybackFinished = { [weak account, weak container, weak music] event in
-            guard let account, let container, let music,
-                  let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else { return }
-            music.recordPlaybackDuration(
-                ownerID: target.ownerID,
-                songID: target.songID,
-                sourceID: target.sourceID,
-                sourceType: target.sourceType,
-                seconds: event.playedSeconds,
-                endReason: Self.neteaseEndReason(event.endReason),
-                downloaded: event.isDownloaded
+        if let cached = music.cachedStreamURL(owner: target.owner, songID: target.songID, stream: stream) {
+            return PlaybackResource(
+                url: cached,
+                quality: stream.quality.rawValue,
+                songID: id,
+                disablesAutoMix: true,
+                channelMix: channelMix,
+                fileExtension: stream.fileExtension
             )
         }
-        container.player.onReportingDraftChanged = { [weak account, weak container, weak music] event in
-            guard let music else { return }
-            guard let event else {
-                music.clearPlaybackReportDraft()
-                return
-            }
-            guard let account, let container,
-                  let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else {
-                music.clearPlaybackReportDraft()
-                return
-            }
-            music.savePlaybackReportDraft(
-                ownerID: target.ownerID,
-                songID: target.songID,
-                sourceID: target.sourceID,
-                sourceType: target.sourceType,
-                seconds: event.playedSeconds,
-                downloaded: event.isDownloaded
-            )
+        let cacheConfig = music.streamCacheConfiguration(owner: target.owner, songID: target.songID, stream: stream)
+        return PlaybackResource(
+            url: stream.url,
+            expiresAt: stream.expiresAt,
+            quality: stream.quality.rawValue,
+            songID: id,
+            streamCache: cacheConfig,
+            disablesAutoMix: true,
+            channelMix: channelMix,
+            fileExtension: stream.fileExtension
+        )
+    }
+
+    func recordPlaybackConfirmed(song: LibrarySongItem, collection: PlaybackCollectionReference?) {
+        guard let music = account.music,
+              let target = Self.resolveReportingTarget(song, collection: collection, account: account, container: container) else { return }
+        music.recordPlaybackStart(ownerID: target.ownerID, songID: target.songID, sourceID: target.sourceID)
+    }
+
+    func recordPlaybackFinished(_ event: NowPlayingModel.PlaybackReportingEvent) {
+        guard let music = account.music,
+              let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else { return }
+        music.recordPlaybackDuration(
+            ownerID: target.ownerID,
+            songID: target.songID,
+            sourceID: target.sourceID,
+            sourceType: target.sourceType,
+            seconds: event.playedSeconds,
+            endReason: Self.neteaseEndReason(event.endReason),
+            downloaded: event.isDownloaded
+        )
+    }
+
+    func recordReportingDraftChanged(_ event: NowPlayingModel.PlaybackReportingEvent?) {
+        guard let music = account.music else { return }
+        guard let event else {
+            music.clearPlaybackReportDraft()
+            return
         }
-        container.songLibrary.onlineFavoriteAction = { [weak account, weak music, toasts = container.toasts] id, liked in
-            guard let account, let music, let parts = OnlineSongIdentity.parse(id),
-                  account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) else {
-                if LibraryNetworkAccess.allowOnlineAction() { toasts.show(.error("请登录原网易云账号后重试")) }
-                return
-            }
-            let revision = music.sessionRevision
-            OnlineFavoriteAction.perform(music: music, revision: revision, songID: parts.song,
-                liked: liked, toasts: toasts, isCurrent: { account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) })
+        guard let target = Self.resolveReportingTarget(event.song, collection: event.collection, account: account, container: container) else {
+            music.clearPlaybackReportDraft()
+            return
         }
-        container.playlistLibrary.loadOnlinePlaylist = { [weak self, weak music] id in
-            guard let self, let music, let playlistID = Self.playlistID(id, music: music) else { return }
-            let revision = music.sessionRevision
-            await self.restoreHomePlaylist(playlistID, music: music, revision: revision)
-            guard revision == music.sessionRevision, !Task.isCancelled else { return }
-            await music.loadPlaylist(id: playlistID)
-            guard revision == music.sessionRevision else { return }
-            await self.publishAsync()
+        music.savePlaybackReportDraft(
+            ownerID: target.ownerID,
+            songID: target.songID,
+            sourceID: target.sourceID,
+            sourceType: target.sourceType,
+            seconds: event.playedSeconds,
+            downloaded: event.isDownloaded
+        )
+    }
+
+    func handleOnlineFavorite(id: String, liked: Bool) {
+        guard let music = account.music, let parts = OnlineSongIdentity.parse(id),
+              account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) else {
+            if LibraryNetworkAccess.allowOnlineAction() { container.toasts.show(.error("请登录原网易云账号后重试")) }
+            return
         }
-        container.playlistLibrary.loadMoreOnlinePlaylist = { [weak self, weak music] id in
-            guard let self, let music, let playlistID = Self.playlistID(id, music: music) else { return }
-            let revision = music.sessionRevision
-            await self.restoreHomePlaylist(playlistID, music: music, revision: revision)
-            guard revision == music.sessionRevision, !Task.isCancelled else { return }
-            await music.loadMorePlaylist(id: playlistID)
-            guard revision == music.sessionRevision else { return }
-            await self.publishAsync()
-        }
-        container.playlistLibrary.completeOnlinePlaylist = { [weak self, weak music] id in
-            guard let self, let music else { return false }
-            guard let playlistID = Self.playlistID(id, music: music) else { return id == "favorites" }
-            let revision = music.sessionRevision
-            await self.restoreHomePlaylist(playlistID, music: music, revision: revision)
-            guard revision == music.sessionRevision, !Task.isCancelled else { return false }
-            let complete = await music.completePlaylist(id: playlistID)
-            guard revision == music.sessionRevision, !Task.isCancelled else { return false }
-            await self.publishAsync()
-            return complete
-        }
-        container.playlistLibrary.retryOnline = { [weak music] in await music?.refresh(force: true) }
-        container.playlistLibrary.unsubscribeOnlinePlaylist = { [weak self] id in self?.changePlaylistCollection(id, subscribed: false) }
-        publish()
+        let revision = music.sessionRevision
+        OnlineFavoriteAction.perform(music: music, revision: revision, songID: parts.song,
+            liked: liked, toasts: container.toasts, isCurrent: { self.account.restoredPlaybackIdentity == .signedIn(String(parts.owner)) })
+    }
+
+    func loadOnlinePlaylist(id: String) async {
+        guard let music = account.music, let playlistID = Self.playlistID(id, music: music) else { return }
+        let revision = music.sessionRevision
+        await restoreHomePlaylist(playlistID, music: music, revision: revision)
+        guard revision == music.sessionRevision, !Task.isCancelled else { return }
+        await music.loadPlaylist(id: playlistID)
+        guard revision == music.sessionRevision else { return }
+        await publishAsync()
+    }
+
+    func loadMoreOnlinePlaylist(id: String) async {
+        guard let music = account.music, let playlistID = Self.playlistID(id, music: music) else { return }
+        let revision = music.sessionRevision
+        await restoreHomePlaylist(playlistID, music: music, revision: revision)
+        guard revision == music.sessionRevision, !Task.isCancelled else { return }
+        await music.loadMorePlaylist(id: playlistID)
+        guard revision == music.sessionRevision else { return }
+        await publishAsync()
+    }
+
+    func completeOnlinePlaylist(id: String) async -> Bool {
+        guard let music = account.music else { return false }
+        guard let playlistID = Self.playlistID(id, music: music) else { return id == "favorites" }
+        let revision = music.sessionRevision
+        await restoreHomePlaylist(playlistID, music: music, revision: revision)
+        guard revision == music.sessionRevision, !Task.isCancelled else { return false }
+        let complete = await music.completePlaylist(id: playlistID)
+        guard revision == music.sessionRevision, !Task.isCancelled else { return false }
+        await publishAsync()
+        return complete
+    }
+
+    func unsubscribeOnlinePlaylist(id: String) {
+        changePlaylistCollection(id, subscribed: false)
     }
 
     private func restoreHomePlaylist(_ id: Int64, music: NeteaseMusicStore, revision: UUID) async {
@@ -577,7 +665,7 @@ final class OnlineLibraryIntegration {
         if let parsed = OnlineSongIdentity.parseOwnerAndSong(song.id) {
             ownerID = parsed.ownerID
             songID = parsed.songID
-        } else if let activeOwner, let downloadedID = container.catalog.downloadedOnlineSongID?(song.id), downloadedID > 0 {
+        } else if let activeOwner, let downloadedID = container.downloadedOnlineSongID(for: song.id), downloadedID > 0 {
             ownerID = activeOwner
             songID = downloadedID
         } else {
@@ -715,7 +803,7 @@ final class OnlineLibraryIntegration {
     private func applySignedOutState() {
         syncAccountWriter()
         var notifiedChange = false
-        defer { if notifiedChange { onPublication?() } }
+        defer { if notifiedChange { publicationObserver?.onlineLibraryDidPublish() } }
         if published != nil || projectionCache.count > 0 { notifiedChange = true }
         published = nil
         artworkIndex.removeAll()
@@ -771,7 +859,7 @@ final class OnlineLibraryIntegration {
 
     private func applyPublicationPlan(_ plan: PublicationPlan, owner: Int64, music: NeteaseMusicStore) {
         var notifiedChange = false
-        defer { if notifiedChange { onPublication?() } }
+        defer { if notifiedChange { publicationObserver?.onlineLibraryDidPublish() } }
         let ownerID = String(owner)
         switch plan {
         case .unchanged:

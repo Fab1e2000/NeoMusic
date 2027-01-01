@@ -115,12 +115,8 @@ final class NowPlayingWidgetCoordinator {
         guard self.runtime !== runtime else { return }
         self.runtime = runtime
         observedAccountOwnerID = runtime.resolvedPlaybackAccountID
-        runtime.container.player.onWidgetStateChange = { [weak self] in
-            self?.scheduleRefresh(immediate: false)
-        }
-        runtime.home.onWidgetContentChange = { [weak self] in
-            self?.scheduleRefresh(immediate: false)
-        }
+        runtime.container.player.setWidgetStateObserver(self)
+        runtime.home.setWidgetContentObserver(self)
         observeAccountSession()
         scheduleRefresh(immediate: false)
     }
@@ -517,5 +513,15 @@ final class NowPlayingWidgetCoordinator {
         CGImageDestinationAddImage(destination, cgImage, destinationProps as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return mutableData as Data
+    }
+}
+
+extension NowPlayingWidgetCoordinator: PlaybackWidgetStateObserving, HomeWidgetContentObserving {
+    func playbackStateDidChangeForWidget() {
+        scheduleRefresh(immediate: false)
+    }
+
+    func homeContentDidChangeForWidget() {
+        scheduleRefresh(immediate: false)
     }
 }

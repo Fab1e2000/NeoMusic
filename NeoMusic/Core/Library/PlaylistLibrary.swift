@@ -1,5 +1,26 @@
 import SwiftUI
 
+@MainActor
+protocol PlaylistOnlineServing {
+    var showsOfflineTracks: Bool { get }
+    var supportsRetry: Bool { get }
+    func localTrack(for songID: String) -> LibrarySongItem?
+    func completeAccountOrder(for playlistID: String) -> [String]?
+    func loadOnlinePlaylist(id: String) async
+    func loadMoreOnlinePlaylist(id: String) async
+    func completeOnlinePlaylist(id: String) async -> Bool
+    func retryOnline() async
+    func unsubscribeOnlinePlaylist(id: String)
+}
+
+@MainActor
+protocol PlaylistDownloadHandling {
+    var canRemoveDownloadedPlaylist: Bool { get }
+    func offlineSong(for songID: String) -> LibrarySongItem?
+    func localTracksRemoved(from playlistID: String, songIDs: Set<String>)
+    func removeDownloadedPlaylist(id: Int64)
+}
+
 @MainActor @Observable
 final class PlaylistLibrary {
     var playlists: [LibraryPlaylistItem] {
@@ -24,7 +45,65 @@ final class PlaylistLibrary {
     var downloadedSnapshotItems: [LibraryPlaylistItem] = []
     var downloadedContents: [String: [LibrarySongItem]] = [:]
     var downloadedOnlineAliases: [String: String] = [:]
-    @ObservationIgnored var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
+    @ObservationIgnored private(set) var onlineService: (any PlaylistOnlineServing)?
+    @ObservationIgnored private(set) var downloadHandler: (any PlaylistDownloadHandling)?
+
+    func configureServices(
+        online: (any PlaylistOnlineServing)?,
+        downloads: (any PlaylistDownloadHandling)?
+    ) {
+        onlineService = online
+        downloadHandler = downloads
+        if downloads != nil {
+            reconcileOfflineAvailability()
+        }
+    }
+
+    func configureOnlineService(_ service: (any PlaylistOnlineServing)?) {
+        onlineService = service
+    }
+
+    func configureDownloadHandler(_ handler: (any PlaylistDownloadHandling)?) {
+        downloadHandler = handler
+        if handler != nil {
+            reconcileOfflineAvailability()
+        }
+    }
+
+    var hasOnlinePlaylistLoader: Bool { onlineService != nil }
+
+    func loadOnlinePlaylist(id: String) async {
+        await onlineService?.loadOnlinePlaylist(id: id)
+    }
+
+    func loadMoreOnlinePlaylist(id: String) async {
+        await onlineService?.loadMoreOnlinePlaylist(id: id)
+    }
+
+    func completeOnlinePlaylist(id: String) async -> Bool {
+        guard let onlineService else { return false }
+        return await onlineService.completeOnlinePlaylist(id: id)
+    }
+
+    // Read-only forwarding properties required by FrontAMPlaylistSource.
+    var loadOnlinePlaylist: (@MainActor (String) async -> Void)? {
+        guard let service = onlineService else { return nil }
+        return { id in await service.loadOnlinePlaylist(id: id) }
+    }
+
+    var loadMoreOnlinePlaylist: (@MainActor (String) async -> Void)? {
+        guard let service = onlineService else { return nil }
+        return { id in await service.loadMoreOnlinePlaylist(id: id) }
+    }
+
+    var retryOnline: (@MainActor () async -> Void)? {
+        guard let service = onlineService, service.supportsRetry else { return nil }
+        return { await service.retryOnline() }
+    }
+
+    func offlineSong(for songID: String) -> LibrarySongItem? {
+        downloadHandler?.offlineSong(for: songID)
+    }
 
     private let presentation = PlaylistLibraryPresentation()
     var recentMove: RecentMove? {
@@ -57,15 +136,6 @@ final class PlaylistLibrary {
     }
 
     @ObservationIgnored weak var accountWriter: (any AccountPlaylistWriting)?
-    @ObservationIgnored var localTrackForPlaylist: ((String) -> LibrarySongItem?)?
-    @ObservationIgnored var showsOfflineTracks: (() -> Bool)?
-    @ObservationIgnored var completeAccountOrder: ((String) -> [String]?)?
-    @ObservationIgnored var loadOnlinePlaylist: (@MainActor (String) async -> Void)?
-    @ObservationIgnored var loadMoreOnlinePlaylist: (@MainActor (String) async -> Void)?
-    @ObservationIgnored var completeOnlinePlaylist: (@MainActor (String) async -> Bool)?
-    @ObservationIgnored var unsubscribeOnlinePlaylist: (@MainActor (String) -> Void)?
-    @ObservationIgnored var onLocalTracksRemoved: ((String, Set<String>) -> Void)?
-    @ObservationIgnored var removeDownloadedPlaylist: (@MainActor (Int64) -> Void)?
     var receivedPlaylistDetails: Set<String> = []
     var onlineHasMore: Set<String> = []
     var onlineTrackCounts: [String: Int] = [:]
@@ -117,7 +187,7 @@ final class PlaylistLibrary {
         var changedLocalContent = false
         for (songID, songReplacement) in songs {
             guard let targets = entries[songID], !targets.isEmpty else { continue }
-            let offline = offlineSong?(songID)
+            let offline = offlineSong(for: songID)
             var resolvedOffline: LibrarySongItem?
             if let offline {
                 let file: URL?
@@ -155,7 +225,6 @@ final class PlaylistLibrary {
 
     var onlineStatus: String?
     var isRefreshingOnline = false
-    @ObservationIgnored var retryOnline: (@MainActor () async -> Void)?
 
     init(playlists: [LibraryPlaylistItem], folders: [PlaylistFolder] = []) {
         self.playlists = playlists
@@ -291,7 +360,7 @@ final class PlaylistLibrary {
                     }
                     contents = Dictionary(saved.playlists.map { item in
                         (item.id, item.songs.map { id in
-                            if let offline = offlineSong?(id) { return offline }
+                            if let offline = offlineSong(for: id) { return offline }
                             let matched = songForID(id)
                             let song = matched ?? LibrarySongItem.unavailable(id)
                             guard song.isOnline else { return song }
@@ -337,7 +406,7 @@ final class PlaylistLibrary {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             @MainActor func isLocalTrackRemoved(_ localID: String) -> Bool {
-                guard !OnlineSongIdentity.hasReservedPrefix(localID), offlineSong?(localID) == nil else { return false }
+                guard !OnlineSongIdentity.hasReservedPrefix(localID), offlineSong(for: localID) == nil else { return false }
                 if songForID(localID) != nil { return false }
                 let outsideScan = checkingLocalIDs?.contains(localID) == false
                 if outsideScan || failedIDs.contains(localID) || failedDirectories.contains(where: {
@@ -380,7 +449,7 @@ final class PlaylistLibrary {
             for id in contents.keys {
                 let previous = contents[id, default: []]
                 let updated = previous.compactMap { song -> LibrarySongItem? in
-                    if let offline = offlineSong?(song.id) { return offline }
+                    if let offline = offlineSong(for: song.id) { return offline }
                     if song.isOnline {
                         guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
                         return songForID(song.id) ?? song
@@ -520,11 +589,11 @@ final class PlaylistLibrary {
     func songs(in id: String) -> [LibrarySongItem] {
         let remote = contents[id] ?? []
         guard playlist(id)?.isAccountEditable == true, let local = onlinePreferences[id]?.localTracks, !local.isEmpty else { return remote }
-        guard let full = completeAccountOrder?(id) else {
+        guard let full = onlineService?.completeAccountOrder(for: id) else {
             return mergedSongs(remote, local: local, complete: true)
         }
         let lookup = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let offline = showsOfflineTracks?() == true
+        let offline = onlineService?.showsOfflineTracks == true
         let localIDs = Set(local.map(\.id))
         let order = PlaylistLocalTrack.merged(full, local: local)
         let end: Int
@@ -532,8 +601,8 @@ final class PlaylistLibrary {
             end = index + 1
         } else { end = order.count }
         return order.enumerated().compactMap { offset, trackID in
-            if localIDs.contains(trackID) { return localTrackForPlaylist?(trackID) ?? .unavailable(trackID) }
-            if offline, let downloaded = offlineSong?(trackID) { return downloaded }
+            if localIDs.contains(trackID) { return onlineService?.localTrack(for: trackID) ?? .unavailable(trackID) }
+            if offline, let downloaded = offlineSong(for: trackID) { return downloaded }
             guard offset < end else { return nil }
             return lookup[trackID]
         }
@@ -542,7 +611,7 @@ final class PlaylistLibrary {
     func mergedSongs(_ remote: [LibrarySongItem], local: [PlaylistLocalTrack], complete: Bool) -> [LibrarySongItem] {
         let lookup = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return PlaylistLocalTrack.merged(remote.map(\.id), local: local, complete: complete).map {
-            lookup[$0] ?? localTrackForPlaylist?($0) ?? .unavailable($0)
+            lookup[$0] ?? onlineService?.localTrack(for: $0) ?? .unavailable($0)
         }
     }
 
@@ -631,7 +700,7 @@ final class PlaylistLibrary {
             let remaining = songs.filter { !songIDs.contains($0.id) }
             guard remaining.count != songs.count else { continue }
             contents[id] = remaining
-            onLocalTracksRemoved?(id, songIDs.intersection(songs.map(\.id)))
+            downloadHandler?.localTracksRemoved(from: id, songIDs: songIDs.intersection(songs.map(\.id)))
             changed = true
             markUpdated(id)
         }
@@ -666,7 +735,7 @@ final class PlaylistLibrary {
     func removeSong(_ songID: String, from id: String) {
         guard canDelete(id), contents[id]?.contains(where: { $0.id == songID }) == true else { return }
         contents[id]?.removeAll { $0.id == songID }
-        onLocalTracksRemoved?(id, [songID])
+        downloadHandler?.localTracksRemoved(from: id, songIDs: [songID])
         pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
@@ -677,7 +746,7 @@ final class PlaylistLibrary {
               tracks.map(\.id) == expectedSongIDs else { return false }
         let removed = tracks.remove(at: index)
         contents[id] = tracks
-        onLocalTracksRemoved?(id, [removed.id])
+        downloadHandler?.localTracksRemoved(from: id, songIDs: [removed.id])
         pruneOrphanedSongAddedDates()
         markUpdated(id)
         persist()
@@ -739,7 +808,7 @@ final class PlaylistLibrary {
         }
         contents[id] = acceptedSongs
         let removed = previousIDs.subtracting(acceptedSongs.map(\.id))
-        if !removed.isEmpty { onLocalTracksRemoved?(id, removed) }
+        if !removed.isEmpty { downloadHandler?.localTracksRemoved(from: id, songIDs: removed) }
         let now = Date()
         for song in acceptedSongs where !previousIDs.contains(song.id) {
             songAddedAt[song.id] = now

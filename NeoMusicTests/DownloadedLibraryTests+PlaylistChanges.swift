@@ -64,9 +64,7 @@ extension DownloadedLibraryTests {
         )
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let fav1 = LibrarySongItem(id: "netease:42:101", title: "Old1", artist: "Artist", album: "Album",
                                    albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
@@ -79,10 +77,10 @@ extension DownloadedLibraryTests {
         app.songLibrary.replaceOnline([fav1, fav2, fav3])
         await integration.restore()
 
-        XCTAssertTrue(app.collectionDownloads.canRemoveDownload?(.playlist("favorites")) == true)
-        XCTAssertEqual(app.collectionDownloads.downloadedState?(.playlist("favorites")), true)
+        XCTAssertTrue(app.collectionDownloads?.canRemoveDownloadedCollection(.playlist("favorites")) == true)
+        XCTAssertEqual(app.collectionDownloads?.downloadedState(for: .playlist("favorites")), true)
 
-        XCTAssertTrue(app.collectionDownloads.remove?(.playlist("favorites")) == true)
+        XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(.playlist("favorites")) == true)
         let pendingIDs = Set(app.downloads.pendingRemoval.map(\.id))
         XCTAssertEqual(pendingIDs, Set([path1, path2, path3]))
 
@@ -103,11 +101,11 @@ extension DownloadedLibraryTests {
         app.songLibrary.replaceOnline([fav1, fav2, fav3, fav4])
         await Task.yield()
         await Task.yield()
-        XCTAssertEqual(app.collectionDownloads.downloadedState?(.playlist("favorites")), false)
+        XCTAssertEqual(app.collectionDownloads?.downloadedState(for: .playlist("favorites")), false)
         XCTAssertEqual(app.downloads.collectionState(of: .playlist("favorites"))?.isComplete, false)
         XCTAssertEqual(app.downloads.collectionState(of: .playlist("favorites"))?.totalCount, 4)
         XCTAssertEqual(app.downloads.collectionState(of: .playlist("favorites"))?.completedCount, 3)
-        XCTAssertTrue(app.collectionDownloads.canRemoveDownload?(.playlist("favorites")) == true)
+        XCTAssertTrue(app.collectionDownloads?.canRemoveDownloadedCollection(.playlist("favorites")) == true)
         withExtendedLifetime(integration) {}
     }
 
@@ -161,9 +159,7 @@ extension DownloadedLibraryTests {
         )
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let playlistID = "netease-playlist:42:888"
         let route = LibraryRoute.playlist(playlistID)
@@ -176,7 +172,7 @@ extension DownloadedLibraryTests {
         await integration.restore()
 
         XCTAssertEqual(app.downloads.collectionState(of: route)?.isComplete, true)
-        XCTAssertEqual(app.collectionDownloads.downloadedState?(route), true)
+        XCTAssertEqual(app.collectionDownloads?.downloadedState(for: route), true)
 
         // Add a 3rd un-downloaded song to the online playlist.
         app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s1, s2, s3]], ownerID: "42")
@@ -186,31 +182,31 @@ extension DownloadedLibraryTests {
         XCTAssertEqual(app.downloads.collectionState(of: route)?.isComplete, false)
         XCTAssertEqual(app.downloads.collectionState(of: route)?.totalCount, 3)
         XCTAssertEqual(app.downloads.collectionState(of: route)?.completedCount, 2)
-        XCTAssertEqual(app.collectionDownloads.downloadedState?(route), false)
-        XCTAssertTrue(app.collectionDownloads.canDownload?(route) == true)
-        XCTAssertTrue(app.collectionDownloads.canRemoveDownload?(route) == true)
+        XCTAssertEqual(app.collectionDownloads?.downloadedState(for: route), false)
+        XCTAssertTrue(app.collectionDownloads?.canDownloadCollection(route) == true)
+        XCTAssertTrue(app.collectionDownloads?.canRemoveDownloadedCollection(route) == true)
         // The original snapshot is [201, 202]. The live list has dropped 201.
         let s4 = song("netease:42:204", title: "AddedLater")
         app.playlistLibrary.replaceOnlinePlaylists(items: [item], songs: [playlistID: [s2, s3, s4]], ownerID: "42")
-        XCTAssertTrue(app.collectionDownloads.remove?(route) == true)
+        XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(route) == true)
         XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path2, path4])
         app.downloads.cancelRemoval()
 
         app.playlistLibrary.setOnlineHasMore(playlistID, true, totalCount: 5)
-        XCTAssertTrue(app.collectionDownloads.remove?(route) == true)
+        XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(route) == true)
         XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path1, path2, path4])
         app.downloads.cancelRemoval()
 
         app.playlistLibrary.setOnlineHasMore(playlistID, false, totalCount: 0)
         app.playlistLibrary.updateOnlineSongs(playlistID: playlistID, songs: [], error: nil, loading: false)
         app.playlistLibrary.setPlaylistDetailReceived(true, for: playlistID)
-        XCTAssertFalse(app.collectionDownloads.canRemoveDownload?(route) == true)
+        XCTAssertFalse(app.collectionDownloads?.canRemoveDownloadedCollection(route) == true)
         app.downloadedMenuActions.removeDownload(.downloadedPlaylist("downloaded:playlist:888"))
         XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path1, path2])
         app.downloads.cancelRemoval()
 
         app.playlistLibrary.replaceOnlinePlaylists(items: [], songs: [:], ownerID: nil)
-        XCTAssertTrue(app.collectionDownloads.remove?(route) == true)
+        XCTAssertTrue(app.collectionDownloads?.removeDownloadedCollection(route) == true)
         XCTAssertEqual(Set(app.downloads.pendingRemoval.map(\.id)), [path1, path2])
         withExtendedLifetime(integration) {}
     }
@@ -294,9 +290,7 @@ extension DownloadedLibraryTests {
         app.playlistLibrary.configurePersistence(url: root.appending(path: "playlists.json"), songs: [])
         let writer = OnlineLibraryIntegration(account: account, container: app)
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let playlistID = "netease-playlist:42:777"
         let route = LibraryRoute.playlist(playlistID)

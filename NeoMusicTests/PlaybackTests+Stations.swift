@@ -20,9 +20,12 @@ extension PlaybackTests {
 
             let continuation = PlaybackQueueContinuation(ownerID: "42", kind: kind, sourceIDs: kind == nil ? nil : [101])
             var replenishCalls: [(PlaybackQueueContinuation, Bool, Bool)] = []
-            model.replenishQueue = { identity, advance, ended in
-                replenishCalls.append((identity, advance, ended))
-            }
+            model.configureContinuation(StubPlaybackContinuationProvider(
+                supportsRecommendations: false,
+                replenish: { identity, advance, ended in
+                    replenishCalls.append((identity, advance, ended))
+                }
+            ))
 
             model.play([song("netease:42:1"), song("netease:42:2")], from: "漫游", shuffled: false, continuation: continuation)
             XCTAssertTrue(model.isRoamingContinuation)
@@ -45,8 +48,10 @@ extension PlaybackTests {
 
         // Heart Mode / automatic recommendations must keep Repeat All stopping continuation.
         model.play([song("seed"), song("original")], from: "Playlist", shuffled: false)
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in [self.song("rec-1")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in [self.song("rec-1")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertTrue(model.isAutomaticContinuationEnabled)
@@ -61,8 +66,10 @@ extension PlaybackTests {
         let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
         defer { model.shutdownPlayback() }
         let source = NeoMusicPlaybackSource(model: model)
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in [self.song("rec-1")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in [self.song("rec-1")] }
+        ))
 
         for kind in [nil, PlaybackQueueContinuation.Kind.similarArtistRoaming, .similarSongRoaming] {
             let continuation = PlaybackQueueContinuation(ownerID: "42", kind: kind, sourceIDs: kind == nil ? nil : [101])
@@ -197,16 +204,19 @@ extension PlaybackTests {
         defer { model.shutdownPlayback() }
         model.sourceTitle = "我的歌单"
         model.isPlayingDownloadedResource = true
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in [self.song("netease:42:2")] }
-        model.recommendationsOffline = { true }
+        var isOffline = true
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            offline: { isOffline },
+            owner: { _ in "42" },
+            fetch: { _ in [self.song("netease:42:2")] }
+        ))
         XCTAssertFalse(model.canAutomaticallyContinue)
         model.toggleAutomaticContinuation()
         XCTAssertNil(model.recommendationTask)
-        model.recommendationsOffline = { false }
+        isOffline = false
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
-        model.recommendationsOffline = { true }
+        isOffline = true
         XCTAssertTrue(model.isAutomaticContinuationEnabled)
         XCTAssertTrue(model.canAutomaticallyContinue)
         model.toggleAutomaticContinuation()
@@ -264,18 +274,25 @@ extension PlaybackTests {
         defer { container.player.shutdownPlayback() }
         container.songLibrary.replace([downloadedSong, pureLocalSong])
         container.songLibrary.replaceExternalSongs([onlineSong], source: "test")
-        container.catalog.downloadedOnlineSongID = { $0 == downloadedRelPath ? 9001 : nil }
-        container.songLibrary.downloadedFileID = { id in
-            if id == onlineSong.id || id == downloadedRelPath { return downloadedRelPath }
-            return nil
-        }
+        let downloadsStub = StubManagedDownloadQuery(
+            fileID: { id in
+                if id == onlineSong.id || id == downloadedRelPath { return downloadedRelPath }
+                return nil
+            },
+            onlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
+        )
+        container.songLibrary.configureServices(downloads: downloadsStub, favorites: nil)
 
         var playedSimilarIDs: [String] = []
-        var bridge = OnlineBridge()
-        bridge.playSimilarSongs = { playedSimilarIDs.append($0.id) }
-        bridge.supportsSimilarSongs = { song in
-            song.onlineSongID != nil || container.catalog.downloadedOnlineSongID?(song.id) != nil
-        }
+        let bridge = OnlineBridge(
+            downloads: downloadsStub,
+            similarSongs: StubSimilarSongPlayer(
+                play: { playedSimilarIDs.append($0.id) },
+                supports: { song in
+                    song.onlineSongID != nil || container.downloadedOnlineSongID(for: song.id) != nil
+                }
+            )
+        )
         container.installOnlineBridge(bridge)
 
         // Unified downloaded localFile badge regardless of online vs local entry point.

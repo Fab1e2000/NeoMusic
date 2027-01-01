@@ -6,8 +6,10 @@ extension QueuePersistenceTests {
         let defaults = autoplayTestDefaults()
         func player() -> NowPlayingModel {
             let model = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults)
-            model.recommendationOwner = { $0.id == "local" ? nil : "42" }
-            model.fetchRecommendations = { [self] request in [song("rec-\(request.current.id)")] }
+            model.configureContinuation(StubPlaybackContinuationProvider(
+                owner: { $0.id == "local" ? nil : "42" },
+                fetch: { [self] request in [song("rec-\(request.current.id)")] }
+            ))
             return model
         }
         let model = player()
@@ -60,8 +62,12 @@ extension QueuePersistenceTests {
     func testAutoplayPausesForRepeatOfflineAndIndependentStations() async {
         let model = NowPlayingModel(queue: [song("a"), song("b")], currentIndex: 0,
                                     isPlaying: false, defaults: autoplayTestDefaults())
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { [self] _ in [song("rec")] }
+        var offline = false
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            offline: { offline },
+            owner: { _ in "42" },
+            fetch: { [self] _ in [song("rec")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.cycleRepeat()
@@ -74,11 +80,11 @@ extension QueuePersistenceTests {
         model.cycleRepeat()
         await model.recommendationTask?.value
         XCTAssertEqual(model.upcoming.map(\.id), ["b", "rec"])
-        model.recommendationsOffline = { true }
+        offline = true
         model.autoplayAvailabilityChanged()
         XCTAssertFalse(model.canAutomaticallyContinue)
         XCTAssertFalse(model.autoplaySelected)
-        model.recommendationsOffline = { false }
+        offline = false
         model.autoplayAvailabilityChanged()
         await model.recommendationTask?.value
         XCTAssertEqual(model.upcoming.map(\.id), ["b", "rec"])
@@ -96,9 +102,11 @@ extension QueuePersistenceTests {
         for ended in [false, true] {
             let model = NowPlayingModel(queue: [song("seed")], currentIndex: 0, isPlaying: true,
                                         defaults: autoplayTestDefaults())
-            model.recommendationOwner = { _ in "42" }
-            model.canRequestHeartRecommendations = { false }
-            model.fetchRecommendations = { _ in [] }
+            model.configureContinuation(StubPlaybackContinuationProvider(
+                heartAllowed: { false },
+                owner: { _ in "42" },
+                fetch: { _ in [] }
+            ))
             model.toggleAutomaticContinuation()
             let pending = try XCTUnwrap(model.pendingRecommendation)
             model.replenish(pending, true, ended)
@@ -118,13 +126,15 @@ extension QueuePersistenceTests {
     func testAutoplayRetriesNetworkFailureWithoutLosingSelection() async {
         let model = NowPlayingModel(queue: [song("seed")], currentIndex: 0, isPlaying: false,
                                     defaults: autoplayTestDefaults())
-        model.recommendationOwner = { _ in "42" }
         var attempts = 0
-        model.fetchRecommendations = { [self] _ in
-            attempts += 1
-            if attempts == 1 { throw URLError(.timedOut) }
-            return [song("recovered")]
-        }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { [self] _ in
+                attempts += 1
+                if attempts == 1 { throw URLError(.timedOut) }
+                return [song("recovered")]
+            }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertEqual(attempts, 2)
@@ -141,17 +151,19 @@ extension QueuePersistenceTests {
     func testAutoplayRetryUsesLatestTrackAtQueueEnd() async throws {
         let model = NowPlayingModel(queue: [song("first"), song("last")], currentIndex: 0,
                                     isPlaying: false, defaults: autoplayTestDefaults())
-        model.recommendationOwner = { _ in "42" }
         let failed = expectation(description: "Initial recommendation timed out")
         var requested: [String] = []
-        model.fetchRecommendations = { request in
-            requested.append(request.current.id)
-            if requested.count == 1 {
-                failed.fulfill()
-                throw URLError(.timedOut)
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { request in
+                requested.append(request.current.id)
+                if requested.count == 1 {
+                    failed.fulfill()
+                    throw URLError(.timedOut)
+                }
+                return [self.song("recovered")]
             }
-            return [self.song("recovered")]
-        }
+        ))
         model.toggleAutomaticContinuation()
         await fulfillment(of: [failed], timeout: 3)
         model.select(1)
@@ -170,12 +182,14 @@ extension QueuePersistenceTests {
                                     currentIndex: 0, isPlaying: false, defaults: defaults)
         let source = NeoMusicPlaybackSource(model: model)
         XCTAssertEqual(model.autoplayMode, .similarSongs)
-        model.recommendationOwner = { $0.id == "local" ? nil : "42" }
         var requests: [AutoplayRequest] = []
-        model.fetchRecommendations = { request in
-            requests.append(request)
-            return [self.song("rec-\(requests.count)")]
-        }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { $0.id == "local" ? nil : "42" },
+            fetch: { request in
+                requests.append(request)
+                return [self.song("rec-\(requests.count)")]
+            }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertEqual(requests.first?.seeds.map(\.id), ["e", "d", "c"])
@@ -203,17 +217,19 @@ extension QueuePersistenceTests {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = NowPlayingModel(queue: [song("seed"), song("album")], currentIndex: 0, isPlaying: false, defaults: defaults)
-        model.recommendationOwner = { _ in "42" }
         let started = expectation(description: "waiting for FM")
         var reply: CheckedContinuation<[LibrarySongItem], Never>?
-        model.fetchRecommendations = { request in
-            switch request.mode {
-            case .similarSongs: return [self.song("old")]
-            case .heart: throw URLError(.notConnectedToInternet)
-            case .personalFM: return await withCheckedContinuation { reply = $0; started.fulfill() }
-            case .similarArtists: return [self.song("manual"), self.song("new")]
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { request in
+                switch request.mode {
+                case .similarSongs: return [self.song("old")]
+                case .heart: throw URLError(.notConnectedToInternet)
+                case .personalFM: return await withCheckedContinuation { reply = $0; started.fulfill() }
+                case .similarArtists: return [self.song("manual"), self.song("new")]
+                }
             }
-        }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         let before = model.entryIDs
@@ -243,17 +259,25 @@ extension QueuePersistenceTests {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = NowPlayingModel(queue: [song("seed")], currentIndex: 0, isPlaying: false, defaults: defaults)
-        model.recommendationOwner = { _ in "42" }
-        model.canRequestHeartRecommendations = { false }
+        var heartAllowed = false
+        var fetchHandler: (@MainActor (AutoplayRequest) async throws -> [LibrarySongItem])?
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            heartAllowed: { heartAllowed },
+            owner: { _ in "42" },
+            fetch: { request in
+                guard let fetchHandler else { return [] }
+                return try await fetchHandler(request)
+            }
+        ))
         XCTAssertTrue(model.canAutomaticallyContinue)
         model.autoplayMode = .heart
         XCTAssertFalse(model.canAutomaticallyContinue)
-        model.canRequestHeartRecommendations = { true }
+        heartAllowed = true
         let station = PlaybackQueueContinuation(ownerID: "42", kind: .recommendations)
         model.play([song("seed"), song("next")], from: "心动模式", shuffled: false, continuation: station)
         model.autoplayMode = .personalFM
         XCTAssertNil(model.recommendationTask)
-        model.fetchRecommendations = { request in
+        fetchHandler = { request in
             XCTAssertEqual(request.mode, .heart)
             return [self.song("heart")]
         }
@@ -266,11 +290,13 @@ extension QueuePersistenceTests {
     func testAutomaticRecommendationsRespectEntryOwnershipAndRepeat() async {
         let seed = song("seed"), original = song("original"), suggestion = song("suggestion")
         let model = NowPlayingModel(queue: [seed, original], currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
-        model.recommendationOwner = { $0.id == "local" ? nil : "42" }
-        model.fetchRecommendations = { item in
-            XCTAssertEqual(item.current.id, seed.id)
-            return [seed, suggestion, original, suggestion]
-        }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { $0.id == "local" ? nil : "42" },
+            fetch: { item in
+                XCTAssertEqual(item.current.id, seed.id)
+                return [seed, suggestion, original, suggestion]
+            }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertEqual(model.repeatMode, .off)
@@ -290,8 +316,10 @@ extension QueuePersistenceTests {
         let originals = (0..<26).map { song("album-\($0)") }
         let model = NowPlayingModel(queue: originals, currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
         let source = NeoMusicPlaybackSource(model: model)
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in [originals[2], self.song("rec1"), self.song("rec2")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in [originals[2], self.song("rec1"), self.song("rec2")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.appendLater([song("later")])
@@ -348,8 +376,10 @@ extension QueuePersistenceTests {
         let original = [song("a"), song("b"), song("b"), song("a")]
         let model = NowPlayingModel(queue: original, currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
         let originalIDs = model.entryIDs
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in [self.song("c")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in [self.song("c")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.insertNext([song("b")])
@@ -371,8 +401,10 @@ extension QueuePersistenceTests {
         let restored = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: model.defaults)
         defer { model.shutdownPlayback(); restored.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in file }, persistenceURL: url)
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in [self.song("b"), self.song("c"), self.song("d")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in [self.song("b"), self.song("c"), self.song("d")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.select(1)
@@ -405,8 +437,10 @@ extension QueuePersistenceTests {
         let originalIDs = model.entryIDs
         model.configurePlayback(resolveURL: { $0 == "a" ? opening : following },
                                 persistenceURL: directory.appendingPathComponent("queue.json"))
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in ["b", "c", "d"].map { self.song($0) } }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in ["b", "c", "d"].map { self.song($0) } }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertEqual(model.entryIDs[1], originalIDs[1])
@@ -428,8 +462,10 @@ extension QueuePersistenceTests {
         defer { model.shutdownPlayback(); restored.shutdownPlayback() }
         let originalIDs = model.entryIDs
         model.configurePlayback(resolveURL: { _ in file }, persistenceURL: url)
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in ["b", "c", "d"].map { self.song($0) } }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in ["b", "c", "d"].map { self.song($0) } }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.select(3)
@@ -452,8 +488,10 @@ extension QueuePersistenceTests {
         let originalIDs = model.entryIDs
         model.configurePlayback(resolveResource: { _ in throw URLError(.cannotOpenFile) },
                                 persistenceURL: directory.appendingPathComponent("queue.json"))
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in ["b", "c", "d"].map { self.song($0) } }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in ["b", "c", "d"].map { self.song($0) } }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.select(3)
@@ -466,8 +504,10 @@ extension QueuePersistenceTests {
 
     func testTurningOffKeepsPlayingRecommendationAndDiscardsUnplayedOnes() async {
         let model = NowPlayingModel(queue: [song("seed"), song("original")], currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in ["a", "b", "c"].map { self.song($0) } }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in ["a", "b", "c"].map { self.song($0) } }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.select(2)
@@ -488,9 +528,11 @@ extension QueuePersistenceTests {
         defer { model.shutdownPlayback() }
         model.configurePlayback(resolveURL: { _ in file }, persistenceURL: directory.appendingPathComponent("queue.json"))
         model.appendLater([song("manual")])
-        model.recommendationOwner = { _ in "42" }
         var batches = [["manual", "b", "a"], ["seed", "b", "a", "c"], []]
-        model.fetchRecommendations = { _ in batches.removeFirst().map { self.song($0) } }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { _ in batches.removeFirst().map { self.song($0) } }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         XCTAssertEqual(model.queue.map(\.id), ["seed", "b", "d", "manual", "a"])
@@ -509,8 +551,10 @@ extension QueuePersistenceTests {
         let seed = song("netease:42:1"), local = song("local")
         let model = NowPlayingModel(queue: [seed], currentIndex: 0, isPlaying: false, defaults: autoplayTestDefaults())
         model.appendLater([local])
-        model.recommendationOwner = { $0.onlineOwnerID }
-        model.fetchRecommendations = { _ in [self.song("netease:42:2")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { $0.onlineOwnerID },
+            fetch: { _ in [self.song("netease:42:2")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         model.select(1)
@@ -535,8 +579,10 @@ extension QueuePersistenceTests {
         defer { model.shutdownPlayback(); restored.shutdownPlayback() }
         let originalEntries = model.entryIDs
         model.configurePlayback(resolveURL: { _ in nil }, persistenceURL: url)
-        model.recommendationOwner = { $0.onlineOwnerID }
-        model.fetchRecommendations = { _ in [self.song("netease:42:3")] }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { $0.onlineOwnerID },
+            fetch: { _ in [self.song("netease:42:3")] }
+        ))
         model.toggleAutomaticContinuation()
         await model.recommendationTask?.value
         await model.flushQueuePersistence()
@@ -554,9 +600,14 @@ extension QueuePersistenceTests {
         XCTAssertFalse(model.canAutomaticallyContinue)
         model.repeatMode = .one
         var unavailableCount = 0
-        model.onRecommendationUnavailable = { unavailableCount += 1 }
-        model.recommendationOwner = { _ in "42" }
-        model.fetchRecommendations = { _ in throw URLError(.notConnectedToInternet) }
+        var fetchHandler: @MainActor (AutoplayRequest) async throws -> [LibrarySongItem] = { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            owner: { _ in "42" },
+            fetch: { try await fetchHandler($0) },
+            onUnavailable: { unavailableCount += 1 }
+        ))
         model.toggleAutomaticContinuation()
         XCTAssertEqual(model.repeatMode, .off)
         await model.recommendationTask?.value
@@ -565,7 +616,7 @@ extension QueuePersistenceTests {
         XCTAssertEqual(unavailableCount, 1)
         let started = expectation(description: "fetch started")
         var reply: CheckedContinuation<[LibrarySongItem], Never>?
-        model.fetchRecommendations = { _ in
+        fetchHandler = { _ in
             await withCheckedContinuation { reply = $0; started.fulfill() }
         }
         XCTAssertTrue(model.autoplayPreferred)

@@ -77,9 +77,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let store = store(root)
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account(downloads: store, read: { nil }), container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
         await store.restore()
         for route in [LibraryRoute.album("catalog:album:3"), .playlist("home:playlist:3")] {
             let summary = try XCTUnwrap(app.downloads.collectionState(of: route))
@@ -140,9 +138,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
 
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
         withExtendedLifetime(integration) {
             XCTAssertEqual(app.catalog.downloadedOnlineSongID?(path), expected)
             XCTAssertEqual(app.catalog.downloadedOnlineSongID?("netease:1:13"), 13)
@@ -201,9 +197,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         let account = account(downloads: store) { try self.saved() }
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
         await account.restoreCachedContent()
         await integration.restore()
 
@@ -213,7 +207,8 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: index), original)
 
         var requestsLogin = false
-        integration.requestLogin = { requestsLogin = true }
+        let loginPresenter = StubDownloadLoginPresenter { requestsLogin = true }
+        integration.setLoginPresenter(loginPresenter)
         let online = LibrarySongItem(id: "netease:1:12", title: "Song", artist: "Artist", album: "Album",
                                      albumArtist: "Artist", trackNumber: 1, artwork: .missing)
         LibraryNetworkAccess.$override.withValue(.init(isOffline: { false }, reportOffline: { XCTFail() })) {
@@ -223,7 +218,7 @@ final class NeteaseDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(app.toasts.current?.toast.title, app.downloads.storageRestoreError)
 
         try persist(Saved(), root: root)
-        await app.downloads.retryStorageRestore?()
+        await app.downloads.retryStorageRestore()
         XCTAssertTrue(store.isRestored)
         XCTAssertEqual(store.userID, 1)
         XCTAssertNil(app.downloads.storageRestoreError)

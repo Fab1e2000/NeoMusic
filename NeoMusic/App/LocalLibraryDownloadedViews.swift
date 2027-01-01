@@ -51,7 +51,8 @@ extension AppContainer {
 
     private func downloadedPlaylistSong(_ song: LibrarySongItem) -> LibrarySongItem? {
         if song.isOnline || song.displaySource.isCatalogGuest {
-            guard let local = downloadedSong(for: song) ?? prepareSongForLibraryAction?(song),
+            let prepared = hasSongLibraryActionPreparer ? prepareSongForLibraryAction(song) : nil
+            guard let local = downloadedSong(for: song) ?? prepared,
                   !local.isOnline, !local.displaySource.isCatalogGuest, local.unavailabilityReason == nil,
                   downloads.isDownloadedSong(local.id) else { return nil }
             return local
@@ -95,7 +96,7 @@ extension AppContainer {
                                   subscribed: catalog.artistOwnerID == owner ? catalog.artists : [],
                                   albums: downloadedAlbumItems, owner: owner,
                                   preferences: artistPreferences,
-                                  downloadedID: { catalog.downloadedOnlineSongID?($0) }).filter(\.isDownloaded)
+                                  downloadedID: { downloadedOnlineSongID(for: $0) }).filter(\.isDownloaded)
     }
 
     func downloadedAlbumDetail(_ id: String) -> CollectionDetail? {
@@ -170,7 +171,7 @@ extension AppContainer {
         actions.isDownloaded = { self.downloadedCollection($0)?.songs.isEmpty == false }
         actions.canRemoveDownload = { self.downloadedCollection($0)?.songs.contains(where: self.downloads.canRemove) == true }
         actions.removeDownload = { route in
-            if self.collectionDownloads.remove?(original(route)) == true { return }
+            if self.collectionDownloads?.removeDownloadedCollection(original(route)) == true { return }
             guard let collection = self.downloadedCollection(route) else { return }
             self.downloads.requestRemoval(collection.songs)
         }

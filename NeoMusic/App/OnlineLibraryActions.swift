@@ -47,7 +47,7 @@ extension AppContainer {
         var actions = songActions(for: route)
         actions.defersQueueNotice = true
         func enqueue(_ song: LibrarySongItem, next: Bool) {
-            guard let selected = resolveQueueDownload(song) else {
+            guard let selected = resolveQueueDownload(for: song) else {
                 if LibraryNetworkAccess.allowOnlineAction() { toasts.show(.error("文件不可用")) }
                 return
             }

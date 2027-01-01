@@ -730,11 +730,13 @@ final class AutoMixEnhancementsTests: XCTestCase {
         model.isSongTransitionEnabled = true
         var favoriteToggles: [String] = []
         var favorites: [String: Bool] = ["first": false, "second": true]
-        model.resolveFavoriteState = { favorites[$0.id] }
-        model.toggleFavoriteAction = { song in
-            favoriteToggles.append(song.id)
-            favorites[song.id] = !(favorites[song.id] ?? false)
-        }
+        model.configureFavorites(StubPlaybackFavoriteService(
+            resolve: { favorites[$0.id] },
+            toggle: { song in
+                favoriteToggles.append(song.id)
+                favorites[song.id] = !(favorites[song.id] ?? false)
+            }
+        ))
 
         let stateURL = root.appendingPathComponent("queue.json")
         model.configurePlayback(

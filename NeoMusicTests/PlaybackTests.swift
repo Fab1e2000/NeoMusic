@@ -454,11 +454,14 @@ final class PlaybackTests: XCTestCase {
         model.play([song("radio")], from: "Radio", shuffled: false, continuation: continuation)
         model.repeatMode = .off
         var advanceRequests = 0
-        model.replenishQueue = { identity, advance, ended in
-            XCTAssertEqual(identity, continuation)
-            XCTAssertFalse(ended)
-            if advance { advanceRequests += 1 }
-        }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            supportsRecommendations: false,
+            replenish: { identity, advance, ended in
+                XCTAssertEqual(identity, continuation)
+                XCTAssertFalse(ended)
+                if advance { advanceRequests += 1 }
+            }
+        ))
         XCTAssertTrue(model.canSkipForward)
         model.skipForward()
         XCTAssertEqual(advanceRequests, 1)
@@ -685,11 +688,14 @@ final class PlaybackTests: XCTestCase {
         let continuation = PlaybackQueueContinuation(ownerID: "42")
         model.play([song("a"), song("b")], startingAt: 1, from: "Radio", continuation: continuation)
         var askedToAdvance = false
-        model.replenishQueue = { identity, advance, ended in
-            XCTAssertEqual(identity, continuation)
-            askedToAdvance = advance
-            XCTAssertFalse(ended)
-        }
+        model.configureContinuation(StubPlaybackContinuationProvider(
+            supportsRecommendations: false,
+            replenish: { identity, advance, ended in
+                XCTAssertEqual(identity, continuation)
+                askedToAdvance = advance
+                XCTAssertFalse(ended)
+            }
+        ))
         model.skipForward()
         XCTAssertEqual(model.currentIndex, 1)
         XCTAssertTrue(askedToAdvance)

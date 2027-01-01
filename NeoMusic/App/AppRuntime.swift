@@ -2,7 +2,116 @@ import Observation
 import SwiftUI
 
 @MainActor
-final class AppRuntime {
+private struct AppSongFavoriteService: SongFavoriteHandling {
+    weak var downloads: DownloadMusicIntegration?
+    weak var onlineLibrary: OnlineLibraryIntegration?
+
+    func setDownloadedSongFavorite(_ song: LibrarySongItem, isFavorite: Bool) -> Bool {
+        downloads?.handleDownloadedFavorite(song, liked: isFavorite) ?? false
+    }
+
+    func setOnlineSongFavorite(id: String, isFavorite: Bool) {
+        onlineLibrary?.handleOnlineFavorite(id: id, liked: isFavorite)
+    }
+}
+
+@MainActor
+private struct AppRemotePlaybackResourceProvider: RemotePlaybackResourceProviding {
+    weak var downloads: DownloadMusicIntegration?
+    weak var onlineLibrary: OnlineLibraryIntegration?
+
+    var supportsSingAlong: Bool {
+        onlineLibrary?.supportsSingAlong == true
+    }
+
+    func resolveOfflineResource(for songID: String) -> PlaybackResource? {
+        downloads?.resolveOfflinePlaybackResource(for: songID)
+    }
+
+    func resolveOnlineResource(for songID: String) async throws -> PlaybackResource {
+        guard let onlineLibrary else { throw URLError(.userAuthenticationRequired) }
+        return try await onlineLibrary.resolveOnlinePlaybackResource(for: songID)
+    }
+
+    func probeSingAlongAvailability(for songID: String) async -> Bool? {
+        await onlineLibrary?.probeSingAlongAvailability(for: songID)
+    }
+
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource? {
+        try await onlineLibrary?.resolveSingAlongResource(for: songID, initialVocalLevel: initialVocalLevel)
+    }
+}
+
+@MainActor
+struct AppPlaybackReportingCoordinator: PlaybackReportingObserving {
+    weak var playlistLibrary: PlaylistLibrary?
+    weak var onlineLibrary: OnlineLibraryIntegration?
+
+    func playbackDidStartCollection(_ collection: PlaybackCollectionReference) {
+        guard let playlistLibrary else { return }
+        if collection.kind == .localPlaylist {
+            playlistLibrary.markPlayed(collection.id)
+        }
+        if collection.kind == .onlinePlaylist, let owner = collection.ownerID {
+            let id = collection.id.hasPrefix("netease-playlist:") ? collection.id : "netease-playlist:\(owner):\(collection.id)"
+            playlistLibrary.markPlayed(id)
+        }
+    }
+
+    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?) {
+        onlineLibrary?.recordPlaybackConfirmed(song: song, collection: collection)
+    }
+
+    func playbackDidFinish(_ event: NowPlayingModel.PlaybackReportingEvent) {
+        onlineLibrary?.recordPlaybackFinished(event)
+    }
+
+    func playbackReportingDraftDidChange(_ event: NowPlayingModel.PlaybackReportingEvent?) {
+        onlineLibrary?.recordReportingDraftChanged(event)
+    }
+}
+
+@MainActor
+extension OnlineServiceAssembly {
+    static func make(
+        container: AppContainer,
+        downloads: DownloadMusicIntegration?,
+        onlineLibrary: OnlineLibraryIntegration?,
+        home: HomeMusicIntegration?
+    ) -> OnlineServiceAssembly {
+        let activeDownloads = downloads?.account.downloads != nil ? downloads : nil
+        let activeOnline = onlineLibrary?.account.music != nil ? onlineLibrary : nil
+        let bridge = OnlineBridge(
+            downloads: activeDownloads?.makeManagedDownloadQuery(),
+            collectionDownloads: activeDownloads?.makeCollectionDownloadCoordinator(),
+            songPreparation: activeDownloads?.makeDownloadSongPreparer(),
+            accountSongs: activeOnline?.makeAccountSongServices(),
+            similarSongs: home?.makeSimilarSongPlayer()
+        )
+        let songFavorites: (any SongFavoriteHandling)? = (activeDownloads != nil || activeOnline != nil)
+            ? AppSongFavoriteService(downloads: activeDownloads, onlineLibrary: activeOnline)
+            : nil
+        let remoteResources: (any RemotePlaybackResourceProviding)? = (activeDownloads != nil || activeOnline != nil)
+            ? AppRemotePlaybackResourceProvider(downloads: activeDownloads, onlineLibrary: activeOnline)
+            : nil
+        let reporting: (any PlaybackReportingObserving)? = (activeOnline != nil || home != nil)
+            ? AppPlaybackReportingCoordinator(playlistLibrary: container.playlistLibrary, onlineLibrary: activeOnline)
+            : nil
+        return OnlineServiceAssembly(
+            bridge: bridge,
+            songFavorites: songFavorites,
+            remotePlaybackResources: remoteResources,
+            playlistOnline: activeOnline?.makePlaylistOnlineService(),
+            playlistDownloads: activeDownloads?.makePlaylistDownloadHandler(),
+            playbackContinuation: home?.makePlaybackContinuationProvider(),
+            playbackReporting: reporting,
+            downloadCommands: activeDownloads?.makeDownloadCommandHandler()
+        )
+    }
+}
+
+@MainActor
+final class AppRuntime: DownloadLoginPresenting, OnlineLibraryPublicationObserving, SearchIntegrationCoordinating, SongLibraryObserving {
     static let shared = AppRuntime()
 
     let container: AppContainer
@@ -77,6 +186,55 @@ final class AppRuntime {
         syncPlaybackAccountID()
     }
 
+    private var servicesAssembled = false
+
+    func requestLoginForDownloadAction() {
+        home.showsLogin = true
+    }
+
+    func onlineLibraryDidPublish() {
+        downloads.scheduleMetadataPublication()
+        NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+    }
+
+    func searchDidRequestNavigationPreparation(_ preview: LibraryNavigationPreview) {
+        home.prepareNavigation(preview)
+    }
+
+    func searchDidPublishSongs() {
+        downloads.scheduleMetadataPublication()
+    }
+
+    func songLibraryDidUpdateArtwork() {
+        NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
+    }
+
+    /// Deterministically connects all store listeners and installs the complete immutable
+    /// `OnlineServiceAssembly` into `AppContainer` in one atomic operation.
+    private func assembleOnlineServices() {
+        guard !servicesAssembled else { return }
+        servicesAssembled = true
+        downloads.setLoginPresenter(self)
+        onlineLibrary.setPublicationObserver(self)
+        search.setCoordinator(self)
+        container.songLibrary.addObserver(self)
+
+        downloads.connectStore()
+        onlineLibrary.connectStore()
+        home.connectStore()
+        search.connect()
+        artists.connect()
+
+        let assembly = OnlineServiceAssembly.make(
+            container: container,
+            downloads: downloads,
+            onlineLibrary: onlineLibrary,
+            home: home
+        )
+        container.installOnlineServices(assembly)
+        onlineLibrary.publish()
+    }
+
     func start() {
         guard startupTask == nil else { return }
         observeAccountSessionIfNeeded()
@@ -85,24 +243,7 @@ final class AppRuntime {
             guard !Task.isCancelled else { return }
             let interval = PerformanceDiagnostics.begin("StartupRestore")
             defer { PerformanceDiagnostics.end("StartupRestore", interval) }
-            downloads.requestLogin = { [weak self] in self?.home.showsLogin = true }
-            onlineLibrary.onPublication = { [weak self] in
-                self?.downloads.scheduleMetadataPublication()
-                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
-            }
-            search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
-            search.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
-            container.songLibrary.onArtworkUpdated = {
-                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
-            }
-            var bridge = OnlineBridge()
-            downloads.connect(into: &bridge)
-            onlineLibrary.connect(into: &bridge)
-            home.connect(into: &bridge)
-            container.installOnlineBridge(bridge)
-            search.connect()
-            home.connect()
-            artists.connect()
+            assembleOnlineServices()
             ArtworkImagePipeline.onMissingLocalFile = { [weak self] url in
                 self?.handleMissingLocalArtworkFile(url)
             }

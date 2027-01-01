@@ -184,7 +184,7 @@ private final class SongCatalogPartition: Observable {
     }
 
     func replace(_ tracks: [LibrarySongItem], localFiles: Set<String> = [], after preceding: SongCatalogPartition? = nil,
-                 downloadedFileID: (@MainActor (String) -> String?)?) {
+                 downloads: (any ManagedDownloadQuerying)?) {
         var files = localFiles
         var next: [String: Entry] = [:]
         var visible: [LibrarySongItem] = []
@@ -193,7 +193,7 @@ private final class SongCatalogPartition: Observable {
         visible.reserveCapacity(tracks.count)
         for (index, track) in tracks.enumerated() where preceding?.entries[track.id] == nil {
             var show = true
-            if track.isOnline, let file = downloadedFileID?(track.id) {
+            if track.isOnline, let file = downloads?.downloadedFileID(for: track.id) {
                 show = preceding?.occupiedFiles.contains(file) != true && files.insert(file).inserted
             }
             if next[track.id] == nil {
@@ -249,6 +249,32 @@ private final class SongCatalogPartition: Observable {
     }
 }
 
+@MainActor
+protocol ManagedDownloadQuerying: PlaybackOfflineSongProviding {
+    func isManagedDownloadSong(_ song: LibrarySongItem) -> Bool
+    func downloadedFileID(for songID: String) -> String?
+    func downloadedOnlineSongID(for songID: String) -> Int64?
+    func favoriteDownloadedSongID(for songID: String) -> Int64?
+    func projectLocalSong(_ song: LibrarySongItem) -> LibrarySongItem
+}
+
+@MainActor
+protocol SongFavoriteHandling {
+    func setDownloadedSongFavorite(_ song: LibrarySongItem, isFavorite: Bool) -> Bool
+    func setOnlineSongFavorite(id: String, isFavorite: Bool)
+}
+
+@MainActor
+protocol SongLibraryObserving: AnyObject {
+    func songLibraryDidChangeFavorite(songID: String, isFavorite: Bool)
+    func songLibraryDidUpdateArtwork()
+}
+
+extension SongLibraryObserving {
+    func songLibraryDidChangeFavorite(songID: String, isFavorite: Bool) {}
+    func songLibraryDidUpdateArtwork() {}
+}
+
 @MainActor @Observable
 final class SongLibrary {
     private(set) var songs: [LibrarySongItem]
@@ -272,8 +298,7 @@ final class SongLibrary {
         }
     }
     @ObservationIgnored private var externalSources: [String: ExternalSongSource] = [:]
-    @ObservationIgnored var onExternalArtworkCandidate: (() -> Void)?
-    @ObservationIgnored var onArtworkUpdated: (() -> Void)?
+    @ObservationIgnored private var observers: [WeakSongLibraryObserver] = []
     private let retained = SongCatalogPartition()
     private let browsing = SongCatalogPartition()
     @ObservationIgnored private var mergedSongs: [LibrarySongItem]?
@@ -286,12 +311,62 @@ final class SongLibrary {
     }
     private(set) var favoriteSongs: [LibrarySongItem] = []
     @ObservationIgnored private(set) var catalogRevision = 0
-    @ObservationIgnored var downloadedFileID: (@MainActor (String) -> String?)?
-    @ObservationIgnored var downloadedFavoriteAction: (@MainActor (LibrarySongItem, Bool) -> Bool)?
-    @ObservationIgnored var isManagedDownloadSong: (@MainActor (LibrarySongItem) -> Bool)? {
-        didSet {
-            guard !songs.isEmpty else { return }
-            albumIndex = LocalAlbumIndex(songs: localAlbumSongs(in: songs))
+    @ObservationIgnored private var downloadQueries: (any ManagedDownloadQuerying)?
+    @ObservationIgnored private var favoriteHandler: (any SongFavoriteHandling)?
+
+    private struct WeakSongLibraryObserver {
+        let id: ObjectIdentifier
+        weak var value: (any SongLibraryObserving)?
+    }
+
+    func addObserver(_ observer: any SongLibraryObserving) {
+        let id = ObjectIdentifier(observer)
+        observers.removeAll { $0.value == nil || $0.id == id }
+        observers.append(WeakSongLibraryObserver(id: id, value: observer))
+    }
+
+    func removeObserver(_ observer: any SongLibraryObserving) {
+        let id = ObjectIdentifier(observer)
+        observers.removeAll { $0.value == nil || $0.id == id }
+    }
+
+    private func notifyFavoriteChange(songID: String, isFavorite: Bool) {
+        observers.removeAll { $0.value == nil }
+        for box in observers {
+            box.value?.songLibraryDidChangeFavorite(songID: songID, isFavorite: isFavorite)
+        }
+    }
+
+    private func notifyArtworkUpdated() {
+        observers.removeAll { $0.value == nil }
+        for box in observers {
+            box.value?.songLibraryDidUpdateArtwork()
+        }
+    }
+
+    func isManagedDownload(_ song: LibrarySongItem) -> Bool {
+        downloadQueries?.isManagedDownloadSong(song) ?? false
+    }
+
+    func downloadedFileID(for songID: String) -> String? {
+        downloadQueries?.downloadedFileID(for: songID)
+    }
+
+    /// Atomically binds managed-download and favorite services and explicitly refreshes
+    /// album index & catalog partitions without relying on property `didSet` side effects.
+    func configureServices(
+        downloads: (any ManagedDownloadQuerying)?,
+        favorites: (any SongFavoriteHandling)?
+    ) {
+        let hadDownloads = downloadQueries != nil
+        downloadQueries = downloads
+        favoriteHandler = favorites
+        if !songs.isEmpty {
+            let updatedLocalAlbumSongs = localAlbumSongs(in: songs)
+            albumIndex = LocalAlbumIndex(songs: updatedLocalAlbumSongs)
+        }
+        if hadDownloads || downloads != nil, !songs.isEmpty || !onlineSongs.isEmpty || !externalSongs.isEmpty {
+            rebuildCatalog()
         }
     }
 
@@ -300,10 +375,10 @@ final class SongLibrary {
     private var localAlbumDownloadIDs: Set<String> = []
 
     private func localAlbumSongs(in items: [LibrarySongItem]) -> [LibrarySongItem] {
-        let isManaged = isManagedDownloadSong
+        let downloads = downloadQueries
         return items.filter {
             $0.onlineAlbumID == nil
-                && (!(isManaged?($0) ?? false) || localAlbumDownloadIDs.contains($0.id))
+                && (!(downloads?.isManagedDownloadSong($0) ?? false) || localAlbumDownloadIDs.contains($0.id))
                 && !LibraryMetadataPlaceholder.isMissing($0.album)
         }
     }
@@ -390,9 +465,9 @@ final class SongLibrary {
         let oldRetainedFavorites = retained.favorites
         let oldBrowsingFavorites = browsing.favorites
         if retainedChanged {
-            retained.replace(songs + onlineSongs, localFiles: Set(songs.map(\.id)), downloadedFileID: downloadedFileID)
+            retained.replace(songs + onlineSongs, localFiles: Set(songs.map(\.id)), downloads: downloadQueries)
         }
-        browsing.replace(externalSongs, after: retained, downloadedFileID: downloadedFileID)
+        browsing.replace(externalSongs, after: retained, downloads: downloadQueries)
         if (retainedChanged && oldRetained != retained.visible) || oldBrowsing != browsing.visible {
             withMutation(keyPath: \.allSongs) { mergedSongs = nil }
             catalogRevision &+= 1
@@ -406,8 +481,6 @@ final class SongLibrary {
         applyBatch(externalSongs: values, externalSource: source)
     }
 
-    @ObservationIgnored var onlineFavoriteAction: (@MainActor (String, Bool) -> Void)?
-    @ObservationIgnored var onFavoriteChange: (@MainActor (String, Bool) -> Void)?
     private let defaults: UserDefaults
     init(songs: [LibrarySongItem], defaults: UserDefaults = .standard) {
         self.songs = []
@@ -469,7 +542,6 @@ final class SongLibrary {
             if let snapshot = externalSources[source] {
                 for (id, replacement) in replacements {
                     for index in snapshot.indexes[id] ?? [] {
-                        onExternalArtworkCandidate?()
                         changed = snapshot.songs[index].publishArtwork(from: replacement) || changed
                     }
                     changed = browsing[id]?.song.publishArtwork(from: replacement) == true || changed
@@ -483,7 +555,7 @@ final class SongLibrary {
                     changed = onlineSongsByID[id]?.publishArtwork(from: replacement) == true || changed
                 }
             }
-            if changed { onArtworkUpdated?() }
+            if changed { notifyArtworkUpdated() }
             return
         }
         for (id, replacement) in replacements {
@@ -491,7 +563,7 @@ final class SongLibrary {
             changed = retained[id]?.song.publishArtwork(from: replacement) == true || changed
             changed = browsing[id]?.song.publishArtwork(from: replacement) == true || changed
         }
-        if changed { onArtworkUpdated?() }
+        if changed { notifyArtworkUpdated() }
     }
 
     static func orderedFavorites(_ songs: [LibrarySongItem]) -> [LibrarySongItem] {
@@ -506,9 +578,9 @@ final class SongLibrary {
     }
 
     func setFavorite(_ id: String, _ value: Bool) {
-        if let song = song(id: id), downloadedFavoriteAction?(song, value) == true { return }
+        if let song = song(id: id), favoriteHandler?.setDownloadedSongFavorite(song, isFavorite: value) == true { return }
         if OnlineSongIdentity.parse(id) != nil {
-            onlineFavoriteAction?(id, value)
+            favoriteHandler?.setOnlineSongFavorite(id: id, isFavorite: value)
             return
         }
         guard let entry = retained[id], songs.indices.contains(entry.sourceIndex),
@@ -526,7 +598,7 @@ final class SongLibrary {
         songs[entry.sourceIndex] = updated
         guard !entry.hasDuplicates, let index = entry.visibleIndex else {
             rebuildCatalog()
-            onFavoriteChange?(id, value)
+            notifyFavoriteChange(songID: id, isFavorite: value)
             return
         }
         retained.updateFavorite(updated, entry: entry, visibleIndex: index)
@@ -542,7 +614,7 @@ final class SongLibrary {
         } else {
             favoriteSongs.removeAll { $0.id == id }
         }
-        onFavoriteChange?(id, value)
+        notifyFavoriteChange(songID: id, isFavorite: value)
     }
 
     func toggleFavorite(_ id: String) {

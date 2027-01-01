@@ -2,8 +2,139 @@ import SwiftUI
 import Observation
 
 @MainActor
-final class DownloadMusicIntegration {
-    private let account: NeteaseAccount
+protocol DownloadLoginPresenting: AnyObject {
+    func requestLoginForDownloadAction()
+}
+
+@MainActor
+private struct DownloadManagedQueryService: ManagedDownloadQuerying {
+    weak var integration: DownloadMusicIntegration?
+
+    func isManagedDownloadSong(_ song: LibrarySongItem) -> Bool {
+        integration?.isManagedDownloadSong(song) ?? false
+    }
+
+    func downloadedFileID(for songID: String) -> String? {
+        integration?.downloadedFileID(for: songID)
+    }
+
+    func downloadedOnlineSongID(for songID: String) -> Int64? {
+        integration?.downloadedOnlineSongID(for: songID)
+    }
+
+    func favoriteDownloadedSongID(for songID: String) -> Int64? {
+        integration?.favoriteDownloadedSongID(for: songID)
+    }
+
+    func offlineSong(for songID: String) -> LibrarySongItem? {
+        integration?.resolveOfflineSong(for: songID)
+    }
+
+    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem? {
+        integration?.resolveDownloadedHistorySong(for: songID, playedURL: playedURL)
+    }
+
+    func projectLocalSong(_ song: LibrarySongItem) -> LibrarySongItem {
+        integration?.projectLocalSong(song) ?? song
+    }
+}
+
+@MainActor
+private struct DownloadCollectionCoordinator: CollectionDownloadCoordinating {
+    weak var integration: DownloadMusicIntegration?
+
+    func downloadCollection(_ route: LibraryRoute) -> Bool {
+        integration?.downloadCollection(route) ?? false
+    }
+
+    func removeDownloadedCollection(_ route: LibraryRoute) -> Bool {
+        integration?.removeDownloadedCollection(route) ?? false
+    }
+
+    func downloadedState(for route: LibraryRoute) -> Bool? {
+        integration?.downloadedState(for: route)
+    }
+
+    func canDownloadCollection(_ route: LibraryRoute) -> Bool {
+        integration?.canDownloadCollection(route) ?? false
+    }
+
+    func canRemoveDownloadedCollection(_ route: LibraryRoute) -> Bool {
+        integration?.canRemoveDownloadedCollection(route) ?? false
+    }
+
+    func stopDownloadingCollection(_ route: LibraryRoute) {
+        integration?.stopDownloadingCollection(route)
+    }
+}
+
+@MainActor
+private struct DownloadSongPreparer: DownloadSongPreparing {
+    weak var integration: DownloadMusicIntegration?
+
+    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem? {
+        integration?.resolveQueueDownload(for: song)
+    }
+
+    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem? {
+        guard let integration else { return song }
+        return integration.prepareSongForLibraryAction(song)
+    }
+}
+
+@MainActor
+private struct DownloadPlaylistHandler: PlaylistDownloadHandling {
+    weak var integration: DownloadMusicIntegration?
+
+    var canRemoveDownloadedPlaylist: Bool {
+        integration?.account.downloads != nil
+    }
+
+    func offlineSong(for songID: String) -> LibrarySongItem? {
+        integration?.resolveOfflineSong(for: songID)
+    }
+
+    func localTracksRemoved(from playlistID: String, songIDs: Set<String>) {
+        integration?.handleLocalTracksRemoved(from: playlistID, removed: songIDs)
+    }
+
+    func removeDownloadedPlaylist(id: Int64) {
+        integration?.removeDownloadedPlaylist(id: id)
+    }
+}
+
+@MainActor
+private struct DownloadCommandHandler: LibraryDownloadCommandHandling {
+    weak var integration: DownloadMusicIntegration?
+
+    func canDownload(_ song: LibrarySongItem) -> Bool {
+        integration?.canDownloadSong(song) ?? false
+    }
+
+    func canRemove(_ song: LibrarySongItem) -> Bool {
+        integration?.canRemoveDownloadedSong(song) ?? false
+    }
+
+    func download(_ songs: [LibrarySongItem]) {
+        integration?.downloadSongs(songs)
+    }
+
+    func stop(_ songs: [LibrarySongItem]) {
+        integration?.stopDownloadingSongs(songs)
+    }
+
+    func remove(_ songs: [LibrarySongItem]) {
+        integration?.removeDownloadedSongs(songs)
+    }
+
+    func retryStorageRestore() async {
+        await integration?.retryStorageRestore()
+    }
+}
+
+@MainActor
+final class DownloadMusicIntegration: LocalLibraryRuntimeObserving {
+    let account: NeteaseAccount
     private let container: AppContainer
     private let runtimeOverride: LocalLibraryRuntime?
     private var runtime: LocalLibraryRuntime { runtimeOverride ?? container.runtime }
@@ -29,7 +160,11 @@ final class DownloadMusicIntegration {
     private var progressAliases: [Int64: Set<String>] = [:]
     private var progressIndex = ProgressIndex()
     private var pendingRemovedPaths: Set<String> = []
-    var requestLogin: (() -> Void)?
+    private weak var loginPresenter: (any DownloadLoginPresenting)?
+
+    func setLoginPresenter(_ presenter: (any DownloadLoginPresenting)?) {
+        loginPresenter = presenter
+    }
 
     convenience init(account: NeteaseAccount) {
         self.init(account: account, container: .shared)
@@ -45,20 +180,40 @@ final class DownloadMusicIntegration {
         }
     }
 
-    func connect(into bridge: inout OnlineBridge) {
+    func localLibraryDidPublishLocalSongs() {
+        scheduleMetadataPublication(removeMissingFiles: true)
+    }
+
+    func makeManagedDownloadQuery() -> any ManagedDownloadQuerying {
+        DownloadManagedQueryService(integration: self)
+    }
+
+    func makeCollectionDownloadCoordinator() -> any CollectionDownloadCoordinating {
+        DownloadCollectionCoordinator(integration: self)
+    }
+
+    func makeDownloadSongPreparer() -> any DownloadSongPreparing {
+        DownloadSongPreparer(integration: self)
+    }
+
+    func makePlaylistDownloadHandler() -> any PlaylistDownloadHandling {
+        DownloadPlaylistHandler(integration: self)
+    }
+
+    func makeDownloadCommandHandler() -> any LibraryDownloadCommandHandling {
+        DownloadCommandHandler(integration: self)
+    }
+
+    /// Connects NeteaseDownloadStore callbacks and local-library observation without mutating
+    /// shared `AppContainer` service slots (installed atomically by `AppRuntime`).
+    func connectStore() {
         guard let store = account.downloads else { return }
-        let container = container, runtime = runtime
+        let runtime = runtime
         seedPublishedLocalSourceIDs(from: store.records)
         observePlaylists()
         account.music?.onPlaylistTracksRemoved = { [weak store] owner, playlist, ids in
             guard let store, store.userID == owner else { return }
             store.playlistTracksRemoved(key: "playlist:\(playlist)", songIDs: ids)
-        }
-        container.playlistLibrary.onLocalTracksRemoved = { [weak self, weak store] playlist, removed in
-            guard let self, let store else { return }
-            let remaining = Set(self.localPlaylistIDs(.playlist(playlist)) ?? [])
-            let ids = Set(removed.compactMap { self.songID($0) }).subtracting(remaining)
-            store.playlistTracksRemoved(key: "local:\(playlist)", songIDs: ids)
         }
         store.onProgressChanged = { [weak self] in self?.publishProgress($0) }
         store.onFileCommitted = { [weak self, weak store] path, artwork in
@@ -82,9 +237,6 @@ final class DownloadMusicIntegration {
             self.publishStates()
         }
         container.downloads.storageRestoreError = store.storageRestoreError
-        container.downloads.retryStorageRestore = { [weak self] in
-            await self?.retryStorageRestore()
-        }
         store.onRecordsRemoved = { [weak self, weak store] removed in
             guard let self else { return }
             self.metadataInputRevision &+= 1
@@ -110,149 +262,193 @@ final class DownloadMusicIntegration {
             if let store { self.seedPublishedLocalSourceIDs(from: store.records) }
             self.scheduleMetadataPublication(removeMissingFiles: true)
         }
-        runtime.configureOfflineResolver { [weak self] id in
-            guard let self, let songID = self.songID(id), let url = store.resource(songID: songID) else { return nil }
-            return PlaybackResource(url: url, quality: store.records[songID]?.quality.rawValue, isDownloaded: true)
-        }
-        container.player.configureOfflineSongs(historySong: { [weak self] id, playedURL in
-            guard let self, let songID = self.songID(id), let record = store.records[songID],
-                  store.resource(songID: songID)?.standardizedFileURL == playedURL.standardizedFileURL else { return nil }
-            return self.song(record, id: record.relativePath, isAvailable: true)
-        }) { [weak self] in self?.offlineSong($0) }
-        container.playlistLibrary.configureOfflineSongs { [weak self] in self?.offlineSong($0) }
-        container.playlistLibrary.removeDownloadedPlaylist = { [weak store, toasts = container.toasts] id in
-            guard let store else { return }
-            Task {
-                do { try await store.removeCollection(key: "playlist:\(id)") }
-                catch { toasts.show(.error(error.localizedDescription)) }
-            }
-        }
-        runtime.onLibraryPublished = { [weak self] in
-            self?.scheduleMetadataPublication(removeMissingFiles: true)
-        }
-        runtime.projectLocalSong = { [weak self] local in
-            self?.projectedDownloadedLocalSong(local) ?? local
-        }
-        container.songLibrary.isManagedDownloadSong = {
-            $0.id.hasPrefix(NeteaseDownloadStore.downloadPathPrefix)
-        }
-        container.songLibrary.downloadedFileID = { [weak self] id in
-            guard let self else { return nil }
-            if let songID = self.songID(id) { return self.availablePaths[songID] }
-            guard let songID = Self.guestDownloadSongID(id) else { return nil }
-            return self.availablePaths[songID]
-        }
-        container.catalog.downloadedOnlineSongID = { [weak self] id in
-            guard let self else { return nil }
-            if let songID = self.songID(id), store.records[songID] != nil { return songID }
-            guard self.needsAvailabilityRefresh else { return nil }
-            return store.recordedSongID(at: id)
-        }
-        bridge.favoriteDownloadedSongID = { [weak self, weak store] id in
-            guard let self else { return nil }
-            if let songID = self.publishedLocalSourceIDs[id] { return songID }
-            if let songID = self.byPath[id] { return songID }
-            return store?.recordedSongID(at: id)
-        }
-        container.songLibrary.downloadedFavoriteAction = { [weak self, weak container, toasts = container.toasts] song, liked in
-            guard let self, let id = container?.catalog.downloadedOnlineSongID?(song.id),
-                  song.onlineOwnerID == nil || song.onlineOwnerID == self.account.music?.userID.map(String.init) else { return false }
-            guard let music = self.account.music, let owner = music.userID,
-                  self.account.restoredPlaybackIdentity == .signedIn(String(owner)) else {
-                if LibraryNetworkAccess.allowOnlineAction() { self.requestLogin?() }
-                return true
-            }
-            let revision = music.sessionRevision
-            OnlineFavoriteAction.perform(music: music, revision: revision, songID: id, liked: liked, toasts: toasts,
-                beforeConfirmation: { await self.publishMetadataAsync() },
-                isCurrent: { self.account.restoredPlaybackIdentity == .signedIn(String(owner)) })
+        runtime.addObserver(self)
+    }
+
+    /// Standalone connection helper (primarily for isolated tests without `AppRuntime`).
+    func connect() {
+        connectStore()
+        guard account.downloads != nil else { return }
+        let assembly = OnlineServiceAssembly.make(
+            container: container,
+            downloads: self,
+            onlineLibrary: nil,
+            home: nil
+        )
+        container.installOnlineServices(assembly, runtimeOverride: runtimeOverride)
+    }
+
+    func resolveOfflinePlaybackResource(for id: String) -> PlaybackResource? {
+        guard let store = account.downloads, let songID = songID(id),
+              let url = store.resource(songID: songID) else { return nil }
+        return PlaybackResource(url: url, quality: store.records[songID]?.quality.rawValue, isDownloaded: true)
+    }
+
+    func resolveDownloadedHistorySong(for id: String, playedURL: URL) -> LibrarySongItem? {
+        guard let store = account.downloads, let songID = songID(id), let record = store.records[songID],
+              store.resource(songID: songID)?.standardizedFileURL == playedURL.standardizedFileURL else { return nil }
+        return song(record, id: record.relativePath, isAvailable: true)
+    }
+
+    func resolveOfflineSong(for id: String) -> LibrarySongItem? {
+        offlineSong(id)
+    }
+
+    func projectLocalSong(_ local: LibrarySongItem) -> LibrarySongItem {
+        projectedDownloadedLocalSong(local) ?? local
+    }
+
+    func isManagedDownloadSong(_ song: LibrarySongItem) -> Bool {
+        song.id.hasPrefix(NeteaseDownloadStore.downloadPathPrefix)
+    }
+
+    func downloadedFileID(for id: String) -> String? {
+        if let songID = songID(id) { return availablePaths[songID] }
+        guard let songID = Self.guestDownloadSongID(id) else { return nil }
+        return availablePaths[songID]
+    }
+
+    func downloadedOnlineSongID(for id: String) -> Int64? {
+        guard let store = account.downloads else { return nil }
+        if let songID = songID(id), store.records[songID] != nil { return songID }
+        guard needsAvailabilityRefresh else { return nil }
+        return store.recordedSongID(at: id)
+    }
+
+    func favoriteDownloadedSongID(for id: String) -> Int64? {
+        if let songID = publishedLocalSourceIDs[id] { return songID }
+        if let songID = byPath[id] { return songID }
+        return account.downloads?.recordedSongID(at: id)
+    }
+
+    func handleDownloadedFavorite(_ song: LibrarySongItem, liked: Bool) -> Bool {
+        guard let id = container.downloadedOnlineSongID(for: song.id),
+              song.onlineOwnerID == nil || song.onlineOwnerID == account.music?.userID.map(String.init) else { return false }
+        guard let music = account.music, let owner = music.userID,
+              account.restoredPlaybackIdentity == .signedIn(String(owner)) else {
+            if LibraryNetworkAccess.allowOnlineAction() { loginPresenter?.requestLoginForDownloadAction() }
             return true
         }
-        bridge.resolveQueueDownload = { [weak self] song in
-            guard let self else { return nil }
-            guard let number = self.songID(song.id) ?? Self.guestDownloadSongID(song.id),
-                  let record = store.records[number] else {
-                return store.isMissingDownloadFile(at: song.id) ? nil : song
-            }
-            if store.resource(songID: number) != nil {
-                return self.song(record, id: record.relativePath, isAvailable: true)
-            }
-            guard song.id == record.relativePath else { return song }
-            if let owner = record.ownerID {
-                return self.song(record, id: OnlineSongIdentity.format(owner: owner, song: number), isAvailable: false)
-            }
-            return nil
+        let revision = music.sessionRevision
+        OnlineFavoriteAction.perform(music: music, revision: revision, songID: id, liked: liked, toasts: container.toasts,
+            beforeConfirmation: { await self.publishMetadataAsync() },
+            isCurrent: { self.account.restoredPlaybackIdentity == .signedIn(String(owner)) })
+        return true
+    }
+
+    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem? {
+        guard let store = account.downloads else { return song }
+        guard let number = songID(song.id) ?? Self.guestDownloadSongID(song.id),
+              let record = store.records[number] else {
+            return store.isMissingDownloadFile(at: song.id) ? nil : song
         }
-        bridge.prepareSongForLibraryAction = { [weak self] song in
-            guard let self else { return song }
-            guard let id = self.songID(song.id) ?? Self.guestDownloadSongID(song.id),
-                  let record = store.records[id] else {
-                return store.isMissingDownloadFile(at: song.id) ? nil : song
-            }
-            if store.resource(songID: id) != nil {
-                return self.song(record, id: record.relativePath, isAvailable: true)
-            }
-            return song.id == record.relativePath ? nil : song
+        if store.resource(songID: number) != nil {
+            return self.song(record, id: record.relativePath, isAvailable: true)
         }
-        bridge.collectionDownloads = CollectionDownloadHandling(
-            download: { [weak self] route in self?.download(route) ?? false },
-            remove: { [weak self, downloads = container.downloads] route in
-                guard let self, let ids = self.removalIDs(route) else { return false }
-                downloads.requestRemoval(ids.compactMap { store.records[$0].map { self.song($0, id: $0.relativePath) } })
-                return true
-            },
-            downloadedState: { [weak self] route in
-                guard let self else { return nil }
-                guard let ids = self.downloadedStateIDs(route), !ids.isEmpty else {
-                    if case .album(let id) = route, !CatalogRouteIdentity.isCatalogID(id) { return nil }
-                    return self.collectionKey(route) == nil ? nil : false
-                }
-                return ids.allSatisfy { self.availablePaths[$0] != nil }
-            },
-            canDownload: { [weak self] route in
-                self?.collectionKey(route) != nil || self?.localPlaylistIDs(route)?.isEmpty == false
-            },
-            canRemoveDownload: { [weak self] route in
-                guard let self, let ids = self.removalIDs(route) else { return false }
-                return ids.contains { self.availablePaths[$0] != nil }
-            },
-            stop: { [weak self] route in
-                guard let self else { return }
-                LibraryHaptics.impact()
-                let preparation = self.resolving[route]
-                if let preparation {
-                    self.resolving.removeValue(forKey: route)
-                    preparation.task.cancel()
-                    self.publishStates()
-                }
-                if let key = self.collectionKey(route) { Task { await store.stopCollection(key: key) } }
-                else if case .playlist(let playlist) = route {
-                    let ids = preparation?.songIDs ?? self.localPlaylistIDs(route) ?? []
-                    Task { await store.stopSongSelection(songIDs: ids, localPlaylistID: playlist) }
-                }
-            }
-        )
-        let facade = container.downloads
-        facade.downloadAction = { [weak self] songs in
-            guard let self else { return }
-            self.enqueue { try await store.enqueue(songIDs: songs.compactMap { self.songID($0.id) }) }
+        guard song.id == record.relativePath else { return song }
+        if let owner = record.ownerID {
+            return self.song(record, id: OnlineSongIdentity.format(owner: owner, song: number), isAvailable: false)
         }
-        facade.stopAction = { [weak self] songs in
-            guard let self else { return }
-            Task { await store.stopSongSelection(songIDs: songs.compactMap { self.songID($0.id) }) }
+        return nil
+    }
+
+    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem? {
+        guard let store = account.downloads else { return song }
+        guard let id = songID(song.id) ?? Self.guestDownloadSongID(song.id),
+              let record = store.records[id] else {
+            return store.isMissingDownloadFile(at: song.id) ? nil : song
         }
-        facade.removeAction = { [weak self] songs in
-            guard let self else { return }
-            Task {
-                let ids = songs.compactMap { self.songID($0.id) }
-                do { try await store.remove(songIDs: ids) }
-                catch { container.toasts.show(.error(error.localizedDescription)) }
-            }
+        if store.resource(songID: id) != nil {
+            return self.song(record, id: record.relativePath, isAvailable: true)
         }
-        facade.isDownloadable = { [weak self] in self?.songID($0.id) != nil }
-        facade.isRemovable = { [weak self] song in
-            guard let self, let id = self.songID(song.id) else { return false }
-            return self.availablePaths[id] != nil
+        return song.id == record.relativePath ? nil : song
+    }
+
+    func handleLocalTracksRemoved(from playlist: String, removed: Set<String>) {
+        guard let store = account.downloads else { return }
+        let remaining = Set(localPlaylistIDs(.playlist(playlist)) ?? [])
+        let ids = Set(removed.compactMap { songID($0) }).subtracting(remaining)
+        store.playlistTracksRemoved(key: "local:\(playlist)", songIDs: ids)
+    }
+
+    func removeDownloadedPlaylist(id: Int64) {
+        guard let store = account.downloads else { return }
+        let toasts = container.toasts
+        Task {
+            do { try await store.removeCollection(key: "playlist:\(id)") }
+            catch { toasts.show(.error(error.localizedDescription)) }
+        }
+    }
+
+    func downloadCollection(_ route: LibraryRoute) -> Bool {
+        download(route)
+    }
+
+    func removeDownloadedCollection(_ route: LibraryRoute) -> Bool {
+        guard let store = account.downloads, let ids = removalIDs(route) else { return false }
+        container.downloads.requestRemoval(ids.compactMap { store.records[$0].map { self.song($0, id: $0.relativePath) } })
+        return true
+    }
+
+    func downloadedState(for route: LibraryRoute) -> Bool? {
+        guard let ids = downloadedStateIDs(route), !ids.isEmpty else {
+            if case .album(let id) = route, !CatalogRouteIdentity.isCatalogID(id) { return nil }
+            return collectionKey(route) == nil ? nil : false
+        }
+        return ids.allSatisfy { availablePaths[$0] != nil }
+    }
+
+    func canDownloadCollection(_ route: LibraryRoute) -> Bool {
+        collectionKey(route) != nil || localPlaylistIDs(route)?.isEmpty == false
+    }
+
+    func canRemoveDownloadedCollection(_ route: LibraryRoute) -> Bool {
+        guard let ids = removalIDs(route) else { return false }
+        return ids.contains { availablePaths[$0] != nil }
+    }
+
+    func stopDownloadingCollection(_ route: LibraryRoute) {
+        guard let store = account.downloads else { return }
+        LibraryHaptics.impact()
+        let preparation = resolving[route]
+        if let preparation {
+            resolving.removeValue(forKey: route)
+            preparation.task.cancel()
+            publishStates()
+        }
+        if let key = collectionKey(route) { Task { await store.stopCollection(key: key) } }
+        else if case .playlist(let playlist) = route {
+            let ids = preparation?.songIDs ?? localPlaylistIDs(route) ?? []
+            Task { await store.stopSongSelection(songIDs: ids, localPlaylistID: playlist) }
+        }
+    }
+
+    func canDownloadSong(_ song: LibrarySongItem) -> Bool {
+        songID(song.id) != nil
+    }
+
+    func canRemoveDownloadedSong(_ song: LibrarySongItem) -> Bool {
+        guard let id = songID(song.id) else { return false }
+        return availablePaths[id] != nil
+    }
+
+    func downloadSongs(_ songs: [LibrarySongItem]) {
+        guard let store = account.downloads else { return }
+        enqueue { try await store.enqueue(songIDs: songs.compactMap { self.songID($0.id) }) }
+    }
+
+    func stopDownloadingSongs(_ songs: [LibrarySongItem]) {
+        guard let store = account.downloads else { return }
+        Task { await store.stopSongSelection(songIDs: songs.compactMap { self.songID($0.id) }) }
+    }
+
+    func removeDownloadedSongs(_ songs: [LibrarySongItem]) {
+        guard let store = account.downloads else { return }
+        let toasts = container.toasts
+        Task {
+            let ids = songs.compactMap { self.songID($0.id) }
+            do { try await store.remove(songIDs: ids) }
+            catch { toasts.show(.error(error.localizedDescription)) }
         }
     }
 
@@ -271,7 +467,7 @@ final class DownloadMusicIntegration {
         await publishMetadataAsync()
     }
 
-    private func retryStorageRestore() async {
+    func retryStorageRestore() async {
         await restore()
         guard !Task.isCancelled, account.downloads?.isRestored == true else { return }
         await account.resumeRestoredDownloads()
@@ -828,7 +1024,7 @@ final class DownloadMusicIntegration {
             return
         }
         guard store.userID != nil else {
-            if account.sessionOwnerID == nil { requestLogin?() }
+            if account.sessionOwnerID == nil { loginPresenter?.requestLoginForDownloadAction() }
             else { container.toasts.show(.error("正在准备下载，请稍后重试。")) }
             return
         }

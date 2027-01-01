@@ -5,6 +5,24 @@ import SwiftUI
 import UIKit
 
 @MainActor
+private struct PlayerSingAlongPresenter: PlaybackSingAlongPresenting {
+    weak var singAlong: PlayerSingAlong?
+    weak var toasts: LibraryToastCenter?
+
+    func syncSingAlongState(isEnabled: Bool, vocalLevel: Double) {
+        singAlong?.syncState(isEnabled: isEnabled, vocalLevel: vocalLevel)
+    }
+
+    func notifySingAlongAvailabilityChanged() {
+        singAlong?.notifyAvailabilityChanged()
+    }
+
+    func showSingAlongFailureMessage(_ message: String) {
+        toasts?.show(.error(message))
+    }
+}
+
+@MainActor
 extension AppContainer {
     func playerActions(navigate: @escaping (LibraryRoute, LibraryNavigationPreview?) -> Void,
                        openAudioQualitySettings: (() -> Void)?) -> PlayerActions {
@@ -22,10 +40,8 @@ extension AppContainer {
             },
             addToPlaylist: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return }
-                if let prepareSongForLibraryAction = self.prepareSongForLibraryAction {
-                    guard let prepared = prepareSongForLibraryAction(song) else { return }
-                    self.playlistLibrary.pendingAddition = .init(songs: [prepared])
-                } else { self.playlistLibrary.pendingAddition = .init(songs: [song]) }
+                guard let prepared = self.prepareSongForLibraryAction(song) else { return }
+                self.playlistLibrary.pendingAddition = .init(songs: [prepared])
             },
             openAlbum: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return }
@@ -67,7 +83,7 @@ extension AppContainer {
                           self.player.occurrences[destination.index].song.id == id else { return nil }
                     let song = self.player.occurrences[destination.index].song
                     let prepared = self.player.preparedResourceMetadata
-                    let downloadedPath = self.songLibrary.downloadedFileID?(id)
+                    let downloadedPath = self.songLibrary.downloadedFileID(for: id)
                     let isDownloaded = prepared?.isDownloaded == true || downloadedPath != nil
                     if isDownloaded || !song.isOnline {
                         let quality = prepared?.quality.flatMap(NeteaseMusicQuality.init(rawValue:))
@@ -125,7 +141,7 @@ extension AppContainer {
                         allowsSettings: true
                     )
                 }
-                let downloadedPath = self.songLibrary.downloadedFileID?(id)
+                let downloadedPath = self.songLibrary.downloadedFileID(for: id)
                 let isDownloaded = self.player.displaysDownloadedQuality(fileExists: downloadedPath != nil)
                 if isDownloaded || !self.player.current.isOnline {
                     let quality = self.player.actualQuality.flatMap(NeteaseMusicQuality.init(rawValue:))
@@ -190,10 +206,10 @@ extension AppContainer {
                 )
             }, openAudioQualitySettings: openAudioQualitySettings, playSimilar: { track in
                 guard let song = self.playerSimilarSong(id: track.id) else { return }
-                self.playSimilarSongs?(song)
+                self.playSimilarSongs(for: song)
             }, canPlaySimilar: { track in
                 guard let song = self.playerSimilarSong(id: track.id) else { return false }
-                return self.supportsSimilarSongs?(song) == true
+                return self.supportsSimilarSongs(for: song)
             })
         actions.singAlong.isAvailable = { track in
             self.player.isSingAlongAvailable(for: track.id)
@@ -205,15 +221,9 @@ extension AppContainer {
                 vocalLevel: state.vocalLevel
             )
         }
-        self.player.onSingAlongUISync = { [weak singAlong = actions.singAlong] enabled, level in
-            singAlong?.syncState(isEnabled: enabled, vocalLevel: level)
-        }
-        self.player.onSingAlongAvailabilityChanged = { [weak singAlong = actions.singAlong] in
-            singAlong?.notifyAvailabilityChanged()
-        }
-        self.player.onSingAlongFailureToast = { [weak toasts = self.toasts] message in
-            toasts?.show(.error(message))
-        }
+        self.player.configureSingAlongPresentation(
+            PlayerSingAlongPresenter(singAlong: actions.singAlong, toasts: self.toasts)
+        )
         actions.singAlong.syncState(
             isEnabled: self.player.isSingAlongEnabled,
             vocalLevel: self.player.singAlongVocalLevel
@@ -277,20 +287,13 @@ extension AppContainer {
         }
         let owner = item.sourceOwnerID
         let accountID = playbackAccountID
-        let complete = playlistLibrary.completeOnlinePlaylist
-        let load = playlistLibrary.loadOnlinePlaylist
-        guard complete != nil || load != nil else {
+        guard playlistLibrary.hasOnlinePlaylistLoader else {
             toasts.show(.error("请登录网易云账号后重试"))
             return
         }
         beforeLoading()
         Task {
-            let completed: Bool
-            if let complete { completed = await complete(id) }
-            else {
-                await load?(id)
-                completed = playlistLibrary.loadedOnlinePlaylistIDs.contains(id)
-            }
+            let completed = await playlistLibrary.completeOnlinePlaylist(id: id)
             guard !Task.isCancelled, playlistLibrary.playlist(id)?.sourceOwnerID == owner,
                   playbackAccountID == accountID else { return }
             if let error = playlistLibrary.onlineErrors[id] {
@@ -403,7 +406,7 @@ extension AppContainer {
                 self.playlistLibrary.pendingCoverReset = self.playlistLibrary.playlist(id)
             },
             isDownloaded: { route in
-                if let value = self.collectionDownloads.downloadedState?(route) { return value }
+                if let value = self.collectionDownloads?.downloadedState(for: route) { return value }
                 if case .album(let id) = route { return self.isAlbumDownloaded(id) }
                 return false
             },
@@ -435,20 +438,20 @@ extension AppContainer {
             notify: { self.toasts.show($0) },
             defersQueueNotice: true,
             removeDownload: { route in
-                if self.collectionDownloads.remove?(route) == true { return }
+                if self.collectionDownloads?.removeDownloadedCollection(route) == true { return }
                 if case .album(let id) = route { self.downloads.requestRemoval(self.albumSongs(id)) }
             },
             download: { route in
-                if self.collectionDownloads.download?(route) == true { return }
+                if self.collectionDownloads?.downloadCollection(route) == true { return }
                 if case .album(let id) = route { self.downloads.download(self.albumSongs(id)) }
             },
-            canDownload: { self.collectionDownloads.canDownload?($0) ?? false },
-            canRemoveDownload: { self.collectionDownloads.canRemoveDownload?($0) ?? false },
+            canDownload: { self.collectionDownloads?.canDownloadCollection($0) ?? false },
+            canRemoveDownload: { self.collectionDownloads?.canRemoveDownloadedCollection($0) ?? false },
             stopDownload: { route in
                 if case .album(let id) = route, !CatalogRouteIdentity.isCatalogID(id) {
                     self.downloads.stop(self.albumSongs(id))
                 } else {
-                    self.collectionDownloads.stop?(route)
+                    self.collectionDownloads?.stopDownloadingCollection(route)
                 }
             },
             downloads: downloads
@@ -456,7 +459,7 @@ extension AppContainer {
     }
 
     func favoriteRequiresAccount(_ song: LibrarySongItem) -> Bool {
-        song.isOnline || song.displaySource.isCatalogGuest || catalog.downloadedOnlineSongID?(song.id) != nil
+        song.isOnline || song.displaySource.isCatalogGuest || downloadedOnlineSongID(for: song.id) != nil
     }
 
     private var songActions: SongMenuActions {
@@ -468,10 +471,8 @@ extension AppContainer {
             removeFromFavorites: { self.songLibrary.setFavorite($0.id, false) },
             togglePin: { self.songLibrary.togglePin($0.id) },
             addToPlaylist: { song in
-                if let prepareSongForLibraryAction = self.prepareSongForLibraryAction {
-                    guard let prepared = prepareSongForLibraryAction(song) else { return }
-                    self.playlistLibrary.pendingAddition = .init(songs: [prepared])
-                } else { self.playlistLibrary.pendingAddition = .init(songs: [song]) }
+                guard let prepared = self.prepareSongForLibraryAction(song) else { return }
+                self.playlistLibrary.pendingAddition = .init(songs: [prepared])
             },
             playLater: { self.player.appendLater([$0]) },
             delete: { song in
@@ -495,8 +496,8 @@ extension AppContainer {
             },
             notify: { self.toasts.show($0) },
             isAsynchronousFavorite: favoriteRequiresAccount,
-            playSimilar: { self.playSimilarSongs?($0) },
-            supportsSimilarSongs: { self.supportsSimilarSongs?($0) == true }
+            playSimilar: { self.playSimilarSongs(for: $0) },
+            supportsSimilarSongs: { self.supportsSimilarSongs(for: $0) }
         )
     }
 
@@ -601,7 +602,7 @@ extension AppContainer {
         switch route {
         case .category(.downloaded):
             DownloadedLibraryView(albums: downloadedAlbumRows, storageError: downloads.storageRestoreError,
-                                  retryStorage: downloads.retryStorageRestore.map { retry in { Task { await retry() } } })
+                                  retryStorage: downloads.canRetryStorageRestore ? { Task { await self.downloads.retryStorageRestore() } } : nil)
                 .libraryRootAccountButton()
                 .libraryRootLargeTitle()
                 .environment(\.collectionMenuActions, downloadedMenuActions)
@@ -861,7 +862,7 @@ struct LocalFavoritesDetail: View {
                     {
                         Task {
                             if let request, let music = account.music, music.sessionRevision == request.revision {
-                                await library.loadOnlinePlaylist?("favorites")
+                                await library.loadOnlinePlaylist(id: "favorites")
                             } else { await loadFavorites(force: true) }
                         }
                     }
@@ -872,7 +873,7 @@ struct LocalFavoritesDetail: View {
                     guard let request, container.playlistLibrary.onlineHasMore.contains("favorites"),
                           account.music?.playlistErrors[request.playlistID] == nil,
                           account.music?.loadingPlaylists.contains(request.playlistID) == false else { return }
-                    Task { await container.playlistLibrary.loadMoreOnlinePlaylist?("favorites") }
+                    Task { await container.playlistLibrary.loadMoreOnlinePlaylist(id: "favorites") }
                 },
                 onPrepareCompleteCollection: {
                     _ = await container.playlistLibrary.prepareCompleteCollection("favorites")

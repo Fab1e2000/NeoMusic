@@ -8,6 +8,34 @@ protocol PlaybackErrorClassifying: Error {
     var actionablePlaybackMessage: String? { get }
 }
 
+@MainActor
+protocol PlaybackResourceResolving {
+    var usesSynchronousLocalResolution: Bool { get }
+    var supportsSingAlong: Bool { get }
+    func synchronousLocalURL(for songID: String) -> URL?
+    func resolveResource(for songID: String) async throws -> PlaybackResource
+    func probeSingAlongAvailability(for songID: String) async -> Bool?
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource?
+}
+
+@MainActor
+protocol PlaybackOfflineSongProviding {
+    func offlineSong(for songID: String) -> LibrarySongItem?
+    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem?
+}
+
+@MainActor
+protocol PlaybackSingAlongPresenting {
+    func syncSingAlongState(isEnabled: Bool, vocalLevel: Double)
+    func notifySingAlongAvailabilityChanged()
+    func showSingAlongFailureMessage(_ message: String)
+}
+
+@MainActor
+protocol PlaybackWidgetStateObserving: AnyObject {
+    func playbackStateDidChangeForWidget()
+}
+
 enum SongTransitionStyle: String, CaseIterable, Sendable {
     case autoMix
     case crossfade
@@ -70,7 +98,7 @@ final class NowPlayingModel {
             if occurrences.isEmpty && !applyingState {
                 clearSystemNowPlayingInfo()
             }
-            if !applyingState { onWidgetStateChange?() }
+            if !applyingState { widgetStateObserver?.playbackStateDidChangeForWidget() }
         }
     }
     var queue: [LibrarySongItem] { occurrences.map(\.song) }
@@ -95,14 +123,14 @@ final class NowPlayingModel {
         didSet {
             updateRemoteCommandAvailability()
             if !applyingState {
-                onWidgetStateChange?()
+                widgetStateObserver?.playbackStateDidChangeForWidget()
                 probeCurrentTrackSingAlongAvailabilityIfNeeded()
             }
         }
     }
     var originalOrder: [UUID] = []
     var applyingState = false
-    var isPlaying: Bool { didSet { if !applyingState, oldValue != isPlaying { onWidgetStateChange?() } } }
+    var isPlaying: Bool { didSet { if !applyingState, oldValue != isPlaying { widgetStateObserver?.playbackStateDidChangeForWidget() } } }
     @ObservationIgnored var idleAnchorTimestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
     var storedElapsed: Double {
         didSet {
@@ -149,7 +177,7 @@ final class NowPlayingModel {
             }
             updateRemoteCommandAvailability()
             saveQueue()
-            if !applyingState { onWidgetStateChange?() }
+            if !applyingState { widgetStateObserver?.playbackStateDidChangeForWidget() }
         }
     }
     var isShuffled = false {
@@ -203,7 +231,6 @@ final class NowPlayingModel {
     var userQueuedIDs: Set<UUID> = []
     @ObservationIgnored var currentEntryWasUserQueued = false
     var pendingPlay: PendingPlay?
-    var onCollectionPlaybackStarted: ((PlaybackCollectionReference) -> Void)?
 
     enum PlaybackReportingEndReason: String, Codable, Equatable, Sendable {
         case playend
@@ -220,12 +247,9 @@ final class NowPlayingModel {
         var completed: Bool { endReason == .playend }
     }
 
-    @ObservationIgnored var onPlaybackConfirmed: ((LibrarySongItem, PlaybackCollectionReference?) -> Void)?
-    @ObservationIgnored var onPlaybackFinished: ((PlaybackReportingEvent) -> Void)?
-    @ObservationIgnored var onReportingDraftChanged: ((PlaybackReportingEvent?) -> Void)?
+    @ObservationIgnored private(set) var reportingObserver: (any PlaybackReportingObserving)?
     var queueContinues: Bool { continuation != nil }
-    var replenishQueue: ((_ continuation: PlaybackQueueContinuation, _ shouldAdvance: Bool, _ playbackEnded: Bool) -> Void)?
-    var recommendationOwner: ((LibrarySongItem) -> String?)?
+    @ObservationIgnored private(set) var continuationProvider: (any PlaybackContinuationProviding)?
     var autoplayPreferred = false {
         didSet { defaults.set(autoplayPreferred, forKey: AppDefaultsKey.autoplayEnabled) }
     }
@@ -236,15 +260,16 @@ final class NowPlayingModel {
             refreshAutoplayMode()
         }
     }
-    var canRequestHeartRecommendations: () -> Bool = { true }
-    var fetchRecommendations: (@MainActor (AutoplayRequest) async throws -> [LibrarySongItem])?
-    var onRecommendationsQueued: (() -> Void)?
-    @ObservationIgnored var onRecommendationUnavailable: (() -> Void)?
-    var recommendationsOffline: () -> Bool = { LibraryNetworkAccess.isOffline }
+    var isRecommendationsOffline: Bool {
+        continuationProvider?.isRecommendationsOffline ?? LibraryNetworkAccess.isOffline
+    }
+    var canRequestHeartRecommendations: Bool {
+        continuationProvider?.canRequestHeartRecommendations ?? true
+    }
     var canAutomaticallyContinue: Bool {
-        isAutomaticContinuationEnabled || (hasCurrent && !isRoamingContinuation && !recommendationsOffline()
-            && (autoplayMode != .heart || canRequestHeartRecommendations())
-            && recommendationOwner?(current) != nil)
+        isAutomaticContinuationEnabled || (hasCurrent && !isRoamingContinuation && !isRecommendationsOffline
+            && (autoplayMode != .heart || canRequestHeartRecommendations)
+            && continuationProvider?.recommendationOwner(for: current) != nil)
     }
     var pendingRecommendation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
     var isAutomaticContinuationEnabled: Bool { pendingRecommendation != nil || continuation?.kind == .recommendations }
@@ -513,13 +538,13 @@ final class NowPlayingModel {
                         if !desiredSingAlong {
                             self.setSingAlongEnabledState(false)
                             audio.restoreFullVocalOnActiveStream()
-                            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+                            self.singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: self.singAlongVocalLevel)
                         } else {
                             self.setSingAlongEnabledState(activeSingAlong)
                             if activeSingAlong {
                                 audio.setSingAlongVocalLevel(Float(self.singAlongVocalLevel))
                             }
-                            self.onSingAlongUISync?(activeSingAlong, self.singAlongVocalLevel)
+                            self.singAlongPresenter?.syncSingAlongState(isEnabled: activeSingAlong, vocalLevel: self.singAlongVocalLevel)
                         }
                     }
                 }
@@ -700,12 +725,12 @@ final class NowPlayingModel {
         playbackGeneration &+= 1
         clearSystemNowPlayingInfo()
         updateRemoteCommandAvailability()
-        onWidgetStateChange?()
+        widgetStateObserver?.playbackStateDidChangeForWidget()
         saveQueue()
     }
 
     func canPlayOffline(_ song: LibrarySongItem) -> Bool {
-        if song.isOnline || song.displaySource.isCatalogGuest { return offlineSong?(song.id) != nil }
+        if song.isOnline || song.displaySource.isCatalogGuest { return offlineSongProvider?.offlineSong(for: song.id) != nil }
         return song.unavailabilityReason == nil
     }
 
@@ -1007,7 +1032,7 @@ final class NowPlayingModel {
     @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool, isSingAlong: Bool)?
     @ObservationIgnored var configuringAudio = false
     @ObservationIgnored var lastSavedPlaybackTime = Date.distantPast
-    @ObservationIgnored var resolveResource: (@MainActor (String) async throws -> PlaybackResource)?
+    @ObservationIgnored private(set) var resourceResolver: (any PlaybackResourceResolving)?
 
     private(set) var isSingAlongEnabled = false
     private(set) var singAlongVocalLevel: Double = PlayerSingAlong.defaultVocalLevel
@@ -1015,17 +1040,45 @@ final class NowPlayingModel {
     private(set) var singAlongAvailableTrackIDs: Set<String> = []
     private(set) var singAlongUnavailableTrackIDs: Set<String> = []
 
-    @ObservationIgnored var probeSingAlongAvailability: (@MainActor (String) async -> Bool?)? {
-        didSet { probeCurrentTrackSingAlongAvailabilityIfNeeded() }
-    }
-    @ObservationIgnored var resolveSingAlongResource: (@MainActor (String, Float) async throws -> PlaybackResource?)?
-    @ObservationIgnored var onSingAlongUISync: ((Bool, Double) -> Void)?
-    @ObservationIgnored var onSingAlongAvailabilityChanged: (() -> Void)?
-    @ObservationIgnored var onSingAlongFailureToast: ((String) -> Void)?
+    @ObservationIgnored private(set) var singAlongPresenter: (any PlaybackSingAlongPresenting)?
     @ObservationIgnored private var singAlongProbeTask: Task<Void, Never>?
     @ObservationIgnored private var singAlongProbingTrackID: String?
     @ObservationIgnored private var singAlongPreparedProbeTask: Task<Void, Never>?
     @ObservationIgnored private var singAlongPreparedProbingTrackID: String?
+
+    func configureServices(
+        offlineSongs: (any PlaybackOfflineSongProviding)?,
+        continuation: (any PlaybackContinuationProviding)?,
+        reporting: (any PlaybackReportingObserving)?
+    ) {
+        offlineSongProvider = offlineSongs
+        continuationProvider = continuation
+        reportingObserver = reporting
+        if offlineSongs != nil {
+            reconcileOfflineAvailability()
+        }
+    }
+
+    func configureContinuation(_ provider: (any PlaybackContinuationProviding)?) {
+        continuationProvider = provider
+    }
+
+    func configureReporting(_ observer: (any PlaybackReportingObserving)?) {
+        reportingObserver = observer
+    }
+
+    func configureFavorites(_ service: (any PlaybackFavoriteServing)?) {
+        favoriteService = service
+        refreshRemoteFavoriteState()
+    }
+
+    func configureSingAlongPresentation(_ presenter: (any PlaybackSingAlongPresenting)?) {
+        singAlongPresenter = presenter
+    }
+
+    func setWidgetStateObserver(_ observer: (any PlaybackWidgetStateObserving)?) {
+        widgetStateObserver = observer
+    }
 
     func isSingAlongAvailable(for trackID: String) -> Bool {
         singAlongAvailableTrackIDs.contains(trackID)
@@ -1045,7 +1098,7 @@ final class NowPlayingModel {
         let matchesActive = (hasCurrent && current.id == trackID)
             || activeAutoMixDestination.map { occurrences[$0.index].song.id == trackID } == true
         if changed, matchesActive {
-            onSingAlongAvailabilityChanged?()
+            singAlongPresenter?.notifySingAlongAvailabilityChanged()
         }
     }
 
@@ -1074,13 +1127,13 @@ final class NowPlayingModel {
         isLoadingSingAlong = false
         if isSingAlongEnabled {
             isSingAlongEnabled = false
-            onSingAlongUISync?(false, singAlongVocalLevel)
+            singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: singAlongVocalLevel)
         }
-        onSingAlongAvailabilityChanged?()
+        singAlongPresenter?.notifySingAlongAvailabilityChanged()
     }
 
     func probePreparedTrackSingAlongAvailabilityIfNeeded(for trackID: String) {
-        guard let probe = probeSingAlongAvailability else { return }
+        guard let resolver = resourceResolver, resolver.supportsSingAlong else { return }
         if singAlongAvailableTrackIDs.contains(trackID) || singAlongUnavailableTrackIDs.contains(trackID) {
             return
         }
@@ -1091,7 +1144,7 @@ final class NowPlayingModel {
         singAlongPreparedProbingTrackID = trackID
         let owner = resolvedOnlineOwnerID
         singAlongPreparedProbeTask = Task { @MainActor [weak self] in
-            let result = await probe(trackID)
+            let result = await resolver.probeSingAlongAvailability(for: trackID)
             guard !Task.isCancelled, let self, self.singAlongPreparedProbingTrackID == trackID else { return }
             self.singAlongPreparedProbeTask = nil
             self.singAlongPreparedProbingTrackID = nil
@@ -1102,7 +1155,7 @@ final class NowPlayingModel {
     }
 
     func probeCurrentTrackSingAlongAvailabilityIfNeeded() {
-        guard hasCurrent, let probe = probeSingAlongAvailability else { return }
+        guard hasCurrent, let resolver = resourceResolver, resolver.supportsSingAlong else { return }
         let trackID = current.id
         if singAlongAvailableTrackIDs.contains(trackID) || singAlongUnavailableTrackIDs.contains(trackID) {
             return
@@ -1114,7 +1167,7 @@ final class NowPlayingModel {
         singAlongProbingTrackID = trackID
         let owner = resolvedOnlineOwnerID
         singAlongProbeTask = Task { @MainActor [weak self] in
-            let result = await probe(trackID)
+            let result = await resolver.probeSingAlongAvailability(for: trackID)
             guard !Task.isCancelled, let self, self.singAlongProbingTrackID == trackID else { return }
             self.singAlongProbeTask = nil
             self.singAlongProbingTrackID = nil
@@ -1123,11 +1176,17 @@ final class NowPlayingModel {
             self.markSingAlongAvailability(trackID: trackID, available: result)
         }
     }
-    @ObservationIgnored var shouldRetainSavedFavorite: ((LibrarySongItem) -> Bool)?
-    @ObservationIgnored var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
-    @ObservationIgnored var downloadedHistorySong: (@MainActor (String, URL) -> LibrarySongItem?)?
+    @ObservationIgnored private(set) var offlineSongProvider: (any PlaybackOfflineSongProviding)?
     var offlineSongIDs: Set<String> = []
     @ObservationIgnored var resourceTask: Task<Void, Never>?
+
+    func setResourceResolver(_ resolver: (any PlaybackResourceResolving)?) {
+        resourceResolver = resolver
+    }
+
+    func setOfflineSongProvider(_ provider: (any PlaybackOfflineSongProviding)?) {
+        offlineSongProvider = provider
+    }
 
     struct PreloadTarget: Equatable {
         let entry: UUID
@@ -1147,7 +1206,6 @@ final class NowPlayingModel {
     @ObservationIgnored let playbackRetryDelays: [Duration]
     @ObservationIgnored let playbackRetryStabilityDuration: TimeInterval
     var actualQuality: String?
-    @ObservationIgnored var resolveURL: ((String) -> URL?)?
     @ObservationIgnored var persistenceURL: URL?
     @ObservationIgnored let queuePersistence = PlaybackQueuePersistence()
     @ObservationIgnored let persistenceQueue = BackgroundTaskPersistenceQueue()
@@ -1188,9 +1246,8 @@ final class NowPlayingModel {
         var continuation: PlaybackQueueContinuation? = nil
     }
 
-    @ObservationIgnored var resolveFavoriteState: (@MainActor (LibrarySongItem) -> Bool?)?
-    @ObservationIgnored var toggleFavoriteAction: (@MainActor (LibrarySongItem) -> Void)?
-    @ObservationIgnored var onWidgetStateChange: (@MainActor () -> Void)?
+    @ObservationIgnored private(set) var favoriteService: (any PlaybackFavoriteServing)?
+    @ObservationIgnored private(set) weak var widgetStateObserver: (any PlaybackWidgetStateObserving)?
 }
 
 extension NowPlayingModel: FrontAMTrackPlayback {

@@ -1,34 +1,112 @@
 import Foundation
 
-extension NowPlayingModel {
-    func configurePlayback(resolveURL: @escaping (String) -> URL?, persistenceURL: URL) {
-        self.resolveURL = resolveURL
-        self.persistenceURL = persistenceURL
-        guard mediaSession == nil else { return }
-        mediaSession = PlaybackMediaSession(
-            play: { [weak self] in if let self, !self.isPlaying { self.togglePlayback() } },
-            pause: { [weak self] in if let self, self.isPlaying { self.togglePlayback() } },
-            togglePlayPause: { [weak self] in self?.togglePlayback() },
-            next: { [weak self] in self?.skipForward() },
-            previous: { [weak self] in self?.skipBackward() },
-            seek: { [weak self] in self?.seek(to: $0, source: .remote) },
-            toggleFavorite: { [weak self] in self?.toggleCurrentFavoriteFromRemote() }
-        )
-        updateRemoteCommandAvailability()
+@MainActor
+struct SynchronousURLPlaybackResourceResolver: PlaybackResourceResolving {
+    let resolveURL: (String) -> URL?
+    var usesSynchronousLocalResolution: Bool { true }
+    var supportsSingAlong: Bool { false }
+    func synchronousLocalURL(for songID: String) -> URL? { resolveURL(songID) }
+    func resolveResource(for songID: String) async throws -> PlaybackResource {
+        guard let url = resolveURL(songID) else { throw CocoaError(.fileReadNoSuchFile) }
+        return PlaybackResource(url: url)
+    }
+    func probeSingAlongAvailability(for songID: String) async -> Bool? { nil }
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource? { nil }
+}
+
+@MainActor
+struct AsyncPlaybackResourceResolver: PlaybackResourceResolving {
+    let resolve: @MainActor (String) async throws -> PlaybackResource
+    let probeSingAlong: (@MainActor (String) async -> Bool?)?
+    let resolveSingAlong: (@MainActor (String, Float) async throws -> PlaybackResource?)?
+
+    init(
+        resolve: @escaping @MainActor (String) async throws -> PlaybackResource,
+        probeSingAlong: (@MainActor (String) async -> Bool?)? = nil,
+        resolveSingAlong: (@MainActor (String, Float) async throws -> PlaybackResource?)? = nil
+    ) {
+        self.resolve = resolve
+        self.probeSingAlong = probeSingAlong
+        self.resolveSingAlong = resolveSingAlong
     }
 
-    func configurePlayback(resolveResource: @escaping @MainActor (String) async throws -> PlaybackResource, persistenceURL: URL) {
-        configurePlayback(resolveURL: { _ in nil }, persistenceURL: persistenceURL)
-        self.resolveResource = resolveResource
+    var usesSynchronousLocalResolution: Bool { false }
+    var supportsSingAlong: Bool { probeSingAlong != nil || resolveSingAlong != nil }
+    func synchronousLocalURL(for songID: String) -> URL? { nil }
+    func resolveResource(for songID: String) async throws -> PlaybackResource {
+        try await resolve(songID)
+    }
+    func probeSingAlongAvailability(for songID: String) async -> Bool? {
+        await probeSingAlong?(songID)
+    }
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource? {
+        try await resolveSingAlong?(songID, initialVocalLevel)
+    }
+}
+
+@MainActor
+private struct ClosureOfflineSongProvider: PlaybackOfflineSongProviding {
+    let offline: @MainActor (String) -> LibrarySongItem?
+    let history: (@MainActor (String, URL) -> LibrarySongItem?)?
+
+    func offlineSong(for songID: String) -> LibrarySongItem? { offline(songID) }
+    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem? {
+        history?(songID, playedURL)
+    }
+}
+
+extension NowPlayingModel {
+    func configurePlayback(resourceResolver: any PlaybackResourceResolving, persistenceURL: URL) {
+        setResourceResolver(resourceResolver)
+        self.persistenceURL = persistenceURL
+        if mediaSession == nil {
+            mediaSession = PlaybackMediaSession(
+                play: { [weak self] in if let self, !self.isPlaying { self.togglePlayback() } },
+                pause: { [weak self] in if let self, self.isPlaying { self.togglePlayback() } },
+                togglePlayPause: { [weak self] in self?.togglePlayback() },
+                next: { [weak self] in self?.skipForward() },
+                previous: { [weak self] in self?.skipBackward() },
+                seek: { [weak self] in self?.seek(to: $0, source: .remote) },
+                toggleFavorite: { [weak self] in self?.toggleCurrentFavoriteFromRemote() }
+            )
+            updateRemoteCommandAvailability()
+        }
+        probeCurrentTrackSingAlongAvailabilityIfNeeded()
+    }
+
+    func configurePlayback(resolveURL: @escaping (String) -> URL?, persistenceURL: URL) {
+        configurePlayback(
+            resourceResolver: SynchronousURLPlaybackResourceResolver(resolveURL: resolveURL),
+            persistenceURL: persistenceURL
+        )
+    }
+
+    func configurePlayback(
+        resolveResource: @escaping @MainActor (String) async throws -> PlaybackResource,
+        probeSingAlongAvailability: (@MainActor (String) async -> Bool?)? = nil,
+        resolveSingAlongResource: (@MainActor (String, Float) async throws -> PlaybackResource?)? = nil,
+        persistenceURL: URL
+    ) {
+        configurePlayback(
+            resourceResolver: AsyncPlaybackResourceResolver(
+                resolve: resolveResource,
+                probeSingAlong: probeSingAlongAvailability,
+                resolveSingAlong: resolveSingAlongResource
+            ),
+            persistenceURL: persistenceURL
+        )
     }
 
     func waitForResourceResolution() async { await resourceTask?.value }
 
+    func configureOfflineSongs(_ provider: (any PlaybackOfflineSongProviding)?) {
+        setOfflineSongProvider(provider)
+        reconcileOfflineAvailability()
+    }
+
     func configureOfflineSongs(historySong: (@MainActor (String, URL) -> LibrarySongItem?)? = nil,
                                _ resolver: @escaping @MainActor (String) -> LibrarySongItem?) {
-        offlineSong = resolver
-        downloadedHistorySong = historySong
-        reconcileOfflineAvailability()
+        configureOfflineSongs(ClosureOfflineSongProvider(offline: resolver, history: historySong))
     }
 
     func reconcileOfflineAvailability() {
@@ -68,7 +146,7 @@ extension NowPlayingModel {
             if replacement.unavailabilityReason == nil { unavailableIDs.remove(replacement.id) }
             else { unavailableIDs.insert(replacement.id) }
             offlineSongIDs.remove(song.id)
-            if offlineSong?(replacement.id) != nil { offlineSongIDs.insert(replacement.id) }
+            if offlineSongProvider?.offlineSong(for: replacement.id) != nil { offlineSongIDs.insert(replacement.id) }
         }
         occurrences = updated
         prepareNext()
@@ -112,7 +190,7 @@ extension NowPlayingModel {
         var updated = occurrences
         for index in updated.indices {
             let item = updated[index].song
-            if let offline = offlineSong?(item.id) {
+            if let offline = offlineSongProvider?.offlineSong(for: item.id) {
                 updated[index].song = mergingFavorite(into: offline, from: pendingRestoredSongs[item.id]?.song ?? item)
                 unavailableIDs.remove(item.id)
                 continue
@@ -149,9 +227,9 @@ extension NowPlayingModel {
         if pendingPlay?.belongs(to: ownerID, canPlayOffline: canPlayOffline) == false { pendingPlay = nil }
         if let owner = pendingRecommendation?.ownerID, owner != ownerID { stopAutomaticContinuation() }
         if let owner = continuation?.ownerID, owner != ownerID { stopAutomaticContinuation(); continuation = nil }
-        let retryOffline = hasCurrent && resolvingResource && offlineSong?(current.id) != nil
+        let retryOffline = hasCurrent && resolvingResource && offlineSongProvider?.offlineSong(for: current.id) != nil
             && (ownerID == nil || current.onlineOwnerID != ownerID)
-        if hasCurrent, current.isOnline, offlineSong?(current.id) == nil,
+        if hasCurrent, current.isOnline, offlineSongProvider?.offlineSong(for: current.id) == nil,
            ownerID == nil || current.onlineOwnerID != ownerID {
             resourceRevision = UUID()
             resourceTask?.cancel(); resourceTask = nil; resolvingResource = false
@@ -159,7 +237,7 @@ extension NowPlayingModel {
         clearNextPreparation()
         for index in occurrences.indices where occurrences[index].song.id.hasPrefix("netease:") {
             let id = occurrences[index].song.id
-            if let offline = offlineSong?(id) {
+            if let offline = offlineSongProvider?.offlineSong(for: id) {
                 occurrences[index].song = mergingFavorite(into: offline, from: occurrences[index].song)
                 unavailableIDs.remove(id)
                 offlineSongIDs.insert(id)
@@ -332,7 +410,7 @@ extension NowPlayingModel {
                         fadesTransition: Bool = false,
                         singAlongFallbackToOriginalOnFailure: Bool = false,
                         onReplacementFailure: ((String) -> Void)? = nil) {
-        guard hasCurrent, let resolveResource else { return }
+        guard hasCurrent, let resolver = resourceResolver, !resolver.usesSynchronousLocalResolution else { return }
         let trackTag = Self.diagnosticTrackTag(current)
         let isSeamlessDownloadSwap = replacing && requiringDownloadedFile
         if isSeamlessDownloadSwap && isSingAlongEnabled { return }
@@ -341,7 +419,7 @@ extension NowPlayingModel {
         if !isSeamlessDownloadSwap {
             clearNextPreparation()
         }
-        if offlineSong?(current.id) == nil, let owner = current.onlineOwnerID,
+        if offlineSongProvider?.offlineSong(for: current.id) == nil, let owner = current.onlineOwnerID,
            (hasResolvedOnlineIdentity ? owner != resolvedOnlineOwnerID : unavailableIDs.contains(current.id)) {
             resourceRevision = UUID()
             resourceTask?.cancel(); resourceTask = nil; resolvingResource = false
@@ -381,9 +459,9 @@ extension NowPlayingModel {
             self.setSingAlongEnabledState(false)
             self.setLoadingSingAlong(false)
             self.audio?.restoreFullVocalOnActiveStream()
-            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+            self.singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: self.singAlongVocalLevel)
             if showToast {
-                self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
+                self.singAlongPresenter?.showSingAlongFailureMessage("跟唱伴奏加载失败，继续播放原曲")
             }
             self.syncTransport()
         }
@@ -405,13 +483,13 @@ extension NowPlayingModel {
             while true {
                 do {
                     var resource: PlaybackResource?
-                    if attemptSingAlong, let self, let singAlongResolver = self.resolveSingAlongResource {
+                    if attemptSingAlong, let self, resolver.supportsSingAlong {
                         do {
                             let accompaniment = if singAlongFallbackToOriginalOnFailure {
-                                try await singAlongResolver(songID, requestedVocalLevel)
+                                try await resolver.resolveSingAlongResource(for: songID, initialVocalLevel: requestedVocalLevel)
                             } else {
                                 try await Self.inheritedAccompaniment {
-                                    try await singAlongResolver(songID, requestedVocalLevel)
+                                    try await resolver.resolveSingAlongResource(for: songID, initialVocalLevel: requestedVocalLevel)
                                 }
                             }
                             if var singAlongRes = accompaniment {
@@ -430,14 +508,14 @@ extension NowPlayingModel {
                                 guard self.resourceRevision == revision, self.hasCurrent,
                                       self.occurrences[self.currentIndex].id == entry else { return }
                                 self.markSingAlongAvailability(trackID: songID, available: false)
-                                self.onSingAlongAvailabilityChanged?()
+                                self.singAlongPresenter?.notifySingAlongAvailabilityChanged()
                                 if singAlongFallbackToOriginalOnFailure {
                                     abortSingAlongEnableToOriginal(true)
                                     return
                                 }
                                 self.setSingAlongEnabledState(false)
                                 self.setLoadingSingAlong(false)
-                                self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+                                self.singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: self.singAlongVocalLevel)
                                 attemptSingAlong = false
                             }
                         } catch is CancellationError where Task.isCancelled || self.resourceRevision != revision {
@@ -450,8 +528,8 @@ extension NowPlayingModel {
                             }
                             self.setSingAlongEnabledState(false)
                             self.setLoadingSingAlong(false)
-                            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
-                            self.onSingAlongFailureToast?("跟唱伴奏加载失败，继续播放原曲")
+                            self.singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: self.singAlongVocalLevel)
+                            self.singAlongPresenter?.showSingAlongFailureMessage("跟唱伴奏加载失败，继续播放原曲")
                             attemptSingAlong = false
                         }
                     }
@@ -460,7 +538,7 @@ extension NowPlayingModel {
                     var resolved = if let resource {
                         resource
                     } else {
-                        try await resolveResource(songID)
+                        try await resolver.resolveResource(for: songID)
                     }
                     resolved.songID = songID
                     resolved.entryID = entry
@@ -522,13 +600,13 @@ extension NowPlayingModel {
                             if enabled {
                                 audio.setSingAlongVocalLevel(Float(self.singAlongVocalLevel))
                             }
-                            self.onSingAlongUISync?(enabled, self.singAlongVocalLevel)
+                            self.singAlongPresenter?.syncSingAlongState(isEnabled: enabled, vocalLevel: self.singAlongVocalLevel)
                         } else {
                             // User explicitly requested exiting sing-along: never roll UI back to ON
                             // or re-attenuate vocals if replacement was unexpectedly cancelled.
                             self.setSingAlongEnabledState(false)
                             audio.restoreFullVocalOnActiveStream()
-                            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+                            self.singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: self.singAlongVocalLevel)
                         }
                     }
                     self.resolvingResource = false; self.setLoadingSingAlong(false); self.resourceTask = nil
@@ -691,13 +769,13 @@ extension NowPlayingModel {
         } else if isSingAlongEnabled {
             setSingAlongEnabledState(false)
             setLoadingSingAlong(false)
-            onSingAlongUISync?(false, singAlongVocalLevel)
-            onSingAlongAvailabilityChanged?()
+            singAlongPresenter?.syncSingAlongState(isEnabled: false, vocalLevel: singAlongVocalLevel)
+            singAlongPresenter?.notifySingAlongAvailabilityChanged()
         }
         cancelPlaybackRetry()
         errorMessage = nil
         syncTransport()
-        if resolveResource == nil { prepareNext() }
+        if resourceResolver?.usesSynchronousLocalResolution == true { prepareNext() }
         saveQueue()
         probeCurrentTrackSingAlongAvailabilityIfNeeded()
         updateAutoplayForCurrentTrack()
@@ -741,13 +819,13 @@ extension NowPlayingModel {
     }
 
     func prepareNext() {
-        guard !applyingState, !configuringAudio, let audio else { return }
+        guard !applyingState, !configuringAudio, let audio, let resolver = resourceResolver else { return }
         let next = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? $0 : nil }
-        guard let resolveResource else {
+        if resolver.usesSynchronousLocalResolution {
             let nextEntry = next.map { occurrences[$0].id }
             preparedEntry = nextEntry
             let nextSong = next.map { occurrences[$0].song }
-            let nextURL = nextSong.flatMap { resolveURL?($0.id) }
+            let nextURL = nextSong.flatMap { resolver.synchronousLocalURL(for: $0.id) }
             let consecutive = nextSong.map { hasCurrent && Self.isConsecutiveAlbumPair(current, $0) } ?? false
             let disablesAutoMix = repeatMode == .one || (hasCurrent && nextEntry == currentEntryID)
             preparedResourceMetadata = nextURL.map { ($0, nil, false, false) }
@@ -765,9 +843,9 @@ extension NowPlayingModel {
         let song = occurrences[next].song
         let consecutiveAlbumPair = Self.isConsecutiveAlbumPair(current, song)
         let disablesAutoMix = repeatMode == .one || occurrences[next].id == currentEntryID
-        let wantsSingAlong = isSingAlongEnabled && resolveSingAlongResource != nil
+        let wantsSingAlong = isSingAlongEnabled && resolver.supportsSingAlong
         let targetVocalLevel = Float(singAlongVocalLevel)
-        let needsNetwork = (song.isOnline && offlineSong?(song.id) == nil) || (wantsSingAlong && !LibraryNetworkAccess.isOffline)
+        let needsNetwork = (song.isOnline && offlineSongProvider?.offlineSong(for: song.id) == nil) || (wantsSingAlong && !LibraryNetworkAccess.isOffline)
         if needsNetwork {
             let songOwned = !song.isOnline || (hasResolvedOnlineIdentity && song.onlineOwnerID == resolvedOnlineOwnerID)
             guard songOwned,
@@ -785,10 +863,10 @@ extension NowPlayingModel {
         nextResourceTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             var resolved: PlaybackResource?
-            if wantsSingAlong, let singAlongResolver = self?.resolveSingAlongResource {
+            if wantsSingAlong, resolver.supportsSingAlong {
                 do {
                     let accompaniment = try await Self.inheritedAccompaniment {
-                        try await singAlongResolver(target.songID, targetVocalLevel)
+                        try await resolver.resolveSingAlongResource(for: target.songID, initialVocalLevel: targetVocalLevel)
                     }
                     guard !Task.isCancelled else { return }
                     if let singAlongRes = accompaniment, singAlongRes.isValid {
@@ -804,7 +882,7 @@ extension NowPlayingModel {
             }
             guard !Task.isCancelled else { return }
             if resolved == nil {
-                resolved = try? await resolveResource(target.songID)
+                resolved = try? await resolver.resolveResource(for: target.songID)
             }
             guard !Task.isCancelled, let self, self.requestedNext == target else { return }
             self.nextResourceTask = nil
@@ -868,10 +946,10 @@ extension NowPlayingModel {
         if audio.isPlaybackConfirmed, let collection = pendingCollection {
             pendingCollection = nil
             if collection.ownerID == nil || collection.ownerID == resolvedOnlineOwnerID {
-                onCollectionPlaybackStarted?(collection)
+                reportingObserver?.playbackDidStartCollection(collection)
             }
         }
-        if resolveResource != nil { prepareNext() }
+        if resourceResolver?.usesSynchronousLocalResolution == false { prepareNext() }
         if Date().timeIntervalSince(lastSavedPlaybackTime) >= 5 || stopped { saveQueue() }
         let target = nowPlayingTarget
         let rate = target?.timeline.rate ?? timelineAnchor.rate
@@ -935,7 +1013,7 @@ extension NowPlayingModel {
     func historySong() -> LibrarySongItem {
         let song = current
         guard let loadedResourceURL, loadedResourceURL.isFileURL, song.onlineOwnerID != nil else { return song }
-        return downloadedHistorySong?(song.id, loadedResourceURL) ?? song
+        return offlineSongProvider?.downloadedHistorySong(for: song.id, playedURL: loadedResourceURL) ?? song
     }
 
     func seek(to position: Double, source: LocalPlaybackEngine.SeekSource) {
@@ -972,7 +1050,8 @@ extension NowPlayingModel {
 
     func startCurrent(at position: Double, resetRetries: Bool, singAlongFallbackToOriginalOnFailure: Bool = false) {
         cancelPlaybackRetry(resetCount: resetRetries)
-        if resolveResource != nil {
+        guard let resolver = resourceResolver else { return }
+        if !resolver.usesSynchronousLocalResolution {
             resolveCurrent(
                 at: position,
                 resetRetries: resetRetries,
@@ -980,11 +1059,10 @@ extension NowPlayingModel {
             )
             return
         }
-        guard let resolveURL else { return }
         let autoplay = isPlaying
         configuringAudio = true
         defer { configuringAudio = false; syncTransport(); saveQueue() }
-        guard hasCurrent, let url = resolveURL(current.id) else {
+        guard hasCurrent, let url = resolver.synchronousLocalURL(for: current.id) else {
             audio?.stop(); loadedEntry = nil; isPlaying = false; loadedResourceFileExtension = nil
             errorMessage = "文件已移除或不可用"; updateNowPlaying(); return
         }
@@ -1000,7 +1078,7 @@ extension NowPlayingModel {
         let nextEntry = next.map { occurrences[$0].id }
         let nextSong = next.map { occurrences[$0].song }
         preparedEntry = nextEntry
-        let nextURL = nextSong.flatMap { resolveURL($0.id) }
+        let nextURL = nextSong.flatMap { resolver.synchronousLocalURL(for: $0.id) }
         let consecutiveAlbumPair = nextSong.map { Self.isConsecutiveAlbumPair(current, $0) } ?? false
         let disablesAutoMix = repeatMode == .one || nextEntry == currentEntryID
         preparedResourceMetadata = nextURL.map { ($0, nil, false, false) }

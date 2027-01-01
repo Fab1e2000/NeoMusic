@@ -204,8 +204,8 @@ extension HomeMusicIntegration {
         }
         if detailLibrary.playlist(id) == nil { detailLibrary.setExternalCollection(item: placeholder, songs: []) }
         restoreCachedDetail(id)
-        detailLibrary.unsubscribeOnlinePlaylist = { [weak self] targetID in
-            self?.changeCollection(targetID, subscribed: false)
+        if detailLibrary.onlineService == nil {
+            detailLibrary.configureOnlineService(makeDetailPlaylistService())
         }
         let container = container
         var actions = ExternalPlaylistActions(addSongs: { [weak self] in
@@ -494,11 +494,12 @@ extension HomeMusicIntegration {
 
     private func rowSongID(_ song: LibrarySongItem) -> Int64? {
         song.onlineSongID ?? DownloadMusicIntegration.guestDownloadSongID(song.id)
-            ?? container.catalog.downloadedOnlineSongID?(song.id)
+            ?? container.downloadedOnlineSongID(for: song.id)
     }
 
     private func downloadedTrackForGuest(_ song: LibrarySongItem) -> LibrarySongItem? {
-        guard let resolved = container.prepareSongForLibraryAction?(song), resolved.id != song.id else { return nil }
+        guard container.hasSongLibraryActionPreparer,
+              let resolved = container.prepareSongForLibraryAction(song), resolved.id != song.id else { return nil }
         return resolved
     }
 
@@ -646,7 +647,7 @@ private struct HomeCollectionLifecycle: ViewModifier {
             content
                 .task(id: LoadKey(route: id, session: session)) {
                     guard let session, integration.detailLoadSession == session else { return }
-                    await integration.detailLibrary.loadOnlinePlaylist?(id)
+                    await integration.detailLibrary.loadOnlinePlaylist(id: id)
                 }
                 .onAppear { integration.detailAppeared(id, pageID: pageID) }
                 .onDisappear { integration.detailDisappeared(id, pageID: pageID) }

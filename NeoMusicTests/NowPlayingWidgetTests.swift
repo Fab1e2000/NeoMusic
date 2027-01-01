@@ -92,7 +92,8 @@ final class NowPlayingWidgetTests: XCTestCase {
         defer { model.shutdownPlayback() }
 
         var changeCount = 0
-        model.onWidgetStateChange = { changeCount += 1 }
+        let observer = StubWidgetStateObserver { changeCount += 1 }
+        model.setWidgetStateObserver(observer)
 
         model.currentIndex = 1
         XCTAssertGreaterThan(changeCount, 0)

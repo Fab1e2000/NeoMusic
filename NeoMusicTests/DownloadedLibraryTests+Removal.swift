@@ -55,9 +55,7 @@ extension DownloadedLibraryTests {
         )
         await runtime.restoreCachedState()
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let onlineFav = LibrarySongItem(id: "netease:42:401", title: "Removed", artist: "Artist", album: "Album",
                                         albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
@@ -209,9 +207,7 @@ extension DownloadedLibraryTests {
         )
         await runtime.restoreCachedState()
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let now = Date()
         let fav1 = LibrarySongItem(id: "netease:42:501", title: "First", artist: "Artist", album: "Album",
@@ -434,9 +430,7 @@ extension DownloadedLibraryTests {
         )
         await runtime.restoreCachedState()
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let now = Date()
         let fav1 = LibrarySongItem(id: "netease:42:601", title: "First", artist: "Artist", album: "Album",

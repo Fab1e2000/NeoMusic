@@ -230,3 +230,195 @@ final class NeteaseAccountURLProtocol: URLProtocol, @unchecked Sendable {
         expectation?.fulfill()
     }
 }
+
+@MainActor
+struct StubManagedDownloadQuery: ManagedDownloadQuerying {
+    var isManaged: (LibrarySongItem) -> Bool = { _ in false }
+    var fileID: (String) -> String? = { _ in nil }
+    var onlineSongID: (String) -> Int64? = { _ in nil }
+    var favoriteSongID: (String) -> Int64? = { _ in nil }
+    var offline: (String) -> LibrarySongItem? = { _ in nil }
+    var history: (String, URL) -> LibrarySongItem? = { _, _ in nil }
+    var project: (LibrarySongItem) -> LibrarySongItem = { $0 }
+
+    func isManagedDownloadSong(_ song: LibrarySongItem) -> Bool { isManaged(song) }
+    func downloadedFileID(for songID: String) -> String? { fileID(songID) }
+    func downloadedOnlineSongID(for songID: String) -> Int64? { onlineSongID(songID) }
+    func favoriteDownloadedSongID(for songID: String) -> Int64? { favoriteSongID(songID) }
+    func offlineSong(for songID: String) -> LibrarySongItem? { offline(songID) }
+    func downloadedHistorySong(for songID: String, playedURL: URL) -> LibrarySongItem? { history(songID, playedURL) }
+    func projectLocalSong(_ song: LibrarySongItem) -> LibrarySongItem { project(song) }
+}
+
+@MainActor
+struct StubSongFavoriteHandler: SongFavoriteHandling {
+    var downloaded: (LibrarySongItem, Bool) -> Bool = { _, _ in false }
+    var online: (String, Bool) -> Void = { _, _ in }
+
+    func setDownloadedSongFavorite(_ song: LibrarySongItem, isFavorite: Bool) -> Bool { downloaded(song, isFavorite) }
+    func setOnlineSongFavorite(id: String, isFavorite: Bool) { online(id, isFavorite) }
+}
+
+@MainActor
+struct StubPlaylistOnlineService: PlaylistOnlineServing {
+    var showsOfflineTracks: Bool = false
+    var supportsRetry: Bool = false
+    var localTrackLookup: (String) -> LibrarySongItem? = { _ in nil }
+    var accountOrderLookup: (String) -> [String]? = { _ in nil }
+    var load: (String) async -> Void = { _ in }
+    var loadMore: (String) async -> Void = { _ in }
+    var complete: (String) async -> Bool = { _ in false }
+    var retry: () async -> Void = {}
+    var unsubscribe: (String) -> Void = { _ in }
+
+    func localTrack(for songID: String) -> LibrarySongItem? { localTrackLookup(songID) }
+    func completeAccountOrder(for playlistID: String) -> [String]? { accountOrderLookup(playlistID) }
+    func loadOnlinePlaylist(id: String) async { await load(id) }
+    func loadMoreOnlinePlaylist(id: String) async { await loadMore(id) }
+    func completeOnlinePlaylist(id: String) async -> Bool { await complete(id) }
+    func retryOnline() async { await retry() }
+    func unsubscribeOnlinePlaylist(id: String) { unsubscribe(id) }
+}
+
+@MainActor
+struct StubPlaylistDownloadHandler: PlaylistDownloadHandling {
+    var canRemoveDownloadedPlaylist: Bool = false
+    var offline: (String) -> LibrarySongItem? = { _ in nil }
+    var localRemoved: (String, Set<String>) -> Void = { _, _ in }
+    var removeDownloaded: (Int64) -> Void = { _ in }
+
+    func offlineSong(for songID: String) -> LibrarySongItem? { offline(songID) }
+    func localTracksRemoved(from playlistID: String, songIDs: Set<String>) { localRemoved(playlistID, songIDs) }
+    func removeDownloadedPlaylist(id: Int64) { removeDownloaded(id) }
+}
+
+@MainActor
+struct StubPlaybackContinuationProvider: PlaybackContinuationProviding {
+    var heartAllowed: () -> Bool = { true }
+    var offline: () -> Bool = { LibraryNetworkAccess.isOffline }
+    var supportsRecommendations: Bool = true
+    var owner: (LibrarySongItem) -> String? = { _ in nil }
+    var fetch: (@MainActor (AutoplayRequest) async throws -> [LibrarySongItem])?
+    var onQueued: () -> Void = {}
+    var onUnavailable: () -> Void = {}
+    var replenish: (PlaybackQueueContinuation, Bool, Bool) -> Void = { _, _, _ in }
+
+    var canRequestHeartRecommendations: Bool { heartAllowed() }
+    var isRecommendationsOffline: Bool { offline() }
+
+    func recommendationOwner(for song: LibrarySongItem) -> String? { owner(song) }
+    func fetchRecommendations(for request: AutoplayRequest) async throws -> [LibrarySongItem] {
+        guard let fetch else { return [] }
+        return try await fetch(request)
+    }
+    func didQueueRecommendations() { onQueued() }
+    func recommendationsUnavailable() { onUnavailable() }
+    func replenishQueue(continuation: PlaybackQueueContinuation, shouldAdvance: Bool, playbackEnded: Bool) {
+        replenish(continuation, shouldAdvance, playbackEnded)
+    }
+}
+
+@MainActor
+struct StubPlaybackReportingObserver: PlaybackReportingObserving {
+    var onCollectionStarted: (PlaybackCollectionReference) -> Void = { _ in }
+    var onConfirmed: (LibrarySongItem, PlaybackCollectionReference?) -> Void = { _, _ in }
+    var onFinished: (NowPlayingModel.PlaybackReportingEvent) -> Void = { _ in }
+    var onDraftChanged: (NowPlayingModel.PlaybackReportingEvent?) -> Void = { _ in }
+
+    func playbackDidStartCollection(_ collection: PlaybackCollectionReference) { onCollectionStarted(collection) }
+    func playbackDidConfirm(song: LibrarySongItem, collection: PlaybackCollectionReference?) { onConfirmed(song, collection) }
+    func playbackDidFinish(_ event: NowPlayingModel.PlaybackReportingEvent) { onFinished(event) }
+    func playbackReportingDraftDidChange(_ event: NowPlayingModel.PlaybackReportingEvent?) { onDraftChanged(event) }
+}
+
+@MainActor
+struct StubPlaybackFavoriteService: PlaybackFavoriteServing {
+    var supportsFavoriteToggle: Bool = true
+    var resolve: (LibrarySongItem) -> Bool? = { $0.isFavorite }
+    var toggle: (LibrarySongItem) -> Void = { _ in }
+    var retainSaved: (LibrarySongItem) -> Bool = { _ in false }
+
+    func resolveFavoriteState(for song: LibrarySongItem) -> Bool? { resolve(song) }
+    func toggleFavorite(for song: LibrarySongItem) { toggle(song) }
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool { retainSaved(song) }
+}
+
+@MainActor
+struct StubPlaybackSingAlongPresenter: PlaybackSingAlongPresenting {
+    var onSync: (Bool, Double) -> Void = { _, _ in }
+    var onAvailabilityChanged: () -> Void = {}
+    var onFailure: (String) -> Void = { _ in }
+
+    func syncSingAlongState(isEnabled: Bool, vocalLevel: Double) { onSync(isEnabled, vocalLevel) }
+    func notifySingAlongAvailabilityChanged() { onAvailabilityChanged() }
+    func showSingAlongFailureMessage(_ message: String) { onFailure(message) }
+}
+
+@MainActor
+final class StubWidgetStateObserver: PlaybackWidgetStateObserving {
+    let onChange: () -> Void
+    init(_ onChange: @escaping () -> Void) { self.onChange = onChange }
+    func playbackStateDidChangeForWidget() { onChange() }
+}
+
+@MainActor
+final class StubDownloadLoginPresenter: DownloadLoginPresenting {
+    let onLogin: () -> Void
+    init(_ onLogin: @escaping () -> Void) { self.onLogin = onLogin }
+    func requestLoginForDownloadAction() { onLogin() }
+}
+
+@MainActor
+final class StubLocalLibraryRuntimeObserver: LocalLibraryRuntimeObserving {
+    var onRestored: () -> Void
+    var onPublished: () -> Void
+    init(onRestored: @escaping () -> Void = {}, onPublished: @escaping () -> Void = {}) {
+        self.onRestored = onRestored
+        self.onPublished = onPublished
+    }
+    func localLibraryDidRestoreState() { onRestored() }
+    func localLibraryDidPublishLocalSongs() { onPublished() }
+}
+
+@MainActor
+struct StubDownloadSongPreparer: DownloadSongPreparing {
+    var resolveQueue: (LibrarySongItem) -> LibrarySongItem? = { $0 }
+    var prepareAction: (LibrarySongItem) -> LibrarySongItem? = { $0 }
+
+    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem? { resolveQueue(song) }
+    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem? { prepareAction(song) }
+}
+
+@MainActor
+struct StubAccountSongServices: AccountSongServices {
+    var favorite: (LibrarySongItem) -> OnlineSongFavorite? = { _ in nil }
+    var retainSaved: (LibrarySongItem) -> Bool = { _ in false }
+
+    func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite? { favorite(song) }
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool { retainSaved(song) }
+}
+
+@MainActor
+struct StubSimilarSongPlayer: SimilarSongPlaying {
+    var play: (LibrarySongItem) -> Void = { _ in }
+    var supports: (LibrarySongItem) -> Bool = { _ in false }
+
+    func playSimilarSongs(for song: LibrarySongItem) { play(song) }
+    func supportsSimilarSongs(for song: LibrarySongItem) -> Bool { supports(song) }
+}
+
+@MainActor
+struct StubRemotePlaybackResourceProvider: RemotePlaybackResourceProviding {
+    var supportsSingAlong: Bool = false
+    var offline: (String) -> PlaybackResource? = { _ in nil }
+    var online: (String) async throws -> PlaybackResource = { _ in throw URLError(.userAuthenticationRequired) }
+    var probeSingAlong: (String) async -> Bool? = { _ in nil }
+    var resolveSingAlong: (String, Float) async throws -> PlaybackResource? = { _, _ in nil }
+
+    func resolveOfflineResource(for songID: String) -> PlaybackResource? { offline(songID) }
+    func resolveOnlineResource(for songID: String) async throws -> PlaybackResource { try await online(songID) }
+    func probeSingAlongAvailability(for songID: String) async -> Bool? { await probeSingAlong(songID) }
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource? {
+        try await resolveSingAlong(songID, initialVocalLevel)
+    }
+}

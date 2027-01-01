@@ -115,7 +115,7 @@ final class PlaylistLibraryTests: XCTestCase {
         let page = PlaylistLibrary(playlists: [])
         page.replaceOnlinePlaylists(items: [item], songs: [:], ownerID: "1")
         var requested: String?
-        page.unsubscribeOnlinePlaylist = { requested = $0 }
+        page.configureOnlineService(StubPlaylistOnlineService(unsubscribe: { requested = $0 }))
         XCTAssertTrue(page.canUnsubscribe(item.id))
         XCTAssertFalse(page.canDelete(item.id))
         page.deletePlaylist(item.id)

@@ -1,5 +1,79 @@
 import SwiftUI
 
+@MainActor
+protocol RemotePlaybackResourceProviding {
+    var supportsSingAlong: Bool { get }
+    func resolveOfflineResource(for songID: String) -> PlaybackResource?
+    func resolveOnlineResource(for songID: String) async throws -> PlaybackResource
+    func probeSingAlongAvailability(for songID: String) async -> Bool?
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource?
+}
+
+@MainActor
+protocol LocalLibraryRuntimeObserving: AnyObject {
+    func localLibraryDidRestoreState()
+    func localLibraryDidPublishLocalSongs()
+}
+
+extension LocalLibraryRuntimeObserving {
+    func localLibraryDidRestoreState() {}
+    func localLibraryDidPublishLocalSongs() {}
+}
+
+@MainActor
+private struct LocalLibraryPlaybackResourceResolver: PlaybackResourceResolving {
+    weak var runtime: LocalLibraryRuntime?
+
+    var usesSynchronousLocalResolution: Bool { false }
+
+    var supportsSingAlong: Bool {
+        guard let runtime else { return false }
+        return runtime.singAlongOverride != nil || runtime.remoteResourceProvider?.supportsSingAlong == true
+    }
+
+    func synchronousLocalURL(for songID: String) -> URL? { nil }
+
+    func resolveResource(for songID: String) async throws -> PlaybackResource {
+        guard let runtime else { throw CocoaError(.fileReadNoSuchFile) }
+        if let offline = runtime.remoteResourceProvider?.resolveOfflineResource(for: songID) {
+            return offline
+        }
+        if OnlineSongIdentity.hasReservedPrefix(songID) {
+            guard let remote = runtime.remoteResourceProvider else {
+                throw URLError(.userAuthenticationRequired)
+            }
+            return try await remote.resolveOnlineResource(for: songID)
+        }
+        guard !runtime.hasScanFailure(for: songID) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        let url = runtime.root.appending(path: songID)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        return PlaybackResource(url: url)
+    }
+
+    func probeSingAlongAvailability(for songID: String) async -> Bool? {
+        guard let runtime else { return nil }
+        if let override = runtime.singAlongOverride {
+            return await override.probeSingAlongAvailability(for: songID)
+        }
+        return await runtime.remoteResourceProvider?.probeSingAlongAvailability(for: songID)
+    }
+
+    func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource? {
+        guard let runtime else { return nil }
+        if let override = runtime.singAlongOverride {
+            return try await override.resolveSingAlongResource(for: songID, initialVocalLevel: initialVocalLevel)
+        }
+        return try await runtime.remoteResourceProvider?.resolveSingAlongResource(
+            for: songID,
+            initialVocalLevel: initialVocalLevel
+        )
+    }
+}
+
 @MainActor @Observable
 final class LocalLibraryRuntime {
     private(set) var isScanning = false
@@ -10,42 +84,67 @@ final class LocalLibraryRuntime {
 
     func acknowledgeStatus() { acknowledgedStatus = status }
     private(set) var hasRestoredPlayback = false
-    @ObservationIgnored private var onlineResolver: (@MainActor (String) async throws -> PlaybackResource)?
-    @ObservationIgnored private var offlineResolver: (@MainActor (String) -> PlaybackResource?)?
-    @ObservationIgnored var onLibraryRestored: (() -> Void)?
-    @ObservationIgnored var onLibraryPublished: (() -> Void)?
-    @ObservationIgnored var projectLocalSong: (@MainActor (LibrarySongItem) -> LibrarySongItem)?
+    @ObservationIgnored private(set) var remoteResourceProvider: (any RemotePlaybackResourceProviding)?
+    @ObservationIgnored private(set) var singAlongOverride: (any RemotePlaybackResourceProviding)?
+    @ObservationIgnored private var downloadQueries: (any ManagedDownloadQuerying)?
+    @ObservationIgnored private var observers: [WeakRuntimeObserver] = []
 
-    func configureOfflineResolver(_ resolver: @escaping @MainActor (String) -> PlaybackResource?) {
-        offlineResolver = resolver
-        if hasRestoredPlayback { configurePlayer() }
+    private struct WeakRuntimeObserver {
+        let id: ObjectIdentifier
+        weak var value: (any LocalLibraryRuntimeObserving)?
     }
 
-    func configureOnlineResolver(_ resolver: @escaping @MainActor (String) async throws -> PlaybackResource) {
-        onlineResolver = resolver
-        if hasRestoredPlayback { configurePlayer() }
+    func addObserver(_ observer: any LocalLibraryRuntimeObserving) {
+        let id = ObjectIdentifier(observer)
+        observers.removeAll { $0.value == nil || $0.id == id }
+        observers.append(WeakRuntimeObserver(id: id, value: observer))
+    }
+
+    func removeObserver(_ observer: any LocalLibraryRuntimeObserving) {
+        let id = ObjectIdentifier(observer)
+        observers.removeAll { $0.value == nil || $0.id == id }
+    }
+
+    private func notifyLibraryRestored() {
+        observers.removeAll { $0.value == nil }
+        for box in observers { box.value?.localLibraryDidRestoreState() }
+    }
+
+    private func notifyLibraryPublished() {
+        observers.removeAll { $0.value == nil }
+        for box in observers { box.value?.localLibraryDidPublishLocalSongs() }
+    }
+
+    func hasScanFailure(for songID: String) -> Bool {
+        failedIDs.contains(songID)
+    }
+
+    /// Atomically binds managed-download queries and remote/offline/sing-along playback resources.
+    /// Order-independent with respect to `restoreCachedState()`: the player always uses a single
+    /// unified `PlaybackResourceResolving` pipeline backed by this runtime.
+    func configureServices(
+        downloads: (any ManagedDownloadQuerying)?,
+        remoteResources: (any RemotePlaybackResourceProviding)?
+    ) {
+        downloadQueries = downloads
+        remoteResourceProvider = remoteResources
+        if hasRestoredPlayback || player.hasCurrent {
+            player.probeCurrentTrackSingAlongAvailabilityIfNeeded()
+        }
+    }
+
+    func configureSingAlongOverride(_ provider: (any RemotePlaybackResourceProviding)?) {
+        singAlongOverride = provider
+        if hasRestoredPlayback || player.hasCurrent {
+            player.probeCurrentTrackSingAlongAvailabilityIfNeeded()
+        }
     }
 
     private func configurePlayer() {
-        if onlineResolver == nil, offlineResolver == nil {
-            player.configurePlayback(resolveURL: { [weak self, root] id in
-                guard !OnlineSongIdentity.hasReservedPrefix(id), self?.failedIDs.contains(id) != true else { return nil }
-                let url = root.appending(path: id)
-                return FileManager.default.fileExists(atPath: url.path) ? url : nil
-            }, persistenceURL: store.appending(path: "playback.json"))
-            return
-        }
-        player.configurePlayback(resolveResource: { [weak self, root] id in
-            if let offline = self?.offlineResolver?(id) { return offline }
-            if OnlineSongIdentity.hasReservedPrefix(id) {
-                guard let resolver = self?.onlineResolver else { throw URLError(.userAuthenticationRequired) }
-                return try await resolver(id)
-            }
-            guard self?.failedIDs.contains(id) != true else { throw CocoaError(.fileReadNoSuchFile) }
-            let url = root.appending(path: id)
-            guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileReadNoSuchFile) }
-            return PlaybackResource(url: url)
-        }, persistenceURL: store.appending(path: "playback.json"))
+        player.configurePlayback(
+            resourceResolver: LocalLibraryPlaybackResourceResolver(runtime: self),
+            persistenceURL: store.appending(path: "playback.json")
+        )
     }
     private(set) var isInitialLibraryReady = false
     private(set) var isInitialPresentationReady = false
@@ -380,7 +479,7 @@ final class LocalLibraryRuntime {
             isInitialLibraryReady = true
             PerformanceDiagnostics.event("LocalContentReady")
         }
-        if !wasReady || restoredStores { onLibraryRestored?() }
+        if !wasReady || restoredStores { notifyLibraryRestored() }
     }
 
     private func restoreTrackCache() async throws {
@@ -594,10 +693,10 @@ final class LocalLibraryRuntime {
                 albumDirectory: track.albumDirectory, discNumber: track.discNumber ?? 1, artworkData: track.artworkData, artworkURL: url,
                 artworkBackdrop: track.artworkBackdrop, duration: Int(duration), isPinned: pins.contains(track.id),
                 addedOrder: addedOrder, isFavorite: favorites.contains(track.id), year: track.year)
-            return projectLocalSong?(item) ?? item
+            return downloadQueries?.projectLocalSong(item) ?? item
         })
         onLocalSongsApplied(localSongs)
-        onLibraryPublished?()
+        notifyLibraryPublished()
     }
 }
 

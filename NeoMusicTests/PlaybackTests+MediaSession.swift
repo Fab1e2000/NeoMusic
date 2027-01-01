@@ -164,10 +164,12 @@ extension PlaybackTests {
         defer { try? FileManager.default.removeItem(at: root) }
         var favorites: Set<String> = ["first"]
         let model = NowPlayingModel(queue: [song("first"), song("second")], currentIndex: 0, isPlaying: false)
-        model.resolveFavoriteState = { song in favorites.contains(song.id) }
-        model.toggleFavoriteAction = { song in
-            if favorites.contains(song.id) { favorites.remove(song.id) } else { favorites.insert(song.id) }
-        }
+        model.configureFavorites(StubPlaybackFavoriteService(
+            resolve: { song in favorites.contains(song.id) },
+            toggle: { song in
+                if favorites.contains(song.id) { favorites.remove(song.id) } else { favorites.insert(song.id) }
+            }
+        ))
         model.configurePlayback(resolveURL: { $0 == "first" ? firstURL : secondURL },
                                 persistenceURL: root.appendingPathComponent("queue.json"))
         defer { model.shutdownPlayback() }

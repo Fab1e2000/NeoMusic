@@ -72,23 +72,35 @@ enum DebugLaunchRouter {
         if ProcessInfo.processInfo.arguments.contains("-uiTestSingAlong") {
             let probe4ChURL = root.appending(path: "PlaybackProbe4Ch.wav")
             try? writeFourChannelProbeWAV(to: probe4ChURL, durationSeconds: 60)
-            container.player.probeSingAlongAvailability = { id in
-                id == "PlaybackProbe.wav" ? true : false
-            }
-            container.player.resolveSingAlongResource = { id, initialVocalLevel in
-                guard id == "PlaybackProbe.wav",
-                      FileManager.default.fileExists(atPath: probe4ChURL.path) else {
-                    return nil
-                }
-                return PlaybackResource(
-                    url: probe4ChURL,
-                    songID: id,
-                    disablesAutoMix: true,
-                    channelMix: .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
-                )
-            }
+            container.runtime.configureSingAlongOverride(UITestSingAlongProvider(probe4ChURL: probe4ChURL))
         }
         return container
+    }
+
+    @MainActor
+    private struct UITestSingAlongProvider: RemotePlaybackResourceProviding {
+        let probe4ChURL: URL
+
+        var supportsSingAlong: Bool { true }
+        func resolveOfflineResource(for songID: String) -> PlaybackResource? { nil }
+        func resolveOnlineResource(for songID: String) async throws -> PlaybackResource {
+            throw URLError(.userAuthenticationRequired)
+        }
+        func probeSingAlongAvailability(for songID: String) async -> Bool? {
+            songID == "PlaybackProbe.wav"
+        }
+        func resolveSingAlongResource(for songID: String, initialVocalLevel: Float) async throws -> PlaybackResource? {
+            guard songID == "PlaybackProbe.wav",
+                  FileManager.default.fileExists(atPath: probe4ChURL.path) else {
+                return nil
+            }
+            return PlaybackResource(
+                url: probe4ChURL,
+                songID: songID,
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: initialVocalLevel)
+            )
+        }
     }
 
     static func playbackTestAccount() -> NeteaseAccount? {

@@ -1,20 +1,116 @@
 import FrontAMPlayer
 import SwiftUI
 
-/// Download and account actions are published together after both providers connect.
 @MainActor
-struct OnlineBridge {
-    var collectionDownloads = CollectionDownloadHandling()
-    var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? = { $0 }
-    var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)?
-    var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)?
-    var favoriteDownloadedSongID: ((String) -> Int64?)?
-    var playSimilarSongs: ((LibrarySongItem) -> Void)?
-    var supportsSimilarSongs: ((LibrarySongItem) -> Bool)?
+protocol CollectionDownloadCoordinating {
+    func downloadCollection(_ route: LibraryRoute) -> Bool
+    func removeDownloadedCollection(_ route: LibraryRoute) -> Bool
+    func downloadedState(for route: LibraryRoute) -> Bool?
+    func canDownloadCollection(_ route: LibraryRoute) -> Bool
+    func canRemoveDownloadedCollection(_ route: LibraryRoute) -> Bool
+    func stopDownloadingCollection(_ route: LibraryRoute)
 }
 
 @MainActor
-final class AppContainer {
+protocol DownloadSongPreparing {
+    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem?
+    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem?
+}
+
+@MainActor
+protocol AccountSongServices {
+    func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite?
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool
+}
+
+@MainActor
+protocol SimilarSongPlaying {
+    func playSimilarSongs(for song: LibrarySongItem)
+    func supportsSimilarSongs(for song: LibrarySongItem) -> Bool
+}
+
+/// Immutable online/download capability bridge installed atomically once providers are assembled.
+@MainActor
+struct OnlineBridge {
+    let downloads: (any ManagedDownloadQuerying)?
+    let collectionDownloads: (any CollectionDownloadCoordinating)?
+    let songPreparation: (any DownloadSongPreparing)?
+    let accountSongs: (any AccountSongServices)?
+    let similarSongs: (any SimilarSongPlaying)?
+
+    static let disconnected = OnlineBridge()
+
+    init(
+        downloads: (any ManagedDownloadQuerying)? = nil,
+        collectionDownloads: (any CollectionDownloadCoordinating)? = nil,
+        songPreparation: (any DownloadSongPreparing)? = nil,
+        accountSongs: (any AccountSongServices)? = nil,
+        similarSongs: (any SimilarSongPlaying)? = nil
+    ) {
+        self.downloads = downloads
+        self.collectionDownloads = collectionDownloads
+        self.songPreparation = songPreparation
+        self.accountSongs = accountSongs
+        self.similarSongs = similarSongs
+    }
+}
+
+/// Complete immutable service bundle installed atomically into `AppContainer` and its Core/Feature stores.
+@MainActor
+struct OnlineServiceAssembly {
+    let bridge: OnlineBridge
+    let songFavorites: (any SongFavoriteHandling)?
+    let remotePlaybackResources: (any RemotePlaybackResourceProviding)?
+    let playlistOnline: (any PlaylistOnlineServing)?
+    let playlistDownloads: (any PlaylistDownloadHandling)?
+    let playbackContinuation: (any PlaybackContinuationProviding)?
+    let playbackReporting: (any PlaybackReportingObserving)?
+    let downloadCommands: (any LibraryDownloadCommandHandling)?
+
+    init(
+        bridge: OnlineBridge = .disconnected,
+        songFavorites: (any SongFavoriteHandling)? = nil,
+        remotePlaybackResources: (any RemotePlaybackResourceProviding)? = nil,
+        playlistOnline: (any PlaylistOnlineServing)? = nil,
+        playlistDownloads: (any PlaylistDownloadHandling)? = nil,
+        playbackContinuation: (any PlaybackContinuationProviding)? = nil,
+        playbackReporting: (any PlaybackReportingObserving)? = nil,
+        downloadCommands: (any LibraryDownloadCommandHandling)? = nil
+    ) {
+        self.bridge = bridge
+        self.songFavorites = songFavorites
+        self.remotePlaybackResources = remotePlaybackResources
+        self.playlistOnline = playlistOnline
+        self.playlistDownloads = playlistDownloads
+        self.playbackContinuation = playbackContinuation
+        self.playbackReporting = playbackReporting
+        self.downloadCommands = downloadCommands
+    }
+}
+
+@MainActor
+private struct AppContainerPlaybackFavoriteService: PlaybackFavoriteServing {
+    weak var container: AppContainer?
+
+    var supportsFavoriteToggle: Bool { true }
+
+    func resolveFavoriteState(for song: LibrarySongItem) -> Bool? {
+        guard let container, let resolved = container.playerNavigationSong(id: song.id) else { return nil }
+        return container.resolvingFavorite(resolved).isFavorite
+    }
+
+    func toggleFavorite(for song: LibrarySongItem) {
+        guard let container, let resolved = container.playerNavigationSong(id: song.id) else { return }
+        container.songLibrary.setFavorite(resolved.id, !container.resolvingFavorite(resolved).isFavorite)
+    }
+
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool {
+        container?.onlineBridge.accountSongs?.shouldRetainSavedFavorite(for: song) ?? false
+    }
+}
+
+@MainActor
+final class AppContainer: SongLibraryObserving {
     #if DEBUG && targetEnvironment(simulator)
     static let shared = DebugLaunchRouter.playbackTestContainer() ?? AppContainer()
     #else
@@ -35,19 +131,73 @@ final class AppContainer {
     let favoriteArtists = LibrarySelectionSet(ids: [], key: AppDefaultsKey.favoriteArtists)
     let artistPreferences = LibraryArtistPreferences()
     let deletedAlbums: LibrarySelectionSet
-    private(set) var onlineBridge = OnlineBridge()
+    private(set) var onlineBridge = OnlineBridge.disconnected
 
     func installOnlineBridge(_ bridge: OnlineBridge) {
         onlineBridge = bridge
+        if let downloads = bridge.downloads {
+            catalog.downloadedOnlineSongID = { downloads.downloadedOnlineSongID(for: $0) }
+        }
     }
 
-    var collectionDownloads: CollectionDownloadHandling { onlineBridge.collectionDownloads }
-    var resolveQueueDownload: (LibrarySongItem) -> LibrarySongItem? { onlineBridge.resolveQueueDownload }
-    var prepareSongForLibraryAction: ((LibrarySongItem) -> LibrarySongItem?)? { onlineBridge.prepareSongForLibraryAction }
-    var favoriteForAccountSong: ((LibrarySongItem) -> OnlineSongFavorite?)? { onlineBridge.favoriteForAccountSong }
-    var favoriteDownloadedSongID: ((String) -> Int64?)? { onlineBridge.favoriteDownloadedSongID }
-    var playSimilarSongs: ((LibrarySongItem) -> Void)? { onlineBridge.playSimilarSongs }
-    var supportsSimilarSongs: ((LibrarySongItem) -> Bool)? { onlineBridge.supportsSimilarSongs }
+    /// Atomically binds all online, download, playlist, and playback services in a single
+    /// deterministic step so startup ordering cannot leave half-wired subsystems behind.
+    func installOnlineServices(_ assembly: OnlineServiceAssembly, runtimeOverride: LocalLibraryRuntime? = nil) {
+        installOnlineBridge(assembly.bridge)
+        songLibrary.configureServices(
+            downloads: assembly.bridge.downloads,
+            favorites: assembly.songFavorites
+        )
+        (runtimeOverride ?? runtime).configureServices(
+            downloads: assembly.bridge.downloads,
+            remoteResources: assembly.remotePlaybackResources
+        )
+        playlistLibrary.configureServices(
+            online: assembly.playlistOnline,
+            downloads: assembly.playlistDownloads
+        )
+        player.configureServices(
+            offlineSongs: assembly.bridge.downloads,
+            continuation: assembly.playbackContinuation,
+            reporting: assembly.playbackReporting
+        )
+        downloads.configureCommands(assembly.downloadCommands)
+    }
+
+    var collectionDownloads: (any CollectionDownloadCoordinating)? { onlineBridge.collectionDownloads }
+
+    func resolveQueueDownload(for song: LibrarySongItem) -> LibrarySongItem? {
+        guard let preparer = onlineBridge.songPreparation else { return song }
+        return preparer.resolveQueueDownload(for: song)
+    }
+
+    func prepareSongForLibraryAction(_ song: LibrarySongItem) -> LibrarySongItem? {
+        guard let preparer = onlineBridge.songPreparation else { return song }
+        return preparer.prepareSongForLibraryAction(song)
+    }
+
+    var hasSongLibraryActionPreparer: Bool { onlineBridge.songPreparation != nil }
+
+    func favoriteForAccountSong(_ song: LibrarySongItem) -> OnlineSongFavorite? {
+        onlineBridge.accountSongs?.favoriteForAccountSong(song)
+    }
+
+    func favoriteDownloadedSongID(for songID: String) -> Int64? {
+        onlineBridge.downloads?.favoriteDownloadedSongID(for: songID)
+    }
+
+    func downloadedOnlineSongID(for songID: String) -> Int64? {
+        onlineBridge.downloads?.downloadedOnlineSongID(for: songID) ?? catalog.downloadedOnlineSongID?(songID)
+    }
+
+    func playSimilarSongs(for song: LibrarySongItem) {
+        onlineBridge.similarSongs?.playSimilarSongs(for: song)
+    }
+
+    func supportsSimilarSongs(for song: LibrarySongItem) -> Bool {
+        onlineBridge.similarSongs?.supportsSimilarSongs(for: song) ?? false
+    }
+
     var playbackAccountID: String?
 
     private let documentsDirectory: URL
@@ -65,17 +215,12 @@ final class AppContainer {
         self.backdropPreparer = backdropPreparer
         pinnedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.pinnedAlbums, defaults: albumDefaults)
         deletedAlbums = LibrarySelectionSet(ids: [], key: AppDefaultsKey.deletedAlbums, defaults: albumDefaults)
-        songLibrary.onFavoriteChange = { [weak player] _, _ in
-            player?.refreshRemoteFavoriteState()
-        }
-        player.resolveFavoriteState = { [weak self] song in
-            guard let self, let resolved = self.playerNavigationSong(id: song.id) else { return nil }
-            return self.resolvingFavorite(resolved).isFavorite
-        }
-        player.toggleFavoriteAction = { [weak self] song in
-            guard let self, let resolved = self.playerNavigationSong(id: song.id) else { return }
-            self.songLibrary.setFavorite(resolved.id, !self.resolvingFavorite(resolved).isFavorite)
-        }
+        songLibrary.addObserver(self)
+        player.configureFavorites(AppContainerPlaybackFavoriteService(container: self))
+    }
+
+    func songLibraryDidChangeFavorite(songID: String, isFavorite: Bool) {
+        player.refreshRemoteFavoriteState()
     }
 
     private(set) lazy var runtime = LocalLibraryRuntime(
@@ -84,11 +229,7 @@ final class AppContainer {
         pinnedAlbums: pinnedAlbums, deletedAlbums: deletedAlbums,
         backdropPreparer: backdropPreparer,
         onLocalSongsApplied: { [artistPreferences, downloads, songLibrary] songs in
-            if let isManaged = songLibrary.isManagedDownloadSong {
-                artistPreferences.registerLocalCredits(in: songs.filter { !isManaged($0) })
-            } else {
-                artistPreferences.registerLocalCredits(in: songs)
-            }
+            artistPreferences.registerLocalCredits(in: songs.filter { !songLibrary.isManagedDownload($0) })
             downloads.setLocalSongs(songs)
         })
 

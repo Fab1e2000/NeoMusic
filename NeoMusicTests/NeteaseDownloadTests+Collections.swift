@@ -19,9 +19,7 @@ extension NeteaseDownloadTests {
         store.changingNetwork = true
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
         let library = app.playlistLibrary
         let a = try XCTUnwrap(library.createPlaylist(named: "A", artwork: .playlist, in: nil)).id
         let b = try XCTUnwrap(library.createPlaylist(named: "B", artwork: .playlist, in: nil)).id
@@ -84,9 +82,7 @@ extension NeteaseDownloadTests {
 
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account(downloads: store) { nil }, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let sharedTrack = LibrarySongItem(id: "netease:1:12", title: "Shared", artist: "Artist", album: "Album A",
                                           albumArtist: "Artist", trackNumber: 1, artwork: .missing, isFavorite: true)
@@ -339,9 +335,7 @@ extension NeteaseDownloadTests {
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
         await runtime.restoreCachedState()
         XCTAssertEqual(Set(app.songLibrary.localSongs.map(\.id)), [missing, unrelated])
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
         integration.scheduleMetadataPublication(removeMissingFiles: true)
         integration.scheduleMetadataPublication(revalidateFiles: true)
         await integration.restore()
@@ -427,9 +421,7 @@ extension NeteaseDownloadTests {
         let account = account(downloads: store) { nil }
         let app = AppContainer()
         let downloads = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        downloads.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        downloads.connect()
         defer { withExtendedLifetime(downloads) {} }
         let home = HomeMusicIntegration(account: account, container: app)
         let artist = ArtistMusicIntegration(account: account, container: app)
@@ -545,9 +537,7 @@ extension NeteaseDownloadTests {
         await acct.restore()
 
         let downloads = DownloadMusicIntegration(account: acct, container: app)
-        var bridge = OnlineBridge()
-        downloads.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        downloads.connect()
         defer { withExtendedLifetime(downloads) {} }
         await downloads.restore()
 

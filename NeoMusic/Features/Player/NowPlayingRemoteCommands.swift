@@ -1,6 +1,14 @@
 import Foundation
 import MediaPlayer
 
+@MainActor
+protocol PlaybackFavoriteServing {
+    var supportsFavoriteToggle: Bool { get }
+    func resolveFavoriteState(for song: LibrarySongItem) -> Bool?
+    func toggleFavorite(for song: LibrarySongItem)
+    func shouldRetainSavedFavorite(for song: LibrarySongItem) -> Bool
+}
+
 extension NowPlayingModel {
     var nowPlayingTarget: (song: LibrarySongItem, index: Int, entryID: UUID, timeline: PlaybackTimelineAnchor)? {
         guard hasCurrent else { return nil }
@@ -14,24 +22,20 @@ extension NowPlayingModel {
 
     func refreshRemoteFavoriteState() {
         guard let mediaSession else { return }
-        guard let target = nowPlayingTarget, toggleFavoriteAction != nil else {
+        guard let target = nowPlayingTarget, let favoriteService, favoriteService.supportsFavoriteToggle else {
             mediaSession.setFavoriteState(enabled: false, isFavorite: false)
             return
         }
-        if let resolveFavoriteState {
-            if let isFavorite = resolveFavoriteState(target.song) {
-                mediaSession.setFavoriteState(enabled: true, isFavorite: isFavorite)
-            } else {
-                mediaSession.setFavoriteState(enabled: false, isFavorite: false)
-            }
+        if let isFavorite = favoriteService.resolveFavoriteState(for: target.song) {
+            mediaSession.setFavoriteState(enabled: true, isFavorite: isFavorite)
         } else {
-            mediaSession.setFavoriteState(enabled: true, isFavorite: target.song.isFavorite)
+            mediaSession.setFavoriteState(enabled: false, isFavorite: false)
         }
     }
 
     func toggleCurrentFavoriteFromRemote() {
-        guard let target = nowPlayingTarget, let toggleFavoriteAction else { return }
-        toggleFavoriteAction(target.song)
+        guard let target = nowPlayingTarget, let favoriteService, favoriteService.supportsFavoriteToggle else { return }
+        favoriteService.toggleFavorite(for: target.song)
         refreshRemoteFavoriteState()
     }
 
@@ -73,7 +77,7 @@ extension NowPlayingModel {
     }
 
     func updateNowPlaying(allowBufferingGrace: Bool = true) {
-        defer { onWidgetStateChange?() }
+        defer { widgetStateObserver?.playbackStateDidChangeForWidget() }
         guard let target = nowPlayingTarget else {
             clearSystemNowPlayingInfo()
             return

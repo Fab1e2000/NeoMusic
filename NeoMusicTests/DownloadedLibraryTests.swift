@@ -14,7 +14,10 @@ final class DownloadedLibraryTests: XCTestCase {
     func testDeletingDownloadOnlyPlaylistRemovesItFromLibrary() {
         let library = PlaylistLibrary(playlists: [])
         var removed: [Int64] = []
-        library.removeDownloadedPlaylist = { removed.append($0) }
+        library.configureDownloadHandler(StubPlaylistDownloadHandler(
+            canRemoveDownloadedPlaylist: true,
+            removeDownloaded: { removed.append($0) }
+        ))
         let id = PlaylistRouteIdentity.downloadedID(55)
         library.replaceDownloadedPlaylists(items: [LibraryPlaylistItem(id: id, title: "List", artwork: .playlist)],
                                            songs: [id: [song("netease:7:12")]])
@@ -50,10 +53,11 @@ final class DownloadedLibraryTests: XCTestCase {
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, downloads: store)
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        integration.requestLogin = { XCTFail("Adding a downloaded file to a local playlist requires no account") }
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        let loginPresenter = StubDownloadLoginPresenter {
+            XCTFail("Adding a downloaded file to a local playlist requires no account")
+        }
+        integration.setLoginPresenter(loginPresenter)
+        integration.connect()
         await integration.restore()
         XCTAssertTrue(app.catalog.downloadedAlbums.isEmpty, "Do not offer a detail page before its first track is indexed")
         app.songLibrary.replace([song(path)])
@@ -165,9 +169,7 @@ final class DownloadedLibraryTests: XCTestCase {
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, downloads: store)
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let scannedLocal = LibrarySongItem(id: path, title: "云盘曲目", artist: "未知艺人", album: "未归类单曲 [88001]",
             albumArtist: "未知艺人", trackNumber: 0, artwork: .missing, albumDirectory: "网易云/未归类单曲 [88001]")
@@ -265,7 +267,10 @@ final class DownloadedLibraryTests: XCTestCase {
         library.replaceOnline([online])
         library.replaceExternalSongs([online, song("netease:1:11")])
         var available = true
-        library.downloadedFileID = { $0 == online.id && available ? local.id : nil }
+        library.configureServices(
+            downloads: StubManagedDownloadQuery(fileID: { $0 == online.id && available ? local.id : nil }),
+            favorites: nil
+        )
         library.refreshDownloadPresentation()
         XCTAssertEqual(library.allSongs.map(\.id), [local.id, "netease:1:11"])
         XCTAssertEqual(library.song(id: online.id), online)
@@ -285,11 +290,14 @@ final class DownloadedLibraryTests: XCTestCase {
         let downloaded = song("Downloads/one.flac"), imported = song("Imported/two.flac")
         let library = SongLibrary(songs: [downloaded, imported], defaults: defaults)
         var requested: [(String, Bool)] = []
-        library.downloadedFavoriteAction = { song, liked in
-            guard song.id == downloaded.id else { return false }
-            requested.append((song.id, liked))
-            return true
-        }
+        library.configureServices(
+            downloads: nil,
+            favorites: StubSongFavoriteHandler(downloaded: { song, liked in
+                guard song.id == downloaded.id else { return false }
+                requested.append((song.id, liked))
+                return true
+            })
+        )
         library.toggleFavorite(downloaded.id)
         XCTAssertEqual(requested.map(\.0), [downloaded.id])
         XCTAssertEqual(requested.map(\.1), [true])
@@ -309,7 +317,10 @@ final class DownloadedLibraryTests: XCTestCase {
         let current = song("netease:2:10", title: "Current owner")
         let previous = song("netease:1:10", title: "Previous queue")
         let library = SongLibrary(songs: [])
-        library.downloadedFileID = { [current.id, previous.id].contains($0) ? local.id : nil }
+        library.configureServices(
+            downloads: StubManagedDownloadQuery(fileID: { [current.id, previous.id].contains($0) ? local.id : nil }),
+            favorites: nil
+        )
         library.replaceOnline([current])
         library.replaceExternalSongs([previous, current], source: "downloads")
         XCTAssertEqual(library.allSongs, [current])
@@ -354,7 +365,10 @@ final class DownloadedLibraryTests: XCTestCase {
         library.replaceDownloadedPlaylists(items: [snapshot], songs: [snapshot.id: [track]], onlineAliases: [snapshot.id: online.id])
         library.replaceOnlinePlaylists(items: [online], songs: [online.id: [stream, track]], ownerID: "1")
         library.loadedOnlinePlaylistIDs.insert(online.id)
-        library.completeOnlinePlaylist = { _ in XCTFail("Requested tracks while offline"); return false }
+        library.configureOnlineService(StubPlaylistOnlineService(complete: { _ in
+            XCTFail("Requested tracks while offline")
+            return false
+        }))
         app.player.configureOfflineSongs { $0 == track.id ? track : nil }
         var denied = 0
         var feedback: [LibraryHaptics.Feedback] = []
@@ -383,7 +397,10 @@ final class DownloadedLibraryTests: XCTestCase {
         let online = LibraryPlaylistItem(id: "netease-playlist:1:7", title: "Online", artwork: .playlist, sourceOwnerID: "1")
         library.replaceOnlinePlaylists(items: [online], songs: [online.id: [remote]], ownerID: "1")
         library.setOnlineHasMore(online.id, true)
-        library.completeOnlinePlaylist = { _ in XCTFail("Requested tracks while offline"); return false }
+        library.configureOnlineService(StubPlaylistOnlineService(complete: { _ in
+            XCTFail("Requested tracks while offline")
+            return false
+        }))
         let snapshot = LibraryPlaylistItem(id: "downloaded:playlist:8", title: "Snapshot", artwork: .playlist)
         library.replaceDownloadedPlaylists(items: [snapshot], songs: [snapshot.id: [local]], onlineAliases: [:])
         let localPlaylist = try XCTUnwrap(library.createPlaylist(named: "Local", artwork: .playlist, in: nil))
@@ -437,7 +454,7 @@ final class DownloadedLibraryTests: XCTestCase {
         let route = LibraryRoute.playlist(item.id)
         library.replaceOnlinePlaylists(items: [item], songs: [item.id: [song("netease:1:10")]], ownerID: "1")
         library.setOnlineHasMore(item.id, true)
-        library.completeOnlinePlaylist = { _ in false }
+        library.configureOnlineService(StubPlaylistOnlineService(complete: { _ in false }))
         let action = try XCTUnwrap(app.menuActions.sections(for: item.shelfItem, route: route)
             .flatMap { $0 }.first { $0.systemImage == "text.line.first.and.arrowtriangle.forward" })
         let failure = expectation(description: "Load failure")
@@ -488,7 +505,9 @@ final class DownloadedLibraryTests: XCTestCase {
         await original.flushPersistence()
         let restored = PlaylistLibrary(playlists: [])
         var available = true
-        restored.configureOfflineSongs { $0 == online.id && available ? online : nil }
+        restored.configureDownloadHandler(StubPlaylistDownloadHandler(
+            offline: { $0 == online.id && available ? online : nil }
+        ))
         XCTAssertTrue(restored.configurePersistence(url: url, songs: []))
         XCTAssertEqual(restored.songs(in: "local"), [online])
         restored.restoreOnlineIdentity(ownerID: "2")
@@ -583,12 +602,13 @@ final class DownloadedLibraryTests: XCTestCase {
         app.downloads.setLocalSongs([first, second])
 
         var resolvedIDs: [String] = []
-        var bridge = OnlineBridge()
-        bridge.prepareSongForLibraryAction = { candidate in
-            resolvedIDs.append(candidate.id)
-            if candidate.id == tracks[0].id { return nil }
-            return candidate.id == tracks[1].id ? first : second
-        }
+        let bridge = OnlineBridge(
+            songPreparation: StubDownloadSongPreparer(prepareAction: { candidate in
+                resolvedIDs.append(candidate.id)
+                if candidate.id == tracks[0].id { return nil }
+                return candidate.id == tracks[1].id ? first : second
+            })
+        )
         app.installOnlineBridge(bridge)
 
         XCTAssertEqual(app.downloadedPlaylists.first { $0.id == playlist.id }?.artwork, first.artwork)
@@ -772,9 +792,7 @@ final class DownloadedLibraryTests: XCTestCase {
             cachedAvatar: { _ in nil }, loadAvatar: { _ in Data() }, clearAvatarCache: {}, downloads: store)
         let app = AppContainer()
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         let genuineLocal = LibrarySongItem(
             id: "Imported/Local Album/01 Track.flac",
@@ -863,9 +881,7 @@ final class DownloadedLibraryTests: XCTestCase {
         let defaults = autoplayTestDefaults()
         let app = AppContainer(albumDefaults: defaults, documents: root, store: localStore)
         let integration = DownloadMusicIntegration(account: account, container: app)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         await integration.restore()
         await withCheckedContinuation { continuation in
@@ -884,19 +900,19 @@ final class DownloadedLibraryTests: XCTestCase {
         var song2DuringImport: LibrarySongItem?
         var artistsDuringImport: [LibraryArtistEntry] = []
         var sawPublish = false
-        let originalPublished = app.runtime.onLibraryPublished
-        app.runtime.onLibraryPublished = {
+        let publishObserver = StubLocalLibraryRuntimeObserver(onPublished: {
             sawPublish = true
             detailDuringImport = app.downloadedAlbumDetail("catalog:album:10")
             song1DuringImport = app.songLibrary.song(id: rel1)
             song2DuringImport = app.songLibrary.song(id: rel2)
             artistsDuringImport = app.downloadedArtists
-            originalPublished?()
-        }
+        })
+        app.runtime.addObserver(publishObserver)
 
         await withCheckedContinuation { continuation in
             app.runtime.enqueueImport(rel2) { continuation.resume() }
         }
+        withExtendedLifetime(publishObserver) {}
 
         XCTAssertTrue(sawPublish)
         XCTAssertEqual(detailDuringImport?.songs.map(\.id), [rel1])
@@ -990,9 +1006,7 @@ final class DownloadedLibraryTests: XCTestCase {
             onLocalSongsApplied: app.downloads.setLocalSongs
         )
         let integration = DownloadMusicIntegration(account: account, container: app, runtime: runtime)
-        var bridge = OnlineBridge()
-        integration.connect(into: &bridge)
-        app.installOnlineBridge(bridge)
+        integration.connect()
 
         await store.restore()
         let cover = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).pngData { context in

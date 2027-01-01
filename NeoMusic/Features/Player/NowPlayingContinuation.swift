@@ -38,6 +38,18 @@ struct AutoplayRequest {
     let replacing: Bool
 }
 
+@MainActor
+protocol PlaybackContinuationProviding {
+    var canRequestHeartRecommendations: Bool { get }
+    var isRecommendationsOffline: Bool { get }
+    var supportsRecommendations: Bool { get }
+    func recommendationOwner(for song: LibrarySongItem) -> String?
+    func fetchRecommendations(for request: AutoplayRequest) async throws -> [LibrarySongItem]
+    func didQueueRecommendations()
+    func recommendationsUnavailable()
+    func replenishQueue(continuation: PlaybackQueueContinuation, shouldAdvance: Bool, playbackEnded: Bool)
+}
+
 extension NowPlayingModel {
     // The button reflects intent through transient failures. Queue tokens still describe real work only.
     var autoplaySelected: Bool {
@@ -50,7 +62,7 @@ extension NowPlayingModel {
             stopAutomaticContinuation()
             return
         }
-        guard canAutomaticallyContinue, fetchRecommendations != nil else { return }
+        guard canAutomaticallyContinue, continuationProvider?.supportsRecommendations == true else { return }
         autoplayPreferred = true
         if repeatMode != .off { repeatMode = .off }
         resumePreferredAutoplay()
@@ -58,8 +70,9 @@ extension NowPlayingModel {
 
     func resumePreferredAutoplay() {
         guard autoplayPreferred, !applyingState, repeatMode == .off, continuation == nil,
-              pendingRecommendation == nil, canAutomaticallyContinue, fetchRecommendations != nil,
-              let owner = recommendationOwner?(current),
+              pendingRecommendation == nil, canAutomaticallyContinue,
+              let provider = continuationProvider, provider.supportsRecommendations,
+              let owner = provider.recommendationOwner(for: current),
               !hasResolvedOnlineIdentity || resolvedOnlineOwnerID == owner else { return }
         pendingRecommendation = PlaybackQueueContinuation(ownerID: owner, kind: .recommendations, autoplayMode: autoplayMode)
         requestRecommendations()
@@ -67,14 +80,14 @@ extension NowPlayingModel {
 
     func updateAutoplayForCurrentTrack() {
         if let token = pendingRecommendation ?? continuation, token.kind == .recommendations,
-           !hasCurrent || recommendationOwner?(current) != token.ownerID {
+           !hasCurrent || continuationProvider?.recommendationOwner(for: current) != token.ownerID {
             stopAutomaticContinuation()
         }
         resumePreferredAutoplay()
     }
 
     func autoplayAvailabilityChanged() {
-        if recommendationsOffline() {
+        if isRecommendationsOffline {
             // A roaming or Home station owns its queue independently of the global switch.
             if (pendingRecommendation ?? continuation)?.autoplayMode != nil { stopAutomaticContinuation() }
         } else {
@@ -111,7 +124,7 @@ extension NowPlayingModel {
         var seeds: [LibrarySongItem] = []
         for entry in occurrences.prefix(end).reversed() {
             let song = entry.song
-            guard song.unavailabilityReason == nil, recommendationOwner?(song) == owner,
+            guard song.unavailabilityReason == nil, continuationProvider?.recommendationOwner(for: song) == owner,
                   seen.insert(song.id).inserted else { continue }
             seeds.append(song)
             if seeds.count == 3 { break }
@@ -144,8 +157,11 @@ extension NowPlayingModel {
     }
 
     func replenish(_ token: PlaybackQueueContinuation, _ advance: Bool, _ ended: Bool) {
-        guard token.kind == .recommendations else { replenishQueue?(token, advance, ended); return }
-        guard hasCurrent, recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
+        guard token.kind == .recommendations else {
+            continuationProvider?.replenishQueue(continuation: token, shouldAdvance: advance, playbackEnded: ended)
+            return
+        }
+        guard hasCurrent, continuationProvider?.recommendationOwner(for: current) == token.ownerID else { stopAutomaticContinuation(); return }
         guard occurrences.count - currentIndex - 1 <= 1 else { return }
         if advance && next == nil {
             advanceAfterRecommendations = occurrences[currentIndex].id
@@ -175,27 +191,28 @@ extension NowPlayingModel {
     }
 
     private func requestRecommendations(replacingWith replacement: AutoplayMode? = nil) {
-        guard hasCurrent, let token = pendingRecommendation ?? continuation, recommendationTask == nil, let fetchRecommendations else { return }
+        guard hasCurrent, let token = pendingRecommendation ?? continuation, recommendationTask == nil,
+              let provider = continuationProvider, provider.supportsRecommendations else { return }
         let request = autoplayRequest(for: token, replacement: replacement)
         recommendationTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            guard self?.recommendationsOffline() == false else {
+            guard self?.isRecommendationsOffline == false else {
                 self?.finishUnavailableRecommendation()
-                if replacement != nil { self?.onRecommendationUnavailable?() }
+                if replacement != nil { self?.continuationProvider?.recommendationsUnavailable() }
                 return
             }
             let batch: [LibrarySongItem]?
             let wasCancelled: Bool
             do {
                 do {
-                    batch = try await fetchRecommendations(request)
+                    batch = try await provider.fetchRecommendations(for: request)
                 } catch let error as URLError where error.code != .cancelled && token.autoplayMode != nil {
                     // One delayed retry per request. Queue replacement, repeat and manual off cancel this task.
                     try await Task.sleep(for: .seconds(3))
-                    guard let self, self.hasCurrent, !self.recommendationsOffline(),
+                    guard let self, self.hasCurrent, !self.isRecommendationsOffline,
                           (self.pendingRecommendation ?? self.continuation) == token,
-                          self.recommendationOwner?(self.current) == token.ownerID else { throw CancellationError() }
-                    batch = try await fetchRecommendations(self.autoplayRequest(for: token, replacement: replacement))
+                          self.continuationProvider?.recommendationOwner(for: self.current) == token.ownerID else { throw CancellationError() }
+                    batch = try await provider.fetchRecommendations(for: self.autoplayRequest(for: token, replacement: replacement))
                 }
                 wasCancelled = false
             } catch {
@@ -204,7 +221,7 @@ extension NowPlayingModel {
             }
             guard let self, !Task.isCancelled, (pendingRecommendation ?? continuation) == token else { return }
             recommendationTask = nil
-            guard self.hasCurrent, recommendationOwner?(current) == token.ownerID else { stopAutomaticContinuation(); return }
+            guard self.hasCurrent, continuationProvider?.recommendationOwner(for: current) == token.ownerID else { stopAutomaticContinuation(); return }
             // Re-evaluate the boundary after awaiting the network. Playback or manual inserts may have moved it.
             let keepCount = replacement == nil ? occurrences.count : autoplayReplacementIndex
             var known = Set(occurrences.prefix(keepCount).map(\.song.id))
@@ -212,13 +229,13 @@ extension NowPlayingModel {
             if additions.isEmpty, replacement != nil || (batch == nil && hasRecommendationBatch) {
                 let shouldNotify = (replacement != nil || advanceAfterRecommendations != nil) && !wasCancelled
                 finishUnavailableRecommendation()
-                if shouldNotify { onRecommendationUnavailable?() }
+                if shouldNotify { continuationProvider?.recommendationsUnavailable() }
                 return
             }
             guard !additions.isEmpty else {
                 let shouldNotify = (pendingRecommendation != nil || advanceAfterRecommendations != nil) && !wasCancelled
                 stopAutomaticContinuation()
-                if shouldNotify { onRecommendationUnavailable?() }
+                if shouldNotify { continuationProvider?.recommendationsUnavailable() }
                 return
             }
             if let replacement {
@@ -236,7 +253,7 @@ extension NowPlayingModel {
             endedWaitingForRecommendations = false
             if repeatMode != .off { repeatMode = .off }
             appendToEnd(additions, userQueued: false, recommendationsFrom: keepCount)
-            onRecommendationsQueued?()
+            continuationProvider?.didQueueRecommendations()
 
             if resume { isPlaying = true }
             if advance { select(currentIndex + 1) }

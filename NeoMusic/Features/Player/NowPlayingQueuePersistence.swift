@@ -109,7 +109,7 @@ extension NowPlayingModel {
             pendingRestoredSongs = [:]
             offlineSongIDs = []
             let restoredSongs = state.ids.map { id -> LibrarySongItem in
-                if let offline = offlineSong?(id) {
+                if let offline = offlineSongProvider?.offlineSong(for: id) {
                     offlineSongIDs.insert(id)
                     if !hasResolvedOnlineIdentity, snapshots[id]?.onlineOwnerID != nil {
                         pendingRestoredSongs[id] = snapshots[id]
@@ -226,7 +226,7 @@ extension NowPlayingModel {
             let queueIndices = artworkQueueIndex?.indices[id]
             let inHistory = history.containsSongID(id)
             guard queueIndices != nil || inHistory else { continue }
-            let offline = offlineSong?(id)
+            let offline = offlineSongProvider?.offlineSong(for: id)
             var replacement = incoming
             if let offline {
                 let file: URL?
@@ -262,7 +262,7 @@ extension NowPlayingModel {
         if changed || targetChanged {
             bumpArtworkRevision()
             cachedQueueContent = nil
-            onWidgetStateChange?()
+            widgetStateObserver?.playbackStateDidChangeForWidget()
         }
         if targetChanged {
             updateNowPlaying()
@@ -275,7 +275,7 @@ extension NowPlayingModel {
         guard let previous, previous.id == item.id, previous.unavailabilityReason == nil,
               item.unavailabilityReason == nil,
               previous.isFavorite != item.isFavorite || previous.favoriteAddedAt != item.favoriteAddedAt,
-              shouldRetainSavedFavorite?(item) == true else { return item }
+              favoriteService?.shouldRetainSavedFavorite(for: item) == true else { return item }
         var updated = item
         updated.isFavorite = previous.isFavorite
         updated.favoriteAddedAt = previous.favoriteAddedAt
@@ -302,7 +302,7 @@ extension NowPlayingModel {
         var offline: [String: LibrarySongItem] = [:]
         offline.reserveCapacity(queueIDs.count)
         for id in queueIDs {
-            if let resolved = offlineSong?(id) { offline[id] = resolved }
+            if let resolved = offlineSongProvider?.offlineSong(for: id) { offline[id] = resolved }
         }
         let nextOfflineIDs = Set(offline.keys)
         let currentBecameAvailableOffline = hasCurrent && !offlineSongIDs.contains(current.id)
@@ -384,7 +384,7 @@ extension NowPlayingModel {
             ))
             || previousCurrentUnavailable != nextCurrentUnavailable
         if currentChanged { updateNowPlaying() } else { refreshRemoteFavoriteState() }
-        if resolveResource != nil { prepareNext() }
+        if resourceResolver?.usesSynchronousLocalResolution == false { prepareNext() }
     }
 
     func shutdownPlayback() {

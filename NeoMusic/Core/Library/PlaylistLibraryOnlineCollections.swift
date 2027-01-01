@@ -1,14 +1,9 @@
 import SwiftUI
 
 extension PlaylistLibrary {
-    func configureOfflineSongs(_ resolver: @escaping @MainActor (String) -> LibrarySongItem?) {
-        offlineSong = resolver
-        reconcileOfflineAvailability()
-    }
-
     func reconcileOfflineAvailability() {
         _ = transformContents { song in
-            if let offline = offlineSong?(song.id) { return offline }
+            if let offline = offlineSong(for: song.id) { return offline }
             if song.isOnline, song.onlineOwnerID != restoredOnlineOwnerID { return LibrarySongItem.unavailable(song.id) }
             return song
         }
@@ -102,10 +97,10 @@ extension PlaylistLibrary {
 
     func prepareCompleteCollection(_ id: String) async -> Bool {
         guard onlineHasMore.contains(id) else { return true }
-        guard let completeOnlinePlaylist else { return false }
+        guard let onlineService else { return false }
         let owner = onlineOwnerID
         let sourceOwner = playlist(id)?.sourceOwnerID
-        let completed = await completeOnlinePlaylist(id)
+        let completed = await onlineService.completeOnlinePlaylist(id: id)
         return completed && !Task.isCancelled && onlineOwnerID == owner
             && playlist(id)?.sourceOwnerID == sourceOwner && !onlineHasMore.contains(id)
     }
@@ -179,7 +174,7 @@ extension PlaylistLibrary {
                 contents[id] = nextSongs
             }
             _ = transformContents(matching: { !oldOnline.contains($0) && newOnlineContents[$0] == nil }) { song in
-                if let offline = offlineSong?(song.id) { return offline }
+                if let offline = offlineSong(for: song.id) { return offline }
                 guard song.isOnline else { return song }
                 return song.onlineOwnerID == ownerID ? song : LibrarySongItem.unavailable(song.id)
             }
@@ -212,7 +207,7 @@ extension PlaylistLibrary {
             if lookup[song.id] == nil { lookup[song.id] = song }
         }
         let result = transformContents(includingReadOnly: !excludingReadOnly) { song in
-            if let offline = offlineSong?(song.id) { return offline }
+            if let offline = offlineSong(for: song.id) { return offline }
             guard song.isOnline else { return song }
             guard song.onlineOwnerID == restoredOnlineOwnerID else { return LibrarySongItem.unavailable(song.id) }
             return lookup[song.id] ?? song
@@ -267,7 +262,7 @@ extension PlaylistLibrary {
         for playlist in playlists where !playlist.isReadOnly {
             let current = contents[playlist.id, default: []]
             let updated = current.map { song in
-                if let offline = offlineSong?(song.id) { return offline }
+                if let offline = offlineSong(for: song.id) { return offline }
                 guard song.isOnline else { return song }
                 guard let ownerID, song.onlineOwnerID == ownerID else { return LibrarySongItem.unavailable(song.id) }
                 return song == LibrarySongItem.unavailable(song.id) ? savedOnlineSongs[song.id]?.song ?? song : song

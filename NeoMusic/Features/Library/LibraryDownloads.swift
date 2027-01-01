@@ -1,5 +1,15 @@
 import SwiftUI
 
+@MainActor
+protocol LibraryDownloadCommandHandling {
+    func canDownload(_ song: LibrarySongItem) -> Bool
+    func canRemove(_ song: LibrarySongItem) -> Bool
+    func download(_ songs: [LibrarySongItem])
+    func stop(_ songs: [LibrarySongItem])
+    func remove(_ songs: [LibrarySongItem])
+    func retryStorageRestore() async
+}
+
 @MainActor @Observable
 final class LibraryDownloads {
     typealias SongState = FrontAMDownloadState
@@ -13,12 +23,22 @@ final class LibraryDownloads {
     private(set) var downloadedSongIDs: Set<String> = []
     private(set) var pendingRemoval: [LibrarySongItem] = []
     var storageRestoreError: String?
-    var retryStorageRestore: (() async -> Void)?
-    var downloadAction: ([LibrarySongItem]) -> Void = { _ in }
-    var stopAction: ([LibrarySongItem]) -> Void = { _ in }
-    var removeAction: ([LibrarySongItem]) -> Void = { _ in }
-    var isDownloadable: (LibrarySongItem) -> Bool = { _ in false }
-    var isRemovable: (LibrarySongItem) -> Bool = { _ in false }
+    @ObservationIgnored private var commandHandler: (any LibraryDownloadCommandHandling)?
+
+    func configureCommands(_ handler: (any LibraryDownloadCommandHandling)?) {
+        commandHandler = handler
+    }
+
+    var canRetryStorageRestore: Bool { commandHandler != nil }
+
+    func retryStorageRestore() async {
+        await commandHandler?.retryStorageRestore()
+    }
+
+    // Read-only forwarding property required by FrontAMDownloadSource.
+    var isDownloadable: (LibrarySongItem) -> Bool {
+        { [weak self] song in self?.commandHandler?.canDownload(song) ?? false }
+    }
 
     var states: [String: SongState] {
         access(keyPath: \.states)
@@ -131,7 +151,9 @@ final class LibraryDownloads {
             }
         } / Double(songs.count)
     }
-    func canRemove(_ song: LibrarySongItem) -> Bool { managedSongIDs.contains(song.id) && isRemovable(song) }
+    func canRemove(_ song: LibrarySongItem) -> Bool {
+        managedSongIDs.contains(song.id) && (commandHandler?.canRemove(song) ?? false)
+    }
     func beginDownload() -> Bool {
         guard LibraryNetworkAccess.allowOnlineAction() else { return false }
         LibraryHaptics.impact()
@@ -139,20 +161,21 @@ final class LibraryDownloads {
     }
 
     func download(_ songs: [LibrarySongItem]) {
-        let selection = songs.filter(isDownloadable)
+        guard let commandHandler else { return }
+        let selection = songs.filter { commandHandler.canDownload($0) }
         guard !selection.isEmpty, beginDownload() else { return }
-        downloadAction(selection)
+        commandHandler.download(selection)
     }
 
     func stop(_ songs: [LibrarySongItem]) {
         let selection = songs.filter { state(of: $0.id)?.isActive == true }
         guard !selection.isEmpty else { return }
         LibraryHaptics.impact()
-        stopAction(selection)
+        commandHandler?.stop(selection)
     }
     func remove(_ songs: [LibrarySongItem]) {
         let removable = songs.filter(canRemove)
-        if !removable.isEmpty { removeAction(removable) }
+        if !removable.isEmpty { commandHandler?.remove(removable) }
     }
     func requestRemoval(_ songs: [LibrarySongItem]) { pendingRemoval = songs.filter(canRemove) }
     func cancelRemoval() { pendingRemoval = [] }

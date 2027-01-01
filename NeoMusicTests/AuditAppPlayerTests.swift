@@ -245,16 +245,92 @@ final class AuditAppPlayerTests: XCTestCase {
     func testBridgePublishesBothProvidersTogether() {
         let app = AppContainer()
         let track = makeSong("local")
-        var bridge = OnlineBridge()
-        bridge.resolveQueueDownload = { _ in nil }
-        bridge.prepareSongForLibraryAction = { _ in nil }
-        bridge.favoriteForAccountSong = { _ in nil }
-        XCTAssertEqual(app.resolveQueueDownload(track)?.id, track.id)
-        XCTAssertNil(app.favoriteForAccountSong)
+        let bridge = OnlineBridge(
+            songPreparation: StubDownloadSongPreparer(
+                resolveQueue: { _ in nil },
+                prepareAction: { _ in nil }
+            ),
+            accountSongs: StubAccountSongServices(favorite: { _ in nil })
+        )
+        XCTAssertEqual(app.resolveQueueDownload(for: track)?.id, track.id)
+        XCTAssertFalse(app.hasSongLibraryActionPreparer)
+        XCTAssertNil(app.onlineBridge.accountSongs)
         app.installOnlineBridge(bridge)
-        XCTAssertNil(app.resolveQueueDownload(track))
-        XCTAssertNotNil(app.prepareSongForLibraryAction)
-        XCTAssertNotNil(app.favoriteForAccountSong)
+        XCTAssertNil(app.resolveQueueDownload(for: track))
+        XCTAssertTrue(app.hasSongLibraryActionPreparer)
+        XCTAssertNotNil(app.onlineBridge.accountSongs)
+    }
+
+    func testSongLibraryConfigureServicesRebuildsAlbumIndexAndCatalogAtomically() {
+        let managed = LibrarySongItem(
+            id: "NeteaseDownloads/track.flac", title: "Cloud", artist: "Artist", album: "Cloud Album",
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing
+        )
+        let imported = LibrarySongItem(
+            id: "Imported/song.flac", title: "Local", artist: "Artist", album: "Local Album",
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing
+        )
+        let onlineDuplicate = LibrarySongItem(
+            id: "netease:1:42", title: "Cloud", artist: "Artist", album: "Cloud Album",
+            albumArtist: "Artist", trackNumber: 1, artwork: .missing
+        )
+        let library = SongLibrary(songs: [managed, imported])
+        library.replaceOnline([onlineDuplicate])
+        XCTAssertEqual(library.albumIndex.items.count, 2)
+        XCTAssertEqual(library.allSongs.map(\.id), [managed.id, imported.id, onlineDuplicate.id])
+
+        library.configureServices(
+            downloads: StubManagedDownloadQuery(
+                isManaged: { $0.id.hasPrefix("NeteaseDownloads/") },
+                fileID: { $0 == onlineDuplicate.id ? managed.id : nil }
+            ),
+            favorites: nil
+        )
+        XCTAssertEqual(library.albumIndex.items.map(\.title), ["Local Album"])
+        XCTAssertEqual(library.allSongs.map(\.id), [managed.id, imported.id])
+    }
+
+    func testLocalLibraryRuntimeResourceResolutionIsOrderIndependent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audio = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("online.wav"), seconds: 1)
+        let probe4Ch = try PlayerTestFixtures.silentAudio(at: root.appendingPathComponent("acc.wav"), seconds: 1)
+        let onlineSong = makeSong("netease:1:99")
+
+        func runScenario(configureBeforeRestore: Bool) async throws {
+            let dir = root.appendingPathComponent(configureBeforeRestore ? "before" : "after")
+            let app = AppContainer(documents: dir.appendingPathComponent("docs"),
+                                   store: dir.appendingPathComponent("store"))
+            defer { app.player.shutdownPlayback() }
+            let provider = StubRemotePlaybackResourceProvider(
+                supportsSingAlong: true,
+                online: { id in PlaybackResource(url: audio, quality: "lossless", songID: id) },
+                probeSingAlong: { $0 == onlineSong.id },
+                resolveSingAlong: { id, level in
+                    PlaybackResource(url: probe4Ch, quality: "exhigh", songID: id, disablesAutoMix: true,
+                                     channelMix: .fourChannelSingAlong(initialVocalLevel: level))
+                }
+            )
+            if configureBeforeRestore {
+                app.runtime.configureServices(downloads: nil, remoteResources: provider)
+                await app.runtime.restoreCachedState()
+            } else {
+                await app.runtime.restoreCachedState()
+                app.runtime.configureServices(downloads: nil, remoteResources: provider)
+            }
+            let resolver = try XCTUnwrap(app.player.resourceResolver)
+            XCTAssertFalse(resolver.usesSynchronousLocalResolution)
+            XCTAssertTrue(resolver.supportsSingAlong)
+            let resolved = try await resolver.resolveResource(for: onlineSong.id)
+            XCTAssertEqual(resolved.url, audio)
+            let singAlongAvailable = await resolver.probeSingAlongAvailability(for: onlineSong.id)
+            XCTAssertEqual(singAlongAvailable, true)
+            let accompaniment = try await resolver.resolveSingAlongResource(for: onlineSong.id, initialVocalLevel: 0.3)
+            XCTAssertEqual(accompaniment?.url, probe4Ch)
+        }
+
+        try await runScenario(configureBeforeRestore: true)
+        try await runScenario(configureBeforeRestore: false)
     }
 
     func testDisablingShufflePreservesPlayNextAfterCurrentOccurrence() {
@@ -282,7 +358,7 @@ final class AuditAppPlayerTests: XCTestCase {
     func testReportingDistinguishesEndReasonsAndEnforcesSkipThreshold() throws {
         let model = NowPlayingModel(queue: [makeSong("a"), makeSong("b")], currentIndex: 0, isPlaying: true, elapsed: 0)
         var events: [NowPlayingModel.PlaybackReportingEvent] = []
-        model.onPlaybackFinished = { events.append($0) }
+        model.configureReporting(StubPlaybackReportingObserver(onFinished: { events.append($0) }))
 
         model.noteReportingTrackLoad(position: 0, uptime: 10)
         model.beginOrUpdateReportingSession(entry: try XCTUnwrap(model.currentEntryID), currentElapsed: 0, uptime: 10)
@@ -311,8 +387,10 @@ final class AuditAppPlayerTests: XCTestCase {
         let model = NowPlayingModel(queue: [makeSong("a")], currentIndex: 0, isPlaying: true, elapsed: 0)
         var drafts: [NowPlayingModel.PlaybackReportingEvent?] = []
         var finished: [NowPlayingModel.PlaybackReportingEvent] = []
-        model.onReportingDraftChanged = { drafts.append($0) }
-        model.onPlaybackFinished = { finished.append($0) }
+        model.configureReporting(StubPlaybackReportingObserver(
+            onFinished: { finished.append($0) },
+            onDraftChanged: { drafts.append($0) }
+        ))
 
         model.noteReportingTrackLoad(position: 0, uptime: 10)
         model.beginOrUpdateReportingSession(entry: try XCTUnwrap(model.currentEntryID), currentElapsed: 0, uptime: 10)

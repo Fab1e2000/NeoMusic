@@ -1,6 +1,12 @@
 import SwiftUI
 import Observation
 
+@MainActor
+protocol SearchIntegrationCoordinating: AnyObject {
+    func searchDidRequestNavigationPreparation(_ preview: LibraryNavigationPreview)
+    func searchDidPublishSongs()
+}
+
 @MainActor @Observable
 final class SearchMusicIntegration {
     static let searchPrompt = "网易云音乐中的歌曲、艺人、专辑及歌单"
@@ -22,9 +28,12 @@ final class SearchMusicIntegration {
     @ObservationIgnored private var lastPublished: [String: LibrarySongItem] = [:]
     @ObservationIgnored private var displayedQuery = ""
 
-    @ObservationIgnored var prepareNavigation: ((LibraryNavigationPreview) -> Void)?
+    @ObservationIgnored private weak var coordinator: (any SearchIntegrationCoordinating)?
     @ObservationIgnored var onProjectGroup: ((Int) -> Void)?
-    @ObservationIgnored var onPublication: (() -> Void)?
+
+    func setCoordinator(_ coordinator: (any SearchIntegrationCoordinating)?) {
+        self.coordinator = coordinator
+    }
 
     convenience init(account: NeteaseAccount, player: NowPlayingModel = AppContainer.shared.player,
                      playlistLibrary: PlaylistLibrary = AppContainer.shared.playlistLibrary) {
@@ -69,7 +78,7 @@ final class SearchMusicIntegration {
             await store.openCategory(name, force: true)
         }
         model.onCategoryMore = { [weak self] in Task { await self?.store?.loadMoreCategory() } }
-        model.onPrepareNavigation = { [weak self] in self?.prepareNavigation?($0) }
+        model.onPrepareNavigation = { [weak self] in self?.coordinator?.searchDidRequestNavigationPreparation($0) }
         model.onOpen = { [weak self] in self?.play($0) }
         model.onRemoveHistory = { [weak self] query in
             guard let self else { return }
@@ -404,7 +413,7 @@ final class SearchMusicIntegration {
         lastPublished = publishedSongs
         let values = publishedSongs.values.sorted { $0.id < $1.id }
         container.songLibrary.replaceExternalSongs(values, source: "search")
-        onPublication?()
+        coordinator?.searchDidPublishSongs()
     }
 
     func play(_ item: MusicSearchItem) {

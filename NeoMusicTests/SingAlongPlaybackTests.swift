@@ -224,10 +224,16 @@ final class SingAlongPlaybackTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let player = makePlayer(songs: [makeSong("netease:1:456")], persistenceURL: dir.appendingPathComponent("playback.json"))
         let availabilityChanged = expectation(description: "availability changed")
-        player.onSingAlongAvailabilityChanged = { availabilityChanged.fulfill() }
+        player.configureSingAlongPresentation(StubPlaybackSingAlongPresenter(
+            onAvailabilityChanged: { availabilityChanged.fulfill() }
+        ))
 
         XCTAssertFalse(player.isSingAlongAvailable(for: "netease:1:456"))
-        player.probeSingAlongAvailability = { _ in true }
+        player.configurePlayback(
+            resolveResource: { _ in throw CocoaError(.fileReadNoSuchFile) },
+            probeSingAlongAvailability: { _ in true },
+            persistenceURL: dir.appendingPathComponent("playback.json")
+        )
         await fulfillment(of: [availabilityChanged], timeout: 2.0)
         XCTAssertTrue(player.isSingAlongAvailable(for: "netease:1:456"))
     }
@@ -238,10 +244,14 @@ final class SingAlongPlaybackTests: XCTestCase {
         let player = makePlayer(songs: [makeSong("netease:1:999")], persistenceURL: dir.appendingPathComponent("playback.json"))
 
         var attempts = 0
-        player.probeSingAlongAvailability = { _ in
-            attempts += 1
-            return attempts == 1 ? nil : true
-        }
+        player.configurePlayback(
+            resolveResource: { _ in throw CocoaError(.fileReadNoSuchFile) },
+            probeSingAlongAvailability: { _ in
+                attempts += 1
+                return attempts == 1 ? nil : true
+            },
+            persistenceURL: dir.appendingPathComponent("playback.json")
+        )
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(player.isSingAlongAvailable(for: "netease:1:999"))
         XCTAssertFalse(player.singAlongUnavailableTrackIDs.contains("netease:1:999"))
@@ -317,17 +327,18 @@ final class SingAlongPlaybackTests: XCTestCase {
         defer { player.audio?.stop() }
 
         var syncedStates: [(Bool, Double)] = []
-        player.onSingAlongUISync = { enabled, level in
-            syncedStates.append((enabled, level))
-        }
+        player.configureSingAlongPresentation(StubPlaybackSingAlongPresenter(
+            onSync: { enabled, level in
+                syncedStates.append((enabled, level))
+            }
+        ))
         player.configurePlayback(resolveResource: { id in
             switch id {
             case "A": return PlaybackResource(url: origA, quality: "lossless", songID: id)
             case "B": return PlaybackResource(url: origB, quality: "lossless", songID: id)
             default: return PlaybackResource(url: origC, quality: "lossless", songID: id)
             }
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             switch id {
             case "A":
                 return PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
@@ -338,7 +349,7 @@ final class SingAlongPlaybackTests: XCTestCase {
             default:
                 return nil
             }
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -381,11 +392,10 @@ final class SingAlongPlaybackTests: XCTestCase {
 
         player.configurePlayback(resolveResource: { id in
             PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                              channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -588,20 +598,21 @@ final class SingAlongPlaybackTests: XCTestCase {
         defer { player.shutdownPlayback() }
 
         var syncedStates: [(Bool, Double)] = []
-        player.onSingAlongUISync = { enabled, level in
-            syncedStates.append((enabled, level))
-        }
+        player.configureSingAlongPresentation(StubPlaybackSingAlongPresenter(
+            onSync: { enabled, level in
+                syncedStates.append((enabled, level))
+            }
+        ))
         var shouldCancelOriginal = false
         player.configurePlayback(resolveResource: { id in
             if shouldCancelOriginal {
                 throw CancellationError()
             }
             return PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                              channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -645,11 +656,10 @@ final class SingAlongPlaybackTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(120))
             }
             return PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                              channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -706,11 +716,10 @@ final class SingAlongPlaybackTests: XCTestCase {
 
         player.configurePlayback(resolveResource: { id in
             PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                              channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -769,11 +778,10 @@ final class SingAlongPlaybackTests: XCTestCase {
 
         player.configurePlayback(resolveResource: { id in
             PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                              channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -864,14 +872,13 @@ final class SingAlongPlaybackTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(60))
             }
             return PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             if id == "A" {
                 return PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                                         channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
             }
             return nil
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -955,8 +962,7 @@ final class SingAlongPlaybackTests: XCTestCase {
 
         player.configurePlayback(resolveResource: { id in
             PlaybackResource(url: id == "A" ? origA : origB, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             if id == "A" {
                 return PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                                         channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
@@ -964,7 +970,7 @@ final class SingAlongPlaybackTests: XCTestCase {
             // Simulate a shared accompaniment probe invalidated by a Wi-Fi <-> Cellular quality switch
             // while the current track-switch playback task itself is still active.
             throw CancellationError()
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -1006,21 +1012,22 @@ final class SingAlongPlaybackTests: XCTestCase {
         var slowOriginalLoad = false
         var failNextAccompaniment = false
         var syncedStates: [Bool] = []
-        player.onSingAlongUISync = { enabled, _ in syncedStates.append(enabled) }
+        player.configureSingAlongPresentation(StubPlaybackSingAlongPresenter(
+            onSync: { enabled, _ in syncedStates.append(enabled) }
+        ))
 
         player.configurePlayback(resolveResource: { id in
             if slowOriginalLoad {
                 try await Task.sleep(for: .seconds(5))
             }
             return PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             if failNextAccompaniment {
                 return nil
             }
             return PlaybackResource(url: accA, quality: "exhigh", songID: id, disablesAutoMix: true,
                                     channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -1082,14 +1089,15 @@ final class SingAlongPlaybackTests: XCTestCase {
         defer { player.shutdownPlayback() }
 
         var syncedStates: [Bool] = []
-        player.onSingAlongUISync = { enabled, _ in syncedStates.append(enabled) }
+        player.configureSingAlongPresentation(StubPlaybackSingAlongPresenter(
+            onSync: { enabled, _ in syncedStates.append(enabled) }
+        ))
         player.configurePlayback(resolveResource: { id in
             PlaybackResource(url: origA, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { _, _ in
+        }, resolveSingAlongResource: { _, _ in
             try await Task.sleep(for: .seconds(5))
             return nil
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.resolveCurrent(at: 0)
         await player.waitForResourceResolution()
@@ -1181,12 +1189,11 @@ final class SingAlongPlaybackTests: XCTestCase {
         player.songTransitionStyle = .autoMix
         player.configurePlayback(resolveResource: { id in
             PlaybackResource(url: id == "A" ? origA : origB, quality: "lossless", songID: id)
-        }, persistenceURL: dir.appendingPathComponent("playback.json"))
-        player.resolveSingAlongResource = { id, vocalLevel in
+        }, resolveSingAlongResource: { id, vocalLevel in
             guard id == "B" else { return nil }
             return PlaybackResource(url: accB, quality: "exhigh", songID: id, disablesAutoMix: true,
                                     channelMix: .fourChannelSingAlong(initialVocalLevel: vocalLevel))
-        }
+        }, persistenceURL: dir.appendingPathComponent("playback.json"))
 
         player.play(songs, startingAt: 0, from: "Test")
         await player.waitForResourceResolution()

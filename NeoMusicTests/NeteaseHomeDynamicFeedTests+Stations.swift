@@ -390,8 +390,8 @@ extension NeteaseHomeDynamicFeedTests {
             integration.connect()
             integration.owner = "7"
 
-            let fetcher = try XCTUnwrap(player.fetchRecommendations)
-            let fetched = try await fetcher(.init(mode: .similarArtists, current: seedSong, seeds: [seedSong], replacing: false))
+            let provider = try XCTUnwrap(player.continuationProvider)
+            let fetched = try await provider.fetchRecommendations(for: .init(mode: .similarArtists, current: seedSong, seeds: [seedSong], replacing: false))
             XCTAssertEqual(fetched.map(\.onlineSongID), [202],
                            "When similarArtists seed lacks artistReferences and song detail has no artist IDs, autoplay must fall back to similar songs instead of returning []")
         }.value
