@@ -319,6 +319,8 @@ final class PlaybackTests: XCTestCase {
         _ = model.ensureAudioEngine()
         let source = NeoMusicPlaybackSource(model: model)
 
+        let state = PlayerState(source: source)
+
         // Default: both transitions off, style defaults to AutoMix, crossfade duration defaults to 4s.
         XCTAssertFalse(model.isSongTransitionEnabled)
         XCTAssertEqual(model.songTransitionStyle, .autoMix)
@@ -326,12 +328,14 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(engine.autoMixEnabled)
         XCTAssertFalse(engine.crossfadeEnabled)
         XCTAssertFalse(source.isCrossfadeEnabled)
+        XCTAssertEqual(state.crossfadeAccessibilityLabel, "AutoMix 智能衔接")
 
         // Switch style to conservative crossfade and enable via Settings master toggle.
         model.songTransitionStyle = .crossfade
         model.crossfadeDuration = 7
         model.isSongTransitionEnabled = true
         XCTAssertTrue(source.isCrossfadeEnabled)
+        XCTAssertEqual(state.crossfadeAccessibilityLabel, "交叉淡化")
         XCTAssertFalse(model.isAutoMixEnabled)
         XCTAssertTrue(model.isConservativeCrossfadeEnabled)
         XCTAssertFalse(engine.autoMixEnabled)

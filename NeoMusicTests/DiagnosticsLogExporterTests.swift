@@ -116,7 +116,8 @@ final class DiagnosticsLogExporterTests: XCTestCase {
             downloadQuality: "hires",
             downloadAllowsCellular: false,
             immersiveMode: true,
-            autoMixEnabled: false
+            autoMixEnabled: false,
+            songTransition: "crossfade:6s"
         )
         let entries = [
             DiagnosticsLogExporter.Entry(
@@ -133,7 +134,7 @@ final class DiagnosticsLogExporterTests: XCTestCase {
         XCTAssertTrue(report.hasPrefix("NeoMusic diagnostics v2\n"))
         XCTAssertTrue(report.contains("records=1 limit=2000"))
         XCTAssertTrue(report.contains("app=0.3.1 build=1 config=release os=iOS 27.0 device=iPhone17,3 idiom=phone"))
-        XCTAssertTrue(report.contains("network=wifi account=signed_in immersive=true automix=false"))
+        XCTAssertTrue(report.contains("network=wifi account=signed_in immersive=true automix=false transition=crossfade:6s"))
         XCTAssertTrue(report.contains("quality wifi=lossless cellular=high download=hires download_cellular=false"))
         XCTAssertTrue(report.contains("path=/api/v6/playlist/detail"))
         XCTAssertTrue(report.contains("playlist_id=457585183"))
@@ -159,8 +160,25 @@ final class DiagnosticsLogExporterTests: XCTestCase {
             downloadQuality: nil,
             downloadAllowsCellular: nil,
             immersiveMode: false,
-            autoMixEnabled: false
+            autoMixEnabled: false,
+            songTransition: "off"
         )
+
+        let suiteName = "DiagnosticsTransitionSummary-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        XCTAssertEqual(DiagnosticsLogExporter.Environment.songTransitionSummary(from: defaults).transition, "off")
+        defaults.set(true, forKey: AppDefaultsKey.songTransitionEnabled)
+        defaults.set(SongTransitionStyle.crossfade.rawValue, forKey: AppDefaultsKey.songTransitionStyle)
+        defaults.set(8.0, forKey: AppDefaultsKey.crossfadeDuration)
+        let xfadeSummary = DiagnosticsLogExporter.Environment.songTransitionSummary(from: defaults)
+        XCTAssertFalse(xfadeSummary.autoMixEnabled)
+        XCTAssertEqual(xfadeSummary.transition, "crossfade:8s")
+        defaults.set(SongTransitionStyle.autoMix.rawValue, forKey: AppDefaultsKey.songTransitionStyle)
+        defaults.set(AutoMixThreshold.relaxed.rawValue, forKey: AppDefaultsKey.autoMixThreshold)
+        let amSummary = DiagnosticsLogExporter.Environment.songTransitionSummary(from: defaults)
+        XCTAssertTrue(amSummary.autoMixEnabled)
+        XCTAssertEqual(amSummary.transition, "automix:relaxed")
 
         let fileURL = try await DiagnosticsLogExporter.writeTemporaryReport(
             window: 60, limit: 50, environment: env, directory: root

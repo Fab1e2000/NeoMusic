@@ -453,6 +453,7 @@ private struct AccountDiagnosticsExportRow: View {
         case .unverified: "unverified"
         case .requiresLogin: "requires_login"
         }
+        let transitionSummary = DiagnosticsLogExporter.Environment.songTransitionSummary(from: .standard)
         return DiagnosticsLogExporter.Environment(
             appVersion: Bundle.main.neoMusicShortVersion,
             buildNumber: buildNumber,
@@ -467,7 +468,8 @@ private struct AccountDiagnosticsExportRow: View {
             downloadQuality: account.downloads?.quality.rawValue,
             downloadAllowsCellular: account.downloads?.allowsCellular,
             immersiveMode: UserDefaults.standard.bool(forKey: AppDefaultsKey.immersiveModeEnabled),
-            autoMixEnabled: UserDefaults.standard.bool(forKey: AppDefaultsKey.autoMixEnabled)
+            autoMixEnabled: transitionSummary.autoMixEnabled,
+            songTransition: transitionSummary.transition
         )
     }
 }

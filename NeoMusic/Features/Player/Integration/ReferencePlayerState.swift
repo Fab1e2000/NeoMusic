@@ -24,6 +24,7 @@ import FrontAMPlayer
     var isLoading: Bool { model.isLoading }
     var issue: String? { model.errorMessage }
     var isCrossfadeEnabled: Bool { model.isCrossfadeEnabled }
+    var crossfadeAccessibilityLabel: String { model.songTransitionAccessibilityLabel }
     var canAutomaticallyContinue: Bool { model.canAutomaticallyContinue }
     var isAutomaticContinuationEnabled: Bool { model.autoplaySelected }
     var autoplaySubtitle: String {

@@ -28,11 +28,36 @@ enum DiagnosticsLogExporter {
         let downloadAllowsCellular: Bool?
         let immersiveMode: Bool
         let autoMixEnabled: Bool
+        let songTransition: String
+
+        static func songTransitionSummary(from defaults: UserDefaults) -> (autoMixEnabled: Bool, transition: String) {
+            let enabled: Bool
+            if defaults.object(forKey: AppDefaultsKey.songTransitionEnabled) != nil {
+                enabled = defaults.bool(forKey: AppDefaultsKey.songTransitionEnabled)
+            } else {
+                enabled = defaults.bool(forKey: AppDefaultsKey.autoMixEnabled)
+            }
+            guard enabled else { return (false, "off") }
+            let style = SongTransitionStyle(rawValue: defaults.string(forKey: AppDefaultsKey.songTransitionStyle) ?? "") ?? .autoMix
+            switch style {
+            case .autoMix:
+                let threshold = AutoMixThreshold(rawValue: defaults.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard
+                return (true, "automix:\(threshold.rawValue)")
+            case .crossfade:
+                let duration: Int
+                if defaults.object(forKey: AppDefaultsKey.crossfadeDuration) != nil {
+                    duration = Int(LocalPlaybackEngine.clampedCrossfadeDuration(defaults.double(forKey: AppDefaultsKey.crossfadeDuration)))
+                } else {
+                    duration = Int(LocalPlaybackEngine.defaultCrossfadeDuration)
+                }
+                return (false, "crossfade:\(duration)s")
+            }
+        }
 
         var headerLines: [String] {
             [
                 "app=\(sanitizeHeaderField(appVersion)) build=\(sanitizeHeaderField(buildNumber)) config=\(sanitizeHeaderField(buildConfiguration)) os=\(sanitizeHeaderField(osVersion)) device=\(sanitizeHeaderField(deviceModel)) idiom=\(sanitizeHeaderField(deviceIdiom))",
-                "network=\(sanitizeHeaderField(networkStatus)) account=\(sanitizeHeaderField(accountState)) immersive=\(immersiveMode) automix=\(autoMixEnabled)",
+                "network=\(sanitizeHeaderField(networkStatus)) account=\(sanitizeHeaderField(accountState)) immersive=\(immersiveMode) automix=\(autoMixEnabled) transition=\(sanitizeHeaderField(songTransition))",
                 "quality wifi=\(sanitizeHeaderField(wifiQuality ?? "none")) cellular=\(sanitizeHeaderField(cellularQuality ?? "none")) download=\(sanitizeHeaderField(downloadQuality ?? "none")) download_cellular=\(downloadAllowsCellular.map(String.init) ?? "none")"
             ]
         }

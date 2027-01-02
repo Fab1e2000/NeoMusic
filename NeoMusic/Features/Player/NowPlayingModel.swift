@@ -484,6 +484,9 @@ final class NowPlayingModel {
     var autoMixStatus: String? { audio?.autoMixStatus }
 
     var isCrossfadeEnabled: Bool { isSongTransitionEnabled }
+    var songTransitionAccessibilityLabel: String {
+        songTransitionStyle == .crossfade ? "交叉淡化" : "AutoMix 智能衔接"
+    }
     func toggleCrossfade() { isSongTransitionEnabled.toggle() }
 
     var previous: LibrarySongItem? { occurrences.indices.contains(currentIndex - 1) ? occurrences[currentIndex - 1].song : nil }
