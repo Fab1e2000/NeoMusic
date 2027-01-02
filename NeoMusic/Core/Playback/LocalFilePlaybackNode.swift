@@ -23,6 +23,8 @@
     private var isPrimingClock = false
     private var primingClockGeneration: UInt64 = 0
     private var scheduleGeneration = 0
+    private var drainEndEngineSample: AVAudioFramePosition?
+    private var audibleDrainTask: Task<Void, Never>?
     private var lastRenderedFrame: AVAudioFramePosition = 0
     private var manualStartEngineSample: AVAudioFramePosition?
     private var playerTimeOffsetFrames: AVAudioFramePosition?
@@ -143,9 +145,25 @@
         return (anchoredFrame + clampedAdvance, engineSample)
     }
 
+    private func cancelAudibleDrain() {
+        audibleDrainTask?.cancel()
+        audibleDrainTask = nil
+        drainEndEngineSample = nil
+    }
+
+    private func remainingAudibleTailSeconds(endEngineSample: AVAudioFramePosition) -> Double {
+        guard graph.engine.isInManualRenderingMode, graph.spatialOutput.isRunning else { return 0 }
+        let (currentEngine, lead): (AVAudioFramePosition, Double) = graph.withEngineLock {
+            (graph.engine.manualRenderingSampleTime, graph.bufferedLeadSeconds)
+        }
+        let engineRate = max(1, graph.engine.manualRenderingFormat.sampleRate)
+        let postEndSeconds = Double(max(0, currentEngine - endEngineSample)) / engineRate
+        return max(0, lead - postEndSeconds)
+    }
+
     var engineTime: Double? {
         guard sampleRate > 0 else { return nil }
-        if finished { return duration }
+        if finished || drainEndEngineSample != nil { return duration }
         if let pausedTime { return pausedTime }
         if graph.engine.isInManualRenderingMode {
             if let (absoluteFrame, _) = currentManualRenderPosition() {
@@ -168,6 +186,10 @@
         guard sampleRate > 0 else { return nil }
         if finished { return duration }
         if let pausedTime { return pausedTime }
+        if let drainEnd = drainEndEngineSample, let dur = duration {
+            let remaining = remainingAudibleTailSeconds(endEngineSample: drainEnd)
+            return max(audibleStart, dur - remaining)
+        }
         if graph.engine.isInManualRenderingMode {
             guard isPlayingState else { return engineTime }
             let (raw, lead): (Double, Double) = graph.withEngineLock {
@@ -262,6 +284,9 @@
     func exactEndHostTime() -> UInt64? {
         guard isPlayingState, sampleRate > 0 else { return nil }
         if graph.engine.isInManualRenderingMode {
+            if let drainEnd = drainEndEngineSample {
+                return graph.hostTime(forEngineSampleTime: drainEnd)
+            }
             guard let (playedFrames, engineSample) = currentManualRenderPosition(),
                   let anchorHostTime = graph.hostTime(forEngineSampleTime: engineSample)
             else { return nil }
@@ -290,6 +315,7 @@
     func pause(at position: Double? = nil) {
         wantsPlayback = false
         let current = position ?? currentTime
+        cancelAudibleDrain()
         scheduleGeneration &+= 1
         graph.withEngineLock {
             snapshotObservedClockLocked()
@@ -330,7 +356,8 @@
         }
         observedNodeClock = nil
         let preservedAudibleStart: Double? = (wantsPlayback && pausedTime == nil) ? audibleStart : nil
-        let position = engineTime ?? 0
+        let position = (drainEndEngineSample != nil ? currentTime : engineTime) ?? 0
+        cancelAudibleDrain()
         let frame = AVAudioFramePosition((position * sampleRate).rounded())
         scheduleFrom(frame: frame, startPlaying: wantsPlayback, preservingAudibleStart: preservedAudibleStart)
     }
@@ -339,6 +366,7 @@
 
     func suspendForGraphReconfiguration() {
         let position = currentTime ?? 0
+        cancelAudibleDrain()
         scheduleGeneration &+= 1
         if isPlayingState || isPrimingClock || hasScheduledSegments {
             graph.withEngineLock {
@@ -390,6 +418,7 @@
     }
 
     func stopAndClean() {
+        cancelAudibleDrain()
         scheduleGeneration &+= 1
         wantsPlayback = false
         isPlayingState = false
@@ -415,6 +444,7 @@
         atHostTime hostTime: UInt64? = nil,
         preservingAudibleStart: Double? = nil
     ) {
+        cancelAudibleDrain()
         scheduleGeneration &+= 1
         let generation = scheduleGeneration
         // Snapshot the live or primed bus clock before `playerNode.stop()` clears `lastRenderTime`.
@@ -608,18 +638,55 @@
         return (nil, currentEngineSample, false)
     }
 
-    private func handleSegmentCompleted(generation: Int) {
+    private func completePlayback(generation: Int) {
         guard generation == scheduleGeneration else { return }
-        // With .dataRendered in manual rendering mode, stopping the engine (e.g. configuration
-        // change) can deliver completion for the active generation; do not mark the track finished.
-        let wasActivelyPlaying = isPlayingState && graph.engine.isRunning
-        guard wasActivelyPlaying else { return }
+        cancelAudibleDrain()
         isPlayingState = false
         finished = true
         lastRenderedFrame = totalFrames
         pausedTime = duration
         wantsPlayback = false
         onEnded?()
+    }
+
+    private func handleSegmentCompleted(generation: Int) {
+        guard generation == scheduleGeneration else { return }
+        // With .dataRendered in manual rendering mode, stopping the engine (e.g. configuration
+        // change) can deliver completion for the active generation; do not mark the track finished.
+        let wasActivelyPlaying = isPlayingState && graph.engine.isRunning
+        guard wasActivelyPlaying else { return }
+        lastRenderedFrame = totalFrames
+        if graph.engine.isInManualRenderingMode, graph.spatialOutput.isRunning {
+            let (endEngineSample, lead, expectedClockGen): (AVAudioFramePosition, Double, UInt64) = graph.withEngineLock {
+                (graph.engine.manualRenderingSampleTime, graph.bufferedLeadSeconds, graph.clockGeneration)
+            }
+            if lead > 0.015 {
+                cancelAudibleDrain()
+                drainEndEngineSample = endEngineSample
+                let deadline = ContinuousClock.now + .seconds(min(1.2, lead + 0.35))
+                audibleDrainTask = Task { @PlaybackAudioActor [weak self] in
+                    while !Task.isCancelled {
+                        guard let self,
+                              generation == self.scheduleGeneration,
+                              self.isPlayingState,
+                              self.graph.clockGeneration == expectedClockGen else { return }
+                        let remaining = self.remainingAudibleTailSeconds(endEngineSample: endEngineSample)
+                        if remaining <= 0.008 || ContinuousClock.now >= deadline {
+                            self.completePlayback(generation: generation)
+                            return
+                        }
+                        let sleepSeconds = min(0.025, max(0.008, remaining * 0.5))
+                        do {
+                            try await Task.sleep(for: .milliseconds(Int((sleepSeconds * 1000).rounded())))
+                        } catch {
+                            return
+                        }
+                    }
+                }
+                return
+            }
+        }
+        completePlayback(generation: generation)
     }
 
     nonisolated private static func makeCompletionHandler(

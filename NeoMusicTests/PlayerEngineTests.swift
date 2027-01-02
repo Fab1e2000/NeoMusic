@@ -1030,8 +1030,14 @@ import XCTest
                 // Resuming playback on the freshly rebuilt graph must advance cleanly without errors.
                 backend.play(generation: 1, sequence: 5)
                 let posAfterResume = backend.player.currentPlaybackTime
-                try await Task.sleep(for: .milliseconds(220))
-                let posLater = backend.player.currentPlaybackTime
+                var posLater = posAfterResume
+                for _ in 0..<40 {
+                    try await Task.sleep(for: .milliseconds(15))
+                    posLater = backend.player.currentPlaybackTime
+                    if let posAfterResume, let posLater, posLater > posAfterResume + 0.05 {
+                        break
+                    }
+                }
                 let healthyPlayback = backend.isPlaying && backend.player.error == nil
 
                 return (

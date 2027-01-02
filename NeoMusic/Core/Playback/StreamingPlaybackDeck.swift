@@ -26,6 +26,7 @@ import Foundation
 
     var hasFinishedPlayback: Bool {
         if let localNode { return localNode.hasFinishedPlayback }
+        if streamDrainState != nil { return false }
         return finishedPosition != nil || (audio?.hasReachedEOF == true && audio?.state == .stopped)
     }
 
@@ -40,6 +41,8 @@ import Foundation
     private var currentSeekAnchor: Double = 0
     private var wantsPlayback = false
     private var finishedPosition: Double?
+    private var streamDrainState: (finalProgress: Double, endEngineSample: AVAudioFramePosition, clockGeneration: UInt64)?
+    private var streamDrainTask: Task<Void, Never>?
     private var readiness: [UUID: CheckedContinuation<Void, Error>] = [:]
     var volume: Float = 1 {
         didSet {
@@ -54,15 +57,35 @@ import Foundation
         super.init()
     }
 
+    private func cancelStreamDrain() {
+        streamDrainTask?.cancel()
+        streamDrainTask = nil
+        streamDrainState = nil
+    }
+
+    private func remainingStreamAudibleTailSeconds(endEngineSample: AVAudioFramePosition, clockGeneration: UInt64) -> Double {
+        guard graph.engine.isInManualRenderingMode,
+              graph.spatialOutput.isRunning,
+              graph.clockGeneration == clockGeneration else { return 0 }
+        let (currentEngine, lead): (AVAudioFramePosition, Double) = graph.withEngineLock {
+            (graph.engine.manualRenderingSampleTime, graph.bufferedLeadSeconds)
+        }
+        let engineRate = max(1, graph.engine.manualRenderingFormat.sampleRate)
+        let postEndSeconds = Double(max(0, currentEngine - endEngineSample)) / engineRate
+        return max(0, lead - postEndSeconds)
+    }
+
     var rate: Float {
         guard wantsPlayback, graph.engine.isRunning, !isLoading, error == nil else { return 0 }
         if let localNode { return localNode.isPlaying ? 1 : 0 }
+        if streamDrainState != nil { return 1 }
         return audio?.state == .playing ? 1 : 0
     }
 
     var enginePlaybackTime: Double? {
         if let localNode { return localNode.engineTime }
         guard !isLoading else { return nil }
+        if let drain = streamDrainState { return drain.finalProgress }
         return finishedPosition ?? audio?.progress
     }
 
@@ -70,6 +93,13 @@ import Foundation
         if let localNode { return localNode.currentTime }
         if let pausedPosition { return pausedPosition }
         guard !isLoading else { return nil }
+        if let drain = streamDrainState {
+            let remaining = remainingStreamAudibleTailSeconds(
+                endEngineSample: drain.endEngineSample,
+                clockGeneration: drain.clockGeneration
+            )
+            return max(currentSeekAnchor, drain.finalProgress - remaining)
+        }
         if let finishedPosition { return finishedPosition }
         // Decoder state can change before the renderer drains or stops.
         guard wantsPlayback else { return audio.map { max(currentSeekAnchor, $0.progress) } }
@@ -124,11 +154,20 @@ import Foundation
             guard let dur = localNode.duration, let cur = localNode.currentTime else { return nil }
             return max(0, dur - cur)
         }
+        if let drain = streamDrainState {
+            return remainingStreamAudibleTailSeconds(
+                endEngineSample: drain.endEngineSample,
+                clockGeneration: drain.clockGeneration
+            )
+        }
         return audio?.exactRemainingDuration
     }
 
     func exactEndHostTime() -> UInt64? {
         if let localNode { return localNode.exactEndHostTime() }
+        if let drain = streamDrainState, drain.clockGeneration == graph.clockGeneration {
+            return graph.hostTime(forEngineSampleTime: drain.endEngineSample)
+        }
         guard rate > 0, let audio else { return nil }
         if let exact = audio.exactEndHostTime { return exact }
         if let estimated = audio.estimatedEndHostTime { return estimated }
@@ -514,6 +553,7 @@ import Foundation
                 pausedPosition = currentPlaybackTime
             }
         }
+        cancelStreamDrain()
         wantsPlayback = false
         renderGate?.deactivate()
         if let localNode {
@@ -531,6 +571,7 @@ import Foundation
 
     func seek(to seconds: Double, scheduledHostTime: UInt64 = 0) {
         guard itemID != nil else { return }
+        cancelStreamDrain()
         pausedPosition = nil
         seekCount += 1
         operation = "seek"
@@ -600,6 +641,7 @@ import Foundation
         }
         stagedNode.onFailure = { [weak self] error in self?.failPreparation(error) }
         renderGate?.deactivate()
+        cancelStreamDrain()
         self.stagedNode = nil
         localNode = stagedNode
         usesAutoMixFile = true
@@ -643,6 +685,7 @@ import Foundation
     var streamRenderSampleRate: Double? { audio?.renderAudioFormat.sampleRate }
 
     func clear() {
+        cancelStreamDrain()
         preparation?.cancel(); preparation = nil
         finishReadiness(.failure(CancellationError()))
         effects?.silence()
@@ -733,6 +776,9 @@ import Foundation
             guard player.state == .buffering else { return }
             if wantsPlayback || player.isSeeking { isLoading = true }
         default:
+            if newState == .stopped, player.hasReachedEOF, wantsPlayback {
+                return
+            }
             break
         }
         onChange?()
@@ -740,10 +786,54 @@ import Foundation
 
     private func handleDidFinishPlaying(progress: Double) {
         guard !usesAutoMixFile else { return }
-        finishedPosition = progress
         isLoading = false
-        wantsPlayback = false
         finishReadiness(.success(()))
+        if wantsPlayback,
+           graph.engine.isInManualRenderingMode,
+           graph.spatialOutput.isRunning {
+            let (endEngineSample, lead, clockGen): (AVAudioFramePosition, Double, UInt64) = graph.withEngineLock {
+                (graph.engine.manualRenderingSampleTime, graph.bufferedLeadSeconds, graph.clockGeneration)
+            }
+            if lead > 0.015 {
+                cancelStreamDrain()
+                let identity = itemID
+                streamDrainState = (finalProgress: progress, endEngineSample: endEngineSample, clockGeneration: clockGen)
+                let deadline = ContinuousClock.now + .seconds(min(1.2, lead + 0.35))
+                streamDrainTask = Task { @PlaybackAudioActor [weak self] in
+                    while !Task.isCancelled {
+                        guard let self,
+                              self.itemID == identity,
+                              !self.usesAutoMixFile,
+                              self.wantsPlayback,
+                              let activeDrain = self.streamDrainState,
+                              activeDrain.clockGeneration == self.graph.clockGeneration else { return }
+                        let remaining = self.remainingStreamAudibleTailSeconds(
+                            endEngineSample: activeDrain.endEngineSample,
+                            clockGeneration: activeDrain.clockGeneration
+                        )
+                        if remaining <= 0.008 || ContinuousClock.now >= deadline {
+                            self.streamDrainTask = nil
+                            self.streamDrainState = nil
+                            self.finishedPosition = progress
+                            self.wantsPlayback = false
+                            self.onChange?()
+                            self.onEnded?()
+                            return
+                        }
+                        let sleepSeconds = min(0.025, max(0.008, remaining * 0.5))
+                        do {
+                            try await Task.sleep(for: .milliseconds(Int((sleepSeconds * 1000).rounded())))
+                        } catch {
+                            return
+                        }
+                    }
+                }
+                return
+            }
+        }
+        cancelStreamDrain()
+        finishedPosition = progress
+        wantsPlayback = false
         onChange?()
         onEnded?()
     }

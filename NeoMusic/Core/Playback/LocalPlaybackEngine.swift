@@ -432,7 +432,8 @@ struct PlaybackResource: Sendable {
         isPlaybackConfirmed = rate > 0
         let predicted = timelineAnchor.elapsed(at: snapshot.hostTimestamp)
         let diffMs = (rawElapsed - predicted) * 1000
-        if !previousLoading, !isLoading, playRequested, isPlaying, (diffMs < -20 || diffMs > 250) {
+        if !previousLoading, !isLoading, playRequested, isPlaying,
+           (diffMs > 250 || diffMs < -2000 || (!awaitingClockCatchUp && diffMs < -20)) {
             AppLogger.playback.notice("clock.jump prev=\(predicted) next=\(rawElapsed) diff_ms=\(diffMs) seq=\(snapshot.sequence) rate=\(rate) catchup=\(self.awaitingClockCatchUp)")
         }
 

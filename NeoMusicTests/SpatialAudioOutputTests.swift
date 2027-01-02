@@ -2340,6 +2340,7 @@ extension SpatialAudioOutputTests {
             }
             let sawGaplessArmed = backend.transitionPhase.isGaplessArmed
             let armedStartBefore = backend.transitionPhase.gaplessStart
+            let incomingSeekCountBefore = backend.incoming.seekCount
             let clockGenBefore = backend.graph.clockGeneration
             guard sawGaplessArmed, armedStartBefore != nil else {
                 return (false, false, false, false, false, nil)
@@ -2351,8 +2352,10 @@ extension SpatialAudioOutputTests {
             for _ in 0..<100 where backend.graph.clockGeneration == clockGenBefore {
                 try await Task.sleep(for: .milliseconds(10))
             }
+            // Exact queue continuity can re-arm to the same physical end hostTime tick;
+            // `cancelGapless()` deterministically rewinds `incoming` (`seekCount > incomingSeekCountBefore`).
             let clearedStaleArm = backend.graph.clockGeneration != clockGenBefore
-                && backend.transitionPhase.gaplessStart != armedStartBefore
+                && backend.incoming.seekCount > incomingSeekCountBefore
             let holdIdleAfterRouteChange = backend.outputHoldState.isIdle
             let replacementIdleAfterRouteChange = backend.deckReplacementState.isIdle
 
@@ -2806,7 +2809,7 @@ extension SpatialAudioOutputTests {
             XCTAssertEqual(result.5, 96_000, "Promoted deck must remain 96 kHz LocalFilePlaybackNode")
             let postStart = try XCTUnwrap(result.6)
             let postLater = try XCTUnwrap(result.7)
-            XCTAssertGreaterThan(postStart, 1.5, "Promoted 96 kHz local deck must continue from post-blend position (incomingStartTime + blend)")
+            XCTAssertGreaterThan(postStart, 1.3, "Promoted 96 kHz local deck must continue from post-blend audible position (incomingStartTime + blend - lead)")
             XCTAssertGreaterThan(postLater, postStart + 0.05, "Promoted 96 kHz local deck must keep advancing cleanly")
             XCTAssertEqual(result.8, 1.0, accuracy: 0.01, "Promoted incoming deck must settle back to 1.0x rate")
             XCTAssertTrue(result.9, "TransitionPhase must return to idle")
@@ -3338,5 +3341,408 @@ extension SpatialAudioOutputTests {
         }
         XCTAssertLessThan(result.4, 0.08,
                           "Playback clock must advance monotonically across mixed-rate gapless transitions without backward jump (max regression \(result.4)s)")
+    }
+
+    func testAutoMixPreparedNon48kIncomingTracksKeepExactBeatStartAfterLongOutgoingPlay() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let outgoing441 = try makeToneWAV(in: dir, name: "am_prep_out_441.wav", seconds: 40.0, channels: 2, sampleRate: 44_100, amplitude: 0.4)
+        let incoming441 = try makeToneWAV(in: dir, name: "am_prep_in_441.wav", seconds: 10.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+        let incoming96k = try makeToneWAV(in: dir, name: "am_prep_in_96k.wav", seconds: 10.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+
+        // Subcase A: 44.1 kHz incoming track prepared at t = 0 while outgoing plays ~32s with AutoMix ON.
+        // Must NOT stall in ~2.8s of dead silence when scheduled +0.5s ahead at AutoMix handoff.
+        let subA = try await Task { @PlaybackAudioActor () -> (Float, Double, Float, Double) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let fileOut = try AVAudioFile(forReading: outgoing441)
+            let fileIn = try AVAudioFile(forReading: incoming441)
+            let nodeOut = try LocalFilePlaybackNode(file: fileOut, graph: graph, volume: 1, initialPosition: 0)
+            let nodeIn = try LocalFilePlaybackNode(file: fileIn, graph: graph, volume: 1, initialPosition: 0.48)
+            nodeOut.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<3000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            nodeOut.volume = 0
+            nodeOut.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            nodeIn.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            var beforePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            beforePeak = max(beforePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let beforeTime = nodeIn.engineTime ?? -1
+
+            var afterPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            afterPeak = max(afterPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = nodeIn.engineTime ?? -1
+            nodeIn.stopAndClean()
+            nodeOut.stopAndClean()
+            return (beforePeak, beforeTime, afterPeak, afterTime)
+        }.value
+
+        XCTAssertLessThan(subA.0, 0.02, "Prepared 44.1kHz AutoMix incoming track must stay silent before scheduled start")
+        XCTAssertEqual(subA.1, 0.48, accuracy: 0.02, "Prepared 44.1kHz AutoMix incoming track must hold at 0.48s before start")
+        XCTAssertGreaterThan(subA.2, 0.05,
+                             "Prepared 44.1kHz AutoMix incoming track must output audio right after +0.5s instead of stalling in multi-second silence")
+        XCTAssertEqual(subA.3, 0.64, accuracy: 0.08,
+                       "Prepared 44.1kHz AutoMix incoming track clock must advance from 0.48s (observed \(subA.3)s)")
+
+        // Subcase B: 96 kHz Hi-Res incoming track prepared at t = 0 while outgoing plays ~4s with AutoMix ON.
+        // Must NOT start early during the +0.5s pre-beat arm window.
+        let subB = try await Task { @PlaybackAudioActor () -> (Float, Double, Float, Double) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let fileOut = try AVAudioFile(forReading: outgoing441)
+            let fileIn96 = try AVAudioFile(forReading: incoming96k)
+            let nodeOut = try LocalFilePlaybackNode(file: fileOut, graph: graph, volume: 1, initialPosition: 0)
+            let nodeIn96 = try LocalFilePlaybackNode(file: fileIn96, graph: graph, volume: 1, initialPosition: 0.48)
+            nodeOut.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<380 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            nodeOut.volume = 0
+            nodeOut.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            nodeIn96.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            var beforePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            beforePeak = max(beforePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let beforeTime = nodeIn96.engineTime ?? -1
+
+            var afterPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            afterPeak = max(afterPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = nodeIn96.engineTime ?? -1
+            nodeIn96.stopAndClean()
+            nodeOut.stopAndClean()
+            return (beforePeak, beforeTime, afterPeak, afterTime)
+        }.value
+
+        XCTAssertLessThan(subB.0, 0.02,
+                          "Prepared 96kHz AutoMix incoming track must NOT jump in early before its scheduled beat start")
+        XCTAssertEqual(subB.1, 0.48, accuracy: 0.02, "Prepared 96kHz AutoMix incoming track must hold at 0.48s before start")
+        XCTAssertGreaterThan(subB.2, 0.05, "Prepared 96kHz AutoMix incoming track must output audio after scheduled start")
+        XCTAssertEqual(subB.3, 0.64, accuracy: 0.08,
+                       "Prepared 96kHz AutoMix incoming track clock must advance from 0.48s (observed \(subB.3)s)")
+
+        // Subcase C: Recycled AutoMix slot + tempo-stretched incoming start (pitch.rate = 0.86 / 1.14) AND
+        // staged AutoMix file (44.1 kHz on slot.inlet Bus 1 alongside 48 kHz sourceNode on Bus 0) after 32s playback.
+        let subC = try await Task { @PlaybackAudioActor () -> (Float, Double, Float, Double) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 28,
+                incomingStartTime: 0.48,
+                duration: 8,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 0.86,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .crossfade,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+
+            // Track 1 plays on Slot 0 with tempo stretch, then releases Slot 0.
+            let file1 = try AVAudioFile(forReading: outgoing441)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            node1.effects?.prepareForTransition(plan, deck: .incoming)
+            node1.effects?.apply(plan, deck: .incoming, progress: 0.3)
+            node1.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1500 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            node1.stopAndClean()
+
+            // Track 2 plays on Slot 1 while Slot 0 hosts a 48kHz sourceNode (online stream) + staged 44.1kHz LocalFilePlaybackNode!
+            let file2 = try AVAudioFile(forReading: outgoing441)
+            let node2 = try LocalFilePlaybackNode(file: file2, graph: graph, volume: 1, initialPosition: 0)
+            let format48 = graph.engine.manualRenderingFormat
+            let dummySource = AVAudioSourceNode(format: format48) { _, _, frameCount, outputData in
+                let abl = UnsafeMutableAudioBufferListPointer(outputData)
+                for idx in 0..<abl.count {
+                    if let ptr = abl[idx].mData { memset(ptr, 0, Int(abl[idx].mDataByteSize)) }
+                }
+                _ = frameCount
+                return noErr
+            }
+            let sharedEffects = try XCTUnwrap(try graph.attachPlaybackNode(dummySource, format: format48, volume: 1))
+            let fileStaged = try AVAudioFile(forReading: incoming441)
+            let stagedNode = try LocalFilePlaybackNode(file: fileStaged, graph: graph, volume: 1, initialPosition: 0.48, sharedEffects: sharedEffects)
+
+            node2.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<2000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            node2.volume = 0
+            node2.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            // Replicate updateAutoMix arming sequence: prepareForTransition -> apply(progress: 0) -> play(atHostTime:)
+            sharedEffects.prepareForTransition(plan, deck: .incoming)
+            sharedEffects.apply(plan, deck: .incoming, progress: 0.5) // non-zero gain mid-ramp so audible PCM can pass
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            stagedNode.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            var beforePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            beforePeak = max(beforePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let beforeTime = stagedNode.engineTime ?? -1
+
+            var afterPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            afterPeak = max(afterPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = stagedNode.engineTime ?? -1
+            stagedNode.stopAndClean()
+            graph.detach(dummySource)
+            graph.releaseAutoMix(dummySource)
+            node2.stopAndClean()
+            return (beforePeak, beforeTime, afterPeak, afterTime)
+        }.value
+
+        XCTAssertLessThan(subC.0, 0.02, "Staged 44.1kHz AutoMix node alongside 48kHz sourceNode must stay silent before start")
+        XCTAssertEqual(subC.1, 0.48, accuracy: 0.02, "Staged 44.1kHz AutoMix node must hold at 0.48s before start")
+        XCTAssertGreaterThan(subC.2, 0.03,
+                             "Staged 44.1kHz AutoMix node alongside 48kHz sourceNode must output audio right after +0.5s")
+        XCTAssertEqual(subC.3, 0.62, accuracy: 0.09,
+                       "Staged 44.1kHz AutoMix node clock must advance cleanly at stretched rate (observed \(subC.3)s)")
+    }
+
+    func testUnpreparedTrackCompletionPlaysFullAudibleTailBeforeFiringOnFinished() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song1 = try makeToneWAV(in: dir, name: "tail_cutoff_1.wav", seconds: 1.40, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+        let song2 = try makeToneWAV(in: dir, name: "tail_cutoff_2.wav", seconds: 1.00, channels: 2, sampleRate: 48_000, amplitude: 0.35)
+
+        // Part A: Local/cached file without preloaded `next` (e.g. Autoplay continuation or weak-network online next)
+        // immediately loads `song2` inside `onFinished`. Must NOT chop off the last ~0.55s of `song1` or jump +550ms!
+        do {
+            let backend = PlaybackAudioBackend()
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+
+            var confirmedAt: TimeInterval?
+            var finishedAt: TimeInterval?
+            var loadedFollowUp = false
+            engine.onStateChange = {
+                if confirmedAt == nil, engine.isPlaybackConfirmed {
+                    confirmedAt = ProcessInfo.processInfo.systemUptime
+                }
+            }
+            engine.onFinished = {
+                finishedAt = ProcessInfo.processInfo.systemUptime
+                // Mirrors NowPlayingModel.onFinished immediately loading an unprepared next song (flushing spatial output).
+                engine.load(url: song2, autoplay: true)
+                loadedFollowUp = true
+            }
+
+            engine.load(url: song1, autoplay: true)
+            for _ in 0..<250 where !loadedFollowUp {
+                if confirmedAt == nil, engine.isPlaybackConfirmed {
+                    confirmedAt = ProcessInfo.processInfo.systemUptime
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            XCTAssertTrue(loadedFollowUp, "Outgoing local song must complete and trigger follow-up load")
+            let audibleSpan = (finishedAt ?? 0) - (confirmedAt ?? 0)
+            XCTAssertGreaterThanOrEqual(audibleSpan, 1.28,
+                                        "Local 1.40s song must audibly play its full tail before onFinished flushes output (only played \(audibleSpan)s, chopping \(1.40 - audibleSpan)s)")
+        }
+
+        // Part B: Online HTTP stream (`FFmpegStreamPlayer`) without preloaded `next` must also play its full audible tail.
+        do {
+            let (server, base) = try await serveAudio(song1)
+            defer { server.cancel() }
+            let streamURL = base.appendingPathComponent("tail_stream_1.wav")
+
+            let backend = PlaybackAudioBackend()
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+
+            var confirmedAt: TimeInterval?
+            var finishedAt: TimeInterval?
+            var loadedFollowUp = false
+            engine.onStateChange = {
+                if confirmedAt == nil, engine.isPlaybackConfirmed {
+                    confirmedAt = ProcessInfo.processInfo.systemUptime
+                }
+            }
+            engine.onFinished = {
+                finishedAt = ProcessInfo.processInfo.systemUptime
+                engine.load(url: song2, autoplay: true)
+                loadedFollowUp = true
+            }
+
+            engine.load(url: streamURL, autoplay: true)
+            for _ in 0..<300 where !loadedFollowUp {
+                if confirmedAt == nil, engine.isPlaybackConfirmed {
+                    confirmedAt = ProcessInfo.processInfo.systemUptime
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            XCTAssertTrue(loadedFollowUp, "Outgoing HTTP stream must complete and trigger follow-up load")
+            let audibleSpan = (finishedAt ?? 0) - (confirmedAt ?? 0)
+            XCTAssertGreaterThanOrEqual(audibleSpan, 1.28,
+                                        "Streamed 1.40s song must audibly play its full tail before onFinished flushes output (only played \(audibleSpan)s, chopping \(1.40 - audibleSpan)s)")
+        }
+
+        // Part C: Mid-tail-drain pause and seek backward (after render head hit EOF, while final ~0.4s is still audible)
+        // must cancel premature completion, preserve audible pause position (< 1.35s), and finish only after seeked replay.
+        do {
+            let backend = PlaybackAudioBackend()
+            let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+            defer { engine.shutdown() }
+
+            var finishEvents = 0
+            engine.onFinished = { finishEvents += 1 }
+            engine.load(url: song1, autoplay: true)
+
+            // Wait until render head reaches 1.40s EOF while audible time is still ~0.85..1.15s (inside tail drain).
+            var enteredTailDrain = false
+            for _ in 0..<200 {
+                let state = await Task { @PlaybackAudioActor () -> (Double, Double) in
+                    (backend.player.enginePlaybackTime ?? 0, backend.player.currentPlaybackTime ?? 0)
+                }.value
+                if state.0 >= 1.39, state.1 > 0.5, state.1 < 1.25 {
+                    enteredTailDrain = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(enteredTailDrain, "Expected track to enter audible tail drain window before end")
+
+            engine.pause()
+            try await Task.sleep(for: .milliseconds(120))
+            XCTAssertEqual(finishEvents, 0, "Pausing inside audible tail drain must cancel completion callback")
+            XCTAssertLessThan(engine.elapsed, 1.35, "Pausing inside audible tail drain must hold audible position rather than snapping to EOF")
+
+            engine.seek(to: 0.90)
+            engine.play()
+            for _ in 0..<150 where finishEvents == 0 {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertEqual(finishEvents, 1, "Resuming after seek out of tail drain must complete cleanly once")
+        }
     }
 }
