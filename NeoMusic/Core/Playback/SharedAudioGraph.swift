@@ -99,6 +99,10 @@
     private nonisolated let renderState: RenderPumpState
     nonisolated let spatialOutput: SpatialAudioOutputRenderer
     private var tapInstalled = false
+    private struct WeakStandbyClockNode {
+        weak var node: LocalFilePlaybackNode?
+    }
+    private var standbyClockNodes: [WeakStandbyClockNode] = []
     private let connectPlaybackNode: @PlaybackAudioActor @Sendable (AVAudioEngine, AVAudioNode, AVAudioNode, AVAudioFormat?) throws -> Void
     private let startEngine: @PlaybackAudioActor @Sendable (AVAudioEngine) throws -> Void
     private let hardwareSampleRateOverride: (@PlaybackAudioActor @Sendable (AVAudioEngine) -> Double)?
@@ -550,6 +554,22 @@
         try startOutputIfNeeded(didStartEngine: ensureEngineRunning())
     }
 
+    func registerStandbyClockNode(_ node: LocalFilePlaybackNode) {
+        standbyClockNodes.removeAll { $0.node == nil || $0.node === node }
+        standbyClockNodes.append(WeakStandbyClockNode(node: node))
+    }
+
+    func unregisterStandbyClockNode(_ node: LocalFilePlaybackNode) {
+        standbyClockNodes.removeAll { $0.node == nil || $0.node === node }
+    }
+
+    private func primeStandbyClockNodes() {
+        standbyClockNodes.removeAll { $0.node == nil }
+        for entry in standbyClockNodes {
+            entry.node?.primeClockIfNeeded()
+        }
+    }
+
     @discardableResult
     func ensureEngineRunning() throws -> Bool {
         var didStartEngine = false
@@ -558,6 +578,9 @@
             didStartEngine = true
         }
         installTapIfNeeded()
+        if didStartEngine {
+            primeStandbyClockNodes()
+        }
         return didStartEngine
     }
 

@@ -287,6 +287,14 @@ extension PlaybackAudioBackend {
             remaining = nil
         }
         guard let remaining, remaining <= 1.5 else { return }
+        if graph.engine.isInManualRenderingMode,
+           let incomingLocal = incoming.localNode,
+           incomingLocal.effects == nil,
+           abs(incomingLocal.sampleRate - SharedAudioGraph.manualRenderSampleRate) >= 1,
+           !incomingLocal.hasObservedManualRenderClock,
+           remaining > 0.08 {
+            return
+        }
         if player.localNode == nil, !player.hasExactEndHostTime {
             if incoming.localNode != nil || remaining > 0.4 {
                 return

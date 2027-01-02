@@ -2910,4 +2910,433 @@ extension SpatialAudioOutputTests {
             XCTAssertTrue(result.11, "DeckReplacementState must remain idle")
         }
     }
+
+    func testRecycledBusCrossSampleRateGaplessAndImmediateStartKeepExactTimingAndClock() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song48kA = try makeToneWAV(in: dir, name: "gap_recycle_1_48k.wav", seconds: 40.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+        let song48kB = try makeToneWAV(in: dir, name: "gap_recycle_2_48k.wav", seconds: 40.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+        let song441 = try makeToneWAV(in: dir, name: "gap_recycle_3_441.wav", seconds: 8.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+        let song96k = try makeToneWAV(in: dir, name: "gap_recycle_4_96k.wav", seconds: 8.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+
+        // Case 1 (User diagnostics exact scenario, transitions OFF):
+        // Song 1 (48 kHz) plays ~32s on Bus 0 -> Song 2 (48 kHz) plays on Bus 1 -> Song 3 (44.1 kHz) prepares on recycled Bus 0
+        // alongside active 48 kHz Song 2, then is scheduled +0.5s ahead by Gapless.
+        let case1 = try await Task { @PlaybackAudioActor () -> (Float, Double, Float, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let file1 = try AVAudioFile(forReading: song48kA)
+            let file2 = try AVAudioFile(forReading: song48kB)
+            let file3 = try AVAudioFile(forReading: song441)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            let node2 = try LocalFilePlaybackNode(file: file2, graph: graph, volume: 1, initialPosition: 0)
+            node1.play()
+            graph.stopOutput()
+
+            try graph.withEngineLock {
+                for _ in 0..<3000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            node1.stopAndClean()
+            node2.play()
+            graph.stopOutput()
+            let node3 = try LocalFilePlaybackNode(file: file3, graph: graph, volume: 1, initialPosition: 0)
+
+            try graph.withEngineLock {
+                for _ in 0..<140 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            // Silence node2 and flush mixer ramp before measuring node3's pre-start window.
+            node2.volume = 0
+            node2.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            node3.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            var beforePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            beforePeak = max(beforePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let beforeTime = node3.engineTime ?? -1
+
+            var afterPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            afterPeak = max(afterPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = node3.engineTime ?? -1
+            node3.stopAndClean()
+            node2.stopAndClean()
+            return (beforePeak, beforeTime, afterPeak, afterTime)
+        }.value
+
+        XCTAssertLessThan(case1.0, 0.001,
+                          "Song 3 (44.1kHz) on recycled 48kHz bus must not start early and overlap Song 2 when transitions are off")
+        XCTAssertEqual(case1.1, 0.0, accuracy: 0.01,
+                       "Song 3 must remain at 0.0s before its scheduled gapless start time (observed \(case1.1)s)")
+        XCTAssertGreaterThan(case1.2, 0.1,
+                             "Song 3 must start rendering audible PCM once the gapless boundary passes")
+        XCTAssertEqual(case1.3, 0.16, accuracy: 0.05,
+                       "Song 3 clock must advance from 0s without +2.8s recycled-bus drift (observed \(case1.3)s)")
+
+        // Case 2: 96 kHz Hi-Res Gapless future schedule after sitting prepared for ~2s must NOT start early or jump +2s ahead.
+        let case2 = try await Task { @PlaybackAudioActor () -> (Float, Double, Float, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let file1 = try AVAudioFile(forReading: song48kA)
+            let file96 = try AVAudioFile(forReading: song96k)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            let node96 = try LocalFilePlaybackNode(file: file96, graph: graph, volume: 1, initialPosition: 0)
+            node1.play()
+            graph.stopOutput()
+
+            // While Song 1 plays ~4s, prepared 96kHz bus ticks at 96kHz while currentEngineSample ticks at 48kHz.
+            try graph.withEngineLock {
+                for _ in 0..<380 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            node1.volume = 0
+            node1.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            node96.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            var beforePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            beforePeak = max(beforePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let beforeTime = node96.engineTime ?? -1
+
+            var afterPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            afterPeak = max(afterPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = node96.engineTime ?? -1
+            node96.stopAndClean()
+            node1.stopAndClean()
+            return (beforePeak, beforeTime, afterPeak, afterTime)
+        }.value
+
+        XCTAssertLessThan(case2.0, 0.001,
+                          "96kHz Hi-Res incoming track must remain silent before its scheduled gapless start")
+        XCTAssertEqual(case2.1, 0.0, accuracy: 0.01,
+                       "96kHz Hi-Res incoming track must stay at 0.0s before scheduled start (observed \(case2.1)s)")
+        XCTAssertGreaterThan(case2.2, 0.1,
+                             "96kHz Hi-Res incoming track must output audio after scheduled start")
+        XCTAssertEqual(case2.3, 0.16, accuracy: 0.05,
+                       "96kHz Hi-Res incoming track clock must advance from 0s without multi-second jump (observed \(case2.3)s)")
+
+        // Case 3: Zero-slice immediate start of 96 kHz Hi-Res on a recycled 44.1 kHz bus + long 44.1 kHz tail seek.
+        let long441 = try makeToneWAV(in: dir, name: "gap_long_120s_441.wav", seconds: 120.0, channels: 2, sampleRate: 44_100, amplitude: 0.35)
+        let (zeroSlice96Peak, zeroSlice96Time, expected96Time, longSeekTime, expectedLongTime) = try await Task { @PlaybackAudioActor () -> (Float, Double, Double, Double, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let fileLong = try AVAudioFile(forReading: long441)
+            let nodeLong = try LocalFilePlaybackNode(file: fileLong, graph: graph, volume: 1, initialPosition: 0)
+            nodeLong.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<2500 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            // Seek near the end of the 2-minute 44.1kHz track and verify calibrated tail clock.
+            let seekStartSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            nodeLong.seek(to: 118.5)
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            let seekEndSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let tailTime = nodeLong.engineTime ?? -1
+            let expectedTail = 118.5 + Double(seekEndSample - seekStartSample) / 48_000.0
+            nodeLong.stopAndClean()
+
+            // Immediately create and start a 96kHz track with 0 slices elapsed since init.
+            let file96 = try AVAudioFile(forReading: song96k)
+            let node96 = try LocalFilePlaybackNode(file: file96, graph: graph, volume: 1, initialPosition: 0.5)
+            let start96Sample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node96.play()
+            graph.stopOutput()
+            var peak96: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<6 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak96 = max(peak96, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let end96Sample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let time96 = node96.engineTime ?? -1
+            let expected96 = 0.5 + Double(end96Sample - start96Sample) / 48_000.0
+            node96.stopAndClean()
+            return (peak96, time96, expected96, tailTime, expectedTail)
+        }.value
+
+        XCTAssertEqual(longSeekTime, expectedLongTime, accuracy: 0.03,
+                       "Long 44.1kHz track seek near tail must stay calibrated (observed \(longSeekTime)s vs \(expectedLongTime)s)")
+        XCTAssertGreaterThan(zeroSlice96Peak, 0.1,
+                             "Zero-slice 96kHz immediate start on recycled 44.1kHz bus must output audio on slice 1")
+        XCTAssertEqual(zeroSlice96Time, expected96Time, accuracy: 0.03,
+                       "Zero-slice 96kHz immediate start clock must advance cleanly from 0.5s (observed \(zeroSlice96Time)s vs \(expected96Time)s)")
+    }
+
+    func testMixedSampleRateGaplessChainWithUltraShortSilentEdgesAndMidArmedInterruptions() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makePaddedWAV(name: String, sampleRate: UInt32, leadSilence: Double, toneSeconds: Double, tailSilence: Double) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            let leadFrames = Int((leadSilence * Double(sampleRate)).rounded())
+            let toneFrames = Int((toneSeconds * Double(sampleRate)).rounded())
+            let tailFrames = Int((tailSilence * Double(sampleRate)).rounded())
+            let totalFrames = leadFrames + toneFrames + tailFrames
+            let channels = 2
+            let blockAlign = channels * 2
+            let dataBytes = UInt32(totalFrames * blockAlign)
+            var data = Data(capacity: 44 + Int(dataBytes))
+            data.append(Data("RIFF".utf8))
+            var chunkSize = UInt32(36 + dataBytes).littleEndian
+            data.append(Data(bytes: &chunkSize, count: 4))
+            data.append(Data("WAVEfmt ".utf8))
+            var fmtSize = UInt32(16).littleEndian
+            data.append(Data(bytes: &fmtSize, count: 4))
+            var audioFormat = UInt16(1).littleEndian
+            data.append(Data(bytes: &audioFormat, count: 2))
+            var ch = UInt16(channels).littleEndian
+            data.append(Data(bytes: &ch, count: 2))
+            var sr = sampleRate.littleEndian
+            data.append(Data(bytes: &sr, count: 4))
+            var br = (sampleRate * UInt32(blockAlign)).littleEndian
+            data.append(Data(bytes: &br, count: 4))
+            var ba = UInt16(blockAlign).littleEndian
+            data.append(Data(bytes: &ba, count: 2))
+            var bps = UInt16(16).littleEndian
+            data.append(Data(bytes: &bps, count: 2))
+            data.append(Data("data".utf8))
+            var ds = dataBytes.littleEndian
+            data.append(Data(bytes: &ds, count: 4))
+
+            var samples = [Int16](repeating: 0, count: totalFrames * channels)
+            for frame in 0..<toneFrames {
+                let phase = 2.0 * Double.pi * 440.0 * Double(frame) / Double(sampleRate)
+                let val = Int16(max(-32767, min(32767, (sin(phase) * 0.45 * 32767.0).rounded()))).littleEndian
+                let idx = (leadFrames + frame) * channels
+                samples[idx] = val
+                samples[idx + 1] = val
+            }
+            samples.withUnsafeBytes { data.append(contentsOf: $0) }
+            try data.write(to: url)
+            return url
+        }
+
+        let warmup = try makeToneWAV(in: dir, name: "chain_warmup_48k.wav", seconds: 30.0, channels: 2, sampleRate: 48_000, amplitude: 0.2)
+        let track1_48k = try makeToneWAV(in: dir, name: "chain_1_48k.wav", seconds: 2.2, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+        let track2_441_padded = try makePaddedWAV(name: "chain_2_441_padded.wav", sampleRate: 44_100, leadSilence: 0.15, toneSeconds: 1.5, tailSilence: 0.25) // 1.9s
+        let track3_48k_ultrashort = try makeToneWAV(in: dir, name: "chain_3_48k_short.wav", seconds: 0.38, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+        let track4_96k_padded = try makePaddedWAV(name: "chain_4_96k_padded.wav", sampleRate: 96_000, leadSilence: 0.12, toneSeconds: 1.1, tailSilence: 0.18) // 1.4s
+
+        let advancedIDs = Mutex<[String]>([])
+        let promotionOutgoingTimes = Mutex<[Double]>([])
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Bool, [String], [Double], Double) in
+            let backend = PlaybackAudioBackend()
+            let lastOutgoingTime = Mutex<Double>(0)
+            backend.bootstrap(
+                onSnapshot: { snap in
+                    if let elapsed = snap.elapsed, elapsed > 0.05 {
+                        lastOutgoingTime.withLock { $0 = elapsed }
+                    }
+                },
+                onAdvanced: { _, nextGen, snap in
+                    let id = snap.advancedResource?.songID ?? "?"
+                    advancedIDs.withLock { $0.append(id) }
+                    promotionOutgoingTimes.withLock { $0.append(lastOutgoingTime.withLock { $0 }) }
+                    lastOutgoingTime.withLock { $0 = 0 }
+                    Task { @PlaybackAudioActor in
+                        switch id {
+                        case "t2-441":
+                            backend.prepareNext(
+                                resource: PlaybackResource(url: track3_48k_ultrashort, songID: "t3-short"),
+                                generation: nextGen,
+                                sequence: 20
+                            )
+                        case "t3-short":
+                            backend.prepareNext(
+                                resource: PlaybackResource(url: track4_96k_padded, songID: "t4-96k"),
+                                generation: nextGen,
+                                sequence: 21
+                            )
+                        default:
+                            break
+                        }
+                    }
+                },
+                onFinished: { _, _ in }
+            )
+            defer { backend.shutdown() }
+
+            // Pre-run the 48kHz manual render engine by ~24s on Bus 0 so recycled-bus non-48kHz clocks diverge by >2s.
+            backend.load(resource: PlaybackResource(url: warmup, songID: "warmup"), next: nil, position: 0, generation: 1, sequence: 1)
+            try await backend.player.waitUntilReady()
+            try backend.graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: backend.graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            backend.player.play()
+            backend.graph.stopOutput()
+            try backend.graph.withEngineLock {
+                for _ in 0..<2250 {
+                    _ = try backend.graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            // Load Track 1 (48kHz) + prepared Track 2 (44.1kHz padded) with transitions OFF.
+            backend.load(
+                resource: PlaybackResource(url: track1_48k, songID: "t1-48k"),
+                next: PlaybackResource(url: track2_441_padded, songID: "t2-441"),
+                position: 0,
+                generation: 2,
+                sequence: 2
+            )
+            backend.play(generation: 2, sequence: 3)
+            try await backend.player.waitUntilReady()
+            try await backend.incoming.waitUntilReady()
+
+            // Wait for Track 1 to enter `.gaplessArmed` for incoming 44.1kHz Track 2.
+            for _ in 0..<200 where !backend.transitionPhase.isGaplessArmed {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let armedBeforeInterruption = backend.transitionPhase.isGaplessArmed
+
+            // Interruption 1: Seek backward while `.gaplessArmed` is active -> must cancel gapless and keep playing Track 1.
+            backend.seek(to: 0.2, generation: 2, sequence: 4)
+            try await backend.player.waitUntilReady()
+            let disarmedOnSeek = !backend.transitionPhase.isGaplessArmed
+
+            // Interruption 2: Rapid consecutive pause -> resume -> pause -> resume + toggle Crossfade ON -> OFF.
+            backend.pause(generation: 2, sequence: 5)
+            backend.play(generation: 2, sequence: 6)
+            backend.setCrossfadeEnabled(true, sequence: 7)
+            backend.setCrossfadeEnabled(false, sequence: 8)
+            backend.pause(generation: 2, sequence: 9)
+            backend.play(generation: 2, sequence: 10)
+            try await backend.player.waitUntilReady()
+
+            // Let Track 1 -> Track 2 (44.1kHz padded) -> Track 3 (0.38s ultra-short) -> Track 4 (96kHz padded) advance automatically.
+            var maxClockRegression: Double = 0
+            var previousItemID = backend.player.itemID
+            var highWater: Double = 0
+            for _ in 0..<450 where advancedIDs.withLock({ $0.count }) < 3 {
+                let currentItemID = backend.player.itemID
+                let cur = backend.player.currentPlaybackTime ?? 0
+                if currentItemID != previousItemID {
+                    previousItemID = currentItemID
+                    highWater = cur
+                } else {
+                    maxClockRegression = max(maxClockRegression, highWater - cur)
+                    highWater = max(highWater, cur)
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            // Observe Track 4 (96kHz) advancing cleanly after promotion without premature jump.
+            let track4Initial = backend.player.currentPlaybackTime ?? -1
+            try await Task.sleep(for: .milliseconds(220))
+            let track4Later = backend.player.currentPlaybackTime ?? -1
+            if backend.player.itemID == previousItemID, track4Initial >= 0, track4Later >= 0 {
+                maxClockRegression = max(maxClockRegression, track4Initial - track4Later)
+            }
+
+            return (
+                armedBeforeInterruption,
+                disarmedOnSeek,
+                advancedIDs.withLock { $0 },
+                promotionOutgoingTimes.withLock { $0 },
+                maxClockRegression
+            )
+        }.value
+
+        XCTAssertTrue(result.0, "Track 1 must arm Gapless before mid-armed seek interruption")
+        XCTAssertTrue(result.1, "Seeking during .gaplessArmed must cleanly disarm incoming 44.1kHz deck")
+        XCTAssertEqual(result.2, ["t2-441", "t3-short", "t4-96k"],
+                       "All 4 mixed-sample-rate tracks (including 44.1kHz padded, 0.38s ultra-short, and 96kHz padded) must advance in order")
+        if result.3.count >= 2 {
+            // Track 2 (1.9s 44.1kHz padded on recycled bus) must NOT finish 2s early before promoting Track 3!
+            XCTAssertGreaterThan(result.3[1], 1.15,
+                                 "44.1kHz padded Track 2 must play its full body + tail silence before advancing (observed \(result.3[1])s)")
+        }
+        XCTAssertLessThan(result.4, 0.08,
+                          "Playback clock must advance monotonically across mixed-rate gapless transitions without backward jump (max regression \(result.4)s)")
+    }
 }
